@@ -844,6 +844,39 @@ async fn heartbeats_keep_the_latest_per_agent(store: Arc<dyn LogStore>) {
     );
 }
 
+async fn registry_slots_match_exact_reads(store: Arc<dyn LogStore>) {
+    let prefix = "项目:%_:";
+    assert!(store.registry_slots(prefix, 255).await.unwrap().is_empty());
+    let mut entries: Vec<_> = [
+        "", "00", "01", "+3", "-1", "2 ", "1:2", "４", "255", "256", "10", "2", "254", "0",
+    ]
+    .map(|suffix| (format!("{prefix}{suffix}"), json!(null)))
+    .into();
+    entries.push(("项目:aa:5".into(), json!(true)));
+    assert!(store.bind_registry(&entries).await.unwrap());
+    for limit in [0, 1, 8, 254, 255] {
+        let mut expected = Vec::new();
+        for slot in 0..limit {
+            if store
+                .registry_value(&format!("{prefix}{slot}"))
+                .await
+                .unwrap()
+                .is_some()
+            {
+                expected.push(slot);
+            }
+        }
+        assert_eq!(store.registry_slots(prefix, limit).await.unwrap(), expected);
+    }
+
+    let dense: Vec<_> = (0..255).map(|i| (format!("other:{i}"), json!(i))).collect();
+    assert!(store.bind_registry(&dense).await.unwrap());
+    assert_eq!(
+        store.registry_slots("other:", 255).await.unwrap(),
+        (0..255).collect::<Vec<u8>>()
+    );
+}
+
 async fn registry_reads_one_exact_key(store: Arc<dyn LogStore>) {
     let key = "gateway:test:%_";
     let other = format!("{key}:pending");
@@ -956,6 +989,7 @@ macro_rules! conformance {
 
 conformance!(
     registry_reads_one_exact_key,
+    registry_slots_match_exact_reads,
     appends_assign_gapless_seq_per_committee,
     append_is_idempotent_on_committee_and_id,
     webhook_receipts_are_atomic_and_scoped,

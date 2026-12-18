@@ -22,9 +22,16 @@ roster validation use the same limit. Only the policy's actual run count
 is bound to its ID. Claims, retries and revocation keep their existing keys.
 
 Size the host for the sum of registered slots. Each slot reserves two event
-IDs, and a status query checks each slot in its window. At the maximum of
+IDs. At the maximum of
 255 windows with 255 runs each, one schedule has 65,025 slots. Prefer
 smaller bounded policies unless the workload needs that capacity.
+
+A mandate status read requests occupied slots for one policy or window.
+Memory reads its ordered key range under one lock. SQLite uses one indexed
+range query and validates matching JSON values. Stores that only implement
+exact registry reads keep the previous per-slot behavior through the default
+`LogStore::registry_slots`. Results are ordered numerically. The revocation
+lookup is separate. A status read neither reserves a slot nor authorizes work.
 
 ## Storage and replay
 

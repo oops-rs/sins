@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Batch mandate status reads in the built-in stores. Custom stores can opt into the same optimization by overriding `LogStore::registry_slots`. Existing keys, limits and receipts are unchanged.
+
 - Configure the service run ceiling separately from human Chair delegation via `Charter::service_run_limit` or the top-level `service_run_limit` setting. Existing configurations keep their previous limits. Rust struct literals for the kernel's `ServerConfig` need `service_run_limit: None` for legacy behavior.
 
 - Seat-grant triage now includes the exact matches in `seat_grants`. New receivers use these records when checking an agent against the current grants. Older notes still use their original English or Chinese reason. Keep the old reason format while supporting older clients.

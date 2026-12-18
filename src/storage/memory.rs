@@ -446,6 +446,21 @@ impl LogStore for MemoryStore {
         Ok(self.lock().registry.get(key).cloned())
     }
 
+    async fn registry_slots(&self, prefix: &str, limit: u8) -> Result<Vec<u8>, LogError> {
+        use std::ops::Bound::{Included, Unbounded};
+
+        let mut slots: Vec<_> = self
+            .lock()
+            .registry
+            .range::<str, _>((Included(prefix), Unbounded))
+            .take_while(|(key, _)| key.starts_with(prefix))
+            .filter_map(|(key, _)| crate::storage::registry_slot(key, prefix, limit))
+            .collect();
+        // The registry orders "10" before "2". Sort after releasing the lock.
+        slots.sort_unstable();
+        Ok(slots)
+    }
+
     async fn insert_registry(&self, key: &str, value: serde_json::Value) -> Result<bool, LogError> {
         use std::collections::btree_map::Entry;
         match self.lock().registry.entry(key.to_owned()) {

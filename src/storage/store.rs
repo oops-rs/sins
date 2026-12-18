@@ -297,6 +297,24 @@ pub trait LogStore: Send + Sync + 'static {
             .map(|(_, value)| value))
     }
 
+    /// Occupied slots in numeric order for exact keys `{prefix}{slot}`,
+    /// with decimal slots in `0..limit`. A stored JSON null counts as present.
+    /// Preserve read errors for matching keys. The default works for custom
+    /// stores with only exact reads. This observation does not reserve slots.
+    async fn registry_slots(&self, prefix: &str, limit: u8) -> Result<Vec<u8>, LogError> {
+        let mut slots = Vec::new();
+        for slot in 0..limit {
+            if self
+                .registry_value(&format!("{prefix}{slot}"))
+                .await?
+                .is_some()
+            {
+                slots.push(slot);
+            }
+        }
+        Ok(slots)
+    }
+
     /// Insert a registry entry only if its key has never been claimed. Returns
     /// false on conflict and preserves the first value, including under contention.
     async fn insert_registry(

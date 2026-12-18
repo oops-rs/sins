@@ -13,6 +13,12 @@ pub struct Mandate {
     pub slot: u8,
 }
 impl Mandate {
+    const SLOT_NAMESPACE: &'static str = "service-task:v1:";
+
+    pub(super) fn slot_prefix(id: &EventId) -> String {
+        format!("{}{id}:", Self::SLOT_NAMESPACE)
+    }
+
     pub(in crate::engine) fn execution_id(&self) -> EventId {
         EventId::derived(
             self.policy_id.timestamp_ms(),
@@ -20,7 +26,7 @@ impl Mandate {
         )
     }
     pub(super) fn key(&self) -> String {
-        format!("service-task:v1:{}:{}", self.policy_id, self.slot)
+        format!("{}{}:{}", Self::SLOT_NAMESPACE, self.policy_id, self.slot)
     }
 }
 

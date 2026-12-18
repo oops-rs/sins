@@ -101,3 +101,13 @@ pub use store::{
     CursorOwner, HeartbeatRecord, Inspection, LogStore, MEMORY_URL, SQLITE_PREFIX, connect,
     inspect, now,
 };
+
+// Match the exact keys produced by formatting a u8. In particular, parsing
+// alone would accept leading zeros or a plus sign.
+fn registry_slot(key: &str, prefix: &str, limit: u8) -> Option<u8> {
+    let suffix = key.strip_prefix(prefix)?;
+    if suffix.starts_with('+') || (suffix.len() > 1 && suffix.starts_with('0')) {
+        return None;
+    }
+    suffix.parse::<u8>().ok().filter(|&slot| slot < limit)
+}

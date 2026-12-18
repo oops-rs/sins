@@ -503,6 +503,30 @@ impl LogStore for SqliteStore {
         .await
     }
 
+    async fn registry_slots(&self, prefix: &str, limit: u8) -> Result<Vec<u8>, LogError> {
+        let prefix = prefix.to_owned();
+        self.run(move |conn| {
+            // The TEXT primary key uses binary order. ':' follows '9', so
+            // a single indexed range covers every decimal suffix.
+            let mut stmt = conn
+                .prepare_cached("SELECT key, value FROM registry WHERE key >= ?1 AND key < ?2")?;
+            let mut rows = stmt.query([format!("{prefix}0"), format!("{prefix}:")])?;
+            let mut slots = Vec::new();
+            while let Some(row) = rows.next()? {
+                let key: String = row.get(0)?;
+                if let Some(slot) = crate::storage::registry_slot(&key, &prefix, limit) {
+                    // Keep registry_value's corruption check for occupied slots.
+                    serde_json::from_str::<serde_json::Value>(&row.get::<_, String>(1)?)
+                        .map_err(|e| LogError::Corrupt(format!("registry {key}: {e}")))?;
+                    slots.push(slot);
+                }
+            }
+            slots.sort_unstable();
+            Ok(slots)
+        })
+        .await
+    }
+
     async fn insert_registry(&self, key: &str, value: serde_json::Value) -> Result<bool, LogError> {
         let key = key.to_owned();
         self.run(move |conn| {
@@ -670,6 +694,27 @@ fn last_seq(conn: &Connection, committee: &str) -> Result<i64, LogError> {
 mod tests {
     use super::*;
     use crate::{Address, Kind};
+
+    #[tokio::test]
+    async fn registry_slots_only_decode_exact_in_range_keys() -> Result<(), LogError> {
+        let dir = tempfile::tempdir()?;
+        let db = SqliteStore::open(dir.path().join("slots.db")).await?;
+        db.run(|conn| {
+            conn.execute_batch(
+                "INSERT INTO registry (key, value) VALUES
+                 ('組_%:10','null'), ('組_%:2','{}'), ('組_%:11','broken'),
+                 ('組_%:02','broken'), ('組_%:2x','broken'), ('組x%:2','broken');",
+            )?;
+            Ok(())
+        })
+        .await?;
+        assert_eq!(db.registry_slots("組_%:", 11).await?, vec![2, 10]);
+        assert!(matches!(
+            db.registry_slots("組_%:", 12).await,
+            Err(LogError::Corrupt(_))
+        ));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn event_insert_failure_rolls_back_both_reservations_and_head() -> Result<(), LogError> {

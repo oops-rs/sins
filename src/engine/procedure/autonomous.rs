@@ -177,16 +177,10 @@ async fn status(
 ) -> Result<MandateStatus, ApiFailure> {
     let executor = owner(&id, ctx, p, caller).await?;
     let policy = &executor.policy;
-    let mut reserved_slots = Vec::new();
-    for slot in 0..policy.max_runs {
-        let m = Mandate {
-            policy_id: id.clone(),
-            slot,
-        };
-        if ctx.hub.slot_occupied(&m.key()).await? {
-            reserved_slots.push(slot);
-        }
-    }
+    let reserved_slots = ctx
+        .hub
+        .reserved_slots(&Mandate::slot_prefix(&id), policy.max_runs)
+        .await?;
     let revoked_at = ctx
         .hub
         .get_by_id(

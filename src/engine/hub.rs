@@ -2258,13 +2258,15 @@ impl ServerHub {
         self.store.registry_value(key).await.map_err(log_error)
     }
 
-    pub(super) async fn slot_occupied(&self, key: &str) -> Result<bool, HubError> {
-        Ok(self
-            .store
-            .registry_value(key)
+    pub(super) async fn reserved_slots(
+        &self,
+        prefix: &str,
+        limit: u8,
+    ) -> Result<Vec<u8>, HubError> {
+        self.store
+            .registry_slots(prefix, limit)
             .await
-            .map_err(log_error)?
-            .is_some())
+            .map_err(log_error)
     }
 
     // The legacy slot entry includes the request digest and destination,
