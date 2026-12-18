@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.0 (2026-12-18)
 
 - Identify a running organization with `Senate::id` or `Client::senate_id`. The ID conveys no authority.
 - Enable `rpc` for negotiated task submission, receipt recovery and status reads. The host supplies transport and authenticates peers.

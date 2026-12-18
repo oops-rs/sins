@@ -2,7 +2,7 @@
 
 **S6 design and acceptance criteria · baseline SINS 0.1.0.**
 
-The unreleased 0.2.0 candidate implements a [JSON-RPC binding](rpc.md). The binding defines the exact method names, error codes, storage variants and limitations. This document retains the original design examples and the broader interoperability goals. The published 0.1.0 kernel has no RPC dispatcher.
+SINS 0.2.0 implements a [JSON-RPC binding](rpc.md). The binding defines the exact method names, error codes, storage variants and limitations. This document retains the original design examples and the broader interoperability goals. The published 0.1.0 kernel has no RPC dispatcher.
 
 Two independently deployed products should be able to exchange a task through an explicitly configured connection, even when they use different kernel versions. Compatibility is directional and scoped to a named operation contract. A product may accept requests without originating them. Every organization controls its own execution.
 

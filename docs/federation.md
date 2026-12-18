@@ -1,6 +1,6 @@
 # Federation and GreatSeal
 
-This guide covers the unreleased 0.2.0 candidate. The 0.1.0 release predates federation.
+This guide covers SINS 0.2.0. The 0.1.0 release predates federation.
 Enable `federation` to use the JSON-RPC exchange through an explicit
 organization agreement. Add `embedded` for persistent SQLite state.
 The kernel does not install a service, read a Keychain, write a private
@@ -164,6 +164,6 @@ They use synthetic key handles and in-process exchanges with JSON round trips.
 They exercise independent organizations, withdrawal during a blocked verifier,
 replay, rotation, restart and recovery. The host is responsible for secure
 random key generation, local approval, private storage, remote deployment,
-clock integrity and backup history. This release candidate has no universal
+clock integrity and backup history. This release has no universal
 trust directory, background federation service, network enrollment or global
 revocation channel.

@@ -1,4 +1,4 @@
-# Task exchange over JSON-RPC (unreleased)
+# Task exchange over JSON-RPC
 
 One SINS library provides the authenticated Rust client and, with `rpc`, a transport-free dispatcher and sender helpers. The embedding application owns the listener or pipe, framing, authentication of the connection, peer mapping, admission limits, timeouts and response correlation. SINS never connects to a peer. Neither an LLM nor an HTTP server is required.
 
