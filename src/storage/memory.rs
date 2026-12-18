@@ -148,6 +148,11 @@ impl CommitteeLog {
 
 #[async_trait]
 impl LogStore for MemoryStore {
+    #[cfg(feature = "rpc")]
+    fn receipt_support(&self) -> crate::storage::ReceiptSupport {
+        crate::storage::ReceiptSupport::Session
+    }
+
     async fn append(&self, event: NewEvent) -> Result<Appended, LogError> {
         check_storable(&event)?;
         let mut inner = self.lock();

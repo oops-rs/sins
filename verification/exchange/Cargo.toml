@@ -1,0 +1,20 @@
+[package]
+name = "exchange-host"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[workspace]
+
+[dependencies]
+sins = { path = "../..", default-features = false, features = ["rpc", "embedded"] }
+tokio = { version = "1", features = ["macros", "rt"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+debug = false
+split-debuginfo = "off"

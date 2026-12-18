@@ -26,6 +26,7 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --no-self-update
       - run: cargo +stable test --locked
       - run: cargo +stable test --locked --features memory
+      - run: cargo +stable test --locked --features rpc
       - run: cargo +stable test --locked --features log
       - run: cargo +stable test --locked --features embedded
       - run: cargo +stable test --locked --features assembly
@@ -43,13 +44,25 @@ jobs:
       - name: Check the minimum compiler and lint isolated features
         shell: bash
         run: |
-          for feature in default log memory memory,log embedded host assembly fixture; do
+          for feature in default log memory memory,log rpc rpc,embedded embedded host assembly fixture; do
             cargo +1.95.0 check --locked --lib --features "$feature"
             cargo +stable clippy --locked --all-targets --features "$feature" -- -D warnings
           done
       - run: cargo +stable doc --locked --no-deps --all-features
         env:
           RUSTDOCFLAGS: -D warnings
+      - name: Compare the published kernel and the candidate over SQLite and stdio
+        shell: bash
+        run: |
+          mkdir "$RUNNER_TEMP/baseline"
+          cp verification/compat/Cargo.toml.in "$RUNNER_TEMP/baseline/Cargo.toml"
+          cp verification/compat/baseline.lock "$RUNNER_TEMP/baseline/Cargo.lock"
+          cp verification/compat/probe.rs "$RUNNER_TEMP/baseline/"
+          cargo +stable fetch --manifest-path "$RUNNER_TEMP/baseline/Cargo.toml" --locked
+          python3 verification/compat/run.py --output "$RUNNER_TEMP/compat"
+          SINS_LEGACY_HOST="$RUNNER_TEMP/compat/published/target/debug/probe" \
+          SINS_LEGACY_ME="$RUNNER_TEMP/compat/legacy-me.json" \
+            cargo +stable test --locked --manifest-path verification/exchange/Cargo.toml
       - name: Verify public capability boundaries
         run: python3 scripts/check-host-surface.py
         env:

@@ -3,6 +3,23 @@ use super::*;
 
 #[async_trait]
 impl LogStore for SqliteStore {
+    #[cfg(feature = "rpc")]
+    fn receipt_support(&self) -> crate::storage::ReceiptSupport {
+        use crate::storage::ReceiptSupport::*;
+        match &self.access {
+            Access::Engine(owner) => match owner.upgrade() {
+                Some(lock) if lock._file.is_some() => Durable,
+                Some(_) => Session,
+                None => Unsupported,
+            },
+            Access::Raw(slot) => match slot.try_lock() {
+                Ok(file) if file.is_some() => Durable,
+                Ok(_) => Session,
+                Err(_) => Unsupported,
+            },
+        }
+    }
+
     async fn acquire_engine(&self) -> Result<Option<EngineLease>, LogError> {
         let Access::Raw(slot) = &self.access else {
             return Err(engine_busy());

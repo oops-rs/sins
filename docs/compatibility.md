@@ -1,0 +1,172 @@
+# S6 · Compatibility and interoperability
+
+**S6 design and acceptance criteria · baseline SINS 0.1.0.**
+
+The current candidate implements a [JSON-RPC binding](rpc.md). The binding defines the exact method names, error codes, storage variants and limitations. This document retains the original design examples and the broader interoperability goals. The published 0.1.0 kernel has no RPC dispatcher.
+
+Two independently deployed products should be able to exchange a task through an explicitly configured connection, even when they use different kernel versions. Compatibility is directional and scoped to a named operation contract. A product may accept requests without originating them. Every organization controls its own execution.
+
+The first acceptance case is a request from iSentinel to Commons. Reverse the roles for a second test. Both names are examples. Neither product, their credentials nor their endpoint defaults belong in the kernel.
+
+## 1. What can be promised
+
+| Contract | Version or identity | S6 promise to test |
+| --- | --- | --- |
+| Rust SDK | Cargo crate version and enabled features | Compile frozen consumer source with each supported replacement. Record intentional source breaks separately. No Rust ABI contract. |
+| Local history | SQLite schema, event and registry semantics, log epoch | Read supported old data, reject unsafe opens before mutation, replay the same decisions, and preserve task identity through supported migrations. |
+| Inter-product operations | Profile ID, major version, direction and required behavior | A sender and receiver with a common tested profile and compatible binding can exchange that operation. No synchronized product release required. |
+| Transport | Concrete binding and authentication configured by the host | Show the same normalized outcomes through each claimed binding. A common JSON shape alone proves nothing about authorization or retry behavior. |
+
+A successful exchange also requires an authenticated route, an eligible resource and current authorization. A compatible receiver can legitimately refuse a request. A refusal cannot become a permission to attempt the same work through a weaker route.
+
+### Existing anchors
+
+- [Me](../src/api.rs) carries an optional product version and a log epoch. Hosts can override the reported version. The epoch namespaces log positions. Neither value identifies a trusted peer or negotiates a contract.
+- [RequestTask](../src/engine/procedure.rs) requests work. [SubmitTask, ResolveTask and GetTask](../src/engine/procedure/task_ref.rs) provide a local handle and lookup. TaskRef contains epoch, committee, root sequence and event ID. ResolveTask can return no visible matching record. Some requests have no readable task-board root.
+- [Execution](../src/engine/procedure/execution.rs) and [delegation](../src/engine/procedure/autonomous.rs) have local mandates, claim state and receipts. An interrupted callback can have external effects. A duplicate need not return its original output.
+- [SQLite migrations](../src/storage/sqlite/migration.rs) include the flat-name conversion. The schema number does not version semantics of every stored payload. [Discovery](../src/engine/ops/discovery.rs) searches locally visible records. It does not negotiate with a different organization.
+
+## 2. A small first contract
+
+Start with one optional profile, `task-exchange/1`. All three operations below are required for the receiving role. No remote execution, grant issuance, task cancellation, live subscription, conference access or directory replication is implied. Keep the existing SDK and HTTP routes usable unchanged. Do not serialize the Rust Procedure trait or expose a generic remote invoke endpoint.
+
+| Operation | Request from the peer | Minimum response | Local mapping |
+| --- | --- | --- | --- |
+| Submit | Stable request ID, public destination, text, expected receiver epoch | Durable acceptance with the same request ID and an opaque ticket, or an explicit refusal | Validate the route, bind a local sender and a task-capable destination, submit an ordinary request, verify that the task can be recovered. |
+| Resolve | Original request ID and receiver epoch | Same ticket, no match, or indeterminate | Check peer ownership, read the durable mapping, use ResolveTask to reconcile a missing receipt. |
+| Read | Ticket and receiver epoch | Coarse status and optional explicitly shareable outcome | Recheck visibility, load via GetTask, verify the local root and project approved fields only. |
+
+The required statuses are `accepted`, `in_progress`, `completed`, `failed` and `unknown`. Report completion only with an explicit product-level completion decision. A raw reply, archived thread, delivery receipt or successful process exit alone cannot prove it. An unknown future state stays unknown. The host persists a shareable outcome before advertising it as retrievable. An application that needs guaranteed artifacts needs a separate tested contract.
+
+An acceptance means that a recoverable local request exists. The receiver can require triage, wait for a human or decline further execution. If execution proceeds, a local Service Speaker can use its own bounded authority to delegate internally. The caller's credentials, roles, deadlines and budgets never become local grants.
+
+### Illustrative logical exchange
+
+The following objects illustrate semantics. They are not routes, a published wire schema or a proposed change to the Rust Me struct.
+
+```json
+{"offers":[{"profile":"task-exchange/1","role":"receive"}],"epoch":"log-A"}
+{"profile":"task-exchange/1","op":"submit","epoch":"log-A","request_id":"case-19-r2","destination":"ios-review","text":"Review the proposed fix for case 19."}
+{"request_id":"case-19-r2","ticket":"t-782","status":"accepted","epoch":"log-A"}
+```
+
+The connection supplies the verified peer and receiver identity. The public destination is an explicitly exported service identifier, resolved by the receiver. It can map to a private committee. The sender cannot supply internal author, committee, chair, execution policy, operator identity or raw log metadata. A ticket is a locator. A read still needs authentication and current access.
+
+## 3. Negotiation without ambient trust
+
+1. The host selects an explicit connection, binding and identity mapping. SINS never scans a network or automatically selects a service. An A2A adapter or an explicitly configured Senate connection may carry the exchange. Prove one binding before adding another.
+2. On that authenticated connection the receiver advertises supported profiles and roles available to this peer. Derive the offer from implemented operations, configured routes and policy. Do not publish private membership, credentials, worker names, internal capability lists or provider details. Unauthenticated callers receive no private offer.
+3. For a new request choose a mutually supported major in the sender's allowed order. The sender must support sending and the target must support receiving. Pin the selected profile, expected epoch, connection identity, operation and destination before sending. Every request carries the selection and the receiver enforces it again before effects.
+4. Optional descriptive fields may be ignored only where the schema permits. Unknown required constraints, versions, actions and decision semantics fail before a write. A behavior change to authorization, required outcomes or retry identity needs a distinct contract. Keep offer revisions and cache invalidation local until concrete workloads justify more machinery.
+5. On reconnect, identity change, epoch change, withdrawal or incompatible response, discard stale offers. A cached offer is never sufficient to commit. A missing or malformed offer does not prove legacy compatibility. Preserve existing explicit legacy operations on their original path. Never translate a failed profiled task into chat or a less constrained request.
+
+Use the host's existing authenticated discovery mechanism where possible. A fixed adapter can return its preconfigured offer for the first local prototype. The proof must include receiver-side enforcement. Keep discovery out of the default feature graph and avoid a second long-running service.
+
+## 4. Retry and recovery
+
+The sender records the stable request ID, logical receiver, authenticated sender identity, selected profile, destination, expected epoch and original intent **before** sending. Transport IDs may change. The operation identity must survive reconnects and token rotation for the same authenticated principal.
+
+The receiver owns a durable map. Scope each key by receiver identity, epoch, verified sender identity, operation family and request ID. Bind the profile, public destination, original request fields and resolved route at reservation. Changing a field under the same ID is a conflict, including after an alias or route changes. Compare a versioned canonical representation of meaningful fields. Do not base identity on arbitrary JSON serialization or a localized string.
+
+```text
+sender saves intent → submit → receiver reserves one local event ID
+                                  ↓
+                        local request committed
+                                  ↓
+                       verify root → save ticket → reply
+                                  ↓
+lost reply → resolve by original key → read the same ticket
+```
+
+- Before any reservation, check current admission and expected epoch. At commit, recheck authority and bind to the same live engine. If a receiver cannot guarantee this through switchover it must not advertise the profile.
+- Serialize competing submissions with a durable unique reservation. In a split-store adapter, persist the local event ID and the mapping needed to reconstruct the ticket before appending. After interruption, resolve against the original log, verify the root and reconstruct the same ticket. A reservation alone is not acceptance. Never create a fresh local ID to recover a lost acknowledgement.
+- After a timeout, query first. An empty lookup is not proof that a concurrent write cannot finish. Resubmission is allowed only with the identical pinned key and intent under the same verified contract. An unavailable authority, unconfirmed commit or ambiguous external effect remains indeterminate. Reconciliation is an application responsibility.
+- On epoch mismatch or a restored backup with uncertain continuity, stop automatic writes. A byte-for-byte database clone can preserve an epoch. Epoch alone cannot prove single ownership or continuity across machines. Require a trusted rebind and reconciliation before resuming. A known rollback must invalidate affected recovery paths.
+- A duplicate never bypasses current visibility. A caller that loses access cannot use a previous ticket as a grant. A receiver that no longer supports new submissions should retain read/resolve for outstanding tickets where policy permits. If retention is finite, document the horizon and refuse expired keys instead of recycling them. For the first prototype, retain mappings for the lifetime of the log.
+- A purely volatile receiver can exercise the local model within one process. It cannot advertise durable acceptance across restarts without durable backing for both the mapping and the accepted work. SQLite alone does not make external side effects exactly once.
+
+### Stable semantic outcomes
+
+| Condition | Receiver behavior | Sender behavior |
+| --- | --- | --- |
+| No common profile or unknown requirement | Refuse before reserving work | Stop and surface incompatibility |
+| Identity or scope denied | Return a disclosure-safe refusal | Do not downgrade or try another identity |
+| Different intent with the same ID | Conflict, no second task | Inspect original operation |
+| Stale epoch | Reject the old binding | Rebind and reconcile explicitly |
+| Uncertain result or interruption | Preserve reservation and any committed root | Resolve first, never infer failure from a timeout |
+| Unknown outcome code | Preserve raw information for diagnostics without exposing it to peers | No automatic write or declaration of success |
+
+These are semantic categories. Bindings may map them to existing ApiError codes where unambiguous. Preserve legacy status handling. Distinguish an unavailable adapter from an unsupported profile. Do not inspect human-facing text to select retry behavior.
+
+## 5. Delivery plan and evidence
+
+| Stage | Deliverable | Acceptance gate |
+| --- | --- | --- |
+| S6.0 | Freeze published 0.1.0 consumer source, lockfiles, serialized fixtures and expected outcomes. | Run each version in an independent Cargo workspace with a distinct target. Identify package checksum, enabled features and data provenance. Demonstrate that the harness detects an intentionally changed expected outcome. |
+| S6.1 | Compare SDK, wire data and local history across versions. | Compile unchanged old consumers against the candidate. Test old and new readers on both data sets. Reject newer unsupported storage before mutation. Preserve epoch, sequence, receipts, grants, revocations and partially reserved tasks on supported upgrades. |
+| S6.2 | Implement the smallest offer and task exchange in two independent synthetic hosts. | Exchange in both directions, one receiver with only an explicit exported route. A missing offer produces zero task writes. Verify logical results without an HTTP requirement or a production service. |
+| S6.3 | Prove one real binding and recovery. | Two processes, separate homes, stores and credentials on loopback. Drop the response after commit, restart the receiver, rotate the credential, revoke a route, and replay concurrently. Exactly one admitted task root per key, no extra callback from a duplicate, no private fields in responses. |
+| S6.4 | Publish a compatibility matrix and a reusable consumer test suite. | State versions, direction, supported role, binding, fixture revisions, outcome and limitations. Run an independent host implementation against the same suite. Keep unsupported combinations explicit. |
+
+**Version matrix.** Start with frozen 0.1.0 and the candidate. Test each baseline against itself, each mixed direction, and the candidate against itself. For SDK compatibility compare source and dependency replacements. For process interoperability compare binaries. A 0.1.0 kernel behind a new adapter is a distinct case from an unchanged old application. No profile is present in a legacy application unless proven. A mixed test can pass by refusing unsupported work safely. Count it separately from successful exchange. Test a non-SINS mock peer that implements the profile to identify accidental coupling to Rust types.
+
+**Data matrix.** Use copies of synthetic SQLite databases produced by each version and portable event fixtures. Test old write → new read → new write → restart, fresh creation, interrupted migration, a newer schema presented to an older reader, and backup rollback. Compare normalized public decisions and receipt identity. Preserve unknown data on supported round trips. For unknown authority-bearing fields, deny the affected operation or require a new profile. Do not silently discard a condition. A downgrade is supported only when explicitly tested. Do not assume the presence of a compatible SQLite header makes every registry namespace readable.
+
+**Ablations.** Each row changes one factor relative to the successful two-host scenario. These are required experiments, not completed interoperability results.
+
+| Change | Expected observation |
+| --- | --- |
+| Change only product version strings | Same agreed behavior |
+| Keep the same kernel version, remove receiver support | Detect incompatibility before writing |
+| Use a different kernel behind the same conforming adapter | Same normalized outcome |
+| Remove the durable mapping, then lose a receipt | Receiver fails the recovery requirement and cannot claim the profile |
+| Change epoch between discovery and commit | No root in the new log |
+| Withdraw access between submission and read | No newly disclosed task data |
+| Reuse a request ID with a changed destination or body | Conflict and unchanged root count |
+| Stop the remote process | No impact on unrelated local work |
+
+### Pre-S6 baseline
+
+On macOS, an independent consumer using the crates.io archive of `sins = "=0.1.0"` passed 12 tests across `recover_task`, `task_execution`, `autonomous_delegation`, `delegation_limits`, `seats` and `identity`. These cover local recovery, scope, ownership, revocation, delegation and execution. They do not establish any cross-version or two-product result. The archive checksum was `4575bb819f1d3f85b36728c8a505f5764f2d2c684d4a0819fce10d78961aa0db`.
+
+### Scope of the prototype
+
+- Keep the first implementation and its test fixtures in independent verification consumers. Move only demonstrated reusable types and invariants into SINS. Add no new crate, generic capability registry, always-on service or storage migration for discovery at this stage.
+- Start with an explicit bilateral route and a small loopback binding. Use the existing Senate adapter where it can preserve the contract. An A2A client that lets a remote agent sit in Senate proves one direction only. An A2A service endpoint needs its own receiver tests and mapping.
+- Keep rustc feature names, product versions, HTTP route versions and SQLite schema versions out of profile selection. Do not add a required field to a public Rust struct just to advertise an offer.
+- S7 owns establishing and governing trust between independent organizations, including multiple memberships, treaty lifecycle and selective withdrawal. S6 assumes a configured connection and must already respect removal of its local access. S8 owns application delivery criteria and external effects.
+
+## S6 implementation matrix
+
+The verification programs use independent Cargo targets. Use
+`verification/compat`
+in the candidate checkout to reproduce the storage matrix, followed by the
+stdio test under `verification/exchange`. The remote protocol is an opt-in
+feature and the version field alone cannot identify support.
+
+| Writer | Next reader | Return reader | Required proof |
+| --- | --- | --- | --- |
+| Published 0.1.0 | Published 0.1.0 | Published 0.1.0 | Baseline control |
+| Published 0.1.0 | Candidate | Published 0.1.0 | Upgrade, mutate, reopen with old reader |
+| Candidate | Published 0.1.0 | Candidate | Old reader sees the new writer's history |
+| Candidate | Candidate | Candidate | Candidate control |
+
+All four cells exercise task identity, cursor advancement, private scope,
+receipts, budget and withdrawal. Each writer also has negative tests for
+stale or altered references and an unsupported schema. This is a tested
+subset of the local storage contract. It does not certify arbitrary
+downgrades or every future wire change.
+
+| Sender | Receiver | Expected result |
+| --- | --- | --- |
+| Profile-aware host | Unmodified 0.1.0 Me | No offer and no profiled write |
+| Profile-aware host | Candidate with RPC off | No dispatcher unless the host implements its own |
+| Profile-aware host | Candidate with RPC and memory | Explicit session profile only |
+| Profile-aware host | Candidate with RPC and persistent SQLite | Durable profile with queryable receipts |
+| Unmodified 0.1.0 application | Candidate | Legacy operations only through an independently supported legacy binding |
+
+The two-process test uses separate databases for both directions. It
+exercises abrupt exit before a reply, an intervening legacy reader, new
+credentials on restart, scope checks, request conflicts and single-root
+replay. There is no automatic network enrollment. Multi-organization
+membership and treaties are reserved for S7.

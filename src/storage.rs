@@ -87,6 +87,16 @@ pub use error::LogError;
 pub use memory::MemoryStore;
 #[cfg(feature = "log")]
 pub use sqlite::{EngineLease, SqliteStore};
+/// Scope of an atomic append with its receipt bindings. A custom store must
+/// implement both the capability and the atomic commit before advertising it.
+#[cfg(feature = "rpc")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReceiptSupport {
+    Unsupported,
+    Session,
+    Durable,
+}
+
 pub use store::{
     CursorOwner, HeartbeatRecord, Inspection, LogStore, MEMORY_URL, SQLITE_PREFIX, connect,
     inspect, now,

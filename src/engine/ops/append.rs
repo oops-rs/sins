@@ -24,6 +24,26 @@ pub async fn append(
     committee: CommitteeId,
     event: NewEvent,
 ) -> Result<AppendResponse, ApiFailure> {
+    append_inner(
+        state,
+        person,
+        caller,
+        committee,
+        event,
+        #[cfg(feature = "rpc")]
+        None,
+    )
+    .await
+}
+
+pub(in crate::engine) async fn append_inner(
+    state: &Context,
+    person: &Person,
+    caller: Option<&CommitteeId>,
+    committee: CommitteeId,
+    event: NewEvent,
+    #[cfg(feature = "rpc")] exchange: Option<(String, serde_json::Value)>,
+) -> Result<AppendResponse, ApiFailure> {
     person.check(state)?;
     if event.meta.contains_key("mandate_revoked")
         || event.meta.contains_key("service_task")
@@ -182,6 +202,15 @@ pub async fn append(
     // service as the sender so all existing readers apply normal request
     // triage. preside has checked and stamped the acting office identity.
     let mut receipt = crate::engine::hub::AppendReceipt::new(&person.0, &event)?;
+    #[cfg(feature = "rpc")]
+    if let Some((key, value)) = exchange {
+        if service_dispatch.is_none() {
+            return Err(ApiFailure::forbidden(
+                "task exchange requires a service route",
+            ));
+        }
+        receipt.bind_exchange(key, value);
+    }
     if let Some((service, chair)) = service_dispatch {
         event.from = Address::senior(&service);
         receipt.service_dispatch = Some((service, chair));

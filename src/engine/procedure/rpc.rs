@@ -1,0 +1,398 @@
+//! Optional, transport-free task exchange. See the S6 compatibility guide.
+//!
+//! Each invocation requires a host-authenticated peer and a locally configured
+//! service Speaker. A host must select a current route from trusted state.
+//! Never construct it or the credentials from untrusted JSON.
+mod json;
+mod profile;
+mod sender;
+pub use profile::{Discovery, Negotiated, Offer, SESSION_EXCHANGE, TASK_EXCHANGE};
+pub use sender::{Intent, Ticket};
+
+use super::{
+    ApiFailure, Client, Credentials, GetTask, Procedure, RequestTask, ResolveTask, Run, SubmitTask,
+    TaskRef, ops,
+};
+use crate::{Address, CommitteeId, EventId, PrincipalKind, SenatorName};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+
+/// A single explicit export. Use a stable peer ID across reconnects and token
+/// rotation. The committee and target are local and never included in replies.
+#[derive(Clone, Debug)]
+pub struct Route {
+    pub peer: String,
+    pub destination: String,
+    pub committee: CommitteeId,
+    pub agent: SenatorName,
+}
+
+/// A product decision about an admitted request. Only report a terminal
+/// status after persisting that decision. This callback does not execute work.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Accepted,
+    InProgress,
+    Completed,
+    Failed,
+    #[serde(other)]
+    Unknown,
+}
+type Projection = Arc<dyn Fn(&TaskRef) -> Status + Send + Sync>;
+
+/// An authenticated, single-peer-per-document JSON-RPC endpoint. Owns
+/// neither a listener nor the runtime. Drop the owning Senate to stop it.
+#[derive(Clone)]
+pub struct Dispatcher {
+    client: Client,
+    receiver: String,
+    status: Projection,
+}
+
+impl Dispatcher {
+    /// The host assigns a stable identity to this receiver. A change of
+    /// identity starts a distinct idempotency namespace.
+    pub fn new(client: Client, receiver: impl Into<String>) -> Self {
+        Self {
+            client,
+            receiver: receiver.into(),
+            status: Arc::new(|_| Status::Accepted),
+        }
+    }
+
+    /// Supply a read-only, nonblocking projection of host-approved status.
+    /// Without this projection only receipt of the request is reported.
+    pub fn with_status(mut self, f: impl Fn(&TaskRef) -> Status + Send + Sync + 'static) -> Self {
+        self.status = Arc::new(f);
+        self
+    }
+
+    /// Process one bounded document. Notifications never start work. Each
+    /// batch item authenticates independently. None means no response.
+    pub async fn dispatch(
+        &self,
+        credentials: &Credentials,
+        route: &Route,
+        bytes: &[u8],
+    ) -> Option<Vec<u8>> {
+        json::dispatch(bytes, |method, params| async move {
+            let call = Call {
+                endpoint: self.clone(),
+                route: route.clone(),
+                method,
+                params,
+            };
+            self.client
+                .invoke(credentials, call)
+                .await
+                .map_err(Fault::from)?
+        })
+        .await
+    }
+}
+
+#[derive(Debug)]
+struct Fault {
+    code: i32,
+    message: &'static str,
+}
+const INVALID: Fault = Fault {
+    code: -32602,
+    message: "Invalid params",
+};
+const DENIED: Fault = Fault {
+    code: -32001,
+    message: "Unavailable or not permitted",
+};
+const CONFLICT: Fault = Fault {
+    code: -32002,
+    message: "Request conflict",
+};
+const STALE: Fault = Fault {
+    code: -32003,
+    message: "Stale epoch",
+};
+const UNSUPPORTED: Fault = Fault {
+    code: -32004,
+    message: "Unsupported profile",
+};
+const UNKNOWN: Fault = Fault {
+    code: -32005,
+    message: "Indeterminate outcome",
+};
+impl From<ApiFailure> for Fault {
+    fn from(e: ApiFailure) -> Self {
+        match e.status() {
+            401 | 403 | 404 => DENIED,
+            409 => CONFLICT,
+            400 => INVALID,
+            _ => UNKNOWN,
+        }
+    }
+}
+impl From<crate::HubError> for Fault {
+    fn from(e: crate::HubError) -> Self {
+        ApiFailure::from(e).into()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Submit {
+    profile: String,
+    epoch: String,
+    request_id: String,
+    destination: String,
+    text: String,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Resolve {
+    profile: String,
+    epoch: String,
+    request_id: String,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Read {
+    profile: String,
+    epoch: String,
+    ticket: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Binding {
+    request_id: String,
+    event: EventId,
+    route: String,
+    intent: String,
+}
+
+struct Call {
+    endpoint: Dispatcher,
+    route: Route,
+    method: String,
+    params: Value,
+}
+type Reply = Result<Value, Fault>;
+
+// Keep authentication, request-scoped proof and write-time admission on the
+// standard client path. This private operation is never itself exported.
+procedure!(Call => Reply, |call,ctx,p,caller| Box::pin(async move {
+    let committee = call.route.committee.clone();
+    let result = call.run_exchange(ctx,p,caller).await;
+    if result.is_ok() {
+        crate::engine::auth::admit(&ctx.hub).await?;
+        p.check(ctx)?;
+        ctx.require_committee_access(p, &committee, caller).await?;
+    }
+    Ok(result)
+}));
+
+fn hash(fields: &[&str]) -> String {
+    let mut digest = Sha256::new();
+    for field in fields {
+        digest.update((field.len() as u64).to_be_bytes());
+        digest.update(field.as_bytes());
+    }
+    hex::encode(digest.finalize())
+}
+
+fn valid(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 128 && s.trim() == s && !s.chars().any(char::is_control)
+}
+
+fn valid_ticket(ticket: &str) -> bool {
+    ticket.len() == 64 && ticket.bytes().all(|x| x.is_ascii_hexdigit())
+}
+
+fn method<P: Procedure>() -> Option<&'static str> {
+    P::DESCRIPTOR.map(|d| d.method)
+}
+
+impl Call {
+    async fn run_exchange(
+        self,
+        ctx: &ops::Context,
+        p: &ops::Person,
+        caller: Option<&CommitteeId>,
+    ) -> Reply {
+        p.check(ctx)?;
+        let r = &self.route;
+        if !valid(&self.endpoint.receiver)
+            || !valid(&r.peer)
+            || !valid(&r.destination)
+            || caller.is_some_and(|id| id != &r.committee)
+            || !ctx
+                .service_speaker
+                .as_ref()
+                .is_some_and(|s| s.permits(&p.0, &r.committee, &r.agent))
+        {
+            return Err(DENIED);
+        }
+        ops::require_committee(&r.committee)?;
+        ctx.require_committee_access(p, &r.committee, caller)
+            .await?;
+        let roster = ctx.hub.roster_now();
+        if !roster
+            .principal(&p.0)
+            .is_some_and(|x| x.kind == PrincipalKind::Service)
+            || !roster
+                .named_speaker()
+                .is_some_and(|actor| actor.name() == &p.0)
+        {
+            return Err(DENIED);
+        }
+        let epoch = ctx.hub.epoch().await?;
+        if !self.params.is_object() {
+            return Err(INVALID);
+        }
+        let profile = match ctx.hub.receipt_support() {
+            crate::storage::ReceiptSupport::Durable => Some(TASK_EXCHANGE),
+            crate::storage::ReceiptSupport::Session => Some(SESSION_EXCHANGE),
+            crate::storage::ReceiptSupport::Unsupported => None,
+        };
+        if self.method == "sins.discover" {
+            if self.params != json!({}) {
+                return Err(INVALID);
+            }
+            return Ok(json!(Discovery {
+                epoch,
+                offers: profile
+                    .into_iter()
+                    .map(|profile| Offer {
+                        profile: profile.into(),
+                        role: "receive".into()
+                    })
+                    .collect()
+            }));
+        }
+        let profile = profile.ok_or(UNSUPPORTED)?;
+        let validate = |version: &str, expected: &str| {
+            if version != profile {
+                Err(UNSUPPORTED)
+            } else if expected != epoch {
+                Err(STALE)
+            } else {
+                Ok(())
+            }
+        };
+        let ticket_for =
+            |id: &str| hash(&["sins:task:1", &self.endpoint.receiver, &epoch, &r.peer, id]);
+        let route = hash(&[
+            profile,
+            &r.destination,
+            r.committee.as_str(),
+            r.agent.as_str(),
+            p.0.as_str(),
+        ]);
+        let name = Some(self.method.as_str());
+        let (ticket, submit, lookup) = if name == method::<SubmitTask>() {
+            let req: Submit = serde_json::from_value(self.params).map_err(|_| INVALID)?;
+            validate(&req.profile, &req.epoch)?;
+            if !req.valid() {
+                return Err(INVALID);
+            }
+            if req.destination != r.destination {
+                return Err(DENIED);
+            }
+            (ticket_for(&req.request_id), Some(req), false)
+        } else if name == method::<ResolveTask>() {
+            let req: Resolve = serde_json::from_value(self.params).map_err(|_| INVALID)?;
+            validate(&req.profile, &req.epoch)?;
+            if !valid(&req.request_id) {
+                return Err(INVALID);
+            }
+            (ticket_for(&req.request_id), None, true)
+        } else if name == method::<GetTask>() {
+            let req: Read = serde_json::from_value(self.params).map_err(|_| INVALID)?;
+            validate(&req.profile, &req.epoch)?;
+            if !valid_ticket(&req.ticket) {
+                return Err(INVALID);
+            }
+            (req.ticket, None, false)
+        } else {
+            return Err(Fault {
+                code: -32601,
+                message: "Method not found",
+            });
+        };
+
+        let key = format!("append-receipt:rpc:v1:{ticket}");
+        let get = || ctx.hub.exchange_binding(&key);
+        let mut saved = get().await?;
+        if saved.is_none()
+            && let Some(req) = &submit
+        {
+            let binding = Binding {
+                request_id: req.request_id.clone(),
+                event: EventId::new(),
+                route: route.clone(),
+                intent: hash(&[&req.text]),
+            };
+            let task = RequestTask {
+                id: binding.event.clone(),
+                committee: r.committee.clone(),
+                from: Address::Speaker,
+                to: Address::senator(&r.agent),
+                body: req.text.clone(),
+            };
+            let result = ops::append_inner(
+                ctx,
+                p,
+                caller,
+                r.committee.clone(),
+                task.into(),
+                Some((key.clone(), json!(binding))),
+            )
+            .await;
+            if let Err(e) = result
+                && e.status() != 409
+            {
+                return Err(e.into());
+            }
+            // A simultaneous submission may have won. Recover its ID only
+            // after comparing the immutable route and original request.
+            saved = get().await?;
+        }
+        let Some(saved) = saved else {
+            return if lookup {
+                Ok(Value::Null)
+            } else if submit.is_some() {
+                Err(UNKNOWN)
+            } else {
+                Err(DENIED)
+            };
+        };
+        let record: Binding = serde_json::from_value(saved).map_err(|_| UNKNOWN)?;
+        if ticket_for(&record.request_id) != ticket {
+            return Err(DENIED);
+        }
+        if record.route != route {
+            return Err(if submit.is_some() { CONFLICT } else { DENIED });
+        }
+        if let Some(req) = submit
+            && (req.request_id != record.request_id || hash(&[&req.text]) != record.intent)
+        {
+            return Err(CONFLICT);
+        }
+        let reference = ResolveTask {
+            epoch: epoch.clone(),
+            committee: r.committee.clone(),
+            id: record.event,
+        }
+        .run(ctx, p, caller)
+        .await?
+        .ok_or(UNKNOWN)?;
+        let status = (self.endpoint.status)(&reference);
+        Ok(json!(Ticket {
+            epoch,
+            ticket,
+            request_id: record.request_id,
+            status
+        }))
+    }
+}

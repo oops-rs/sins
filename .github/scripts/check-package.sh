@@ -13,7 +13,7 @@ tar -xzf "${archives[0]}" -C "$scratch/kernel" --strip-components=1
 
 # The consumers use ../.. as their dependency. Recreate that layout outside
 # the checkout so missing packaged sources cannot fall back to the workspace.
-for app in standalone embedded; do
+for app in standalone embedded exchange; do
   source="verification/$app"
   consumer="$scratch/kernel/$source"
   mkdir -p "$consumer"

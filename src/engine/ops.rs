@@ -33,6 +33,8 @@ use crate::engine::auth::Authenticate;
 use crate::engine::hub::ServerHub;
 pub(crate) use append::Sender;
 pub use append::append;
+#[cfg(feature = "rpc")]
+pub(super) use append::append_inner;
 pub use error::{ApiFailure, SeatRemedy};
 pub use feed::Frame;
 pub(crate) use governance::require_person;

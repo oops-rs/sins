@@ -1,0 +1,17 @@
+# Test fixture copied into a disposable directory by run.py.
+[package]
+name = "sins-compat-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "probe"
+path = "probe.rs"
+
+[dependencies]
+sins = { version = "=0.1.0", features = ["embedded"] }
+tokio = { version = "1", features = ["macros", "rt"] }
+serde_json = "1"

@@ -3,6 +3,9 @@ use super::{ApiFailure, RequestTask, ops};
 use crate::{CommitteeId, EventId, SenatorName, Seq, TaskBoard, ThreadSummary, meta};
 use serde::{Deserialize, Serialize};
 
+/// Profile for submitting, resolving and reading tasks.
+pub const TASK_EXCHANGE_V1: &str = "task-exchange/1";
+
 /// A locator, never a grant. Persist all four fields together.
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 pub struct TaskRef {
@@ -27,12 +30,15 @@ pub struct Task {
 /// Issue a normal request and return its durable identity. Reuse the input
 /// event id on retry. Only roots on the task board can be read with GetTask.
 pub struct SubmitTask(pub RequestTask);
-procedure!(SubmitTask => TaskRef, |input, ctx, p, caller| Box::pin(async move {
-    p.check(ctx)?;
-    let epoch = ctx.hub.epoch().await?;
-    let event = super::Run::run(input.0, ctx, p, caller).await?.event;
-    Ok(TaskRef { epoch, committee: event.committee, root: event.seq, id: event.id })
-}));
+procedure!(SubmitTask => TaskRef,
+    profile = TASK_EXCHANGE_V1, method = "task.submit", effect = Write,
+    |input, ctx, p, caller| Box::pin(async move {
+        p.check(ctx)?;
+        let epoch = ctx.hub.epoch().await?;
+        let event = super::Run::run(input.0, ctx, p, caller).await?.event;
+        Ok(TaskRef { epoch, committee: event.committee, root: event.seq, id: event.id })
+    })
+);
 
 /// Recover a lost submission receipt without retrying a write. The original
 /// log epoch, destination committee and stable event ID must be known.
@@ -44,23 +50,26 @@ pub struct ResolveTask {
     pub committee: CommitteeId,
     pub id: EventId,
 }
-procedure!(ResolveTask => Option<TaskRef>, |input, ctx, p, caller| Box::pin(async move {
-    p.check(ctx)?;
-    ctx.require_committee_access(p, &input.committee, caller).await?;
-    if ctx.hub.epoch().await? != input.epoch {
-        return Err(stale());
-    }
-    let Some(event) = ctx.hub.get_by_id(&input.committee, &input.id).await? else {
+procedure!(ResolveTask => Option<TaskRef>,
+    profile = TASK_EXCHANGE_V1, method = "task.resolve", effect = Read,
+    |input, ctx, p, caller| Box::pin(async move {
         p.check(ctx)?;
         ctx.require_committee_access(p, &input.committee, caller).await?;
-        return Ok(None);
-    };
-    // The index provides only a candidate sequence. Apply the same
-    // root, epoch, committee and service-owner checks as a normal read.
-    let candidate = TaskRef { epoch: input.epoch, committee: input.committee,
-        root: event.seq, id: input.id };
-    Ok(Some(load(ctx, p, caller, &candidate).await?.reference))
-}));
+        if ctx.hub.epoch().await? != input.epoch {
+            return Err(stale());
+        }
+        let Some(event) = ctx.hub.get_by_id(&input.committee, &input.id).await? else {
+            p.check(ctx)?;
+            ctx.require_committee_access(p, &input.committee, caller).await?;
+            return Ok(None);
+        };
+        // The index provides only a candidate sequence. Apply the same
+        // root, epoch, committee and service-owner checks as a normal read.
+        let candidate = TaskRef { epoch: input.epoch, committee: input.committee,
+            root: event.seq, id: input.id };
+        Ok(Some(load(ctx, p, caller, &candidate).await?.reference))
+    })
+);
 
 fn stale() -> ApiFailure {
     ApiFailure::conflict("task reference does not match this log")
@@ -68,9 +77,12 @@ fn stale() -> ApiFailure {
 
 /// Fetch one local task without listing the committee's task board.
 pub struct GetTask(pub TaskRef);
-procedure!(GetTask => Task, |input, ctx, p, caller| Box::pin(async move {
-    load(ctx, p, caller, &input.0).await
-}));
+procedure!(GetTask => Task,
+    profile = TASK_EXCHANGE_V1, method = "task.read", effect = Read,
+    |input, ctx, p, caller| Box::pin(async move {
+        load(ctx, p, caller, &input.0).await
+    })
+);
 
 pub(super) async fn load(
     ctx: &ops::Context,

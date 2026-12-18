@@ -2237,6 +2237,19 @@ impl ServerHub {
         self.commit_scoped(event, None).await
     }
 
+    #[cfg(feature = "rpc")]
+    pub(super) fn receipt_support(&self) -> crate::storage::ReceiptSupport {
+        self.store.receipt_support()
+    }
+
+    #[cfg(feature = "rpc")]
+    pub(super) async fn exchange_binding(
+        &self,
+        key: &str,
+    ) -> Result<Option<serde_json::Value>, HubError> {
+        self.store.registry_value(key).await.map_err(log_error)
+    }
+
     pub(super) async fn slot_occupied(&self, key: &str) -> Result<bool, HubError> {
         Ok(self
             .store
@@ -2742,6 +2755,8 @@ tokio::task_local! {
 
 pub(crate) struct AppendReceipt {
     atomic: bool,
+    #[cfg(feature = "rpc")]
+    exchange: Option<(String, serde_json::Value)>,
     pub(crate) window: Option<Arc<super::BudgetWindow>>,
     pub(crate) delegation: Option<crate::procedure::DelegationLink>,
     pub(crate) revocation: Option<EventId>,
@@ -2757,6 +2772,12 @@ pub(crate) struct AppendReceipt {
 }
 
 impl AppendReceipt {
+    #[cfg(feature = "rpc")]
+    pub(super) fn bind_exchange(&mut self, key: String, value: serde_json::Value) {
+        self.atomic = true;
+        self.exchange = Some((key, value));
+    }
+
     pub(crate) fn matches_event(&self, event: &NewEvent) -> bool {
         self.id == event.id && self.committee == event.committee
     }
@@ -2770,6 +2791,8 @@ impl AppendReceipt {
         let bytes = serde_json::to_vec(&input).map_err(|e| HubError::Other(Box::new(e)))?;
         Ok(Self {
             atomic: false,
+            #[cfg(feature = "rpc")]
+            exchange: None,
             window: None,
             service_dispatch: None,
             delegation: None,
@@ -2908,6 +2931,8 @@ impl AppendReceipt {
                 .keys(&event.committee)
                 .map(|k| (k, value.clone()))
                 .collect();
+            #[cfg(feature = "rpc")]
+            bindings.extend(self.exchange.clone());
             if let Some(w) = &self.window {
                 bindings.push((w.marker(), serde_json::Value::Bool(true)));
             }

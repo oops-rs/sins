@@ -40,17 +40,50 @@ mod sealed {
     }
 }
 use sealed::Run;
+
+/// Whether invoking the operation may commit a change. A write can still
+/// commit after cancellation, even if its caller received no response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effect {
+    Read,
+    Write,
+}
+
+/// Stable contract metadata. The host chooses which profiles to expose
+/// and the kernel still checks authority for each call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Descriptor {
+    pub profile: &'static str,
+    pub method: &'static str,
+    pub effect: Effect,
+}
+
 /// A closed set of calls. Only the engine supplies an admitted identity.
 pub trait Procedure: Run<Self::Output> + Send + 'static {
     type Output: Send;
+
+    /// Only explicitly described procedures participate in a profile.
+    /// A descriptor alone neither registers a handler nor grants access.
+    const DESCRIPTOR: Option<Descriptor> = None;
 }
 
-// Define just the conversion to the existing authenticated handler. Return
+// Define an optional contract and the conversion to the existing authenticated handler. Return
 // its future directly to avoid nesting large write futures on the stack.
 macro_rules! procedure {
-    ($name:ident => $out:ty, |$input:ident,$ctx:ident,$person:ident,$caller:ident| $body:expr $(,)?) => {
+    ($name:ident => $out:ty,
+        $(profile = $profile:expr, method = $method:literal, effect = $effect:ident,)?
+        |$input:ident,$ctx:ident,$person:ident,$caller:ident| $body:expr $(,)?
+    ) => {
         impl $crate::engine::procedure::Procedure for $name {
             type Output = $out;
+            $(
+                const DESCRIPTOR: Option<$crate::engine::procedure::Descriptor> =
+                    Some($crate::engine::procedure::Descriptor {
+                        profile: $profile,
+                        method: $method,
+                        effect: $crate::engine::procedure::Effect::$effect,
+                    });
+            )?
         }
         impl $crate::engine::procedure::Run<$out> for $name {
             fn run<'a>(
@@ -181,3 +214,6 @@ impl Client {
             .buffer_unordered(width.get())
     }
 }
+
+#[cfg(feature = "rpc")]
+pub mod rpc;

@@ -77,11 +77,16 @@ Provide your own callback and retain the grant ID, deadline and terms for persis
 | `log` | Core plus memory and SQLite storage |
 | `memory` | Authenticated in-process engine and typed subscriptions with volatile storage |
 | `embedded` | Log plus an authenticated in-process engine and typed subscriptions |
+| `rpc` | Transport-free JSON-RPC task exchange with the memory engine. Add `embedded` for SQLite. |
 | `host` | Embedded plus the privileged transport-host interface, without HTTP dependencies |
 | `assembly` | Host plus service startup for trusted daemon components |
 | `fixture` | Administrative test controls. Keep this out of shipped binaries. |
 
 The SDK retains task execution, standing-order scheduling and subscription updates for conferences in which the authenticated agent participates. Enable `host` to serve secretary work and intelligent task discovery, receive webhooks and order intake, mutate conferences, or open a direct conference feed. The cryptographic libraries `ring` and `subtle` are dependencies of those host paths. The SDK still validates configured webhook secrets on startup. Choose features on the final consumer because Cargo unifies features. Enabling a feature grants no identity or execution rights.
+
+### Task exchange (unreleased)
+
+On this branch, enable `rpc` to accept bounded JSON documents via [task exchange](docs/rpc.md). The embedding host authenticates the connection, selects an explicit service route and delivers the response. Neither an HTTP server nor a socket is part of this feature. The published 0.1.0 package predates it. See [compatibility](docs/compatibility.md) for the test matrix.
 
 ## Four handles
 

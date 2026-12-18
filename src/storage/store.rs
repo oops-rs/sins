@@ -101,6 +101,12 @@ pub(crate) fn check_storable(event: &NewEvent) -> Result<(), LogError> {
 /// See the crate docs for the semantics every implementation keeps.
 #[async_trait]
 pub trait LogStore: Send + Sync + 'static {
+    /// Atomicity and retention for task exchange. Wrappers must opt in.
+    #[cfg(feature = "rpc")]
+    fn receipt_support(&self) -> crate::storage::ReceiptSupport {
+        crate::storage::ReceiptSupport::Unsupported
+    }
+
     #[cfg(feature = "log")]
     /// Claim this log for a server before recovery. Use the returned lease's
     /// store for all server work and keep the lease until shutdown. Stores

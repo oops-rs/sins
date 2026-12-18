@@ -241,6 +241,9 @@ pub use engine::{
     ServiceExecutionPolicy, ServiceWork, TaskWork, procedure,
 };
 
+#[cfg(feature = "rpc")]
+pub use engine::procedure::rpc;
+
 /// What every rendered text is held to in this crate's tests.
 #[cfg(test)]
 pub(crate) mod testing {
