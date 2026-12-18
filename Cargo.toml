@@ -1,6 +1,6 @@
 [package]
 name = "sins"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -10,7 +10,7 @@ documentation = "https://docs.rs/sins"
 readme = "README.md"
 keywords = ["agents", "coordination", "governance", "event-log", "embedded"]
 categories = ["asynchronous", "data-structures"]
-include = ["src/**", "tests/**", "examples/**", "README.md", "docs/architecture.md", "docs/compatibility.md", "docs/rpc.md", "docs/federation.md", "CHANGELOG.md", "LICENSE", "Cargo.lock"]
+include = ["src/**", "tests/**", "examples/**", "/README.md", "docs/architecture.md", "docs/compatibility.md", "docs/rpc.md", "docs/federation.md", "/CHANGELOG.md", "/LICENSE", "/Cargo.lock"]
 
 [package.metadata.docs.rs]
 features = ["assembly", "rpc", "federation"]

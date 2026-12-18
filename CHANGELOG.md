@@ -1,14 +1,18 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (unreleased)
 
-- Batch mandate status reads in the built-in stores. Custom stores can opt into the same optimization by overriding `LogStore::registry_slots`. Existing keys, limits and receipts are unchanged.
+- Deterministic seat triage records structured grant matches. Service dispatch, execution, secretary proxy and triage paths share internal checks.
+- Hosts can set a per-policy service run ceiling independently of human Chair delegation.
+- Built-in stores batch mandate status reads. Custom stores inherit the exact-read fallback and may override `LogStore::registry_slots` for efficiency.
 
-- Configure the service run ceiling separately from human Chair delegation via `Charter::service_run_limit` or the top-level `service_run_limit` setting. Existing configurations keep their previous limits. Rust struct literals for the kernel's `ServerConfig` need `service_run_limit: None` for legacy behavior.
+### Migrating from 0.2.0
 
-- Seat-grant triage now includes the exact matches in `seat_grants`. New receivers use these records when checking an agent against the current grants. Older notes still use their original English or Chinese reason. Keep the old reason format while supporting older clients.
-- Rust source compatibility: callers constructing `TriagePayload` literals must add `seat_grants: None` for ordinary verdicts. Use `seat_grant_triage` for deterministic grant matches. This change requires a coordinated dependency update before publication.
-- Service dispatch, execution, proxy checks and root/relay triage share internal checks. Grant lifetimes, budgets and the points where authority is rechecked are unchanged.
+**Rust source changes.** Update struct literals and exhaustive patterns. For ordinary `TriagePayload` literals add `seat_grants: None`. For trusted seat decisions use `sins::seat_grant_triage` with the matched grants. For `sins::engine::ServerConfig` literals add `service_run_limit: None` to keep the old limits. The constructor already does this.
+
+**Mixed versions.** No SQLite migration is required. Retain both `meta.triage.seat_grants` and the original English or Chinese reason. Older readers depend on the reason and may drop the structured field on reserialization. Forward raw metadata unchanged. New readers use legacy text for agent delivery only when the field is absent. See [seat-grant evidence](docs/architecture.md#seat-grant-evidence).
+
+**Budget and rollback.** Without an override the ceiling remains `min(delegation.max_children, 8)`. Set `Charter::service_run_limit` once or supply the top-level runtime setting. Increasing the ceiling preserves bound terms and spent slots. Lowering it below a registered policy's `max_runs` prevents startup. Before rolling back, remove registrations that exceed the old ceiling or must remain disabled. Older hosts may ignore a restrictive new setting, including zero. See [service execution budgets](README.md#service-execution-budgets).
 
 ## 0.2.0 (2026-12-18)
 

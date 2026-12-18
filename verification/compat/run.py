@@ -11,50 +11,73 @@ import tomllib
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-SHA = "4575bb819f1d3f85b36728c8a505f5764f2d2c684d4a0819fce10d78961aa0db"
+RELEASES = {
+    "published": ("0.1.0", "4575bb819f1d3f85b36728c8a505f5764f2d2c684d4a0819fce10d78961aa0db"),
+    "published-0.2.0": ("0.2.0", "e9d8d02ec8fa696490b3bfcba451cda58431e150c04d0ed7748cd1d2a72bf244"),
+}
 
 
 def candidate_version() -> str:
     return tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
 
 
-def build(parent: Path, candidate: bool) -> Path:
-    """Build one independent consumer, returning its absolute binary path."""
-    out = parent.resolve() / ("candidate" if candidate else "published")
+def prepare(out: Path, name: str):
     out.mkdir()
     manifest = (HERE / "Cargo.toml.in").read_text()
-    if candidate:
+    lock = (HERE / "baseline.lock").read_text()
+    if name == "candidate":
         manifest = manifest.replace('version = "=0.1.0"', f'path = {json.dumps(str(ROOT))}')
+    else:
+        # Both releases use the same embedded dependency graph.
+        version, checksum = RELEASES[name]
+        manifest = manifest.replace('version = "=0.1.0"', f'version = "={version}"')
+        lock = lock.replace('name = "sins"\nversion = "0.1.0"',
+                            f'name = "sins"\nversion = "{version}"')
+        lock = lock.replace(RELEASES["published"][1], checksum)
     (out / "Cargo.toml").write_text(manifest)
-    shutil.copyfile(HERE / "baseline.lock", out / "Cargo.lock")
+    (out / "Cargo.lock").write_text(lock)
     shutil.copyfile(HERE / "probe.rs", out / "probe.rs")
+
+
+def build(parent: Path, name: str, fetch: bool) -> Path:
+    """Build one independent consumer, returning its absolute binary path."""
+    out = parent.resolve() / name
+    prepare(out, name)
     env = dict(os.environ, CARGO_TARGET_DIR=str(out / "target"), CARGO_NET_OFFLINE="true")
-    if candidate:
+    if name == "candidate":
         # Only the scratch copy may update when the local manifest changes.
         subprocess.run(["cargo", "tree", "--offline", "--depth", "1"],
                        env=env, cwd=out, check=True)
     lock = tomllib.loads((out / "Cargo.lock").read_text())
     package, = [p for p in lock["package"] if p["name"] == "sins"]
-    if candidate:
+    if name == "candidate":
         if "source" in package or package["version"] != candidate_version():
             raise RuntimeError("expected the local checkout")
-    elif (package.get("checksum") != SHA or package["version"] != "0.1.0"
-          or package.get("source") != "registry+https://github.com/rust-lang/crates.io-index"):
-        raise RuntimeError("published baseline mismatch")
+    else:
+        version, checksum = RELEASES[name]
+        if (package.get("checksum") != checksum or package["version"] != version
+                or package.get("source") != "registry+https://github.com/rust-lang/crates.io-index"):
+            raise RuntimeError(f"published baseline mismatch for {version}")
+        if fetch:
+            subprocess.run(["cargo", "+stable", "fetch", "--locked"], cwd=out, check=True)
     subprocess.run(["cargo", "build", "--locked", "--offline", "--quiet"],
                    cwd=out, env=env, check=True)
     return out / "target" / "debug" / ("probe.exe" if os.name == "nt" else "probe")
 
 
 def exercise(root: Path, binaries):
-    local = subprocess.check_output([binaries["candidate"], "legacy"], cwd=root)
-    if json.loads(local).get("version") != candidate_version():
-        raise RuntimeError("candidate binary does not report the local package version")
-    legacy = subprocess.check_output([binaries["published"], "legacy"], cwd=root)
-    me = json.loads(legacy)
-    if me.get("version") != "0.1.0" or "offers" in me or "profiles" in me:
-        raise RuntimeError("unexpected published Me shape")
-    (root / "legacy-me.json").write_bytes(legacy)
+    for name, binary in binaries.items():
+        raw = subprocess.check_output([binary, "legacy"], cwd=root)
+        me = json.loads(raw)
+        if name == "candidate":
+            if me.get("version") != candidate_version():
+                raise RuntimeError("candidate binary does not report the local package version")
+            continue
+        version, _ = RELEASES[name]
+        if me.get("version") != version or "offers" in me or "profiles" in me:
+            raise RuntimeError(f"unexpected {version} Me shape")
+        suffix = "" if name == "published" else f"-{version}"
+        (root / f"legacy-me{suffix}.json").write_bytes(raw)
     for writer, first in binaries.items():
         memory = root / f"memory-{writer}"
         memory.mkdir()
@@ -66,6 +89,10 @@ def exercise(root: Path, binaries):
                 subprocess.run([prog, phase], cwd=case, check=True)
             for prog, phase in [(first, "seed"), (second, "extend"), (first, "verify")]:
                 subprocess.run([prog, phase], cwd=case, check=True)
+            for locale in ("en", "zh"):
+                triage = json.loads((case / f"seat-{locale}.json").read_bytes())
+                if ("seat_grants" in triage) != (writer == "candidate"):
+                    raise RuntimeError(f"unexpected triage shape from {writer}")
             print(f"PASS {writer} -> {reader} -> {writer}", flush=True)
 
             # The same verifier must fail when the retained task receipt changes.
@@ -96,17 +123,19 @@ def exercise(root: Path, binaries):
             print(f"PASS {writer} -> {reader} locator and future-schema controls", flush=True)
 
 
-def run(root: Path):
-    exercise(root, {"published": build(root, False), "candidate": build(root, True)})
+def run(root: Path, fetch: bool = False):
+    exercise(root, {name: build(root, name, fetch) for name in (*RELEASES, "candidate")})
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, help="new directory to retain fixtures and binaries")
-    output = parser.parse_args().output
+    parser.add_argument("--fetch", action="store_true", help="fetch locked published dependencies before building")
+    args = parser.parse_args()
+    output = args.output
     if output:
         output.mkdir()
-        run(output)
+        run(output, args.fetch)
     else:
         with tempfile.TemporaryDirectory(prefix="sins-compat-") as scratch:
-            run(Path(scratch))
+            run(Path(scratch), args.fetch)

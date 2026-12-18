@@ -128,11 +128,13 @@ fn durable_exchange_in_both_directions() {
 #[test]
 fn product_version_is_not_an_offer() {
     // Without the compatibility lab this tests the minimal legacy shape.
-    // Pass the lab's captured Me to check the frozen 0.1.0 response as well.
+    // Pass the lab's captured Me to check the frozen release response as well.
     let mut values = vec![json!({"version":"0.1.0","epoch":"demo"})];
     if let Some(path) = std::env::var_os("SINS_LEGACY_ME") {
         let old: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        assert_eq!(old["version"], "0.1.0");
+        let expected = std::env::var("SINS_LEGACY_VERSION").unwrap_or_else(|_| "0.1.0".into());
+        assert!(matches!(expected.as_str(), "0.1.0" | "0.2.0"));
+        assert_eq!(old["version"], expected);
         values.push(old);
     }
     for value in values {

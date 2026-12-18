@@ -110,6 +110,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         serde_json::from_slice(&fs::read("ticket.json")?)?
     };
+    // Exchange the SDK's real triage payload. Both versions must agree on
+    // the reason used by older readers, even when the writer includes evidence.
+    if !volatile {
+        let matched = sins::MatchedSeatGrant {
+            grant_id: ticket.id.clone(),
+            target_seat: "lead".parse()?,
+            granted_by: sins::Name::new("alice")?,
+            grantee: sins::Name::new("bob")?,
+        };
+        for (lang, locale) in [("en", sins::Locale::En), ("zh", sins::Locale::Zh)] {
+            let file = format!("seat-{lang}.json");
+            let expected = sins::seat_grant_triage(std::slice::from_ref(&matched), locale);
+            if step == "seed" {
+                fs::write(&file, serde_json::to_vec(&expected)?)?;
+            }
+            let received: sins::TriagePayload = serde_json::from_slice(&fs::read(file)?)?;
+            assert_eq!(received.verdict, expected.verdict);
+            assert_eq!(received.rule, expected.rule);
+            assert_eq!(received.reason, expected.reason);
+        }
+    }
     let resolve = |epoch| ResolveTask {
         epoch,
         committee: room.clone(),

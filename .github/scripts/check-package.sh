@@ -12,10 +12,17 @@ archives=("$scratch"/build/package/*.crate)
 mkdir "$scratch/kernel"
 tar -xzf "${archives[0]}" -C "$scratch/kernel" --strip-components=1
 
-# Exercise archived public APIs, including signing and restart, before copying
+# Verification helpers belong to the source checkout. Check before staging consumers.
+if [[ ! -f "$scratch/kernel/README.md" || -e "$scratch/kernel/verification" ]]; then
+  echo "Expected the crate README and no verification workspace in the archive" >&2
+  exit 1
+fi
+
+# Exercise seat evidence, registry slots, signing and restart before copying
 # any consumer files into the extraction. Keep this target local to one archive.
 cargo test --locked --manifest-path "$scratch/kernel/Cargo.toml" \
-  --features federation,embedded --test federation --test rpc
+  --features federation,embedded --lib --test conformance --test federation --test rpc
+kernel_id=$(cargo pkgid --locked --manifest-path "$scratch/kernel/Cargo.toml" -p sins)
 
 # The consumers use ../.. as their dependency. Recreate that layout outside
 # the checkout so missing packaged sources cannot fall back to the workspace.
@@ -29,9 +36,12 @@ for app in standalone embedded exchange; do
       cp -R "$source/$dir" "$consumer/"
     fi
   done
-  if [[ "$app" == exchange ]]; then
-    cargo test --locked --manifest-path "$consumer/Cargo.toml" --all-targets
-  else
-    cargo check --locked --manifest-path "$consumer/Cargo.toml" --all-targets
+  manifest="$consumer/Cargo.toml"
+  # A matching version alone could still resolve to the registry or checkout.
+  resolved=$(cargo pkgid --locked --manifest-path "$manifest" -p sins)
+  if [[ "$resolved" != "$kernel_id" ]]; then
+    echo "$app resolved $resolved, expected $kernel_id" >&2
+    exit 1
   fi
+  cargo test --locked --manifest-path "$manifest" --all-targets
 done

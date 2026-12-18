@@ -136,24 +136,18 @@ On macOS, an independent consumer using the crates.io archive of `sins = "=0.1.0
 - Keep rustc feature names, product versions, HTTP route versions and SQLite schema versions out of profile selection. Do not add a required field to a public Rust struct just to advertise an offer.
 - S7 owns establishing and governing trust between independent organizations, including multiple memberships, treaty lifecycle and selective withdrawal. S6 assumes a configured connection and must already respect removal of its local access. S8 owns application delivery criteria and external effects.
 
-## S6 implementation matrix
+## Implementation matrix
 
-The verification programs use independent Cargo targets. Use
-`verification/compat`
-in the candidate checkout to reproduce the storage matrix, followed by the
-stdio test under `verification/exchange`. The remote protocol is an opt-in
-feature and the version field alone cannot identify support.
+Run `python3 verification/compat/run.py` and the stdio tests described in
+`verification/exchange` from the source checkout. Each version uses an
+independent Cargo target. The local SDK matrix covers all nine combinations
+of writer and next reader across published 0.1.0, published 0.2.0 and
+the candidate. The original writer reopens the log after the second
+process mutates it.
 
-| Writer | Next reader | Return reader | Required proof |
-| --- | --- | --- | --- |
-| Published 0.1.0 | Published 0.1.0 | Published 0.1.0 | Baseline control |
-| Published 0.1.0 | Candidate | Published 0.1.0 | Upgrade, mutate, reopen with old reader |
-| Candidate | Published 0.1.0 | Candidate | Old reader sees the new writer's history |
-| Candidate | Candidate | Candidate | Candidate control |
-
-All four cells exercise task identity, cursor advancement, private scope,
-receipts, budget and withdrawal. Each writer also has negative tests for
-stale or altered references and an unsupported schema. This is a tested
+Each combination exercises task identity, cursor advancement, private
+scope, receipts, budget and withdrawal, plus controls for altered
+references and an unsupported schema. This is a tested
 subset of the local storage contract. It does not certify arbitrary
 downgrades or every future wire change.
 
@@ -165,8 +159,9 @@ downgrades or every future wire change.
 | Profile-aware host | Candidate with RPC and persistent SQLite | Durable profile with queryable receipts |
 | Unmodified 0.1.0 application | Candidate | Legacy operations only through an independently supported legacy binding |
 
-The two-process test uses separate databases for both directions. It
-exercises abrupt exit before a reply, an intervening legacy reader, new
+The stdio test uses separate databases for both directions. In CI it runs
+once per published SDK as the intervening local reader and writer. It
+exercises abrupt exit before a reply, a reply written via the older SDK, new
 credentials on restart, scope checks, request conflicts and single-root
 replay. There is no automatic network enrollment. The stdio test uses direct RPC routes. See [Federation](federation.md)
 for the separate opt-in treaty flow and its verification limits.

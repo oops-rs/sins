@@ -4,7 +4,9 @@ SINS is an embeddable coordination kernel for autonomous organizations. Give a s
 
 [API documentation](https://docs.rs/sins) · [Architecture](docs/architecture.md) · [Standalone example](https://github.com/oops-rs/sins/tree/v0.2.0/verification/standalone) · [Contributing](https://github.com/oops-rs/sins/blob/v0.2.0/CONTRIBUTING.md)
 
-**New in 0.2.0** · [Task exchange](docs/rpc.md) · [Federation](docs/federation.md) · [Migration from 0.1.0](CHANGELOG.md#migrating-from-010)
+**0.3.0 candidate (unreleased).** See [migration from 0.2.0](CHANGELOG.md#migrating-from-020) for Rust source changes, mixed-version delivery and rollback. The registry examples and tagged links below use the published 0.2 series. To try this checkout from a sibling application, replace `version = "0.2"` with `path = "../sins"` and keep the same features. Run `cargo doc --locked --no-deps --features assembly,federation --open` here for the candidate API.
+
+[Task exchange](docs/rpc.md) · [Federation](docs/federation.md) · [Migration from 0.1.0](CHANGELOG.md#migrating-from-010)
 
 ## Convene a Senate
 
@@ -375,9 +377,9 @@ let run = kernel.client().invoke(&ci, request).await?;
 
 The application supplies count_local_reports and its trusted inputs. The closure receives ServiceWork with an idempotency ID and the owner's policy. No caller-supplied prompt, arbitrary request metadata or selected command reaches the closure. No external harness runs unless the host explicitly supplies such an integration.
 
-### Service execution budgets (unreleased)
+### Service execution budgets
 
-Set `Charter::service_run_limit(32)` or `ServerConfig.service_run_limit = Some(32)` to let the host accept service policies with up to 32 runs each, independently of human delegation. The policy still supplies its own positive `max_runs`. A policy with four runs has four slots even if the ceiling is 32. A scheduled policy gets that budget in each window. All workers and their parent share those slots.
+In the 0.3.0 candidate, call `.service_run_limit(32)` on the charter or set `config.service_run_limit = Some(32)` on the runtime configuration to let the host accept service policies with up to 32 runs each, independently of human delegation. The policy still supplies its own positive `max_runs`. A policy with four runs has four slots even if the ceiling is 32. A scheduled policy gets that budget in each window. All workers and their parent share those slots.
 
 For a host that loads the runtime configuration from TOML, this example allows up to 32 runs per service policy while disabling new human delegation budgets.
 

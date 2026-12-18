@@ -14,16 +14,15 @@ See the [standalone service](../verification/standalone/src/main.rs) for a bound
 
 ## Budget boundaries
 
-Human approvals stamp a child count and deadline on one Chair request.
+An eligible direct human approval stamps a child count and deadline on one Chair request.
 An explicit service run ceiling applies independently to each execution
 policy or scheduled window at startup. The compatibility default is
 `min(delegation.max_children, 8)`. Both charter preflight and recovered
-roster validation use the same limit. Only the policy's actual run count
-is bound to its ID. Claims, retries and revocation keep their existing keys.
+roster validation use the same limit. The policy's declared run count
+is bound to its ID, along with the other policy terms. Claims, retries and revocation keep their existing keys.
 
 Size the host for the sum of registered slots. Each slot reserves two event
-IDs. At the maximum of
-255 windows with 255 runs each, one schedule has 65,025 slots. Prefer
+IDs. At the maximum of 255 windows with 255 runs each, one schedule has 65,025 slots. Prefer
 smaller bounded policies unless the workload needs that capacity.
 
 A mandate status read requests occupied slots for one policy or window.
@@ -49,7 +48,7 @@ The engine reserves a persistent store before restoring writers. Keep its sideca
 
 ## Compatibility
 
-See the [0.2.0 migration notes](../CHANGELOG.md#migrating-from-010) before opening an older store. Pin a compatible version in the final application and test old records, interrupted operations and a restore before changing versions. A missing capability must never expand a grant. The crate does not promise independent version interoperability across transports.
+Before opening an older store, read the migration notes for [0.2.0 consumers](../CHANGELOG.md#migrating-from-020) and, if applicable, [0.1.0 consumers](../CHANGELOG.md#migrating-from-010). Pin a compatible version in the final application and test old records, interrupted operations and a restore before changing versions. A missing capability must never expand a grant. The crate does not promise independent version interoperability across transports.
 
 See the [compatibility matrix](compatibility.md) for the task exchange contract and verification matrix. The [optional RPC API](rpc.md) leaves transport with the host.
 
