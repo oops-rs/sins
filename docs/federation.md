@@ -45,27 +45,67 @@ access, directory access or rights in a third organization.
 
 ## Provisioning without a startup prompt
 
-```rust
-use sins::federation::{Credential, GreatSeal, SealError, Signer};
+First enrollment reads the issuing organization's public key. Pin this value
+independently. After rotation or recall, keep the updated public seal. Calling
+`from_signer` again would start at the initial revision.
 
-fn provision(
-    pin: &GreatSeal,
+```rust
+use std::time::Duration;
+use sins::{SenateId, federation::{Credential, GreatSeal, SealError, Signer}};
+
+fn first_pin(id: SenateId, root: &dyn Signer) -> GreatSeal {
+    GreatSeal::from_signer(id, root)
+}
+
+fn provision<'a>(
+    seal: &GreatSeal,
     device: &dyn Signer,
     saved: Option<&Credential>,
-    issuer: impl FnOnce() -> Result<Credential, SealError>,
+    root: impl FnOnce() -> Result<&'a dyn Signer, SealError>,
 ) -> Result<Credential, SealError> {
-    // Only ask the host for an issuance when absent or near expiry.
-    pin.credential_for(device.public_key(), saved, 3600, issuer)
+    seal.credential(device.public_key(), saved, Duration::from_secs(86400), root)
 }
 ```
 
-The host stores the returned public credential and chooses the renewal
-threshold. A valid cached credential outside that window never calls the
-issuer. A mismatched, stale or recalled credential fails closed. The host
-must approve a new binding before replacing it. For initial enrollment
-or renewal an authorized issuer can call `seal.accredit(root, device_key,
-expires_at)` using Unix seconds. An offline root must become available
-for issuance. No automatic online issuer or silent fallback is assumed.
+The host saves the returned public credential. The root supplier runs only
+for first issuance or expiry. A valid cache skips it completely. Use
+`credential_for` for a custom renewal window, and `accredit` for an absolute
+deadline. A mismatched, stale, invalid or recalled binding fails closed.
+An offline root still needs to be available for issuance. Never use an
+untrusted request to select a device for enrollment.
+
+## Approve a route
+
+```rust
+use std::time::Duration;
+use sins::{Senate, federation::{Export, FederationError, GreatSeal, Scope, TreatyRef}};
+
+async fn approve(home: &Senate, verified_peer: &GreatSeal)
+    -> Result<TreatyRef, FederationError>
+{
+    let federation = home.federation();
+    let draft = federation.draft(
+        verified_peer, Export::new("review", "ios", "lead")?,
+        Scope::Submit, Duration::from_secs(3600),
+    )?;
+    // Review and persist this exact draft before the first attempt.
+    federation.ratify(verified_peer, draft).await
+}
+```
+
+The draft derives both parties and the receiving store's profile. A volatile
+store produces session terms. Require a durable profile before approval if
+restart recovery matters. No draft grants access. Each call to draft generates
+a new ID. Retry with the **same saved draft**, never by rerunning the entire
+function above. Use `Treaty::new` for an assigned ID and scheduled start.
+Ratification now returns a public TreatyRef. Existing code that requires
+`Result<(), _>` can map the result with `.map(|_| ())`.
+
+Share only the returned reference over a trusted channel. The sender pins it
+with the approved public terms. It contains both Senate IDs, the agreement ID
+and commitment. It does not include the receiver's private committee or agent.
+It is not a bearer credential. A reference does not replace the peer's
+independent assessment of the public terms.
 
 ## Exchange
 
@@ -74,12 +114,13 @@ for issuance. No automatic online issuer or silent fallback is assumed.
    Both sides must agree on the terms. The host is responsible for any
    negotiation UI. The receiver records its own ratification. The sender's
    operational signature binds each request to the commitment.
-2. The receiver calls `challenge(peer, treaty_id)` and retains the one-use
+2. The receiver calls `challenge_for(&reference)` and retains the one-use
    Challenge. Send only the serializable Prompt. Never accept the retained
    receiver state from a network input. Limit pending challenges per peer.
 3. The sender checks the prompt's sender, receiver, treaty ID and terms digest
-   against the approved connection. Sign the exact JSON bytes with
-   `prompt.sign(&credential, device, bytes)`. Return the serializable Proof
+   against the approved connection. Use
+   `reference.sign(&prompt, &credential, device, bytes)` to check the pinned
+   identities, agreement ID and digest before signing the exact JSON bytes. Return the serializable Proof
    and the unchanged bytes. Do not sign an unverified challenge.
 4. The receiver consumes the challenge via
    `federation.dispatch(&local_service, challenge, &proof, bytes).await`.

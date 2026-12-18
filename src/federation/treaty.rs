@@ -19,6 +19,33 @@ pub struct Export {
     pub agent: SenatorName,
 }
 
+impl Export {
+    /// Parse the public destination and its local route. Admission still
+    /// checks the actual chair and service policy when a request arrives.
+    pub fn new(destination: &str, committee: &str, agent: &str) -> Result<Self, TreatyError> {
+        let export = Self {
+            destination: destination.into(),
+            committee: committee.parse().map_err(|_| TreatyError::InvalidExport)?,
+            agent: agent.parse().map_err(|_| TreatyError::InvalidExport)?,
+        };
+        export.validate()?;
+        Ok(export)
+    }
+
+    fn validate(&self) -> Result<(), TreatyError> {
+        let name = self.destination.as_str();
+        if name.is_empty()
+            || name.len() > 128
+            || name.trim() != name
+            || name.chars().any(char::is_control)
+            || is_conference_stream(&self.committee)
+        {
+            return Err(TreatyError::InvalidExport);
+        }
+        Ok(())
+    }
+}
+
 /// Submit includes the ability to resolve and read the peer's own tickets.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -33,7 +60,7 @@ pub enum TreatyError {
     SameParty,
     #[error("a treaty requires a nonempty time interval")]
     InvalidInterval,
-    #[error("invalid public destination or reserved committee")]
+    #[error("invalid destination, committee or agent")]
     InvalidExport,
     #[error("unsupported exchange profile")]
     UnsupportedProfile,
@@ -56,6 +83,23 @@ pub struct Treaty {
 }
 
 impl Treaty {
+    /// Draft a fresh agreement starting now. Keep this draft for retries.
+    /// Use [Self::new] for a host-defined ID or scheduled start.
+    pub fn for_duration(
+        sender: SenateId,
+        receiver: SenateId,
+        export: Export,
+        scope: Scope,
+        duration: std::time::Duration,
+    ) -> Result<Self, TreatyError> {
+        let start = Utc::now();
+        let end = chrono::TimeDelta::from_std(duration)
+            .ok()
+            .and_then(|delta| start.checked_add_signed(delta))
+            .ok_or(TreatyError::InvalidInterval)?;
+        Self::new(EventId::new(), sender, receiver, export, scope, start, end)
+    }
+
     /// Require durable task exchange unless explicitly configured otherwise.
     pub fn new(
         id: EventId,
@@ -96,15 +140,7 @@ impl Treaty {
         if self.starts_at >= self.expires_at {
             return Err(TreatyError::InvalidInterval);
         }
-        let name = self.destination();
-        if name.is_empty()
-            || name.len() > 128
-            || name.trim() != name
-            || name.chars().any(char::is_control)
-            || is_conference_stream(&self.export.committee)
-        {
-            return Err(TreatyError::InvalidExport);
-        }
+        self.export.validate()?;
         if !matches!(self.profile(), TASK_EXCHANGE | SESSION_EXCHANGE) {
             return Err(TreatyError::UnsupportedProfile);
         }
@@ -220,6 +256,49 @@ mod tests {
             DateTime::from_timestamp(2, 0).unwrap(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn shorthand_preserves_explicit_terms_and_rejects_invalid_inputs() {
+        use std::time::Duration;
+        let read = draft(Scope::ReadOnly);
+        let export = Export::new("review", "ios", "lead").unwrap();
+        let make = |duration| {
+            Treaty::for_duration(
+                read.sender(),
+                read.receiver(),
+                export.clone(),
+                Scope::ReadOnly,
+                duration,
+            )
+        };
+        let t = make(Duration::from_secs(60)).unwrap();
+        let explicit = Treaty::new(
+            t.id().clone(),
+            read.sender(),
+            read.receiver(),
+            read.export.clone(),
+            Scope::ReadOnly,
+            t.starts_at(),
+            t.starts_at() + chrono::Duration::seconds(60),
+        )
+        .unwrap();
+        assert_eq!(t, explicit);
+        assert!(!t.permits("task.submit", t.starts_at()));
+        for ttl in [Duration::ZERO, Duration::MAX, Duration::from_secs(1 << 45)] {
+            assert_eq!(make(ttl), Err(TreatyError::InvalidInterval));
+        }
+        for (destination, committee, agent) in [
+            ("review ", "ios", "lead"),
+            ("review", "conf-private", "lead"),
+            ("review", "", "lead"),
+            ("review", "ios", "speaker"),
+        ] {
+            assert_eq!(
+                Export::new(destination, committee, agent),
+                Err(TreatyError::InvalidExport)
+            );
+        }
     }
 
     #[test]

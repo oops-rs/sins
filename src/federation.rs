@@ -102,6 +102,58 @@ fn now() -> u64 {
     Utc::now().timestamp().try_into().unwrap_or(u64::MAX)
 }
 
+/// Public commitment to approved terms. Pin it via an authenticated channel.
+/// No local committee, chair, key or authority is carried in this value.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TreatyRef {
+    sender: SenateId,
+    receiver: SenateId,
+    id: EventId,
+    terms: [u8; 32],
+}
+
+impl TreatyRef {
+    pub fn id(&self) -> &EventId {
+        &self.id
+    }
+    pub fn sender(&self) -> SenateId {
+        self.sender
+    }
+    pub fn receiver(&self) -> SenateId {
+        self.receiver
+    }
+
+    /// Match the expected peer and agreement before opening the signing path.
+    pub fn sign(
+        &self,
+        prompt: &Prompt,
+        credential: &Credential,
+        device: &dyn Signer,
+        bytes: &[u8],
+    ) -> Result<Proof> {
+        if self.sender != prompt.sender
+            || self.receiver != prompt.receiver
+            || self.id != prompt.treaty
+            || self.terms != prompt.terms
+        {
+            return Err(Denied);
+        }
+        prompt.sign(credential, device, bytes)
+    }
+}
+
+impl Treaty {
+    pub fn reference(&self) -> TreatyRef {
+        TreatyRef {
+            sender: self.sender(),
+            receiver: self.receiver(),
+            id: self.id().clone(),
+            terms: self.digest(),
+        }
+    }
+}
+
 /// Receiver-only, one-use state. Never deserialize a challenge supplied by
 /// the sender. Send only its public prompt over the host's authenticated link.
 pub struct Challenge {
@@ -225,14 +277,35 @@ impl Federation<'_> {
         Ok(load(hub, peer, self.0.id()).await?.map(|p| p.seal))
     }
 
+    /// Draft terms for the current store. Review and save the draft before
+    /// ratification. An in-memory log can only offer the session profile.
+    pub fn draft(
+        &self,
+        peer: &GreatSeal,
+        export: Export,
+        scope: Scope,
+        lifetime: std::time::Duration,
+    ) -> Result<Treaty> {
+        let profile = match self.0.federation_hub().receipt_support() {
+            crate::storage::ReceiptSupport::Durable => crate::rpc::TASK_EXCHANGE,
+            crate::storage::ReceiptSupport::Session => crate::rpc::SESSION_EXCHANGE,
+            crate::storage::ReceiptSupport::Unsupported => return Err(Denied),
+        };
+        Ok(
+            Treaty::for_duration(peer.senate(), self.0.id(), export, scope, lifetime)?
+                .with_profile(profile)?,
+        )
+    }
+
     /// Pin a verified peer and accept a local one-way export in one write.
     /// Identical active terms are idempotent. Withdrawn IDs stay retired.
-    pub async fn ratify(&self, seal: &GreatSeal, t: Treaty) -> Result<()> {
+    pub async fn ratify(&self, seal: &GreatSeal, t: Treaty) -> Result<TreatyRef> {
         t.validate()?;
         let peer = t.sender();
         if t.receiver() != self.0.id() || seal.senate() != peer || t.is_revoked() {
             return Err(Denied);
         }
+        let reference = t.reference();
         self.update(peer, Some(seal.clone()), |p| {
             if p.seal.key() != seal.key() || p.seal.revision() != seal.revision() {
                 return Err(Conflict);
@@ -245,8 +318,23 @@ impl Federation<'_> {
             p.treaties.insert(t.id().clone(), t);
             Ok(())
         })
-        .await
+        .await?;
+        Ok(reference)
     }
+
+    /// Resolve an approved draft again after restart, without ratifying or
+    /// extending anything. Withdrawn and expired records cannot be reused.
+    pub async fn challenge_for(&self, reference: &TreatyRef) -> Result<Challenge> {
+        if reference.receiver != self.0.id() {
+            return Err(Denied);
+        }
+        let challenge = self.challenge(reference.sender, &reference.id).await?;
+        if challenge.prompt.terms != reference.terms {
+            return Err(Denied);
+        }
+        Ok(challenge)
+    }
+
     pub async fn withdraw(&self, id: SenateId, treaty: &EventId) -> Result<()> {
         self.update(id, None, |p| {
             p.treaties.get_mut(treaty).ok_or(Denied)?.revoke();

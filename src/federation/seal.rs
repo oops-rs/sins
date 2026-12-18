@@ -5,7 +5,7 @@ use crate::SenateId;
 use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Duration};
 
 /// An Ed25519 key handle supplied by the host. SINS only sees public keys
 /// and signatures. A signer must never export its private key.
@@ -83,6 +83,12 @@ fn sign(signer: &dyn Signer, key: &[u8; 32], message: &[u8]) -> Result<Vec<u8>, 
 }
 
 impl GreatSeal {
+    /// Create the issuing organization's initial public pin. Only the
+    /// public key is read. Retain the current seal after rotation or recall.
+    pub fn from_signer(senate: SenateId, root: &dyn Signer) -> Self {
+        Self::new(senate, root.public_key())
+    }
+
     /// Establish a pin for an independently verified organization and root.
     pub fn new(senate: SenateId, key: [u8; 32]) -> Self {
         Self {
@@ -126,6 +132,28 @@ impl GreatSeal {
             return Err(SealError::Retired);
         }
         Ok(())
+    }
+
+    /// Reuse a valid credential or issue one for an approved device.
+    /// The host opens the root only for first use or expiry. Mismatched,
+    /// invalid and retired credentials fail without requesting the root.
+    /// Lifetime applies only to issuance and is rounded down to whole
+    /// seconds. Use [Self::credential_for] for a custom renewal window.
+    pub fn credential<'a>(
+        &self,
+        device: [u8; 32],
+        cached: Option<&Credential>,
+        lifetime: Duration,
+        root: impl FnOnce() -> Result<&'a dyn Signer, SealError>,
+    ) -> Result<Credential, SealError> {
+        self.credential_for(device, cached, 0, || {
+            let now = super::now();
+            let expires_at = now
+                .checked_add(lifetime.as_secs())
+                .filter(|&until| until > now)
+                .ok_or(SealError::Expired)?;
+            self.accredit(root()?, device, expires_at)
+        })
     }
 
     /// Use an existing public credential without opening the root key.
@@ -331,6 +359,48 @@ mod tests {
     }
     fn key(byte: u8) -> TestKey {
         TestKey(Ed25519KeyPair::from_seed_unchecked(&[byte; 32]).unwrap())
+    }
+
+    #[test]
+    fn enrollment_opens_the_root_only_when_a_trusted_device_needs_issuance() -> Result<(), SealError>
+    {
+        let root = key(1);
+        let seal = GreatSeal::from_signer(SenateId::generate().unwrap(), &root);
+        let device = key(2).public_key();
+        let ttl = Duration::from_secs(3600);
+        let closed =
+            || -> Result<&'static dyn Signer, SealError> { panic!("unexpected root access") };
+        for invalid in [Duration::ZERO, Duration::from_millis(1), Duration::MAX] {
+            assert_eq!(
+                seal.credential(device, None, invalid, closed),
+                Err(SealError::Expired)
+            );
+        }
+        let cached = seal.credential(device, None, ttl, || Ok(&root))?;
+        assert_eq!(seal.credential(device, Some(&cached), ttl, closed)?, cached);
+        let expired = seal.accredit(&root, device, 1)?;
+        assert_eq!(
+            seal.credential(device, Some(&expired), ttl, || Err(SealError::Signing)),
+            Err(SealError::Signing)
+        );
+        let renewed = seal.credential(device, Some(&expired), ttl, || Ok(&root))?;
+        assert!(renewed.expires_at() > super::super::now());
+        assert_eq!(
+            seal.credential(key(3).public_key(), Some(&expired), ttl, closed),
+            Err(SealError::Stale)
+        );
+        let mut corrupt = expired;
+        corrupt.signature.clear();
+        assert_eq!(
+            seal.credential(device, Some(&corrupt), ttl, closed),
+            Err(SealError::Invalid)
+        );
+        let retired = seal.apply_recall(&seal.recall(&root, device)?)?;
+        assert_eq!(
+            retired.credential(device, Some(&cached), ttl, closed),
+            Err(SealError::Retired)
+        );
+        Ok(())
     }
 
     #[test]

@@ -459,3 +459,50 @@ async fn withdrawing_during_authority_recheck_prevents_the_queued_write() -> Res
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn short_path_pins_terms_before_accessing_the_device_and_reuses_the_draft() -> Result<()> {
+    use sins::federation::TreatyRef;
+    use std::time::Duration;
+    let ci = Credentials::generate()?;
+    let home = charter(&ci).convene().await?;
+    home.client().join_as_chair(&ci, "ios", "lead").await?;
+    let peer = SenateId::generate().unwrap();
+    let root = HostKey::fixture(31);
+    let device = HostKey::fixture(32);
+    let lifetime = Duration::from_secs(3600);
+    let seal = GreatSeal::from_signer(peer, &root);
+    let credential = seal.credential(device.public_key(), None, lifetime, || Ok(&root))?;
+    let f = home.federation();
+    let draft = f.draft(
+        &seal,
+        Export::new("review", "ios", "lead")?,
+        Scope::Submit,
+        lifetime,
+    )?;
+    assert_eq!(draft.profile(), SESSION_EXCHANGE);
+    let saved = serde_json::to_vec(&draft)?;
+    let reference = f.ratify(&seal, draft).await?;
+    assert_eq!(
+        reference,
+        f.ratify(&seal, serde_json::from_slice(&saved)?).await?
+    );
+    let wire = serde_json::to_string(&reference)?;
+    assert!(!wire.contains("ios") && !wire.contains("lead"));
+    let pinned: TreatyRef = serde_json::from_str(&wire)?;
+    let challenge = f.challenge_for(&reference).await?;
+    let doc = br#"{"jsonrpc":"2.0","id":1,"method":"sins.discover"}"#;
+    let mut wrong = challenge.prompt().clone();
+    wrong.terms[0] ^= 1;
+    assert!(pinned.sign(&wrong, &credential, &device, doc).is_err());
+    let signature = pinned.sign(challenge.prompt(), &credential, &device, doc)?;
+    let result = f.dispatch(&ci, challenge, &signature, doc).await?.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&result)?["result"]["offers"][0]["profile"],
+        SESSION_EXCHANGE
+    );
+    f.withdraw(reference.sender(), reference.id()).await?;
+    assert!(f.challenge_for(&reference).await.is_err());
+    home.adjourn().await?;
+    Ok(())
+}
