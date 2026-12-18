@@ -52,6 +52,7 @@ pub const RULE_APPROVED: &str = "approved";
 /// Build a rule-decided [`TriagePayload`] with zero model probabilities.
 pub fn ruled_triage(verdict: TriageVerdict, rule: &str, reason: String) -> TriagePayload {
     TriagePayload {
+        seat_grants: None,
         verdict,
         p_needs_human: 0.0,
         p_agent: 0.0,
@@ -65,6 +66,7 @@ pub fn ruled_triage(verdict: TriageVerdict, rule: &str, reason: String) -> Triag
 /// model could judge in time.
 pub fn unsure_triage(l: Locale) -> TriagePayload {
     TriagePayload {
+        seat_grants: None,
         verdict: TriageVerdict::Unsure,
         p_needs_human: 0.0,
         p_agent: 0.0,
@@ -563,6 +565,10 @@ mod tests {
         .unwrap();
         assert_eq!(active.verdict, TriageVerdict::Agent);
         assert_eq!(active.rule.as_deref(), Some(RULE_SEAT_GRANT));
+        assert_eq!(
+            active.seat_grants.as_ref().unwrap()[0].grant_id,
+            grant_ev.id
+        );
 
         // An inline relay must prove the human's origin. A real chat
         // yields the same decision as a direct request using that grant.

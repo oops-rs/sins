@@ -1173,6 +1173,7 @@ impl ServerHub {
                     ));
                 }
                 let triage = TriagePayload {
+                    seat_grants: None,
                     verdict,
                     p_needs_human: f32::from(u8::from(verdict == crate::TriageVerdict::NeedsHuman)),
                     p_agent: f32::from(u8::from(verdict == crate::TriageVerdict::Agent)),

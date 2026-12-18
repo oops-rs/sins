@@ -30,7 +30,7 @@
 //!   B grant to C, nor lets that seat send unapproved requests to A's or B's
 //!   other agents.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -352,11 +352,19 @@ impl SeatGrantsPage {
             .unwrap_or(&event.from)
             .as_senator()?;
         let person = people.is_person(caller);
-        let reason = triage
-            .filter(|t| {
-                t.verdict == TriageVerdict::Agent && t.rule.as_deref() == Some(RULE_SEAT_GRANT)
-            })
-            .and_then(|t| t.reason.as_deref());
+        let decision = triage.filter(|t| {
+            t.verdict == TriageVerdict::Agent && t.rule.as_deref() == Some(RULE_SEAT_GRANT)
+        });
+        // A person can be matched directly. An agent needs a trusted
+        // decision naming the exact grant for this seat.
+        let evidence = if person {
+            None
+        } else {
+            match decision?.seat_grants.as_deref() {
+                Some(entries) => Some(agent_grant(entries, &event.to, seat)?),
+                None => None, // Older Speakers only recorded a localized reason.
+            }
+        };
         self.grants.iter().find(|record| {
             let grant = &record.grant;
             record.is_active(now)
@@ -367,7 +375,16 @@ impl SeatGrantsPage {
                     caller.name() == &grant.grantee
                 } else {
                     grant.include_their_agents
-                        && reason.is_some_and(|why| record.matched_grant().appears_in(why))
+                        && match evidence {
+                            Some(entry) => {
+                                entry.grant_id == record.grant_id
+                                    && entry.granted_by == grant.granted_by
+                                    && entry.grantee == grant.grantee
+                            }
+                            None => decision
+                                .and_then(|t| t.reason.as_deref())
+                                .is_some_and(|why| record.matched_grant().appears_in(why)),
+                        }
                 }
         })
     }
@@ -538,12 +555,44 @@ impl SeatGrantFold {
 }
 
 /// One [`SeatGrant`] that authorized a recipient of a `Kind::Request`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MatchedSeatGrant {
     pub grant_id: EventId,
     pub target_seat: SenatorName,
     pub granted_by: Name,
     pub grantee: Name,
+}
+
+// Agent callers need one grant per distinct recipient, all for the same
+// grantee. Validate the mapping once, but check liveness per delivery so
+// revoking another seat never cancels this one.
+fn agent_grant<'a>(
+    entries: &'a [MatchedSeatGrant],
+    recipients: &[Address],
+    seat: &SenatorName,
+) -> Option<&'a MatchedSeatGrant> {
+    if let ([entry], [target]) = (entries, recipients) {
+        return (&entry.target_seat == seat && target.as_senator()? == seat).then_some(entry);
+    }
+    let first = entries.first()?;
+    let mut remaining = recipients
+        .iter()
+        .map(Address::as_senator)
+        .collect::<Option<BTreeSet<_>>>()?;
+    let mut ids = BTreeSet::new();
+    for entry in entries {
+        if entry.grantee != first.grantee
+            || !remaining.remove(&entry.target_seat)
+            || !ids.insert(&entry.grant_id)
+        {
+            return None;
+        }
+    }
+    if !remaining.is_empty() {
+        return None;
+    }
+    entries.iter().find(|g| &g.target_seat == seat)
 }
 
 impl SeatGrantRecord {
@@ -578,7 +627,7 @@ impl MatchedSeatGrant {
         }
     }
 
-    // The wire format carries the grant ID in the localized reason. Compare
+    // Legacy records carry the grant ID in the localized reason. Compare
     // complete rendered entries so an ID in a handle cannot authorize a seat.
     fn appears_in(&self, reason: &str) -> bool {
         Locale::ALL.into_iter().any(|l| {
@@ -625,6 +674,7 @@ pub fn seat_grant_triage(matched: &[MatchedSeatGrant], l: Locale) -> TriagePaylo
         p_unsure: 0.0,
         rule: Some(RULE_SEAT_GRANT.to_owned()),
         reason: Some(seat_grant_reason(matched, l)),
+        seat_grants: Some(matched.to_vec()),
     }
 }
 

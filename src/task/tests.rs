@@ -92,6 +92,7 @@ fn a_triggers_request_to_the_chair_is_held_for_triage_and_its_question_or_note_i
     judged.meta.insert(
         meta::TRIAGE.into(),
         TriagePayload {
+            seat_grants: None,
             verdict: TriageVerdict::Agent,
             p_needs_human: 0.0,
             p_agent: 0.0,
@@ -518,6 +519,7 @@ fn triage_gating() {
     );
     log.push(NewEvent::new(c(), Kind::Question, Address::Speaker, "?").to(addr("senator::claude")));
     let verdict = TriagePayload {
+        seat_grants: None,
         verdict: TriageVerdict::Agent,
         p_needs_human: 0.1,
         p_agent: 0.8,
@@ -864,4 +866,24 @@ fn what_is_news_for_a_person_is_what_the_board_records_for_them() {
         .to(Address::Speaker)
         .into_event(Seq(9), Utc::now());
     assert!(attention(&to_speaker, &wendell).is_none());
+}
+
+#[test]
+fn seat_grant_wire_distinguishes_legacy_absence_from_malformed_evidence() {
+    let legacy = serde_json::json!({
+        "verdict":"agent", "rule":"seat_grant", "reason":"legacy display text"
+    });
+    let shaped = |wire| serde_json::from_value::<TriagePayload>(wire);
+    let old = shaped(legacy.clone()).unwrap();
+    assert!(old.seat_grants.is_none());
+    assert!(old.value().get("seat_grants").is_none());
+    for malformed in [
+        serde_json::Value::Null,
+        serde_json::json!({}),
+        serde_json::json!([{}]),
+    ] {
+        let mut wire = legacy.clone();
+        wire["seat_grants"] = malformed;
+        assert!(shaped(wire).is_err());
+    }
 }

@@ -458,7 +458,19 @@ fn authorize_covers_person_chat_relay_agents_multi_recipient_and_fail_closed_cas
     assert!(allows(&direct, None));
     assert!(!allows(&from_agent, None));
     for locale in Locale::ALL {
-        let mut note = seat_grant_triage(&matched, locale);
+        let new = seat_grant_triage(&matched, locale);
+        let mut wire = new.value();
+        wire["reason"] = json!("display text changed");
+        let decoded = serde_json::from_value::<TriagePayload>(wire.clone()).unwrap();
+        assert!(allows(&from_agent, Some(&decoded)));
+        wire["seat_grants"][0]["unknown"] = json!(true);
+        assert!(serde_json::from_value::<TriagePayload>(wire).is_err());
+        let legacy = |grants: &[MatchedSeatGrant]| {
+            let mut note = seat_grant_triage(grants, locale);
+            note.seat_grants = None;
+            note
+        };
+        let mut note = legacy(&matched);
         assert!(allows(&from_agent, Some(&note)));
         note.rule = None;
         assert!(!allows(&from_agent, Some(&note)));
@@ -473,9 +485,9 @@ fn authorize_covers_person_chat_relay_agents_multi_recipient_and_fail_closed_cas
             [grant.clone(), other.clone()],
             [other.clone(), grant.clone()],
         ] {
-            assert!(allows(&from_agent, Some(&seat_grant_triage(&pair, locale))));
+            assert!(allows(&from_agent, Some(&legacy(&pair))));
         }
-        let mut longer = seat_grant_triage(&matched, locale);
+        let mut longer = legacy(&matched);
         let id = grant.grant_id.to_string();
         longer.reason = longer.reason.map(|why| why.replace(&id, &format!("0{id}")));
         assert!(!allows(&from_agent, Some(&longer)));
@@ -484,7 +496,7 @@ fn authorize_covers_person_chat_relay_agents_multi_recipient_and_fail_closed_cas
             ..other.clone()
         };
         for grants in [vec![collision.clone()], vec![other, collision]] {
-            let note = seat_grant_triage(&grants, locale);
+            let note = legacy(&grants);
             assert!(!allows(&from_agent, Some(&note)));
         }
     }
@@ -593,4 +605,74 @@ fn permanent_grant_never_expires_and_still_respects_revoke_owner_and_unseat() {
         SeatGrantStatus::Revoked
     );
     assert!(authorize_event(&direct, &fold, &roster, &seated, far_future).is_none());
+}
+
+#[test]
+fn agent_evidence_matches_each_recipient_and_rechecks_only_its_live_grant() {
+    let now = Utc::now();
+    let expires = now + Duration::hours(1);
+    let roster = base_roster();
+    let people = roster.people();
+    let a = grant_event(
+        1,
+        "senator::alice",
+        &make_grant("claude", "alice", "bob", true, expires),
+        now,
+    );
+    let b = grant_event(
+        2,
+        "senator::carol",
+        &make_grant("gemini", "carol", "bob", true, expires),
+        now,
+    );
+    let fold = SeatGrantFold::fold([&a, &b], people.clone());
+    let req = NewEvent::new(
+        committee("senate"),
+        Kind::Request,
+        addr("senator::copilot"),
+        "fix",
+    )
+    .to(addr("senator::claude"))
+    .to(addr("senator::gemini"))
+    .into_event(Seq(3), now);
+    let matches =
+        authorize_event(&req, &fold, &roster, &[seat("claude"), seat("gemini")], now).unwrap();
+    let mut page = SeatGrantsPage {
+        committee: req.committee.clone(),
+        head: b.seq,
+        grants: fold.records(),
+    };
+    let allows = |page: &SeatGrantsPage, t: &TriagePayload, s: &str, owner: &str, at| {
+        page.allows_delivery(&req, &seat(s), &name(owner), &people, Some(t), at)
+    };
+    let issued = seat_grant_triage(&matches, Locale::En);
+    // Even a correct legacy reason must never rescue conflicting evidence.
+    let mut duplicate_id = matches.clone();
+    duplicate_id[1].grant_id = matches[0].grant_id.clone();
+    let mut wrong_owner = matches.clone();
+    wrong_owner[0].granted_by = name("carol");
+    let mut wrong_grantee = matches.clone();
+    wrong_grantee[1].grantee = name("alice");
+    let mut duplicate_target = matches.clone();
+    duplicate_target[1].target_seat = seat("claude");
+    for bad in [
+        vec![],
+        vec![matches[0].clone()],
+        duplicate_target,
+        duplicate_id,
+        wrong_owner,
+        wrong_grantee,
+    ] {
+        let mut note = issued.clone();
+        note.seat_grants = Some(bad);
+        assert!(!allows(&page, &note, "claude", "alice", now));
+    }
+    let mut note = issued;
+    note.reason = None;
+    note.seat_grants.as_mut().unwrap().reverse();
+    assert!(allows(&page, &note, "claude", "alice", now));
+    assert!(!allows(&page, &note, "claude", "alice", expires));
+    page.grants.retain(|g| g.grant_id != a.id);
+    assert!(!allows(&page, &note, "claude", "alice", now));
+    assert!(allows(&page, &note, "gemini", "carol", now));
 }

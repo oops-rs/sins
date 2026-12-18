@@ -149,6 +149,21 @@ pub struct TriagePayload {
     /// as the Speaker wrote it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Exact grants matched by trusted seat triage. Legacy notes omit this
+    /// field. A present field never falls back to matching the display text.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_seat_grants"
+    )]
+    pub seat_grants: Option<Vec<crate::MatchedSeatGrant>>,
+}
+
+// Missing means legacy. Explicit null is malformed, not an old record.
+fn read_seat_grants<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Vec<crate::MatchedSeatGrant>>, D::Error> {
+    Vec::deserialize(d).map(Some)
 }
 
 impl TriagePayload {

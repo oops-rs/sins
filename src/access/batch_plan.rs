@@ -337,6 +337,7 @@ impl BatchGrant {
 
     pub fn triage(&self, l: Locale) -> TriagePayload {
         TriagePayload {
+            seat_grants: None,
             verdict: TriageVerdict::Agent,
             p_needs_human: 0.0,
             p_agent: 0.0,
@@ -504,6 +505,7 @@ impl BatchRefusal {
 
     pub fn triage(&self, l: Locale) -> TriagePayload {
         TriagePayload {
+            seat_grants: None,
             verdict: TriageVerdict::NeedsHuman,
             p_needs_human: 0.0,
             p_agent: 0.0,

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Seat-grant triage now includes the exact matches in `seat_grants`. New receivers use these records when checking an agent against the current grants. Older notes still use their original English or Chinese reason. Keep the old reason format while supporting older clients.
+- Rust source compatibility: callers constructing `TriagePayload` literals must add `seat_grants: None` for ordinary verdicts. Use `seat_grant_triage` for deterministic grant matches. This change requires a coordinated dependency update before publication.
+- Service dispatch, execution, proxy checks and root/relay triage share internal checks. Grant lifetimes, budgets and the points where authority is rechecked are unchanged.
+
 ## 0.2.0 (2026-12-18)
 
 - Identify a running organization with `Senate::id` or `Client::senate_id`. The ID conveys no authority.
