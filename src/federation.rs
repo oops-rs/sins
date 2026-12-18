@@ -2,7 +2,11 @@
 //! change local trust. Private keys, enrollment and transport belong to the host.
 mod seal;
 mod treaty;
-use crate::{Credentials, EventId, Senate, SenateId, engine::ServerHub, rpc::Dispatcher};
+use crate::{
+    Credentials, EventId, Senate, SenateId,
+    engine::ServerHub,
+    rpc::{self, Dispatcher},
+};
 use chrono::Utc;
 pub use seal::{Credential, GreatSeal, Recall, Rotation, SealError, Signer};
 use serde::{Deserialize, Serialize};
@@ -37,7 +41,7 @@ type Result<T> = std::result::Result<T, FederationError>;
 // Serialize changes within one engine, without holding a lock across calls
 // to a peer, the host's signer, a verifier or task execution.
 pub(crate) type Gate = Arc<tokio::sync::Mutex<Vec<Weak<Permit>>>>;
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Peer {
     seal: GreatSeal,
@@ -92,10 +96,10 @@ impl Permit {
         self.current.load(Ordering::Acquire)
             && std::time::Instant::now() < self.deadline
             && now() < self.until
-            && self.treaty.permits("sins.discover", Utc::now())
+            && self.treaty.active_at(Utc::now())
     }
     pub(crate) fn allows(&self, method: &str, profile: &str) -> bool {
-        self.live() && self.treaty.profile() == profile && self.treaty.permits(method, Utc::now())
+        self.live() && self.treaty.profile() == profile && self.treaty.includes(method)
     }
 }
 fn now() -> u64 {
@@ -139,7 +143,17 @@ impl TreatyRef {
         {
             return Err(Denied);
         }
-        prompt.sign(credential, device, bytes)
+        let until = prompt.until.min(credential.expires_at());
+        if prompt.sender != credential.senate() || now() >= until || bytes.len() > rpc::MAX_BYTES {
+            return Err(Denied);
+        }
+        let signature =
+            credential.prove(device, prompt.receiver, &prompt.digest(), bytes, until)?;
+        Ok(Proof {
+            credential: credential.clone(),
+            until,
+            signature,
+        })
     }
 }
 
@@ -162,8 +176,8 @@ pub struct Challenge {
     prompt: Prompt,
 }
 
-/// Opaque challenge for a specific agreement and receiver. The sender should
-/// check the pinned receiver and terms before invoking its operational signer.
+/// Opaque challenge for a specific agreement and receiver. Sign through
+/// [TreatyRef::sign] to check the pinned receiver and terms first.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Prompt {
@@ -186,9 +200,6 @@ impl Challenge {
     pub fn prompt(&self) -> &Prompt {
         &self.prompt
     }
-    pub fn sign(&self, c: &Credential, signer: &dyn Signer, body: &[u8]) -> Result<Proof> {
-        self.prompt.sign(c, signer, body)
-    }
 }
 impl Prompt {
     fn digest(&self) -> [u8; 32] {
@@ -199,18 +210,6 @@ impl Prompt {
         h.update(self.treaty.to_string().as_bytes());
         h.update(self.until.to_be_bytes());
         h.finalize().into()
-    }
-    pub fn sign(&self, c: &Credential, signer: &dyn Signer, body: &[u8]) -> Result<Proof> {
-        let until = self.until.min(c.expires_at());
-        if self.sender != c.senate() || now() >= until || body.len() > 262144 {
-            return Err(Denied);
-        }
-        let signature = c.prove(signer, self.receiver, &self.digest(), body, until)?;
-        Ok(Proof {
-            credential: c.clone(),
-            until,
-            signature,
-        })
     }
 }
 
@@ -235,12 +234,12 @@ impl Federation<'_> {
                 treaties: BTreeMap::new(),
             },
         };
-        let original = serde_json::to_value(&peer).map_err(|_| Conflict)?;
+        let original = peer.clone();
         edit(&mut peer)?;
-        let value = serde_json::to_value(&peer).map_err(|_| Conflict)?;
-        if value == original {
+        if peer == original {
             return Ok(());
         }
+        let value = serde_json::to_value(&peer).map_err(|_| Conflict)?;
         guard.retain(|entry| {
             let Some(live) = entry.upgrade() else {
                 return false;
@@ -248,10 +247,7 @@ impl Federation<'_> {
             if live.treaty.sender() == id
                 && (live.revision != peer.seal.revision()
                     || peer.seal.is_retired(&live.device)
-                    || !peer
-                        .treaties
-                        .get(live.treaty.id())
-                        .is_some_and(|t| t == &live.treaty))
+                    || peer.treaties.get(live.treaty.id()) != Some(&live.treaty))
             {
                 live.current.store(false, Ordering::Release);
             }
@@ -286,11 +282,8 @@ impl Federation<'_> {
         scope: Scope,
         lifetime: std::time::Duration,
     ) -> Result<Treaty> {
-        let profile = match self.0.federation_hub().receipt_support() {
-            crate::storage::ReceiptSupport::Durable => crate::rpc::TASK_EXCHANGE,
-            crate::storage::ReceiptSupport::Session => crate::rpc::SESSION_EXCHANGE,
-            crate::storage::ReceiptSupport::Unsupported => return Err(Denied),
-        };
+        let profile =
+            rpc::exchange_profile(self.0.federation_hub().receipt_support()).ok_or(Denied)?;
         Ok(
             Treaty::for_duration(peer.senate(), self.0.id(), export, scope, lifetime)?
                 .with_profile(profile)?,
@@ -375,7 +368,7 @@ impl Federation<'_> {
         let _guard = hub.federation.lock().await;
         let peer = load(hub, id, self.0.id()).await?.ok_or(Denied)?;
         let t = peer.treaties.get(treaty).ok_or(Denied)?;
-        if !t.permits("sins.discover", Utc::now()) {
+        if !t.active_at(Utc::now()) {
             return Err(Denied);
         }
         let mut nonce = [0; 32];
@@ -409,7 +402,7 @@ impl Federation<'_> {
             || !challenge.issuer.ptr_eq(&Arc::downgrade(hub))
             || c.receiver != self.0.id()
             || proof.until > c.until
-            || body.len() > 262144
+            || body.len() > rpc::MAX_BYTES
         {
             return Err(Denied);
         }
@@ -417,7 +410,7 @@ impl Federation<'_> {
             let mut guard = hub.federation.lock().await;
             let mut peer = load(hub, c.sender, c.receiver).await?.ok_or(Denied)?;
             let treaty = peer.treaties.remove(&c.treaty).ok_or(Denied)?;
-            if treaty.digest() != c.terms || !treaty.permits("sins.discover", Utc::now()) {
+            if treaty.digest() != c.terms || !treaty.active_at(Utc::now()) {
                 return Err(Denied);
             }
             peer.seal.verify(

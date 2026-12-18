@@ -4,7 +4,7 @@ use crate::api::{ResolveProposalRequest, ResolveProposalResponse};
 use crate::{CommitteeId, Seq};
 
 use super::{ApiFailure, Context, Person};
-use crate::engine::hub::ResolveError;
+use crate::engine::hub::GovernanceError;
 
 /// A principal of kind person: never a team, a service, an agent or a
 /// guest.
@@ -51,14 +51,14 @@ pub async fn resolve_proposal(
     Ok(resolved)
 }
 
-impl From<ResolveError> for ApiFailure {
-    fn from(error: ResolveError) -> Self {
+impl From<GovernanceError> for ApiFailure {
+    fn from(error: GovernanceError) -> Self {
         match error {
-            ResolveError::BadRequest(message) => Self::bad_request(message),
-            ResolveError::Forbidden(message) => Self::forbidden(message),
-            ResolveError::NotFound(message) => Self::not_found(message),
-            ResolveError::Conflict(message) => Self::conflict(message),
-            ResolveError::Hub(error) => error.into(),
+            GovernanceError::BadRequest(message) => Self::bad_request(message),
+            GovernanceError::Forbidden(message) => Self::forbidden(message),
+            GovernanceError::NotFound(message) => Self::not_found(message),
+            GovernanceError::Conflict(message) => Self::conflict(message),
+            GovernanceError::Hub(error) => error.into(),
         }
     }
 }

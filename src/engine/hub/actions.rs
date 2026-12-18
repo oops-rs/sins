@@ -11,40 +11,6 @@ use chrono::{DateTime, Utc};
 
 use super::ServerHub;
 
-/// Why a resolution was refused, by the HTTP status it answers with.
-#[derive(Debug)]
-pub(crate) enum ResolveError {
-    /// 400: the request itself is malformed.
-    BadRequest(String),
-    /// 403: the caller may not resolve this proposal.
-    Forbidden(String),
-    /// 404: no such proposal.
-    NotFound(String),
-    /// 409: the proposal is not (or no longer) in a state to be resolved
-    /// so: resolved already, another revision, legacy, an action whose
-    /// seat is gone, that expired, or whose commit is not attested.
-    Conflict(String),
-    Hub(HubError),
-}
-
-impl From<HubError> for ResolveError {
-    fn from(error: HubError) -> Self {
-        Self::Hub(error)
-    }
-}
-
-impl From<ResolveError> for HubError {
-    fn from(error: ResolveError) -> Self {
-        match error {
-            ResolveError::BadRequest(message)
-            | ResolveError::Forbidden(message)
-            | ResolveError::Conflict(message) => HubError::Rejected(message),
-            ResolveError::NotFound(message) => HubError::NotFound(message),
-            ResolveError::Hub(error) => error,
-        }
-    }
-}
-
 /// What one [`ServerHub::sweep_actions`] wrote.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ActionSweep {

@@ -2,13 +2,8 @@ use super::{ApiFailure, Context, Person, committee_id};
 #[cfg(feature = "host")]
 use crate::api::{ResolveProposalRequest, ResolveProposalResponse};
 
-use crate::api::{
-    AgendasPage, ProposalDetail, ProposalStateFilter, ProposalsPage, ProposalsQuery,
-    PutAgendaRequest,
-};
-use crate::{
-    Address, AgendaRecord, AgendaSpec, CommitteeId, Kind, Name, NewEvent, ProposalState, Seq, meta,
-};
+use crate::api::{AgendasPage, ProposalDetail, ProposalsPage, ProposalsQuery, PutAgendaRequest};
+use crate::{AgendaRecord, Name, Seq};
 
 pub(super) use crate::engine::ops::require_person;
 
@@ -20,18 +15,6 @@ fn seq_path(raw: &str) -> Result<Seq, ApiFailure> {
 
 fn name_path(raw: &str) -> Result<Name, ApiFailure> {
     Name::new(raw).map_err(|e| ApiFailure::bad_request(e.to_string()))
-}
-
-async fn detail(
-    state: &Context,
-    committee: &CommitteeId,
-    root: Seq,
-) -> Result<ProposalDetail, ApiFailure> {
-    state
-        .hub
-        .with_governance(committee, |g| g.proposals().get(root).cloned())
-        .await?
-        .ok_or_else(|| ApiFailure::not_found(format!("no proposal at seq {root} on {committee}")))
 }
 
 pub async fn list(
@@ -48,30 +31,9 @@ pub async fn list(
     state
         .require_committee_access(&person, &committee, caller.as_ref())
         .await?;
-    let (head, proposals) = state
-        .hub
-        .with_governance(&committee, |g| {
-            let proposals = g
-                .proposals()
-                .all()
-                .rev()
-                .filter(|p| match params.state {
-                    ProposalStateFilter::All => true,
-                    ProposalStateFilter::Open => p.state == ProposalState::Open,
-                    ProposalStateFilter::Approved => p.state == ProposalState::Approved,
-                    ProposalStateFilter::Rejected => p.state == ProposalState::Rejected,
-                })
-                .map(|p| p.summary())
-                .collect();
-            (g.head(), proposals)
-        })
-        .await?;
-    Ok(ProposalsPage {
-        committee,
-        head,
-        proposals,
-    })
+    Ok(state.hub.proposals(&committee, params.state).await?)
 }
+
 pub async fn get(
     state: Context,
     person: Person,
@@ -85,7 +47,11 @@ pub async fn get(
     state
         .require_committee_access(&person, &committee, caller.as_ref())
         .await?;
-    detail(&state, &committee, root).await
+    state
+        .hub
+        .proposal(&committee, root)
+        .await?
+        .ok_or_else(|| ApiFailure::not_found(format!("no proposal at seq {root} on {committee}")))
 }
 #[cfg(feature = "host")]
 pub async fn resolve(
@@ -115,14 +81,9 @@ pub async fn agendas(
     state
         .require_committee_access(&person, &committee, caller.as_ref())
         .await?;
-    let agendas = state
-        .hub
-        .with_governance(&committee, |g| {
-            g.agendas().all().into_iter().cloned().collect()
-        })
-        .await?;
-    Ok(AgendasPage { committee, agendas })
+    Ok(state.hub.agendas(&committee).await?)
 }
+
 pub async fn put_agenda(
     state: Context,
     person: Person,
@@ -139,29 +100,8 @@ pub async fn put_agenda(
         .require_committee_access(&person, &committee, caller.as_ref())
         .await?;
     require_person(&state, &person)?;
-    if !state.hub.may_enact_rules(&person.0, &committee).await? {
-        return Err(ApiFailure::forbidden(format!(
-            "{} may not set agendas on {committee}",
-            person.0
-        )));
-    }
-    let spec = AgendaSpec {
-        name: name.clone(),
-        title: request.title,
-        state: request.state,
-        body: request.body,
-    };
-    spec.validate().map_err(ApiFailure::bad_request)?;
-    let record = AgendaRecord::new(spec, person.0.clone(), None);
-    let event = NewEvent::new(
-        committee.clone(),
-        Kind::Note,
-        Address::senior(&person.0),
-        format!("Agenda {name}: {}", record.title),
-    )
-    .with_meta(meta::AGENDA, record.value());
-    let _gate = state.hub.governance_gate.lock().await;
-    let appended = state.hub.commit_server(event).await?;
-    AgendaRecord::of(&appended.event)
-        .ok_or_else(|| ApiFailure::bad_request("the agenda did not read back"))
+    Ok(state
+        .hub
+        .write_agenda(&person.0, &committee, &name, request)
+        .await?)
 }

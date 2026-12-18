@@ -73,9 +73,9 @@ pub mod triggers;
 
 #[cfg(feature = "fixture")]
 pub use actions::ActionSweep;
-pub(crate) use actions::ResolveError;
 #[cfg(feature = "host")]
 pub use conference::ConferenceError;
+pub(super) use governance::GovernanceError;
 #[cfg(feature = "host")]
 pub use intelligent_work::NewIntelligentTask;
 #[cfg(feature = "host")]
@@ -3397,110 +3397,5 @@ impl ServerHub {
         })
         .await?
         .map_err(HubError::Rejected)
-    }
-
-    // Governance: the checks live in `hub::governance` and `hub::orders`.
-
-    pub(super) async fn proposals(
-        &self,
-        committee: &CommitteeId,
-        state: crate::api::ProposalStateFilter,
-    ) -> Result<crate::api::ProposalsPage, HubError> {
-        self.governance_proposals(committee, state).await
-    }
-
-    pub(super) async fn proposal(
-        &self,
-        committee: &CommitteeId,
-        root_seq: Seq,
-    ) -> Result<Option<crate::api::ProposalDetail>, HubError> {
-        self.governance_proposal(committee, root_seq).await
-    }
-
-    pub(super) async fn resolve_proposal(
-        &self,
-        actor: &Name,
-        committee: &CommitteeId,
-        root_seq: Seq,
-        req: crate::api::ResolveProposalRequest,
-    ) -> Result<crate::api::ResolveProposalResponse, HubError> {
-        let (resolved, enacted) = self
-            .governance_resolve(actor, committee, root_seq, req)
-            .await?;
-        if enacted {
-            self.wake_orders();
-        }
-        Ok(resolved)
-    }
-
-    pub(super) async fn agendas(
-        &self,
-        committee: &CommitteeId,
-    ) -> Result<crate::api::AgendasPage, HubError> {
-        self.governance_agendas(committee).await
-    }
-
-    pub(super) async fn put_agenda(
-        &self,
-        actor: &Name,
-        committee: &CommitteeId,
-        name: &Name,
-        req: crate::api::PutAgendaRequest,
-    ) -> Result<crate::AgendaRecord, HubError> {
-        self.governance_put_agenda(actor, committee, name, req)
-            .await
-    }
-
-    pub(super) async fn orders(
-        &self,
-        committee: &CommitteeId,
-    ) -> Result<crate::api::OrdersPage, HubError> {
-        self.governance_orders(committee).await
-    }
-
-    pub(super) async fn run_order(
-        &self,
-        actor: &Name,
-        committee: &CommitteeId,
-        name: &Name,
-        req: crate::api::RunOrderRequest,
-    ) -> Result<crate::api::RunOrderResponse, HubError> {
-        self.governance_run_order(actor, committee, name, req.matters)
-            .await
-    }
-
-    pub(super) async fn put_order_state(
-        &self,
-        actor: &Name,
-        committee: &CommitteeId,
-        name: &Name,
-        change: crate::api::OrderStateChange,
-    ) -> Result<crate::StandingOrderRecord, HubError> {
-        let (record, changed) = self
-            .governance_put_order_state(actor, committee, name, change)
-            .await?;
-        if changed {
-            self.wake_orders();
-        }
-        Ok(record)
-    }
-
-    pub(super) async fn order_matters(
-        &self,
-        committee: &CommitteeId,
-        name: &Name,
-    ) -> Result<crate::api::PendingMattersPage, HubError> {
-        self.governance_order_matters(committee, name).await
-    }
-
-    pub(super) async fn delete_order_matter(
-        &self,
-        actor: &Name,
-        committee: &CommitteeId,
-        name: &Name,
-        matter: &str,
-    ) -> Result<bool, HubError> {
-        self.governance_dismiss_matter(actor, committee, name, matter)
-            .await
     }
 }

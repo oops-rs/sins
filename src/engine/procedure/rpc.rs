@@ -13,11 +13,21 @@ use super::{
     ApiFailure, Client, Credentials, GetTask, Procedure, RequestTask, ResolveTask, Run, SubmitTask,
     TaskRef, ops,
 };
-use crate::{Address, CommitteeId, EventId, PrincipalKind, SenatorName};
+use crate::{Address, CommitteeId, EventId, PrincipalKind, SenatorName, storage::ReceiptSupport};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
+
+pub(crate) const MAX_BYTES: usize = 256 * 1024;
+
+pub(crate) fn exchange_profile(support: ReceiptSupport) -> Option<&'static str> {
+    match support {
+        ReceiptSupport::Durable => Some(TASK_EXCHANGE),
+        ReceiptSupport::Session => Some(SESSION_EXCHANGE),
+        ReceiptSupport::Unsupported => None,
+    }
+}
 
 /// A single explicit export. Use a stable peer ID across reconnects and token
 /// rotation. The committee and target are local and never included in replies.
@@ -145,15 +155,6 @@ impl From<crate::HubError> for Fault {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Submit {
-    profile: String,
-    epoch: String,
-    request_id: String,
-    destination: String,
-    text: String,
-}
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Resolve {
     profile: String,
     epoch: String,
@@ -254,11 +255,7 @@ impl Call {
         if !self.params.is_object() {
             return Err(INVALID);
         }
-        let profile = match ctx.hub.receipt_support() {
-            crate::storage::ReceiptSupport::Durable => Some(TASK_EXCHANGE),
-            crate::storage::ReceiptSupport::Session => Some(SESSION_EXCHANGE),
-            crate::storage::ReceiptSupport::Unsupported => None,
-        };
+        let profile = exchange_profile(ctx.hub.receipt_support());
         #[cfg(feature = "federation")]
         if let Some(permit) = &self.endpoint.permit
             && !permit.allows(&self.method, profile.ok_or(UNSUPPORTED)?)
@@ -311,8 +308,8 @@ impl Call {
             None => route,
         };
         let name = Some(self.method.as_str());
-        let (ticket, submit, lookup) = if name == method::<SubmitTask>() {
-            let req: Submit = serde_json::from_value(self.params).map_err(|_| INVALID)?;
+        let (ticket, submit, missing) = if name == method::<SubmitTask>() {
+            let req: Intent = serde_json::from_value(self.params).map_err(|_| INVALID)?;
             validate(&req.profile, &req.epoch)?;
             if !req.valid() {
                 return Err(INVALID);
@@ -320,21 +317,21 @@ impl Call {
             if req.destination != r.destination {
                 return Err(DENIED);
             }
-            (ticket_for(&req.request_id), Some(req), false)
+            (ticket_for(&req.request_id), Some(req), Err(UNKNOWN))
         } else if name == method::<ResolveTask>() {
             let req: Resolve = serde_json::from_value(self.params).map_err(|_| INVALID)?;
             validate(&req.profile, &req.epoch)?;
             if !valid(&req.request_id) {
                 return Err(INVALID);
             }
-            (ticket_for(&req.request_id), None, true)
+            (ticket_for(&req.request_id), None, Ok(Value::Null))
         } else if name == method::<GetTask>() {
             let req: Read = serde_json::from_value(self.params).map_err(|_| INVALID)?;
             validate(&req.profile, &req.epoch)?;
             if !valid_ticket(&req.ticket) {
                 return Err(INVALID);
             }
-            (req.ticket, None, false)
+            (req.ticket, None, Err(DENIED))
         } else {
             return Err(Fault {
                 code: -32601,
@@ -345,62 +342,59 @@ impl Call {
         let key = format!("append-receipt:rpc:v1:{ticket}");
         let get = || ctx.hub.exchange_binding(&key);
         let mut saved = get().await?;
-        if saved.is_none()
-            && let Some(req) = &submit
-        {
-            let binding = Binding {
-                request_id: req.request_id.clone(),
-                event: EventId::new(),
-                route: route.clone(),
-                intent: hash(&[&req.text]),
-            };
-            let task = RequestTask {
-                id: binding.event.clone(),
-                committee: r.committee.clone(),
-                from: Address::Speaker,
-                to: Address::senator(&r.agent),
-                body: req.text.clone(),
-            };
-            let result = ops::append_inner(
-                ctx,
-                p,
-                caller,
-                r.committee.clone(),
-                task.into(),
-                Some((key.clone(), json!(binding))),
-                #[cfg(feature = "federation")]
-                self.endpoint.permit.clone(),
-            )
-            .await;
-            if let Err(e) = result
-                && e.status() != 409
-            {
-                return Err(e.into());
+        let submitted = if let Some(req) = submit {
+            let intent = hash(&[&req.text]);
+            if saved.is_none() {
+                let binding = Binding {
+                    request_id: req.request_id.clone(),
+                    event: EventId::new(),
+                    route: route.clone(),
+                    intent: intent.clone(),
+                };
+                let task = RequestTask {
+                    id: binding.event.clone(),
+                    committee: r.committee.clone(),
+                    from: Address::Speaker,
+                    to: Address::senator(&r.agent),
+                    body: req.text,
+                };
+                let result = ops::append_inner(
+                    ctx,
+                    p,
+                    caller,
+                    r.committee.clone(),
+                    task.into(),
+                    Some((key.clone(), json!(binding))),
+                    #[cfg(feature = "federation")]
+                    self.endpoint.permit.clone(),
+                )
+                .await;
+                if let Err(e) = result
+                    && e.status() != 409
+                {
+                    return Err(e.into());
+                }
+                // A simultaneous submission may have won. Recover its ID only
+                // after comparing the immutable route and original request.
+                saved = get().await?;
             }
-            // A simultaneous submission may have won. Recover its ID only
-            // after comparing the immutable route and original request.
-            saved = get().await?;
-        }
+            Some((req.request_id, intent))
+        } else {
+            None
+        };
         let Some(saved) = saved else {
-            return if lookup {
-                Ok(Value::Null)
-            } else if submit.is_some() {
-                Err(UNKNOWN)
-            } else {
-                Err(DENIED)
-            };
+            return missing;
         };
         let record: Binding = serde_json::from_value(saved).map_err(|_| UNKNOWN)?;
         if ticket_for(&record.request_id) != ticket {
             return Err(DENIED);
         }
-        if record.route != route {
-            return Err(if submit.is_some() { CONFLICT } else { DENIED });
-        }
-        if let Some(req) = submit
-            && (req.request_id != record.request_id || hash(&[&req.text]) != record.intent)
-        {
-            return Err(CONFLICT);
+        if let Some((id, intent)) = submitted {
+            if record.route != route || id != record.request_id || intent != record.intent {
+                return Err(CONFLICT);
+            }
+        } else if record.route != route {
+            return Err(DENIED);
         }
         let reference = ResolveTask {
             epoch: epoch.clone(),

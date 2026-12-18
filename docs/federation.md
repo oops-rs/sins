@@ -98,6 +98,10 @@ store produces session terms. Require a durable profile before approval if
 restart recovery matters. No draft grants access. Each call to draft generates
 a new ID. Retry with the **same saved draft**, never by rerunning the entire
 function above. Use `Treaty::new` for an assigned ID and scheduled start.
+
+Only a locally trusted `TreatyRef` exposes request signing. The receiver retains
+the challenge. A prompt from the wire alone cannot select the sender’s agreement.
+
 Ratification now returns a public TreatyRef. Existing code that requires
 `Result<(), _>` can map the result with `.map(|_| ())`.
 

@@ -1339,7 +1339,7 @@ impl ServerHub {
         }
     }
 
-    pub(crate) async fn governance_orders(
+    pub(in crate::engine) async fn orders(
         &self,
         committee: &CommitteeId,
     ) -> std::result::Result<OrdersPage, HubError> {
@@ -1347,21 +1347,21 @@ impl ServerHub {
     }
 
     /// Run-Now as `actor`, a person with access to the committee.
-    pub(crate) async fn governance_run_order(
+    pub(in crate::engine) async fn run_order(
         &self,
         actor: &Name,
         committee: &CommitteeId,
         name: &Name,
-        matters: Vec<String>,
+        request: crate::api::RunOrderRequest,
     ) -> std::result::Result<RunOrderResponse, HubError> {
         self.require_person_access(actor, committee).await?;
         Ok(self
             .order_engine()?
-            .run_now(committee, name, actor, matters)
+            .run_now(committee, name, actor, request.matters)
             .await?)
     }
 
-    pub(crate) async fn governance_order_matters(
+    pub(in crate::engine) async fn order_matters(
         &self,
         committee: &CommitteeId,
         name: &Name,
@@ -1371,7 +1371,7 @@ impl ServerHub {
 
     /// Dismiss a pending matter as `actor`, a person with access to the
     /// committee. `false` when there was no such matter.
-    pub(crate) async fn governance_dismiss_matter(
+    pub(in crate::engine) async fn delete_order_matter(
         &self,
         actor: &Name,
         committee: &CommitteeId,

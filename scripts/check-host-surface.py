@@ -38,6 +38,13 @@ cases = {
             ("use sins::engine::ops;", "ops"),
         ],
     ),
+    "federation": (
+        "use sins::federation::{Challenge, Prompt, TreatyRef}; fn check(){let _=TreatyRef::sign;}",
+        [
+            ("fn f(){let _=Challenge::sign;}", "sign"),
+            ("fn f(){let _=Prompt::sign;}", "sign"),
+        ],
+    ),
     "assembly": (
         "use sins::engine::assembly;",
         [
@@ -64,6 +71,6 @@ with tempfile.TemporaryDirectory() as temp:
         if code: raise RuntimeError((feature, errors,stderr))
         for test,word in negative:
             code, errors, stderr=check(positive+'\n'+test)
-            if not code or not any(word in e['message'] and (e.get('code') or {}).get('code') in {'E0432','E0603','E0609','E0599','E0616','E0425'} for e in errors):
+            if not code or not any(word in e['message'] and (e.get('code') or {}).get('code') in {'E0432','E0603','E0609','E0599','E0616','E0425','E0624'} for e in errors):
                 raise RuntimeError((feature,test,errors,stderr))
         print(feature, 'positive build passed, rejected',len(negative),'forbidden accesses',flush=True)

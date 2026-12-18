@@ -4,12 +4,11 @@
 //! them. Validate the whole document before handling any entry. A syntactically
 //! valid batch runs in input order, with no rollback across entries.
 
-use super::Fault;
+use super::{Fault, MAX_BYTES};
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
 use std::fmt;
 
-const MAX_BYTES: usize = 256 * 1024;
 const MAX_BATCH: usize = 32;
 const MAX_ID_BYTES: usize = 128;
 const MAX_INTEGER: u64 = (1 << 53) - 1;

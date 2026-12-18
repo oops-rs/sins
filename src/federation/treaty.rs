@@ -183,13 +183,16 @@ impl Treaty {
     /// The host must also authenticate the sender, check the receiver and
     /// constrain the request to this profile and route at admission.
     pub fn permits(&self, method: &str, now: DateTime<Utc>) -> bool {
-        if self.revoked
-            || now < self.starts_at
-            || now >= self.expires_at
-            || self.validate().is_err()
-        {
-            return false;
-        }
+        self.active_at(now) && self.validate().is_ok() && self.includes(method)
+    }
+
+    // The registry validates every record at load. In-flight permits retain
+    // immutable terms and must still recheck the time window on every use.
+    pub(super) fn active_at(&self, now: DateTime<Utc>) -> bool {
+        !self.revoked && self.starts_at <= now && now < self.expires_at
+    }
+
+    pub(super) fn includes(&self, method: &str) -> bool {
         let matches =
             |d: Option<crate::procedure::Descriptor>| d.is_some_and(|d| d.method == method);
         method == "sins.discover"

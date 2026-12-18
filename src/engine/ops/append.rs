@@ -309,7 +309,7 @@ async fn check_proposal(
     let Some(payload) = crate::ProposalPayload::of_new(event) else {
         return Ok(());
     };
-    payload.map_err(ApiFailure::bad_request)?;
+    let payload = payload.map_err(ApiFailure::bad_request)?;
     if event.kind != Kind::Note {
         return Err(ApiFailure::bad_request(format!(
             "a proposal (meta.{}) is a note",
@@ -318,10 +318,7 @@ async fn check_proposal(
     }
     // An action names a seat that must be seated now, and must not have
     // expired: at open and at every revision (and again at approval).
-    if let Some(Ok(crate::ProposalPayload {
-        effect: crate::ProposalEffect::Action { spec },
-        ..
-    })) = crate::ProposalPayload::of_new(event)
+    if let crate::ProposalEffect::Action { spec } = payload.effect
         && let Some(why) = state
             .hub
             .action_refusal(&event.committee, &spec, chrono::Utc::now())
@@ -336,7 +333,7 @@ async fn check_proposal(
     };
     let proposal = state
         .hub
-        .with_governance(&event.committee, |g| g.proposals().get(root).cloned())
+        .proposal(&event.committee, root)
         .await?
         .filter(|p| !p.legacy)
         .ok_or_else(|| {

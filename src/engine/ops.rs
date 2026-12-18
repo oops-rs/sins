@@ -481,33 +481,24 @@ pub async fn me(
     let mut committees = Vec::new();
     let mut archived = Vec::new();
     let mut private = Vec::new();
-    for committee in all_committees {
-        if !state
-            .hub
-            .can_access_committee(&person.0, &committee, caller)
-            .await?
-        {
-            continue;
+    for (source, visible) in [
+        (all_committees, &mut committees),
+        (all_archived, &mut archived),
+    ] {
+        for committee in source {
+            if !state
+                .hub
+                .can_access_committee(&person.0, &committee, caller)
+                .await?
+            {
+                continue;
+            }
+            let vis = state.hub.committee_visibility(&committee).await?;
+            if vis.private {
+                private.push(vis);
+            }
+            visible.push(committee);
         }
-        let vis = state.hub.committee_visibility(&committee).await?;
-        if vis.private {
-            private.push(vis);
-        }
-        committees.push(committee);
-    }
-    for committee in all_archived {
-        if !state
-            .hub
-            .can_access_committee(&person.0, &committee, caller)
-            .await?
-        {
-            continue;
-        }
-        let vis = state.hub.committee_visibility(&committee).await?;
-        if vis.private {
-            private.push(vis);
-        }
-        archived.push(committee);
     }
     let roster = state.hub.roster().await?;
     let office = roster.office();

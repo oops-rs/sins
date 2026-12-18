@@ -17,7 +17,41 @@ use crate::{
 use chrono::{DateTime, Utc};
 use serde_json::json;
 
-use super::{ResolveError, ServerHub};
+use super::ServerHub;
+
+/// Governance refusals shared by agenda writes and proposal resolution.
+#[derive(Debug)]
+pub(in crate::engine) enum GovernanceError {
+    /// 400: the request itself is malformed.
+    BadRequest(String),
+    /// 403: the caller may not perform this operation.
+    Forbidden(String),
+    /// 404: no such proposal.
+    NotFound(String),
+    /// 409: the proposal is not (or no longer) in a state to be resolved
+    /// so: resolved already, another revision, legacy, an action whose
+    /// seat is gone, that expired, or whose commit is not attested.
+    Conflict(String),
+    Hub(HubError),
+}
+
+impl From<HubError> for GovernanceError {
+    fn from(error: HubError) -> Self {
+        Self::Hub(error)
+    }
+}
+
+impl From<GovernanceError> for HubError {
+    fn from(error: GovernanceError) -> Self {
+        match error {
+            GovernanceError::BadRequest(message)
+            | GovernanceError::Forbidden(message)
+            | GovernanceError::Conflict(message) => HubError::Rejected(message),
+            GovernanceError::NotFound(message) => HubError::NotFound(message),
+            GovernanceError::Hub(error) => error,
+        }
+    }
+}
 
 impl ServerHub {
     /// Read the committee's proposals, agendas and standing orders, folded
@@ -84,12 +118,8 @@ impl ServerHub {
     }
 }
 
-// ---- the in-process seam (`crate::Hub`'s governance methods) ----
-//
-// The same checks as the governance endpoints (`http::governance`,
-// `http::orders`), with the caller being the `actor` the Speaker names:
-// a principal of kind person with access to the committee, under the same
-// gate, the revision checked again inside it.
+// The administrator supplies an explicit person. Client procedures check
+// person and scoped committee access before calling the common operations.
 
 impl ServerHub {
     /// `actor` is a principal of kind person: never a team, a service, an
@@ -122,7 +152,7 @@ impl ServerHub {
         )))
     }
 
-    pub(crate) async fn governance_proposals(
+    pub(in crate::engine) async fn proposals(
         &self,
         committee: &CommitteeId,
         state: ProposalStateFilter,
@@ -151,7 +181,7 @@ impl ServerHub {
         })
     }
 
-    pub(crate) async fn governance_proposal(
+    pub(in crate::engine) async fn proposal(
         &self,
         committee: &CommitteeId,
         root: Seq,
@@ -160,19 +190,21 @@ impl ServerHub {
             .await
     }
 
-    /// Approve or reject one revision as `actor`, a person with access to
-    /// the committee (checked here): [`ServerHub::resolve_governance`].
-    pub(crate) async fn governance_resolve(
+    pub(in crate::engine) async fn resolve_proposal(
         &self,
         actor: &Name,
         committee: &CommitteeId,
         root: Seq,
         request: ResolveProposalRequest,
-    ) -> Result<(ResolveProposalResponse, bool), HubError> {
+    ) -> Result<ResolveProposalResponse, HubError> {
         self.require_person_access(actor, committee).await?;
-        Ok(self
+        let (resolved, enacted) = self
             .resolve_governance(actor, committee, root, request, Utc::now())
-            .await?)
+            .await?;
+        if enacted {
+            self.wake_orders();
+        }
+        Ok(resolved)
     }
 
     /// The one resolve path (HTTP, CLI, apps and the Speaker's chat all
@@ -182,20 +214,20 @@ impl ServerHub {
     /// approving an action also writes its dispatch, a root `request` to
     /// the seat with the derived id. `true` with it when a standing order
     /// was enacted, so the scheduler looks again.
-    pub(crate) async fn resolve_governance(
+    pub(in crate::engine) async fn resolve_governance(
         &self,
         actor: &Name,
         committee: &CommitteeId,
         root: Seq,
         request: ResolveProposalRequest,
         now: DateTime<Utc>,
-    ) -> Result<(ResolveProposalResponse, bool), ResolveError> {
+    ) -> Result<(ResolveProposalResponse, bool), GovernanceError> {
         if let ProposalAction::Reject {
             reason: Some(reason),
         } = &request.action
         {
             crate::governance::check_block("reason", reason, MAX_REJECTION_REASON_CHARS)
-                .map_err(ResolveError::BadRequest)?;
+                .map_err(GovernanceError::BadRequest)?;
         }
         let gate = self.governance_gate.lock().await;
         let (proposal, next_rev, attestation) = self
@@ -213,27 +245,27 @@ impl ServerHub {
             })
             .await?
             .ok_or_else(|| {
-                ResolveError::NotFound(format!("no proposal at seq {root} on {committee}"))
+                GovernanceError::NotFound(format!("no proposal at seq {root} on {committee}"))
             })?;
         if proposal.legacy {
-            return Err(ResolveError::Conflict(format!(
+            return Err(GovernanceError::Conflict(format!(
                 "proposal #{root} is in the older form: the Speaker asks people to confirm it"
             )));
         }
         if proposal.state.is_terminal() {
-            return Err(ResolveError::Conflict(format!(
+            return Err(GovernanceError::Conflict(format!(
                 "proposal #{root} is already {:?}",
                 proposal.state
             )));
         }
         if proposal.revision != request.expected_revision {
-            return Err(ResolveError::Conflict(format!(
+            return Err(GovernanceError::Conflict(format!(
                 "proposal #{root} is at revision {}, not {}: read it again",
                 proposal.revision, request.expected_revision
             )));
         }
         if !self.may_resolve(actor, committee, &proposal.effect).await? {
-            return Err(ResolveError::Forbidden(format!(
+            return Err(GovernanceError::Forbidden(format!(
                 "{actor} may not resolve a {} proposal on {committee}",
                 proposal.effect.kind()
             )));
@@ -314,12 +346,12 @@ impl ServerHub {
                     }
                     ProposalEffect::Action { spec } => {
                         if let Some(why) = self.action_refusal(committee, spec, now).await? {
-                            return Err(ResolveError::Conflict(format!(
+                            return Err(GovernanceError::Conflict(format!(
                                 "proposal #{root} cannot be approved: {why}"
                             )));
                         }
                         if let Some(why) = attestation {
-                            return Err(ResolveError::Conflict(format!(
+                            return Err(GovernanceError::Conflict(format!(
                                 "proposal #{root} cannot be approved: {why}"
                             )));
                         }
@@ -359,12 +391,9 @@ impl ServerHub {
         };
         drop(gate);
         let enacted = matches!(proposal.effect, ProposalEffect::StandingOrder { .. });
-        let proposal = self
-            .governance_proposal(committee, root)
-            .await?
-            .ok_or_else(|| {
-                ResolveError::NotFound(format!("no proposal at seq {root} on {committee}"))
-            })?;
+        let proposal = self.proposal(committee, root).await?.ok_or_else(|| {
+            GovernanceError::NotFound(format!("no proposal at seq {root} on {committee}"))
+        })?;
         Ok((
             ResolveProposalResponse {
                 event_seq: appended.event.seq,
@@ -375,7 +404,7 @@ impl ServerHub {
         ))
     }
 
-    pub(crate) async fn governance_agendas(
+    pub(in crate::engine) async fn agendas(
         &self,
         committee: &CommitteeId,
     ) -> Result<AgendasPage, HubError> {
@@ -392,7 +421,7 @@ impl ServerHub {
 
     /// Set an agenda directly as `actor`: a person who governs the
     /// committee (on `office`, a Senate owner).
-    pub(crate) async fn governance_put_agenda(
+    pub(in crate::engine) async fn put_agenda(
         &self,
         actor: &Name,
         committee: &CommitteeId,
@@ -400,8 +429,19 @@ impl ServerHub {
         request: PutAgendaRequest,
     ) -> Result<AgendaRecord, HubError> {
         self.require_person_access(actor, committee).await?;
+        Ok(self.write_agenda(actor, committee, name, request).await?)
+    }
+
+    /// Both callers check person and committee access in their own scope first.
+    pub(in crate::engine) async fn write_agenda(
+        &self,
+        actor: &Name,
+        committee: &CommitteeId,
+        name: &Name,
+        request: PutAgendaRequest,
+    ) -> Result<AgendaRecord, GovernanceError> {
         if !self.may_enact_rules(actor, committee).await? {
-            return Err(HubError::Rejected(format!(
+            return Err(GovernanceError::Forbidden(format!(
                 "{actor} may not set agendas on {committee}"
             )));
         }
@@ -411,7 +451,7 @@ impl ServerHub {
             state: request.state,
             body: request.body,
         };
-        spec.validate().map_err(HubError::Rejected)?;
+        spec.validate().map_err(GovernanceError::BadRequest)?;
         let record = AgendaRecord::new(spec, actor.clone(), None);
         let event = NewEvent::new(
             committee.clone(),
@@ -423,19 +463,18 @@ impl ServerHub {
         let _gate = self.governance_gate.lock().await;
         let appended = self.commit_server(event).await?;
         AgendaRecord::of(&appended.event)
-            .ok_or_else(|| HubError::Rejected("the agenda did not read back".into()))
+            .ok_or_else(|| GovernanceError::BadRequest("the agenda did not read back".into()))
     }
 
     /// Pause, resume or revoke as `actor`: a note carrying the order's
-    /// record with its new state (same revision). `true` with it when it
-    /// changed, so the scheduler looks again.
-    pub(crate) async fn governance_put_order_state(
+    /// record with its new state (same revision).
+    pub(in crate::engine) async fn put_order_state(
         &self,
         actor: &Name,
         committee: &CommitteeId,
         name: &Name,
         change: OrderStateChange,
-    ) -> Result<(StandingOrderRecord, bool), HubError> {
+    ) -> Result<StandingOrderRecord, HubError> {
         self.require_person_access(actor, committee).await?;
         if !self.may_enact_rules(actor, committee).await? {
             return Err(HubError::Rejected(format!(
@@ -460,7 +499,7 @@ impl ServerHub {
             (_, OrderStateChange::Revoke) => OrderState::Revoked,
         };
         if next == current.spec.state {
-            return Ok((current, false));
+            return Ok(current);
         }
         let mut record = current.clone();
         record.spec.state = next;
@@ -474,8 +513,10 @@ impl ServerHub {
         .in_thread(current.proposal)
         .with_meta(meta::STANDING_ORDER, record.value());
         let appended = self.commit_server(event).await?;
-        StandingOrderRecord::of(&appended.event)
-            .map(|record| (record, true))
-            .ok_or_else(|| HubError::Rejected("the order did not read back".into()))
+        let record = StandingOrderRecord::of(&appended.event)
+            .ok_or_else(|| HubError::Rejected("the order did not read back".into()))?;
+        drop(_gate);
+        self.wake_orders();
+        Ok(record)
     }
 }

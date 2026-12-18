@@ -89,7 +89,9 @@ async fn submit(
     assert_eq!(prompt.sender, credential.senate());
     assert_eq!(prompt.terms, treaty.digest());
     let proof: sins::federation::Proof = serde_json::from_slice(&serde_json::to_vec(
-        &prompt.sign(credential, device, &request)?,
+        &treaty
+            .reference()
+            .sign(&prompt, credential, device, &request)?,
     )?)?;
     let reply = f
         .dispatch(ci, challenge, &proof, &request)
@@ -176,7 +178,9 @@ async fn recall_rotation_and_withdrawal_keep_other_peers_and_local_work_independ
     // A proof signed while the agreement was active must not survive withdrawal.
     let pending = f.challenge(commons, a.id()).await?;
     let discover = br#"{"jsonrpc":"2.0","id":7,"method":"sins.discover"}"#;
-    let proof = pending.sign(&renewed, &new, discover)?;
+    let proof = a
+        .reference()
+        .sign(pending.prompt(), &renewed, &new, discover)?;
     f.withdraw(commons, a.id()).await?;
     assert!(f.dispatch(&ci, pending, &proof, discover).await.is_err());
     assert!(f.challenge(commons, a.id()).await.is_err());
@@ -278,7 +282,12 @@ async fn recovery_requires_fresh_terms_and_survives_a_second_restart() -> Result
     let request = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":"old","method":"task.read",
        "params":{"ticket":ticket,"epoch":home.client().me(&ci).await?.epoch,"profile":fresh.profile()}}))?;
     let challenge = f.challenge(peer, fresh.id()).await?;
-    let proof = challenge.sign(&fresh_credential, &fresh_device, &request)?;
+    let proof = fresh.reference().sign(
+        challenge.prompt(),
+        &fresh_credential,
+        &fresh_device,
+        &request,
+    )?;
     let answer = f.dispatch(&ci, challenge, &proof, &request).await?.unwrap();
     assert!(
         serde_json::from_slice::<Value>(&answer)?
@@ -353,8 +362,9 @@ async fn one_document_one_challenge_and_read_only_terms_do_not_admit_writes() ->
     let challenge = f.challenge(peer, t.id()).await?;
     let prompt: Prompt = serde_json::from_slice(&serde_json::to_vec(challenge.prompt())?)?;
     assert_eq!(prompt.terms, t.digest());
-    let proof: Proof =
-        serde_json::from_slice(&serde_json::to_vec(&prompt.sign(&c, &device, doc)?)?)?;
+    let proof: Proof = serde_json::from_slice(&serde_json::to_vec(
+        &t.reference().sign(&prompt, &c, &device, doc)?,
+    )?)?;
     let reply = f.dispatch(&ci, challenge, &proof, doc).await?.unwrap();
     assert!(serde_json::from_slice::<Value>(&reply)?["result"]["offers"].is_array());
     assert!(
@@ -438,7 +448,9 @@ async fn withdrawing_during_authority_recheck_prevents_the_queued_write() -> Res
         "destination":"review","text":"Review approved summary"}}),
     )?;
     let challenge = f.challenge(peer, t.id()).await?;
-    let proof = challenge.sign(&c, &device, &bytes)?;
+    let proof = t
+        .reference()
+        .sign(challenge.prompt(), &c, &device, &bytes)?;
     let token = Credentials::bearer("hold");
     let call = f.dispatch(&token, challenge, &proof, &bytes);
     tokio::pin!(call);
