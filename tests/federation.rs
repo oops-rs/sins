@@ -518,3 +518,20 @@ async fn short_path_pins_terms_before_accessing_the_device_and_reuses_the_draft(
     home.adjourn().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn incompatible_profile_does_not_pin_a_peer_or_reserve_the_id() -> Result<()> {
+    let ci = Credentials::generate()?;
+    let home = charter(&ci).convene().await?;
+    let peer = SenateId::generate().unwrap();
+    let seal = HostKey::fixture(42).seal(peer);
+    let f = home.federation();
+    let durable = agreement(peer, home.id())?;
+    assert!(f.ratify(&seal, durable.clone()).await.is_err());
+    assert!(f.trusted_seal(peer).await?.is_none());
+    let reference = f
+        .ratify(&seal, durable.with_profile(SESSION_EXCHANGE)?)
+        .await?;
+    f.challenge_for(&reference).await?;
+    Ok(())
+}

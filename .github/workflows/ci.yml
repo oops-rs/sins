@@ -49,6 +49,7 @@ jobs:
             cargo +1.95.0 check --locked --lib --features "$feature"
             cargo +stable clippy --locked --all-targets --features "$feature" -- -D warnings
           done
+      - run: cargo +stable clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo +stable doc --locked --no-deps --all-features
         env:
           RUSTDOCFLAGS: -D warnings

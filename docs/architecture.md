@@ -28,8 +28,8 @@ The engine reserves a persistent store before restoring writers. Keep its sideca
 
 ## Compatibility
 
-Version 0.1 is an initial API. Pin a compatible version in the final application and test old records, interrupted operations and a restore before changing versions. A missing capability must never expand a grant. The crate does not promise independent version interoperability across transports.
+See the [0.2.0 candidate migration notes](../CHANGELOG.md#migrating-from-010) before opening an older store. Pin a compatible version in the final application and test old records, interrupted operations and a restore before changing versions. A missing capability must never expand a grant. The crate does not promise independent version interoperability across transports.
 
-See the [S6 compatibility proposal](compatibility.md) for the task exchange contract and verification matrix. The [optional RPC API](rpc.md) leaves transport with the host.
+See the [compatibility matrix](compatibility.md) for the task exchange contract and verification matrix. The [optional RPC API](rpc.md) leaves transport with the host.
 
 See [Federation](federation.md) for organization identity, operational credentials, local treaty authority and recovery.

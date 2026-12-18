@@ -69,7 +69,9 @@ fn durable_exchange_in_both_directions() {
         bad["profile"] = json!("task-exchange/99");
         assert!(call("normal", 2, "task.submit", bad)["error"].is_object());
         let audit = || run(&dir, receiver, sender, "audit", Value::Null);
-        assert_eq!(audit(), 0);
+        let before = audit();
+        assert!(before["senate"].is_string());
+        assert_eq!(before["roots"], 0);
         // The sender records its intent first. A different transport ID is
         // used for every retry, while the original business ID stays pinned.
         let intent = dir.join(format!("{sender}.json"));
@@ -111,7 +113,13 @@ fn durable_exchange_in_both_directions() {
         let mut conflict = submit;
         conflict["text"] = json!("Different intent");
         assert!(call("normal", 8, "task.submit", conflict)["error"].is_object());
-        assert_eq!(audit(), 1);
+        let after = audit();
+        assert_eq!(after["senate"], before["senate"]);
+        assert_eq!(after["roots"], 1);
+        assert_eq!(
+            after["legacy_replies"],
+            usize::from(std::env::var_os("SINS_LEGACY_HOST").is_some())
+        );
         tickets.push(ticket.to_owned());
     }
     assert_ne!(tickets[0], tickets[1]);

@@ -39,12 +39,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .events(&local, &route.committee, Default::default())
             .await?;
         assert!(!page.has_more);
+        let roots: Vec<_> = page
+            .events
+            .iter()
+            .filter(|e| e.kind == Kind::Request && e.thread.is_none())
+            .map(|e| e.seq)
+            .collect();
+        let replies = page
+            .events
+            .iter()
+            .filter(|e| {
+                e.kind == Kind::Note
+                    && e.body == "Legacy observer"
+                    && e.thread.is_some_and(|root| roots.contains(&root))
+            })
+            .count();
         println!(
             "{}",
-            page.events
-                .iter()
-                .filter(|e| e.kind == Kind::Request && e.thread.is_none())
-                .count()
+            serde_json::json!({
+                "senate": senate.id(),
+                "roots": roots.len(),
+                "legacy_replies": replies,
+            })
         );
     } else {
         let mut input = Vec::new();

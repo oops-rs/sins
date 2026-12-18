@@ -22,5 +22,7 @@ A legacy Me object provides no offer. This is a negative negotiation check. It d
 
 With `SINS_LEGACY_HOST` set, the test inserts a real 0.1.0 reader between
 the interrupted submission and the new receiver's recovery. The older
-binary reads the committed request as an ordinary task. It never handles
+binary reads the committed request as an ordinary task and appends a
+threaded note. The candidate verifies this reply, the stable Senate ID
+and the single task root after recovery. The older binary never handles
 a remote RPC itself. The pipe fixture has its own 64 KiB input cap.

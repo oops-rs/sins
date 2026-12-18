@@ -56,7 +56,7 @@ fn prepare(offer: Discovery) -> Option<sins::rpc::Intent> {
 }
 ```
 
-Persist the serialized Intent and authenticated receiver identity **before** sending. Only pass approved text to an exposed route. Treat the received text as external input. Send `intent.submit("a")`, resolve ambiguous delivery with `intent.resolve("b")`, and use `intent.read("c", &ticket)` to query an acknowledged task. These return JSON values for the host to encode. Authenticate the response, verify the matching JSON-RPC ID and check the result envelope before decoding Discovery or Ticket. Reject duplicate keys. Never accept a different peer, epoch or request ID as a retry. Refuse a missing offer, an unsupported profile, or an unknown required constraint. There is no automatic downgrade to the session variant or to chat.
+Persist the serialized Intent and authenticated receiver identity **before** sending. Only pass approved text to an exposed route. Treat the received text as external input. Send `intent.submit("a")`, resolve ambiguous delivery with `intent.resolve("b")`, and use `intent.read("c", &ticket)` to query an acknowledged task. The first two calls return JSON values. The read helper returns `Option<Value>`. Reject `None` when the request ID, epoch or ticket format fails validation. Authenticate the response, verify the matching JSON-RPC ID and check the result envelope before decoding Discovery or Ticket. Reject duplicate keys. Never accept a different peer, epoch or request ID as a retry. Refuse a missing offer, an unsupported profile, or an unknown required constraint. There is no automatic downgrade to the session variant or to chat.
 
 ## Wire contract
 

@@ -1,6 +1,6 @@
 # Federation and GreatSeal
 
-This is the local S7 candidate. The 0.1.0 release predates federation.
+This guide covers the unreleased 0.2.0 candidate. The 0.1.0 release predates federation.
 Enable `federation` to use the JSON-RPC exchange through an explicit
 organization agreement. Add `embedded` for persistent SQLite state.
 The kernel does not install a service, read a Keychain, write a private
@@ -38,7 +38,7 @@ Never accept a serialized GreatSeal as proof of identity from the connection.
 
 The **receiving owner** chooses one local Service Speaker policy, committee,
 chair, public destination, time window, profile and scope. Ratify the export
-using `senate.federation().ratify(&seal, treaty)`. Only the owner has this
+using `senate.federation().ratify(&seal, treaty).await?`. Only the owner has this
 interface. The corresponding local RPC Service Speaker credentials stay on the
 receiving side. No treaty grants local callback execution, local administrator
 access, directory access or rights in a third organization.
@@ -99,11 +99,9 @@ restart recovery matters. No draft grants access. Each call to draft generates
 a new ID. Retry with the **same saved draft**, never by rerunning the entire
 function above. Use `Treaty::new` for an assigned ID and scheduled start.
 
-Only a locally trusted `TreatyRef` exposes request signing. The receiver retains
-the challenge. A prompt from the wire alone cannot select the sender’s agreement.
-
-Ratification now returns a public TreatyRef. Existing code that requires
-`Result<(), _>` can map the result with `.map(|_| ())`.
+Ratification returns a public `TreatyRef`. Senders must use a locally pinned
+reference for `TreatyRef::sign`. The receiver retains the challenge.
+A prompt from the wire alone cannot select the sender’s agreement.
 
 Share only the returned reference over a trusted channel. The sender pins it
 with the approved public terms. It contains both Senate IDs, the agreement ID
@@ -118,7 +116,7 @@ independent assessment of the public terms.
    Both sides must agree on the terms. The host is responsible for any
    negotiation UI. The receiver records its own ratification. The sender's
    operational signature binds each request to the commitment.
-2. The receiver calls `challenge_for(&reference)` and retains the one-use
+2. The receiver calls `federation.challenge_for(&reference).await?` and retains the one-use
    Challenge. Send only the serializable Prompt. Never accept the retained
    receiver state from a network input. Limit pending challenges per peer.
 3. The sender checks the prompt's sender, receiver, treaty ID and terms digest

@@ -4,6 +4,8 @@ SINS is an embeddable coordination kernel for autonomous organizations. Give a s
 
 [API documentation](https://docs.rs/sins) · [Architecture](docs/architecture.md) · [Standalone example](https://github.com/oops-rs/sins/tree/v0.1.0/verification/standalone) · [Contributing](https://github.com/oops-rs/sins/blob/v0.1.0/CONTRIBUTING.md)
 
+**0.2.0 candidate (unreleased).** The registry examples and hosted API documentation below target 0.1.0. To try this checkout from a sibling application, replace `version = "0.1"` with `path = "../sins"` in the SINS dependency. Run `cargo doc --locked --no-deps --features assembly,federation --open` in this checkout for the candidate API. See [migration notes](CHANGELOG.md#migrating-from-010).
+
 ## Convene a Senate
 
 In a Rust 2024 application, add the library and an async runtime.
@@ -91,8 +93,9 @@ On this branch, enable `rpc` to accept bounded JSON documents via [task exchange
 
 ### Organization identity and federation (unreleased)
 
-Use `senate.id()` for the stable public organization label. No key setup is
-needed for local use. Enable [Federation](docs/federation.md) only for
+Use `senate.id()` for the public organization label. A new memory store
+gets a fresh ID. SQLite preserves it across restarts. Local use requires
+no key setup. Enable [`federation`](docs/federation.md) only for
 explicit peer relationships. Ordinary RPC endpoints still require
 independent host admission. The published 0.1.0 does not expose these APIs.
 

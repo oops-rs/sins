@@ -1,4 +1,4 @@
-"""S6.0 offline storage and SDK compatibility lab (Python 3.11+)."""
+"""Offline storage and SDK compatibility lab (Python 3.11+)."""
 import argparse
 import json
 import os
@@ -12,6 +12,10 @@ import tomllib
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 SHA = "4575bb819f1d3f85b36728c8a505f5764f2d2c684d4a0819fce10d78961aa0db"
+
+
+def candidate_version() -> str:
+    return tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
 
 
 def build(parent: Path, candidate: bool) -> Path:
@@ -32,7 +36,7 @@ def build(parent: Path, candidate: bool) -> Path:
     lock = tomllib.loads((out / "Cargo.lock").read_text())
     package, = [p for p in lock["package"] if p["name"] == "sins"]
     if candidate:
-        if "source" in package:
+        if "source" in package or package["version"] != candidate_version():
             raise RuntimeError("expected the local checkout")
     elif (package.get("checksum") != SHA or package["version"] != "0.1.0"
           or package.get("source") != "registry+https://github.com/rust-lang/crates.io-index"):
@@ -43,6 +47,9 @@ def build(parent: Path, candidate: bool) -> Path:
 
 
 def exercise(root: Path, binaries):
+    local = subprocess.check_output([binaries["candidate"], "legacy"], cwd=root)
+    if json.loads(local).get("version") != candidate_version():
+        raise RuntimeError("candidate binary does not report the local package version")
     legacy = subprocess.check_output([binaries["published"], "legacy"], cwd=root)
     me = json.loads(legacy)
     if me.get("version") != "0.1.0" or "offers" in me or "profiles" in me:
@@ -61,31 +68,32 @@ def exercise(root: Path, binaries):
                 subprocess.run([prog, phase], cwd=case, check=True)
             print(f"PASS {writer} -> {reader} -> {writer}", flush=True)
 
-        # The same verifier must fail when the retained task receipt changes.
-        receipt = case / "ticket.json"
-        original = receipt.read_bytes()
-        altered = json.loads(original)
-        altered["root"] = 0
-        receipt.write_text(json.dumps(altered))
-        rejected = subprocess.run([first, "verify"], cwd=case, capture_output=True)
-        receipt.write_bytes(original)
-        if not rejected.returncode or b"assertion" not in rejected.stderr:
-            raise RuntimeError("modified task locator did not trip the assertion")
-        subprocess.run([first, "verify"], cwd=case, check=True)
+            # The same verifier must fail when the retained task receipt changes.
+            receipt = case / "ticket.json"
+            original = receipt.read_bytes()
+            altered = json.loads(original)
+            altered["root"] = 0
+            receipt.write_text(json.dumps(altered))
+            rejected = subprocess.run([first, "verify"], cwd=case, capture_output=True)
+            receipt.write_bytes(original)
+            if not rejected.returncode or b"assertion" not in rejected.stderr:
+                raise RuntimeError("modified task locator did not trip the assertion")
+            subprocess.run([first, "verify"], cwd=case, check=True)
 
-        # Unrecognized schema must be rejected before any logical database change.
-        db = case / "log.db"
-        conn = sqlite3.connect(db)
-        try:
-            conn.execute("PRAGMA user_version = 2147483647")
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        finally:
-            conn.close()
-        before = db.read_bytes()
-        subprocess.run([first, "future"], cwd=case, check=True)
-        if db.read_bytes() != before or Path(str(db) + "-wal").exists():
-            raise RuntimeError("future database was modified")
-        print(f"PASS {writer} volatile and future-schema controls", flush=True)
+            # Unrecognized schema must be rejected before any logical database change.
+            db = case / "log.db"
+            conn = sqlite3.connect(db)
+            try:
+                conn.execute("PRAGMA user_version = 2147483647")
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            finally:
+                conn.close()
+            before = db.read_bytes()
+            for binary in dict.fromkeys((first, second)):
+                subprocess.run([binary, "future"], cwd=case, check=True)
+                if db.read_bytes() != before or Path(str(db) + "-wal").exists():
+                    raise RuntimeError("future database was modified")
+            print(f"PASS {writer} -> {reader} locator and future-schema controls", flush=True)
 
 
 def run(root: Path):

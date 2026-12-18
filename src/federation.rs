@@ -291,11 +291,16 @@ impl Federation<'_> {
     }
 
     /// Pin a verified peer and accept a local one-way export in one write.
+    /// Reject unsupported storage profiles before pinning the peer or reserving the ID.
     /// Identical active terms are idempotent. Withdrawn IDs stay retired.
     pub async fn ratify(&self, seal: &GreatSeal, t: Treaty) -> Result<TreatyRef> {
         t.validate()?;
         let peer = t.sender();
-        if t.receiver() != self.0.id() || seal.senate() != peer || t.is_revoked() {
+        if t.receiver() != self.0.id()
+            || seal.senate() != peer
+            || t.is_revoked()
+            || rpc::exchange_profile(self.0.federation_hub().receipt_support()) != Some(t.profile())
+        {
             return Err(Denied);
         }
         let reference = t.reference();

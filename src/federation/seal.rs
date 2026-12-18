@@ -174,16 +174,17 @@ impl GreatSeal {
             }
             verify_signature(&self.key, &c.frame(self), &c.signature)
         };
-        let threshold = super::now().saturating_add(renew_before);
+        // Opening a host signer can take longer than the renewal window.
+        let threshold = || super::now().saturating_add(renew_before);
         if let Some(c) = cached {
             check(c)?;
-            if c.expires_at > threshold {
+            if c.expires_at > threshold() {
                 return Ok(c.clone());
             }
         }
         let c = issue()?;
         check(&c)?;
-        if c.expires_at <= threshold {
+        if c.expires_at <= threshold() {
             return Err(SealError::Expired);
         }
         Ok(c)

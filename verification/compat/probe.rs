@@ -40,6 +40,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .collect();
         assert_eq!(roots.len(), 1);
         assert_eq!(roots[0].body, "Check issue\n回归");
+        let note = NewEvent::new(
+            "internal".parse()?,
+            Kind::Note,
+            Address::Senator("lead".parse()?),
+            "Legacy observer",
+        )
+        .in_thread(roots[0].seq);
+        s.client().append(&who, note).await?;
         s.adjourn().await?;
         return Ok(());
     }
