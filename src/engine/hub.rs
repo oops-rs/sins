@@ -104,6 +104,9 @@ fn log_error(error: LogError) -> HubError {
 pub(crate) type DecisionGuard = Arc<tokio::sync::OwnedMutexGuard<()>>;
 
 pub struct ServerHub {
+    #[cfg(feature = "federation")]
+    pub(crate) federation: crate::federation::Gate,
+    pub(super) senate_id: crate::SenateId,
     store: Arc<dyn LogStore>,
     epoch: String,
     supervisor: ActorRef<SupervisorMsg>,
@@ -2237,8 +2240,13 @@ impl ServerHub {
         self.commit_scoped(event, None).await
     }
 
+    #[cfg(feature = "federation")]
+    pub(crate) fn federation_store(&self) -> &dyn LogStore {
+        self.store.as_ref()
+    }
+
     #[cfg(feature = "rpc")]
-    pub(super) fn receipt_support(&self) -> crate::storage::ReceiptSupport {
+    pub(crate) fn receipt_support(&self) -> crate::storage::ReceiptSupport {
         self.store.receipt_support()
     }
 
@@ -2754,6 +2762,8 @@ tokio::task_local! {
 }
 
 pub(crate) struct AppendReceipt {
+    #[cfg(feature = "federation")]
+    pub(super) treaty: Option<std::sync::Arc<crate::federation::Permit>>,
     atomic: bool,
     #[cfg(feature = "rpc")]
     exchange: Option<(String, serde_json::Value)>,
@@ -2790,6 +2800,8 @@ impl AppendReceipt {
         input.sort_all_objects();
         let bytes = serde_json::to_vec(&input).map_err(|e| HubError::Other(Box::new(e)))?;
         Ok(Self {
+            #[cfg(feature = "federation")]
+            treaty: None,
             atomic: false,
             #[cfg(feature = "rpc")]
             exchange: None,
@@ -2935,6 +2947,10 @@ impl AppendReceipt {
             bindings.extend(self.exchange.clone());
             if let Some(w) = &self.window {
                 bindings.push((w.marker(), serde_json::Value::Bool(true)));
+            }
+            #[cfg(feature = "federation")]
+            if self.treaty.as_ref().is_some_and(|t| !t.live()) {
+                return Err(LogError::Invalid(crate::engine::auth::GRANT_LAPSED.into()));
             }
             return store
                 .append_bound(event, &bindings)

@@ -4,6 +4,7 @@
 //!
 //! | Key | Value |
 //! | --- | --- |
+//! | `sins:organization:v1` | stable public organization ID |
 //! | `seat:<agent>` | `{"owner": "<principal>"}`: who runs the agent |
 //! | `secretaries:<senator>` | `["<secretary>", ...]`, in order |
 //! | `execution-proxies:<person>` | Grants paired with that person's registered secretaries |
@@ -25,6 +26,47 @@ use crate::{Name, SenatorName};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+const ORGANIZATION: &str = "sins:organization:v1";
+
+pub(super) async fn organization_id(
+    store: &dyn LogStore,
+    expected: Option<crate::SenateId>,
+) -> Result<crate::SenateId, LogError> {
+    let decode = |value| {
+        let stored = serde_json::from_value(value)
+            .map_err(|_| LogError::Corrupt("invalid Senate ID".into()))?;
+        if expected.is_some_and(|id| id != stored) {
+            return Err(LogError::Invalid(
+                "Senate ID differs from the stored identity".into(),
+            ));
+        }
+        Ok(stored)
+    };
+    let stable = store.supports_organization_id();
+    if stable && let Some(value) = store.registry_value(ORGANIZATION).await? {
+        return decode(value);
+    }
+    let id = match expected {
+        Some(id) => id,
+        None => crate::SenateId::generate()
+            .map_err(|e| LogError::Io(std::io::Error::other(e.to_string())))?,
+    };
+    if !stable
+        || store
+            .insert_registry(ORGANIZATION, Value::String(id.to_string()))
+            .await?
+    {
+        return Ok(id);
+    }
+    // Another opener won. Never replace or silently regenerate a damaged ID.
+    decode(
+        store
+            .registry_value(ORGANIZATION)
+            .await?
+            .ok_or_else(|| LogError::Corrupt("missing reserved Senate ID".into()))?,
+    )
+}
+
 pub(crate) const SEAT: &str = "seat:";
 pub(crate) const SECRETARIES: &str = "secretaries:";
 pub(crate) const EXECUTION_PROXIES: &str = "execution-proxies:";
@@ -37,7 +79,7 @@ const INTELLIGENT_GRANT: &str = "intelligent-grant:";
 /// These records are written through the server's checked operations. A
 /// component's generic Hub storage must not grant or revoke authority.
 pub(crate) fn is_privileged(key: &str) -> bool {
-    matches!(key, COMMITTEE_ALIASES | GLOBAL_ALIASES)
+    matches!(key, ORGANIZATION | COMMITTEE_ALIASES | GLOBAL_ALIASES)
         || [
             SEAT,
             SECRETARIES,
@@ -45,6 +87,7 @@ pub(crate) fn is_privileged(key: &str) -> bool {
             SECRETARY_TEAM,
             CHILD,
             APPEND_RECEIPT,
+            "sins:federation:",
             INTELLIGENT_GRANT,
             "order-intake-grant:",
         ]

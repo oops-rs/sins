@@ -33,6 +33,7 @@ pub struct Charter {
 }
 
 struct Definition {
+    identity: Option<crate::SenateId>,
     config: ServerConfig,
     path: Option<PathBuf>,
     routes: Vec<(CommitteeId, SenatorName)>,
@@ -61,6 +62,7 @@ impl Charter {
                 Definition {
                     config,
                     path: None,
+                    identity: None,
                     routes: vec![],
                     mandates: Default::default(),
                 }
@@ -75,6 +77,17 @@ impl Charter {
                 Ok(def)
             }),
         }
+    }
+
+    /// Pin an existing identity during a trusted migration or recovery.
+    /// This grants no authority and imports no history or treaties.
+    pub fn identity(self, id: crate::SenateId) -> Self {
+        self.configure(|def| {
+            if def.identity.replace(id).is_some() {
+                return Err(invalid("choose one Senate ID"));
+            }
+            Ok(())
+        })
     }
 
     /// Use an absolute database file path in a host-selected, existing directory.
@@ -237,6 +250,7 @@ impl Charter {
         let Definition {
             config,
             path,
+            identity,
             routes,
             mandates,
         } = self.config?;
@@ -259,6 +273,9 @@ impl Charter {
         mandates.validate(&roster, policy.as_ref(), config.delegation.max_children)?;
         let store = storage::open(path.as_deref()).await?;
         let mut builder = Kernel::builder(config, store).auth(Arc::new(auth));
+        if let Some(id) = identity {
+            builder = builder.identity(id);
+        }
         if let Some(policy) = policy {
             builder = builder.service_speaker(policy);
         }

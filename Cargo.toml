@@ -10,10 +10,10 @@ documentation = "https://docs.rs/sins"
 readme = "README.md"
 keywords = ["agents", "coordination", "governance", "event-log", "embedded"]
 categories = ["asynchronous", "data-structures"]
-include = ["src/**", "tests/**", "examples/**", "README.md", "docs/architecture.md", "docs/compatibility.md", "docs/rpc.md", "CHANGELOG.md", "LICENSE", "Cargo.lock"]
+include = ["src/**", "tests/**", "examples/**", "README.md", "docs/architecture.md", "docs/compatibility.md", "docs/rpc.md", "docs/federation.md", "CHANGELOG.md", "LICENSE", "Cargo.lock"]
 
 [package.metadata.docs.rs]
-features = ["assembly", "rpc"]
+features = ["assembly", "rpc", "federation"]
 
 [[example]]
 name = "embedded"
@@ -23,6 +23,8 @@ required-features = ["memory"]
 default = []
 # JSON-RPC messages only. The host owns connections and identity mapping.
 rpc = ["memory"]
+# Public trust state and host-signed organization credentials. No key store or listener.
+federation = ["rpc", "dep:ring"]
 # Explicit, trusted in-process transport host (no network stack).
 host = ["embedded", "dep:ring", "dep:subtle"]
 # Only the trusted daemon assembly needs component capabilities.

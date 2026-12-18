@@ -50,6 +50,8 @@ pub struct Dispatcher {
     client: Client,
     receiver: String,
     status: Projection,
+    #[cfg(feature = "federation")]
+    pub(crate) permit: Option<std::sync::Arc<crate::federation::Permit>>,
 }
 
 impl Dispatcher {
@@ -60,6 +62,8 @@ impl Dispatcher {
             client,
             receiver: receiver.into(),
             status: Arc::new(|_| Status::Accepted),
+            #[cfg(feature = "federation")]
+            permit: None,
         }
     }
 
@@ -255,6 +259,12 @@ impl Call {
             crate::storage::ReceiptSupport::Session => Some(SESSION_EXCHANGE),
             crate::storage::ReceiptSupport::Unsupported => None,
         };
+        #[cfg(feature = "federation")]
+        if let Some(permit) = &self.endpoint.permit
+            && !permit.allows(&self.method, profile.ok_or(UNSUPPORTED)?)
+        {
+            return Err(DENIED);
+        }
         if self.method == "sins.discover" {
             if self.params != json!({}) {
                 return Err(INVALID);
@@ -289,6 +299,17 @@ impl Call {
             r.agent.as_str(),
             p.0.as_str(),
         ]);
+        // Keep the ticket key stable, even across an explicitly recovered pin.
+        // A new trust lineage cannot adopt or duplicate older work.
+        #[cfg(feature = "federation")]
+        let route = match &self.endpoint.permit {
+            Some(permit) => hash(&[
+                "sins:federation-route:1",
+                &route,
+                &permit.lineage.to_string(),
+            ]),
+            None => route,
+        };
         let name = Some(self.method.as_str());
         let (ticket, submit, lookup) = if name == method::<SubmitTask>() {
             let req: Submit = serde_json::from_value(self.params).map_err(|_| INVALID)?;
@@ -347,6 +368,8 @@ impl Call {
                 r.committee.clone(),
                 task.into(),
                 Some((key.clone(), json!(binding))),
+                #[cfg(feature = "federation")]
+                self.endpoint.permit.clone(),
             )
             .await;
             if let Err(e) = result

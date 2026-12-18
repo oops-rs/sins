@@ -3,6 +3,11 @@ use super::*;
 
 #[async_trait]
 impl LogStore for SqliteStore {
+    #[cfg(feature = "memory")]
+    fn supports_organization_id(&self) -> bool {
+        true
+    }
+
     #[cfg(feature = "rpc")]
     fn receipt_support(&self) -> crate::storage::ReceiptSupport {
         use crate::storage::ReceiptSupport::*;

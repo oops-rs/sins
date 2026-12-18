@@ -82,6 +82,7 @@ impl Server {
             mandates: Ok(Default::default()),
             triaged: false,
             built_in: None,
+            identity: None,
             product_version: env!("CARGO_PKG_VERSION"),
         }
     }
@@ -103,10 +104,18 @@ pub struct ServerBuilder {
     pub(in crate::engine) mandates: Result<crate::engine::MandateRegistry, ConfigError>,
     triaged: bool,
     built_in: Option<SenatorName>,
+    identity: Option<crate::SenateId>,
     product_version: &'static str,
 }
 
 impl ServerBuilder {
+    /// Pin a trusted host-supplied organization ID. Cannot replace the
+    /// binding of an existing store or recover any grants.
+    pub fn identity(mut self, id: crate::SenateId) -> Self {
+        self.identity = Some(id);
+        self
+    }
+
     /// Only the owner constructing this runtime can ask for an Admin.
     pub async fn start_administered(
         self,
@@ -259,6 +268,7 @@ impl ServerBuilder {
             triaged,
             built_in,
             product_version,
+            identity,
         } = self;
         let mandates = mandates?;
         config.validate_intervals()?;
@@ -340,6 +350,7 @@ impl ServerBuilder {
             .await
             .map_err(|e| ServerError::Epoch(e.to_string()))?;
         let checked_epoch = check_epoch(&epoch)?;
+        let senate_id = registry::organization_id(store.as_ref(), identity).await?;
         if let Some(speaker) = &service_speaker {
             mandates.bind(store.as_ref(), speaker).await?;
         }
@@ -364,6 +375,9 @@ impl ServerBuilder {
         let mut starting = Starting(Some(supervisor.get_cell()));
         tracing::info!(%epoch, "log epoch");
         let hub = Arc::new(ServerHub {
+            #[cfg(feature = "federation")]
+            federation: Default::default(),
+            senate_id,
             store: store.clone(),
             epoch,
             supervisor: supervisor.clone(),

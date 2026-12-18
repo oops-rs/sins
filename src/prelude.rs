@@ -13,7 +13,7 @@
 //! With the `log` feature the prelude also brings the `LogStore`
 //! trait into scope. Choose a backend explicitly from `sins::storage`.
 pub use crate::{
-    Address, CommitteeId, Event, EventId, Kind, NewEvent, SenatePath, SenatorName, Seq,
+    Address, CommitteeId, Event, EventId, Kind, NewEvent, SenateId, SenatePath, SenatorName, Seq,
 };
 
 #[cfg(any(feature = "memory", feature = "log"))]

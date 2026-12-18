@@ -925,9 +925,14 @@ async fn refused_after_the_stop(client: &EmbeddedClient, auth: &Directory) {
 /// refused, the subscription ends without a frame, and the log keeps
 /// nothing new.
 async fn kept_past_the_stop(store: Arc<dyn LogStore>, drop_it: bool) {
-    let before = kept(store.as_ref()).await;
+    let mut before = kept(store.as_ref()).await;
     let auth = Directory::new();
     let senate = start_embedded(store.clone(), auth.clone()).await;
+    // A fresh engine reserves its organization ID. No other writes are expected.
+    before.1.push((
+        "sins:organization:v1".into(),
+        serde_json::json!(senate.id()),
+    ));
     let client = senate.client();
     let query = StreamQuery {
         after: Seq(0),
@@ -967,9 +972,14 @@ async fn a_client_kept_past_shutdown_or_drop_is_refused_and_writes_nothing() {
 /// registration's admission, after the client's stop checks.
 async fn held_across_shutdown(nth: usize, drop_owner: bool) {
     let store = memory().await;
-    let before = kept(store.as_ref()).await;
+    let mut before = kept(store.as_ref()).await;
     let auth = Directory::new();
     let senate = start_embedded(store.clone(), auth.clone()).await;
+    // A fresh engine reserves its organization ID. No other writes are expected.
+    before.1.push((
+        "sins:organization:v1".into(),
+        serde_json::json!(senate.id()),
+    ));
     let client = senate.client();
     let hold = auth.hold(nth);
     let call = tokio::spawn(async move {

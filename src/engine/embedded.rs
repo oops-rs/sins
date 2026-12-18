@@ -76,6 +76,16 @@ impl Drop for Stop {
 }
 
 impl Embedded {
+    #[cfg(feature = "federation")]
+    pub(crate) fn federation_hub(&self) -> &std::sync::Arc<crate::engine::ServerHub> {
+        &self.client.ops.hub
+    }
+
+    /// Public organization identity, independent of the display name and epoch.
+    pub fn id(&self) -> crate::SenateId {
+        self.client.senate_id()
+    }
+
     #[cfg(feature = "log")]
     /// Replay an existing, current SQLite log of the expected identity. Neither
     /// a missing file nor a pending schema upgrade can become a new kernel.
@@ -248,6 +258,12 @@ pub struct EmbeddedClient {
 }
 
 impl EmbeddedClient {
+    /// Return the organization this local handle was issued for.
+    /// The ID remains readable after shutdown and does not imply liveness.
+    pub fn senate_id(&self) -> crate::SenateId {
+        self.ops.hub.senate_id
+    }
+
     /// Run `op` for the person `who` names, inside one request
     /// scope, as an HTTP request is: the bearer bound here is the one the
     /// writer and the stream check again.

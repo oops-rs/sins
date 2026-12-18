@@ -148,6 +148,11 @@ impl CommitteeLog {
 
 #[async_trait]
 impl LogStore for MemoryStore {
+    #[cfg(feature = "memory")]
+    fn supports_organization_id(&self) -> bool {
+        true
+    }
+
     #[cfg(feature = "rpc")]
     fn receipt_support(&self) -> crate::storage::ReceiptSupport {
         crate::storage::ReceiptSupport::Session

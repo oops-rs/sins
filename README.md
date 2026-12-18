@@ -78,6 +78,7 @@ Provide your own callback and retain the grant ID, deadline and terms for persis
 | `memory` | Authenticated in-process engine and typed subscriptions with volatile storage |
 | `embedded` | Log plus an authenticated in-process engine and typed subscriptions |
 | `rpc` | Transport-free JSON-RPC task exchange with the memory engine. Add `embedded` for SQLite. |
+| `federation` | Signed organization credentials and explicit treaties over RPC. The host supplies signing and transport. |
 | `host` | Embedded plus the privileged transport-host interface, without HTTP dependencies |
 | `assembly` | Host plus service startup for trusted daemon components |
 | `fixture` | Administrative test controls. Keep this out of shipped binaries. |
@@ -87,6 +88,13 @@ The SDK retains task execution, standing-order scheduling and subscription updat
 ### Task exchange (unreleased)
 
 On this branch, enable `rpc` to accept bounded JSON documents via [task exchange](docs/rpc.md). The embedding host authenticates the connection, selects an explicit service route and delivers the response. Neither an HTTP server nor a socket is part of this feature. The published 0.1.0 package predates it. See [compatibility](docs/compatibility.md) for the test matrix.
+
+### Organization identity and federation (unreleased)
+
+Use `senate.id()` for the stable public organization label. No key setup is
+needed for local use. Enable [Federation](docs/federation.md) only for
+explicit peer relationships. Ordinary RPC endpoints still require
+independent host admission. The published 0.1.0 does not expose these APIs.
 
 ## Four handles
 

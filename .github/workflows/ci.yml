@@ -27,6 +27,7 @@ jobs:
       - run: cargo +stable test --locked
       - run: cargo +stable test --locked --features memory
       - run: cargo +stable test --locked --features rpc
+      - run: cargo +stable test --locked --features federation,embedded
       - run: cargo +stable test --locked --features log
       - run: cargo +stable test --locked --features embedded
       - run: cargo +stable test --locked --features assembly
@@ -44,7 +45,7 @@ jobs:
       - name: Check the minimum compiler and lint isolated features
         shell: bash
         run: |
-          for feature in default log memory memory,log rpc rpc,embedded embedded host assembly fixture; do
+          for feature in default log memory memory,log rpc rpc,embedded embedded host assembly fixture federation federation,embedded; do
             cargo +1.95.0 check --locked --lib --features "$feature"
             cargo +stable clippy --locked --all-targets --features "$feature" -- -D warnings
           done

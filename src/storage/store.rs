@@ -101,6 +101,14 @@ pub(crate) fn check_storable(event: &NewEvent) -> Result<(), LogError> {
 /// See the crate docs for the semantics every implementation keeps.
 #[async_trait]
 pub trait LogStore: Send + Sync + 'static {
+    /// Opt into a stable organization ID for this log's lifetime. Requires
+    /// atomic insert-if-absent and exact reads of the registry. Without
+    /// this support each engine launch gets a new session-local ID.
+    #[cfg(feature = "memory")]
+    fn supports_organization_id(&self) -> bool {
+        false
+    }
+
     /// Atomicity and retention for task exchange. Wrappers must opt in.
     #[cfg(feature = "rpc")]
     fn receipt_support(&self) -> crate::storage::ReceiptSupport {

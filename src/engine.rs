@@ -46,7 +46,7 @@ pub use config::{
     TokenConfig, WatchdogConfig, redact_url,
 };
 pub use embedded::{Credentials, Embedded, EmbeddedClient, Subscription};
-use hub::ServerHub;
+pub(crate) use hub::ServerHub;
 pub use office::{DEFAULT_BUILT_IN_NAME, default_built_in_name};
 pub use ops::{ApiFailure, Frame, SeatRemedy};
 pub use server::{Server, ServerBuilder, ServerError};

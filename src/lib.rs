@@ -96,6 +96,8 @@ pub mod committee;
 pub mod desk;
 #[cfg(feature = "memory")]
 pub mod engine;
+#[cfg(feature = "federation")]
+pub mod federation;
 pub mod flatten;
 pub mod governance;
 pub mod identity;
@@ -113,6 +115,7 @@ pub use api::{trigger, worker};
 pub use committee::{chair, committee_seat, continuity, duty, external_bot_seat, managed, roster};
 pub use desk::{brief, docket, orchestration, secretary_dispatch, secretary_work};
 pub use governance::{action, agenda, joint, proposal, standing_order};
+pub use identity::organization::SenateId;
 pub use identity::{address, alias, ids, locator, mention, senate, senator, senator_id};
 pub use messaging::{chat_sim, conference, derived_ids, event, hub};
 pub use task::{lifecycle, triage, work};

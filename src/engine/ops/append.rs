@@ -32,6 +32,8 @@ pub async fn append(
         event,
         #[cfg(feature = "rpc")]
         None,
+        #[cfg(feature = "federation")]
+        None,
     )
     .await
 }
@@ -43,6 +45,7 @@ pub(in crate::engine) async fn append_inner(
     committee: CommitteeId,
     event: NewEvent,
     #[cfg(feature = "rpc")] exchange: Option<(String, serde_json::Value)>,
+    #[cfg(feature = "federation")] treaty: Option<std::sync::Arc<crate::federation::Permit>>,
 ) -> Result<AppendResponse, ApiFailure> {
     person.check(state)?;
     if event.meta.contains_key("mandate_revoked")
@@ -210,6 +213,10 @@ pub(in crate::engine) async fn append_inner(
             ));
         }
         receipt.bind_exchange(key, value);
+        #[cfg(feature = "federation")]
+        {
+            receipt.treaty = treaty;
+        }
     }
     if let Some((service, chair)) = service_dispatch {
         event.from = Address::senior(&service);
