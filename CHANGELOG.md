@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0 (unreleased)
+## 0.3.0 (2026-12-19)
 
 - Deterministic seat triage records structured grant matches. Service dispatch, execution, secretary proxy and triage paths share internal checks.
 - Hosts can set a per-policy service run ceiling independently of human Chair delegation.
