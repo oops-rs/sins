@@ -13,6 +13,29 @@ pub struct ServiceSpeakerPolicy {
     routes: Vec<(CommitteeId, SenatorName)>,
 }
 
+pub(super) fn named_service<'a>(roster: &'a Roster, person: &Name) -> Option<&'a SenatorName> {
+    roster
+        .named_speaker()
+        .filter(|s| s.name() == person && roster.kind_of(s) == SenatorKind::Service)
+}
+
+impl super::ops::Context {
+    // The route permits dispatch only. Execution additionally requires ownership.
+    pub(super) fn permits_dispatch(
+        &self,
+        service: &Name,
+        caller: Option<&CommitteeId>,
+        committee: &CommitteeId,
+        chair: &SenatorName,
+    ) -> bool {
+        caller.is_none_or(|c| c == committee)
+            && self
+                .service_speaker
+                .as_ref()
+                .is_some_and(|policy| policy.permits(service, committee, chair))
+    }
+}
+
 impl ServiceSpeakerPolicy {
     /// Supply local primary agent names. Startup rejects empty or duplicate
     /// committee routes, even if the repeated entries agree. A committee may
@@ -28,9 +51,7 @@ impl ServiceSpeakerPolicy {
     }
 
     pub(super) fn validate(&self, roster: &Roster) -> Result<(), ConfigError> {
-        if !roster.named_speaker().is_some_and(|speaker| {
-            speaker.name() == &self.service && roster.kind_of(speaker) == SenatorKind::Service
-        }) {
+        if named_service(roster, &self.service).is_none() {
             return Err(ConfigError::Invalid(format!(
                 "service speaker policy requires {} to be the local Service Speaker",
                 self.service
@@ -58,12 +79,7 @@ impl ServiceSpeakerPolicy {
         Ok(())
     }
 
-    pub(super) fn permits(
-        &self,
-        service: &Name,
-        committee: &CommitteeId,
-        chair: &SenatorName,
-    ) -> bool {
+    fn permits(&self, service: &Name, committee: &CommitteeId, chair: &SenatorName) -> bool {
         service == &self.service
             && self
                 .routes

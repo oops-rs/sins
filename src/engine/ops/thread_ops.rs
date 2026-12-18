@@ -388,15 +388,12 @@ fn require_current_proxy(state: &Context, auth: &ExecutionAuthPayload) -> Result
     let ExecutionAuthMode::SecretaryProxy { secretary } = &auth.mode else {
         return Ok(());
     };
-    let roster = state.hub.roster_now();
-    let owner = roster
-        .office()
-        .and_then(|office| office.desk_owner().cloned());
-    if owner
-        .as_ref()
-        .is_some_and(|owner| owner.name() == &auth.authorized_by)
-        && roster.is_active_execution_proxy(secretary, chrono::Utc::now())
-    {
+    if crate::engine::auth::proxy_matches(
+        &state.hub.roster_now(),
+        secretary,
+        &auth.authorized_by,
+        chrono::Utc::now(),
+    ) {
         // Approving or refusing, the write stands on this proxy: the writer
         // checks it again after the bearer.
         crate::engine::auth::rely(crate::engine::auth::Grant::Proxy {

@@ -271,7 +271,6 @@ fn service_dispatch(
     };
     let actor = service.path();
     if event.from != Address::Speaker
-        || caller.is_some_and(|id| id != &event.committee)
         || event.thread.is_some()
         || event.on_behalf_of.is_some()
         || event.source.is_some()
@@ -280,10 +279,7 @@ fn service_dispatch(
         || !event.meta.is_empty()
         || event.body.trim().is_empty()
         || roster.named_speaker() != Some(&actor)
-        || !state
-            .service_speaker
-            .as_ref()
-            .is_some_and(|policy| policy.permits(&person.0, &event.committee, chair))
+        || !state.permits_dispatch(&person.0, caller, &event.committee, chair)
     {
         return Err(refused());
     }

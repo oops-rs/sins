@@ -199,9 +199,7 @@ async fn inspect(
         || policy.policy.committee != input.committee
         || input.mandate.slot >= policy.policy.max_runs
         || caller.is_some_and(|room| room != &input.committee)
-        || !roster
-            .named_speaker()
-            .is_some_and(|s| s.name() == &p.0 && roster.kind_of(s) == crate::SenatorKind::Service)
+        || crate::engine::service::named_service(&roster, &p.0).is_none()
     {
         return Err(super::execution::denied());
     }

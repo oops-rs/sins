@@ -172,15 +172,25 @@ impl Grant {
             Self::Proxy {
                 secretary,
                 authorized_by,
-            } => {
-                roster.is_active_execution_proxy(secretary, chrono::Utc::now())
-                    && roster
-                        .office()
-                        .and_then(|office| office.desk_owner().cloned())
-                        .is_some_and(|owner| owner.name() == authorized_by)
-            }
+            } => proxy_matches(roster, secretary, authorized_by, chrono::Utc::now()),
         }
     }
+}
+
+/// Check both facts against one office snapshot. Each admission and write
+/// must supply the current roster and time, including after an await.
+pub(super) fn proxy_matches(
+    roster: &crate::Roster,
+    secretary: &crate::SenatorName,
+    authorized_by: &Name,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    roster.office().is_some_and(|office| {
+        office
+            .desk_owner()
+            .is_some_and(|owner| owner.name() == authorized_by)
+            && office.has_active_execution_proxy(secretary, now)
+    })
 }
 
 /// Whether `person` may act for the Speaker's office as `acted_by`; when it
@@ -288,11 +298,12 @@ impl Proof {
                         && !crate::engine::delegation::privileged(roster, &self.person, worker);
                 }
                 ExecutionAuthMode::SecretaryProxy { secretary } => {
-                    let owner = roster
-                        .office()
-                        .and_then(|office| office.desk_owner().cloned());
-                    return roster.is_active_execution_proxy(secretary, chrono::Utc::now())
-                        && owner.is_some_and(|owner| owner.name() == &auth.authorized_by);
+                    return proxy_matches(
+                        roster,
+                        secretary,
+                        &auth.authorized_by,
+                        chrono::Utc::now(),
+                    );
                 }
                 _ => {}
             }
@@ -366,6 +377,38 @@ mod tests {
 
     fn name(h: &str) -> Name {
         Name::new(h).unwrap()
+    }
+
+    #[test]
+    fn proxy_matches_only_the_issuing_desk_before_expiry() {
+        use crate::{ExecutionProxyGrant, Principal, Roster, SenatorName, roster::SpeakerName};
+
+        let owner: SenatorName = "alice".parse().unwrap();
+        let agent: SenatorName = "clerk".parse().unwrap();
+        let mut roster = Roster::new(vec![Principal::new(name("alice"))], vec![])
+            .unwrap()
+            .with_speaker(SpeakerName::id("senator::alice".parse().unwrap()))
+            .unwrap();
+        roster.seat(agent.clone(), owner.name()).unwrap();
+        roster
+            .set_secretaries(owner.clone(), vec![agent.clone()])
+            .unwrap();
+        let expiry = chrono::DateTime::UNIX_EPOCH;
+        let before = expiry - chrono::Duration::seconds(1);
+        roster
+            .set_execution_proxies(
+                owner.clone(),
+                vec![ExecutionProxyGrant {
+                    secretary: agent.clone(),
+                    expires_at: Some(expiry),
+                }],
+            )
+            .unwrap();
+        assert!(proxy_matches(&roster, &agent, owner.name(), before));
+        assert!(!proxy_matches(&roster, &agent, &name("bob"), before));
+        assert!(!proxy_matches(&roster, &agent, owner.name(), expiry));
+        roster.set_execution_proxies(owner.clone(), vec![]).unwrap();
+        assert!(!proxy_matches(&roster, &agent, owner.name(), before));
     }
 
     #[test]

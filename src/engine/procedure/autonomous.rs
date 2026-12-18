@@ -78,16 +78,21 @@ pub(super) fn check_link(
     Ok(())
 }
 
-pub(super) fn guard(
-    receipt: &mut AppendReceipt,
+pub(super) fn guarded_receipt(
+    person: &crate::Name,
+    event: &NewEvent,
     executor: &ServiceExecutor,
     link: Option<DelegationLink>,
-) {
+) -> Result<AppendReceipt, ApiFailure> {
+    let mut receipt = AppendReceipt::new(person, event)?;
+    receipt.service_dispatch = Some((person.clone(), executor.policy.chair.clone()));
+    receipt.service_expiry = Some(executor.policy.expires_at);
     receipt.delegation = link;
     receipt.window = executor.window.clone();
     receipt.revocation = executor
         .workers()
         .map(|_| revocation_id(executor.revocation_scope()));
+    Ok(receipt)
 }
 
 async fn delegate(
@@ -126,11 +131,9 @@ async fn owner<'a>(
     p.check(ctx)?;
     let executor = ctx.mandates.executor(id).ok_or_else(denied)?;
     let roster = ctx.hub.roster_now();
-    let service = roster.named_speaker().ok_or_else(denied)?;
+    let service = crate::engine::service::named_service(&roster, &p.0).ok_or_else(denied)?;
     if caller.is_some_and(|room| room != &executor.policy.committee)
         || executor.workers().is_none()
-        || service.name() != &p.0
-        || roster.kind_of(service) != crate::SenatorKind::Service
         || !auth::office(&roster, &p.0, service)
     {
         return Err(denied());

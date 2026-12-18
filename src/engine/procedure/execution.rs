@@ -127,19 +127,13 @@ async fn authorize<'a>(
     let policy = &executor.policy;
     let room = &policy.committee;
     let roster = ctx.hub.roster_now();
-    let service = roster.named_speaker().ok_or_else(denied)?;
+    let service = crate::engine::service::named_service(&roster, &p.0).ok_or_else(denied)?;
     if executor.task_bound() != bound
         || mandate.policy_id != policy.id
         || mandate.slot >= policy.max_runs
-        || caller.is_some_and(|c| c != room)
         || !executor.in_window()
-        || service.name() != &p.0
-        || roster.kind_of(service) != crate::SenatorKind::Service
         || roster.owner_of(&policy.chair) != Some(&p.0)
-        || !ctx
-            .service_speaker
-            .as_ref()
-            .is_some_and(|s| s.permits(&p.0, room, &policy.chair))
+        || !ctx.permits_dispatch(&p.0, caller, room, &policy.chair)
         || !auth::office(&roster, &p.0, service)
     {
         return Err(denied());
@@ -240,11 +234,8 @@ pub(super) async fn submit(
         &input.mandate,
         link.as_ref(),
     );
-    let mut receipt = AppendReceipt::new(&p.0, &root)?;
-    receipt.service_dispatch = Some((p.0.clone(), policy.chair.clone()));
-    receipt.service_expiry = Some(policy.expires_at);
+    let mut receipt = autonomous::guarded_receipt(&p.0, &root, executor, link)?;
     receipt.slot_key = Some(input.mandate.key());
-    autonomous::guard(&mut receipt, executor, link);
     let event = ctx.hub.service_note(root, receipt).await?.event;
     Ok(TaskRef {
         epoch,
@@ -368,11 +359,8 @@ async fn run(
     .with_id(id.clone())
     .with_meta(meta::ACTED_BY, json!(p.0))
     .with_meta("service_run", marker);
-    let mut receipt = AppendReceipt::new(&p.0, &claim)?;
-    receipt.service_dispatch = Some((p.0.clone(), policy.chair.clone()));
-    receipt.service_expiry = Some(policy.expires_at);
+    let mut receipt = autonomous::guarded_receipt(&p.0, &claim, executor, link.clone())?;
     receipt.service_task = task.clone();
-    autonomous::guard(&mut receipt, executor, link.clone());
     if ctx.hub.get_by_id(room, &outcome_id).await?.is_some()
         && ctx.hub.get_by_id(room, &id).await?.is_none()
     {

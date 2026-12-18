@@ -230,11 +230,7 @@ impl Call {
         if !valid(&self.endpoint.receiver)
             || !valid(&r.peer)
             || !valid(&r.destination)
-            || caller.is_some_and(|id| id != &r.committee)
-            || !ctx
-                .service_speaker
-                .as_ref()
-                .is_some_and(|s| s.permits(&p.0, &r.committee, &r.agent))
+            || !ctx.permits_dispatch(&p.0, caller, &r.committee, &r.agent)
         {
             return Err(DENIED);
         }
