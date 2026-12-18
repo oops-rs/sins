@@ -13,6 +13,7 @@ async fn an_invalid_definition_never_creates_the_database() -> Result<(), Box<dy
         Organization::new("demo"),
         service().agent("lead", "missing"),
         service().speaker("ci").speaker("ci"),
+        service().service_run_limit(0).service_run_limit(1),
         service().allow_dispatch("ios", "lead"),
         service().speaker("ci").allow_dispatch("ios", "unknown"),
         service().sqlite(&path),

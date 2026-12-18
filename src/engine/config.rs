@@ -95,6 +95,12 @@ pub struct ServerConfig {
     pub seat_policy: SeatPolicyConfig,
     #[serde(default)]
     pub delegation: DelegationPolicy,
+    /// Maximum runs per installed Service execution policy or scheduled window.
+    /// Zero disables execution policy registration. An explicit value leaves
+    /// human delegation unchanged. Omit to retain the 0.2.0 ceiling of the
+    /// smaller of eight and `delegation.max_children`.
+    #[serde(default)]
+    pub service_run_limit: Option<u8>,
     /// Senate owners (administrators) authorized to govern committee seats and
     /// seat policies across this Senate (in addition to the Speaker in person
     /// and each committee's own owners).
@@ -217,6 +223,7 @@ impl ServerConfig {
             seat_duty_policy: SeatDutyPolicy::default(),
             seat_policy: SeatPolicyConfig::default(),
             delegation: DelegationPolicy::default(),
+            service_run_limit: None,
             owners: Vec::new(),
             sse_ping_secs: SSE_PING_SECS,
             presence_grace_secs: DEFAULT_PRESENCE_GRACE_SECS,
@@ -226,6 +233,11 @@ impl ServerConfig {
             tokens,
             watchdog: WatchdogConfig::default(),
         }
+    }
+
+    pub(super) fn effective_service_run_limit(&self) -> u8 {
+        self.service_run_limit
+            .unwrap_or_else(|| self.delegation.max_children.min(8))
     }
 
     /// The checks on the timing keys alone: what a server built with its own
@@ -390,6 +402,7 @@ impl fmt::Debug for ServerConfig {
             .field("seat_duty_policy", &self.seat_duty_policy)
             .field("seat_policy", &self.seat_policy)
             .field("delegation", &self.delegation)
+            .field("service_run_limit", &self.service_run_limit)
             .field("owners", &self.owners)
             .field("roster", &self.roster)
             .field("tokens", &self.tokens)
@@ -434,6 +447,33 @@ mod tests {
 
     fn name(s: &str) -> Name {
         Name::new(s).unwrap()
+    }
+
+    #[test]
+    fn service_limit_is_independent_only_when_configured() {
+        use serde_json::json;
+
+        let mut config = ServerConfig::new(RosterConfig::default(), vec![]);
+        assert_eq!(config.effective_service_run_limit(), 8);
+        for (children, legacy) in [(0, 0), (2, 2), (255, 8)] {
+            let mut wire = json!({
+                "database_url": "memory:",
+                "delegation": {"max_children": children}
+            });
+            config = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(config.service_run_limit, None);
+            assert_eq!(config.effective_service_run_limit(), legacy);
+            for limit in [0, 1, 9, 255] {
+                wire["service_run_limit"] = json!(limit);
+                config = serde_json::from_value(wire.clone()).unwrap();
+                assert_eq!(config.effective_service_run_limit(), limit);
+                assert_eq!(config.delegation.max_children, children);
+            }
+            for invalid in [json!(-1), json!(256), json!("8")] {
+                wire["service_run_limit"] = invalid;
+                assert!(serde_json::from_value::<ServerConfig>(wire.clone()).is_err());
+            }
+        }
     }
 
     #[test]

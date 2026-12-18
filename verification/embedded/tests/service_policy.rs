@@ -2,7 +2,9 @@
 use kernel_consumer::{Directory, config};
 use sins::{
     EventId, Kernel, Name, SeatedAgent,
-    engine::{ServerError, ServiceExecutionPolicy, ServiceSpeakerPolicy},
+    engine::{
+        ServerBuilder, ServerConfig, ServerError, ServiceExecutionPolicy, ServiceSpeakerPolicy,
+    },
 };
 use std::{
     path::Path,
@@ -21,19 +23,17 @@ fn policy() -> ServiceExecutionPolicy {
     }
 }
 
-async fn open(
-    dir: &Path,
-    policy: ServiceExecutionPolicy,
+async fn service_builder(
+    mut cfg: ServerConfig,
+    policy: &ServiceExecutionPolicy,
     owner: &str,
     dispatch: bool,
-) -> Result<Kernel, ServerError> {
-    let mut cfg = config(dir);
+) -> ServerBuilder {
     cfg.roster.speaker = Some("senator::ci".parse().unwrap());
     cfg.roster.agents = vec![SeatedAgent::new(
         policy.chair.clone(),
         Name::new(owner).unwrap(),
     )];
-    cfg.delegation.max_children = 2;
     let store = sins::storage::connect(&cfg.database_url).await.unwrap();
     let mut builder = Kernel::builder(cfg, store).auth(Arc::new(Directory::default()));
     if dispatch {
@@ -43,6 +43,18 @@ async fn open(
         ));
     }
     builder
+}
+
+async fn open(
+    dir: &Path,
+    policy: ServiceExecutionPolicy,
+    owner: &str,
+    dispatch: bool,
+) -> Result<Kernel, ServerError> {
+    let mut cfg = config(dir);
+    cfg.delegation.max_children = 2;
+    service_builder(cfg, &policy, owner, dispatch)
+        .await
         .service_executor(policy, |_| async {
             panic!("startup must not execute work")
         })
@@ -111,4 +123,56 @@ async fn policy_id_remains_bound_across_restarts_even_before_first_run() {
         .shutdown()
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn service_ceiling_is_independent_and_respects_policy_slots()
+-> Result<(), Box<dyn std::error::Error>> {
+    use kernel_consumer::CI;
+    use sins::Credentials;
+
+    let dir = tempfile::tempdir()?;
+    let ci = Credentials::bearer(CI);
+    // Keep the policy fixed when comparing implicit and explicit limits.
+    for (children, limit, runs, accepted) in [
+        (0, None, 1, false),
+        (0, Some(1), 1, true),
+        (255, None, 9, false),
+        (255, Some(9), 9, true),
+        (8, Some(0), 1, false),
+        (8, Some(1), 2, false),
+        (0, Some(255), 255, true),
+        (0, Some(255), 2, true),
+    ] {
+        let mut cfg = config(dir.path());
+        cfg.database_url = "memory:".into();
+        cfg.delegation.max_children = children;
+        cfg.service_run_limit = limit;
+        let p = ServiceExecutionPolicy {
+            max_runs: runs,
+            ..policy()
+        };
+        let started = service_builder(cfg, &p, "ci", true)
+            .await
+            .service_executor(p.clone(), |work| async move { Ok(work.slot.to_string()) })
+            .start_embedded()
+            .await;
+        if !accepted {
+            assert!(
+                matches!(started, Err(ServerError::Config(_))),
+                "{children}/{limit:?}/{runs}"
+            );
+            continue;
+        }
+        let kernel = started?;
+        let client = kernel.client();
+        client.join_as_chair(&ci, "ios", "codex").await?;
+        let last = client.run_service_task(&ci, &p.id, runs - 1).await?;
+        assert_eq!(last.result, Some(Ok((runs - 1).to_string())));
+        assert!(
+            matches!(client.run_service_task(&ci, &p.id, runs).await, Err(e) if e.status() == 403)
+        );
+        kernel.adjourn().await?;
+    }
+    Ok(())
 }

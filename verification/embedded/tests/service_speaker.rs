@@ -254,6 +254,8 @@ async fn a_service_can_dispatch_to_its_own_chair_but_not_as_a_human() {
     use sins::{Principal, PrincipalKind, SeatedAgent, procedure::WhoAmI};
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = config(dir.path());
+    // Disabling executor registrations leaves the explicitly granted route usable.
+    cfg.service_run_limit = Some(0);
     let service = Name::new("ci").unwrap();
     let room: CommitteeId = "ios".parse().unwrap();
     let chair: sins::SenatorName = "codex".parse().unwrap();

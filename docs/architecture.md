@@ -12,6 +12,20 @@ SINS coordinates principals, their agents and their work inside an application. 
 
 See the [standalone service](../verification/standalone/src/main.rs) for a bounded callback and a duplicate retry. The [independent consumer](../verification/embedded) covers durable recovery, delegation and withdrawal.
 
+## Budget boundaries
+
+Human approvals stamp a child count and deadline on one Chair request.
+An explicit service run ceiling applies independently to each execution
+policy or scheduled window at startup. The compatibility default is
+`min(delegation.max_children, 8)`. Both charter preflight and recovered
+roster validation use the same limit. Only the policy's actual run count
+is bound to its ID. Claims, retries and revocation keep their existing keys.
+
+Size the host for the sum of registered slots. Each slot reserves two event
+IDs, and a status query checks each slot in its window. At the maximum of
+255 windows with 255 runs each, one schedule has 65,025 slots. Prefer
+smaller bounded policies unless the workload needs that capacity.
+
 ## Storage and replay
 
 The default feature set exposes data types and deterministic folds. The `memory` feature adds the in-process engine using a volatile log. The `log` feature adds SQLite. The `embedded` feature combines them. Check the feature graph of the final application because Cargo unifies dependency features.

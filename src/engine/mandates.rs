@@ -122,10 +122,10 @@ impl MandateRegistry {
         &self,
         roster: &Roster,
         speaker: Option<&ServiceSpeakerPolicy>,
-        max_children: u8,
+        service_run_limit: u8,
     ) -> Result<(), ConfigError> {
         for entry in self.entries.values() {
-            entry.validate(roster, speaker, max_children)?;
+            entry.validate(roster, speaker, service_run_limit)?;
         }
         Ok(())
     }

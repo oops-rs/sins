@@ -86,6 +86,12 @@ async fn approval_is_bound_to_the_preview_and_does_not_imply_delegation() {
 /// bounded delegation. Replay must not resurrect a withdrawn grant.
 #[tokio::test]
 async fn chair_delegation_and_revocation_survive_restart() {
+    for ceiling in [None, Some(0), Some(u8::MAX)] {
+        check_chair_delegation(ceiling).await;
+    }
+}
+
+async fn check_chair_delegation(ceiling: Option<u8>) {
     use sins::{
         Kernel, Name, SeatedAgent,
         engine::procedure::{AppendEvent, PutChair, SendHeartbeat},
@@ -93,6 +99,8 @@ async fn chair_delegation_and_revocation_survive_restart() {
     let dir = tempfile::tempdir().unwrap();
     let open = || async {
         let mut config = kernel_consumer::config(dir.path());
+        config.service_run_limit = ceiling;
+        config.delegation.max_children = 3;
         for (agent, owner) in [("worker", "bob"), ("requester", "alice")] {
             config.roster.agents.push(SeatedAgent::new(
                 agent.parse().unwrap(),
@@ -169,7 +177,7 @@ async fn chair_delegation_and_revocation_survive_restart() {
         .invoke(bob, PreviewDelegation(room.clone(), parent.seq))
         .await
         .unwrap();
-    assert!(preview.budget.is_some());
+    assert_eq!(preview.budget.map(|b| b.limit), Some(3));
     let command = |from: &str, operation| TaskCommand {
         id: EventId::new(),
         committee: room.clone(),

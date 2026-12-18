@@ -162,6 +162,18 @@ impl Charter {
         })
     }
 
+    /// Set the maximum allowed `max_runs` for each service policy or window.
+    /// Zero rejects all executor registrations. This does not grant runs,
+    /// change a saved policy, or affect human delegation. Set at most once.
+    pub fn service_run_limit(self, limit: u8) -> Self {
+        self.configure(|def| {
+            if def.config.service_run_limit.replace(limit).is_some() {
+                return Err(invalid("choose one service run limit"));
+            }
+            Ok(())
+        })
+    }
+
     /// Register a fixed callback. All registrations require distinct
     /// policy IDs, including across fixed and task-bound modes.
     pub fn service_executor<F, Fut>(self, policy: ServiceExecutionPolicy, callback: F) -> Self
@@ -270,7 +282,11 @@ impl Charter {
             policy.validate(&roster)?;
             Some(policy)
         };
-        mandates.validate(&roster, policy.as_ref(), config.delegation.max_children)?;
+        mandates.validate(
+            &roster,
+            policy.as_ref(),
+            config.effective_service_run_limit(),
+        )?;
         let store = storage::open(path.as_deref()).await?;
         let mut builder = Kernel::builder(config, store).auth(Arc::new(auth));
         if let Some(id) = identity {

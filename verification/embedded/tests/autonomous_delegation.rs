@@ -45,7 +45,7 @@ async fn one_budget_is_shared_across_workers_and_revocation_survives_restart() -
         chair: "lead".parse()?,
         prompt: "Inspect one approved report".into(),
         expires_at: (SystemTime::now() + Duration::from_secs(600)).into(),
-        max_runs: 4,
+        max_runs: u8::MAX,
     };
     let calls = Arc::new(AtomicUsize::new(0));
     let workers: [SenatorName; 2] = ["dev".parse()?, "review".parse()?];
@@ -54,6 +54,7 @@ async fn one_budget_is_shared_across_workers_and_revocation_survives_restart() -
         let expected = policy.clone();
         Senate::charter("demo")
             .sqlite(dir.path().join("work.db"))
+            .service_run_limit(u8::MAX)
             .service("ci", ci)
             .appoint_speaker("ci")
             .agent("lead", "ci")
@@ -105,19 +106,23 @@ async fn one_budget_is_shared_across_workers_and_revocation_survives_restart() -
         assert!(c.invoke(ci, invalid).await.is_err());
     }
 
+    let last = policy.max_runs - 1;
     let dev_id = EventId::new();
     let review_id = EventId::new();
     let (dev, review) = tokio::join!(
-        c.invoke(ci, delegate(workers[0].clone(), dev_id.clone(), 1)),
-        c.invoke(ci, delegate(workers[1].clone(), review_id.clone(), 1))
+        c.invoke(ci, delegate(workers[0].clone(), dev_id.clone(), last)),
+        c.invoke(ci, delegate(workers[1].clone(), review_id.clone(), last))
     );
     let (child, worker, id, other) = match (dev, review) {
         (Ok(t), Err(_)) => (t, workers[0].clone(), dev_id, workers[1].clone()),
         (Err(_), Ok(t)) => (t, workers[1].clone(), review_id, workers[0].clone()),
         _ => panic!("one shared slot must admit exactly one child"),
     };
-    assert_eq!(c.invoke(ci, delegate(worker.clone(), id, 1)).await?, child);
-    assert!(c.invoke(ci, root(1)).await.is_err());
+    assert_eq!(
+        c.invoke(ci, delegate(worker.clone(), id, last)).await?,
+        child
+    );
+    assert!(c.invoke(ci, root(last)).await.is_err());
     let details = c.invoke(ci, GetTask(child.clone())).await?;
     let link = details.delegation.unwrap();
     assert_eq!(link.parent, parent);
@@ -144,12 +149,12 @@ async fn one_budget_is_shared_across_workers_and_revocation_survives_restart() -
     let saved = c.invoke(ci, GetExecution(child.clone())).await?.unwrap();
     assert_eq!(saved.id, run.id);
     assert_eq!(saved.mandate.policy_id, policy.id);
-    assert_eq!(saved.mandate.slot, 1);
+    assert_eq!(saved.mandate.slot, last);
 
     let status = || GetMandateStatus(policy.id.clone());
     let snapshot = c.invoke(ci, status()).await?;
-    assert_eq!(snapshot.reserved_slots, vec![0, 1, 2]);
-    assert_eq!(snapshot.max_runs, 4);
+    assert_eq!(snapshot.reserved_slots, vec![0, 2, last]);
+    assert_eq!(snapshot.max_runs, policy.max_runs);
     assert!(!snapshot.expired && snapshot.revoked_at.is_none());
     let scoped = ci.clone().from_committee("ios".parse()?);
     assert_eq!(

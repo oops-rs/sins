@@ -245,7 +245,7 @@ impl ServiceExecutor {
         &self,
         roster: &Roster,
         speaker: Option<&ServiceSpeakerPolicy>,
-        max_children: u8,
+        service_run_limit: u8,
     ) -> Result<(), ConfigError> {
         let policy = &self.policy;
         let Some(owner) = speaker
@@ -279,10 +279,9 @@ impl ServiceExecutor {
             crate::standing_order::MAX_ORDER_PROMPT_CHARS,
         )
         .map_err(ConfigError::Invalid)?;
-        let limit = max_children.min(crate::delegation::DEFAULT_LIMIT);
-        if policy.max_runs == 0 || policy.max_runs > limit {
+        if policy.max_runs == 0 || policy.max_runs > service_run_limit {
             return Err(ConfigError::Invalid(format!(
-                "service execution requires a positive run budget within the configured limit ({limit})"
+                "service execution requires a positive run budget within the configured limit ({service_run_limit})"
             )));
         }
         // Earlier windows are retained for historical reads on reopen.

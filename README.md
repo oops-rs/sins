@@ -375,7 +375,23 @@ let run = kernel.client().invoke(&ci, request).await?;
 
 The application supplies count_local_reports and its trusted inputs. The closure receives ServiceWork with an idempotency ID and the owner's policy. No caller-supplied prompt, arbitrary request metadata or selected command reaches the closure. No external harness runs unless the host explicitly supplies such an integration.
 
-A grant permits up to the smaller of eight runs and the configured delegation child limit, with a maximum lifetime of 90 days. The ID and terms bind on startup. The runtime does not inspect the closure's code, enforce an OS sandbox or interrupt a running callback on expiry. Allocate distinct slots for distinct work. Resubmitting a slot returns its status without replaying output. Only the first invocation returns the callback's result. Failed or interrupted work consumes the slot. An unresolved Claimed status can also mean a concurrent call is in progress. Reconcile by work ID before issuing another slot.
+### Service execution budgets (unreleased)
+
+Set `Charter::service_run_limit(32)` or `ServerConfig.service_run_limit = Some(32)` to let the host accept service policies with up to 32 runs each, independently of human delegation. The policy still supplies its own positive `max_runs`. A policy with four runs has four slots even if the ceiling is 32. A scheduled policy gets that budget in each window. All workers and their parent share those slots.
+
+For a host that loads the runtime configuration from TOML, this example allows up to 32 runs per service policy while disabling new human delegation budgets.
+
+```toml
+service_run_limit = 32
+
+[delegation]
+max_children = 0
+```
+
+- Omit the top-level key for the existing ceiling of `min(delegation.max_children, 8)`. Explicit limits range from 0 through 255. A zero ceiling rejects any installed executor at startup. A Speaker with only a dispatch route can still start.
+- Raising the ceiling does not refill a policy or change its fingerprint. Lowering it below an installed policy's budget rejects startup. Remove that registration or use a new policy ID for changed terms. A host running an older version may ignore the new key. Before rolling back, verify its registrations against the old limit, especially when disabling execution.
+
+A grant has a maximum lifetime of 90 days. The ID and terms bind on startup. The runtime does not inspect the closure's code, enforce an OS sandbox or interrupt a running callback on expiry. Allocate distinct slots for distinct work. Resubmitting a slot returns its status without replaying output. Only the first invocation returns the callback's result. Failed or interrupted work consumes the slot. An unresolved Claimed status can also mean a concurrent call is in progress. Reconcile by work ID before issuing another slot.
 
 [Working consumer with SQLite, concurrency and restart tests](https://github.com/oops-rs/sins/blob/v0.2.0/verification/embedded/tests/service_execution.rs)
 

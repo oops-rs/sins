@@ -307,7 +307,7 @@ impl ServerBuilder {
         mandates.validate(
             &roster,
             service_speaker.as_ref(),
-            config.delegation.max_children,
+            config.effective_service_run_limit(),
         )?;
         let speaker = roster
             .speaker_seat(built_in.is_some())
