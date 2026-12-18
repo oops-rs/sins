@@ -1,0 +1,350 @@
+//! Where an append goes once it is admitted: the keys only an office
+//! writes, a child Senate's office, a message meant for a seat outside its
+//! committee ([`meta::INTENDED`]), and a wildcard put to someone to pick.
+
+use crate::api::{ChildSenate, Resolved};
+use crate::{
+    Address, Appended, Kind, Locator, Name, NewEvent, PickPayload, ResolveError, Roster,
+    SenatePath, meta,
+};
+
+use super::{ApiFailure, Context, Person, Sender, chair_discussion};
+
+/// Keys only the Speaker's office (or a child's) writes: who acted for it,
+/// where a forwarded message started, where it was forwarded, who answered
+/// it there. A senator carrying one could pass a message off as the
+/// desk's, or have the server relay a "Speaker's" answer into another
+/// committee's thread.
+const OFFICE_KEYS: [&str; 15] = [
+    meta::ACTED_BY,
+    meta::INITIATED_BY,
+    meta::ORIGIN,
+    meta::FORWARDED_TO,
+    meta::ANSWERED_BY,
+    meta::DESK_PERSON,
+    meta::DESK_OUTCOME,
+    meta::EXECUTION_AUTH,
+    meta::RELAYED_EVENT_ID,
+    meta::CONFERENCE_ID,
+    meta::CONFERENCE_INVITE,
+    meta::CONFERENCE_DECISION,
+    meta::CONFERENCE_REPORT,
+    meta::CONFERENCE_STATE,
+    crate::conference::PUSH_TARGETS,
+];
+
+pub(crate) fn reject_office_keys(event: &NewEvent, sender: Sender) -> Result<(), ApiFailure> {
+    if sender != Sender::Speaker
+        && [
+            meta::DESK_PERSON,
+            meta::DESK_OUTCOME,
+            meta::EXECUTION_AUTH,
+            meta::INITIATED_BY,
+        ]
+        .iter()
+        .any(|key| event.meta.contains_key(*key))
+    {
+        return Err(ApiFailure::forbidden(
+            "only the Speaker's office writes desk receipts and execution authorizations",
+        ));
+    }
+    if sender != Sender::Senator {
+        return Ok(());
+    }
+    // A senator's escalation points back at the thread it is about, on its
+    // own committee: an origin there is no claim to speak for the office.
+    let own_thread = crate::Origin::of_new(event).is_some_and(|origin| {
+        origin.locator.committee() == Some(&event.committee)
+            && origin.locator.as_address().is_none()
+    });
+    match OFFICE_KEYS
+        .iter()
+        .find(|k| event.meta.contains_key(**k) && !(own_thread && **k == crate::meta::ORIGIN))
+    {
+        Some(key) => Err(ApiFailure::forbidden(format!(
+            "meta.{key} is written by the Speaker's office, not by senators"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// `from: <child>::<committee>::speaker` is written only by the child's
+/// registered Speaker.
+pub(crate) fn speak_for_child(
+    state: &Context,
+    person: &Person,
+    senate: &Name,
+) -> Result<(), ApiFailure> {
+    match state.hub.child(senate) {
+        Some(child) if child.speaker == person.0 => Ok(()),
+        Some(child) => Err(ApiFailure::forbidden(format!(
+            "{} speaks for the child Senate {senate}; {} does not",
+            Address::senator(&child.speaker),
+            person.0
+        ))),
+        None => Err(ApiFailure::forbidden(format!(
+            "{senate} is not a child Senate registered here"
+        ))),
+    }
+}
+
+/// A child Senate's office does not decide (people decide) and runs no
+/// work, as the Speaker's office does not.
+pub(crate) fn check_child_write(event: &NewEvent) -> Result<(), ApiFailure> {
+    if event.kind == Kind::Decision {
+        return Err(ApiFailure::forbidden(
+            "a Speaker's office does not decide; people decide",
+        ));
+    }
+    if event.meta.contains_key(meta::WORK) {
+        return Err(ApiFailure::forbidden(format!(
+            "meta.{} is the built-in session's",
+            meta::WORK
+        )));
+    }
+    Ok(())
+}
+
+/// `to: <child>::<committee>::speaker` reaches only a child Senate
+/// registered here.
+pub(crate) fn check_children_addressed(
+    state: &Context,
+    event: &NewEvent,
+) -> Result<(), ApiFailure> {
+    for address in &event.to {
+        if let Some((senate, _)) = address.as_child()
+            && state.hub.child(senate).is_none()
+        {
+            return Err(ApiFailure::bad_request(format!(
+                "{address}: {senate} is not a child Senate registered here"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The child Senate registered here that `locator` names, if any:
+/// `north-desk::ledger::...`, or this Senate's path and one name more.
+fn child_named(state: &Context, path: &SenatePath, locator: &Locator) -> Option<ChildSenate> {
+    let senate = locator.senate()?;
+    let relative = !senate.is_absolute() && senate.depth() == 1;
+    let below = senate.depth() == path.depth() + 1 && senate.names().starts_with(path.names());
+    (relative || below).then(|| state.hub.child(senate.name()))?
+}
+
+/// A message carrying [`meta::INTENDED`] (a qualified name, as a tool
+/// writes it) is meant for a seat outside the committee it is written on.
+///
+/// - Here, on this committee: addressed to it.
+/// - Here, on another committee: a person's message (and the Speaker's
+///   office's, or a child's) is delivered there directly, a new root
+///   addressed to it; any other sender's (an agent's, a team's or a
+///   service's) stays on its own committee addressed to the Speaker's
+///   desk, which forwards it, refuses it, or leaves it for the Speaker.
+///   An agent's question or ordinary note to the other committee's chair
+///   opens a discussion directly in the two committees.
+/// - In a child Senate registered here: addressed to that child's
+///   Speaker's office for the committee, `<child>::<committee>::speaker`.
+/// - Elsewhere (above, or a Senate unknown here): an agent's goes to the
+///   desk; a person's is refused with [`ELSEWHERE`](crate::api::code::ELSEWHERE): their own
+///   machine posts it to the Senate above.
+///
+/// `meta.intended` is kept, completed to the qualified name it resolved to.
+pub(crate) async fn append_routed(
+    state: &Context,
+    roster: &Roster,
+    sender: Sender,
+    mut event: NewEvent,
+) -> Result<Appended, ApiFailure> {
+    let Some(raw) = event.meta.get(meta::INTENDED) else {
+        if sender == Sender::Senator
+            && let Some(peer) = chair_discussion::reply_peer(&state.hub, &event).await?
+        {
+            state
+                .check_cross_committee_privacy(&event.committee, &peer.committee)
+                .await?;
+            return chair_discussion::reply(&state.hub, event, peer).await;
+        }
+        return append_local(state, roster, event).await;
+    };
+    let intended: Locator = raw
+        .as_str()
+        .ok_or_else(|| {
+            ApiFailure::bad_request(format!("meta.{} is a qualified name", meta::INTENDED))
+        })?
+        .parse()
+        .map_err(|e| ApiFailure::bad_request(format!("meta.{}: {e}", meta::INTENDED)))?;
+    let direct = match sender {
+        Sender::Speaker | Sender::Child => true,
+        Sender::Senator => event
+            .from
+            .as_senator()
+            .and_then(|s| roster.principal(s.name()))
+            .is_some_and(|p| p.kind.is_person()),
+    };
+    let path = state.hub.senate_path();
+    let set_intended = |event: &mut NewEvent, locator: &Locator| {
+        event.meta.insert(
+            meta::INTENDED.into(),
+            serde_json::Value::String(locator.to_string()),
+        );
+    };
+    let to_desk = |mut event: NewEvent, locator: &Locator| {
+        if state.hub.office().is_none() {
+            return Err(ApiFailure::conflict(format!(
+                "{} is outside this committee, and this Senate has no Speaker whose desk could take it",
+                locator.in_text()
+            )));
+        }
+        event.to = vec![Address::Speaker];
+        set_intended(&mut event, locator);
+        Ok(event)
+    };
+
+    if let Some(child) = child_named(state, &path, &intended) {
+        if state.hub.is_committee_private(&event.committee).await? {
+            return Err(ApiFailure::forbidden(
+                "private committees cannot communicate with other committees or child Senates",
+            ));
+        }
+        let committee = intended
+            .committee()
+            .cloned()
+            .unwrap_or_else(|| event.committee.clone());
+        let child_path = path
+            .child(child.name.clone())
+            .map_err(|e| ApiFailure::bad_request(e.to_string()))?;
+        let completed = Locator::at(child_path, committee.clone(), intended.address().clone());
+        event.to = vec![Address::child(child.name, committee)];
+        set_intended(&mut event, &completed);
+        return append_local(state, roster, event).await;
+    }
+
+    let event = match state.hub.resolve(&intended, Some(&event.committee)).await? {
+        Resolved::Here {
+            locator,
+            committee,
+            address,
+        } => {
+            if committee == event.committee {
+                event.to = vec![address];
+                set_intended(&mut event, &locator);
+                Ok(event)
+            } else {
+                state
+                    .check_cross_committee_privacy(&event.committee, &committee)
+                    .await?;
+                if direct {
+                    event.committee = committee;
+                    // A thread is a root's on its own committee: on another
+                    // one the message is a new root.
+                    event.thread = None;
+                    event.to = vec![address];
+                    set_intended(&mut event, &locator);
+                    Ok(event)
+                } else {
+                    set_intended(&mut event, &locator);
+                    if let Some(receipt) =
+                        super::joint::route(&state.hub, &event, &committee, &address).await?
+                    {
+                        return Ok(receipt);
+                    }
+                    if address == Address::Chair && chair_discussion::can_start(roster, &event) {
+                        return chair_discussion::start(&state.hub, event, committee).await;
+                    }
+                    to_desk(event, &locator)
+                }
+            }
+        }
+        Resolved::Elsewhere if direct => Err(ApiFailure::elsewhere(format!(
+            "{} is not in {path} nor in a child Senate registered here: a person's message for it is posted to the Senate above by their own machine",
+            intended.in_text()
+        ))),
+        Resolved::Elsewhere => {
+            if state.hub.is_committee_private(&event.committee).await? {
+                return Err(ApiFailure::forbidden(
+                    "private committees cannot communicate outside their committee",
+                ));
+            }
+            to_desk(event, &intended)
+        }
+        Resolved::Ambiguous { candidates } => Err(ApiFailure::ambiguous_name(
+            format!("{} names several seats here", intended.in_text()),
+            candidates,
+        )),
+        Resolved::Unknown { reason } => Err(ApiFailure::bad_request(reason)),
+    }?;
+    append_local(state, roster, event).await
+}
+
+async fn append_local(
+    state: &Context,
+    roster: &Roster,
+    event: NewEvent,
+) -> Result<Appended, ApiFailure> {
+    let event = put_to_pick(state, roster, event).await?;
+    let appended = state.hub.resolve_and_append(event).await?;
+    Ok(appended)
+}
+
+/// A sender that cannot be expected to know the agents (anyone but an
+/// agent or the Speaker's office) wrote `senator::*`, and several agents
+/// are on the committee. The message is put to someone to pick
+/// ([`meta::PICK`] naming the candidates): to the committee's chair when
+/// the chair is an agent connected on the committee; else to the
+/// Speaker's desk when anyone works it; else it is refused with the
+/// candidates (409), as an agent sender always is. One pick per message:
+/// several ambiguous wildcards in one are refused too.
+async fn put_to_pick(
+    state: &Context,
+    roster: &Roster,
+    mut event: NewEvent,
+) -> Result<NewEvent, ApiFailure> {
+    if roster.is_agent_address(&event.from)
+        || event.from == Address::Speaker
+        || !event.to.iter().any(Address::is_wildcard)
+    {
+        return Ok(event);
+    }
+    let candidates = state.hub.committee_agents(&event.committee).await?;
+    let mut pick: Option<PickPayload> = None;
+    let mut to = Vec::with_capacity(event.to.len());
+    let mut picker_at = None;
+    for address in &event.to {
+        match roster.resolve_address_among(address, &candidates) {
+            Err(ResolveError::Ambiguous { candidates }) if pick.is_none() => {
+                pick = Some(PickPayload {
+                    owner: None,
+                    candidates,
+                });
+                picker_at = Some(to.len());
+            }
+            // Refused below, by the ordinary resolution.
+            Err(_) => return Ok(event),
+            Ok(_) => to.push(address.clone()),
+        }
+    }
+    let (Some(pick), Some(at)) = (pick, picker_at) else {
+        return Ok(event);
+    };
+    let chair = state.hub.chair(&event.committee).await?.chair;
+    let chair_present = match &chair {
+        Some(chair) if roster.is_agent(chair) => {
+            state.hub.is_agent_connected(&event.committee, chair).await
+        }
+        _ => false,
+    };
+    let picker = if chair_present {
+        Address::Chair
+    } else if roster.office().is_some_and(|o| !o.desk.is_empty()) {
+        Address::Speaker
+    } else {
+        return Ok(event);
+    };
+    if !to.contains(&picker) {
+        to.insert(at.min(to.len()), picker);
+    }
+    event.to = to;
+    event.meta.insert(meta::PICK.into(), pick.value());
+    Ok(event)
+}

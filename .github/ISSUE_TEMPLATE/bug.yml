@@ -1,0 +1,26 @@
+name: Bug report
+description: Report a reproducible problem with SINS.
+body:
+  - type: markdown
+    attributes:
+      value: Use synthetic data. Remove tokens, private paths and task content.
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction
+      description: Include steps, a small code sample or a failing test.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include SINS version, Cargo features, Rust version, OS and storage backend.
+    validations:
+      required: true

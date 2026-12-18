@@ -1,0 +1,22 @@
+name: Feature proposal
+description: Describe a use case for a new or changed kernel capability.
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: Consumer need
+      description: What is difficult with the current public API?
+    validations:
+      required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: Proposed behavior
+      description: Give a concrete example and explain how to verify it.
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope and compatibility
+      description: Could this live in a consumer? Consider existing callers and stored events.

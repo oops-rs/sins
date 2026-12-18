@@ -1,0 +1,60 @@
+name: CI
+"on":
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - run: cargo +stable test --locked
+      - run: cargo +stable test --locked --features memory
+      - run: cargo +stable test --locked --features log
+      - run: cargo +stable test --locked --features embedded
+      - run: cargo +stable test --locked --features assembly
+      - run: cargo +stable test --locked --manifest-path verification/embedded/Cargo.toml
+
+  features:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.95.0 --profile minimal --no-self-update
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
+      - run: cargo +stable fmt --check
+      - name: Check the minimum compiler and lint isolated features
+        shell: bash
+        run: |
+          for feature in default log memory memory,log embedded host assembly fixture; do
+            cargo +1.95.0 check --locked --lib --features "$feature"
+            cargo +stable clippy --locked --all-targets --features "$feature" -- -D warnings
+          done
+      - run: cargo +stable doc --locked --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - name: Verify public capability boundaries
+        run: python3 scripts/check-host-surface.py
+        env:
+          RUSTUP_TOOLCHAIN: stable
+      - name: Check consumers against the packaged crate
+        run: bash .github/scripts/check-package.sh
+        env:
+          RUSTUP_TOOLCHAIN: stable

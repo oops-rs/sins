@@ -1,0 +1,434 @@
+//! Task-bound and legacy fixed operations share the same serialized slot
+//! admission. Neither a normal request nor its text confers an execution grant.
+use super::{DelegationLink, TaskRef, autonomous, ops, task_ref};
+use crate::engine::{ApiFailure, ServiceWork, auth, hub::AppendReceipt, service::ServiceExecutor};
+use crate::{Address, CommitteeId, Event, EventId, Kind, Name, NewEvent, SenatorName, Seq, meta};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+/// A pointer to one slot of an owner-installed grant. It carries no authority.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mandate {
+    pub policy_id: EventId,
+    pub slot: u8,
+}
+impl Mandate {
+    pub(in crate::engine) fn execution_id(&self) -> EventId {
+        EventId::derived(
+            self.policy_id.timestamp_ms(),
+            &format!("service-run:v1:{}:{}", self.policy_id, self.slot),
+        )
+    }
+    pub(super) fn key(&self) -> String {
+        format!("service-task:v1:{}:{}", self.policy_id, self.slot)
+    }
+}
+
+/// A dedicated, inert task. The id is the application's stable case key.
+/// A new submission reserves the slot but does not call the executor.
+#[derive(Clone, Debug)]
+pub struct SubmitBoundTask {
+    pub id: EventId,
+    pub mandate: Mandate,
+}
+pub struct ExecuteTask(pub TaskRef);
+/// Read only. None means there is no execution claim for this task.
+pub struct GetExecution(pub TaskRef);
+/// A read-only lookup for a slot, including legacy fixed runs.
+pub struct GetServiceRun {
+    pub committee: CommitteeId,
+    pub mandate: Mandate,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Execution {
+    pub id: EventId,
+    pub task: TaskRef,
+    pub mandate: Mandate,
+    pub receipt: Receipt,
+}
+
+/// Durable log positions. The raw return value belongs to the application.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Receipt {
+    pub claim: Seq,
+    pub outcome: Option<Seq>,
+    pub status: ServiceRunStatus,
+}
+/// The same policy and zero-based slot name the same run across restarts.
+#[derive(Clone, Debug)]
+pub struct RunServiceTask {
+    pub policy_id: EventId,
+    pub slot: u8,
+}
+
+/// A duplicate never retries side effects. An unfinished claim can mean
+/// concurrent work or interruption. Only the winning caller gets output.
+#[derive(Debug)]
+pub struct ServiceRun {
+    pub id: EventId,
+    pub duplicate: bool,
+    pub result: Option<Result<String, String>>,
+    pub status: ServiceRunStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServiceRunStatus {
+    Claimed,
+    Succeeded,
+    Failed,
+}
+
+procedure!(SubmitBoundTask => TaskRef, |input, ctx, p, caller| Box::pin(submit(input,None,ctx,p,caller)));
+procedure!(ExecuteTask => ServiceRun, |input, ctx, p, caller| Box::pin(async move {
+    let (mandate,link) = bound(ctx, p, caller, &input.0).await?;
+    run(mandate, Some(input.0), link, ctx, p, caller).await
+}));
+procedure!(RunServiceTask => ServiceRun, |input, ctx, p, caller| Box::pin(run(
+    Mandate{policy_id:input.policy_id,slot:input.slot},None,None,ctx,p,caller)));
+procedure!(GetExecution => Option<Execution>, |input, ctx, p, caller| Box::pin(async move {
+    let task = input.0;
+    let (mandate,_) = bound(ctx, p, caller, &task).await?;
+    let record = lookup(ctx, p, caller, &task.committee, &mandate).await?;
+    match record {
+        None => Ok(None),
+        Some((receipt, Some(saved))) if saved == task => Ok(Some(Execution {
+            id: mandate.execution_id(), task, mandate, receipt,
+        })),
+        _ => Err(mismatch()),
+    }
+}));
+procedure!(GetServiceRun => Option<Receipt>, |input, ctx, p, caller| Box::pin(async move {
+    Ok(lookup(ctx,p,caller,&input.committee,&input.mandate).await?.map(|(r,_)|r))
+}));
+
+pub(super) fn denied() -> ApiFailure {
+    ApiFailure::forbidden("service execution is outside the current grant")
+}
+fn mismatch() -> ApiFailure {
+    ApiFailure::conflict("execution receipt and task binding disagree")
+}
+pub(in crate::engine) fn outcome_id(id: &EventId) -> EventId {
+    EventId::derived(id.timestamp_ms(), &format!("service-result:v1:{id}"))
+}
+
+async fn authorize<'a>(
+    ctx: &'a ops::Context,
+    p: &ops::Person,
+    caller: Option<&CommitteeId>,
+    mandate: &Mandate,
+    bound: bool,
+) -> Result<&'a ServiceExecutor, ApiFailure> {
+    p.check(ctx)?;
+    let executor = ctx
+        .mandates
+        .executor(&mandate.policy_id)
+        .ok_or_else(denied)?;
+    let policy = &executor.policy;
+    let room = &policy.committee;
+    let roster = ctx.hub.roster_now();
+    let service = roster.named_speaker().ok_or_else(denied)?;
+    if executor.task_bound() != bound
+        || mandate.policy_id != policy.id
+        || mandate.slot >= policy.max_runs
+        || caller.is_some_and(|c| c != room)
+        || !executor.in_window()
+        || service.name() != &p.0
+        || roster.kind_of(service) != crate::SenatorKind::Service
+        || roster.owner_of(&policy.chair) != Some(&p.0)
+        || !ctx
+            .service_speaker
+            .as_ref()
+            .is_some_and(|s| s.permits(&p.0, room, &policy.chair))
+        || !auth::office(&roster, &p.0, service)
+    {
+        return Err(denied());
+    }
+    ctx.require_committee_access(p, room, caller).await?;
+    Ok(executor)
+}
+
+fn root_event(
+    service: &Name,
+    chair: &SenatorName,
+    room: &CommitteeId,
+    id: EventId,
+    m: &Mandate,
+    link: Option<&DelegationLink>,
+) -> NewEvent {
+    let mut marker = json!({"policy":m.policy_id,"slot":m.slot,"chair":chair});
+    if let Some(link) = link {
+        marker["delegation"] = json!(link);
+    }
+    NewEvent::new(
+        room.clone(),
+        Kind::Note,
+        Address::senior(service),
+        "Service task registered",
+    )
+    .with_id(id)
+    .with_meta(meta::ACTED_BY, json!(service))
+    .with_meta("service_task", marker)
+}
+
+// Never take execution authority from the shape of historical metadata.
+pub(super) async fn binding(
+    ctx: &ops::Context,
+    root: &Event,
+) -> Result<Option<(Mandate, Option<DelegationLink>)>, ApiFailure> {
+    let Some(marker) = root
+        .meta
+        .get("service_task")
+        .filter(|_| root.kind == Kind::Note)
+    else {
+        return Ok(None);
+    };
+    let Some(actor) = root.from.as_senator() else {
+        return Ok(None);
+    };
+    let Ok((policy_id, slot, chair)) =
+        serde_json::from_value::<(EventId, u8, SenatorName)>(json!([
+            marker["policy"],
+            marker["slot"],
+            marker["chair"]
+        ]))
+    else {
+        return Ok(None);
+    };
+    let m = Mandate { policy_id, slot };
+    let link = marker
+        .get("delegation")
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()
+        .map_err(|_| mismatch())?;
+    let event = root_event(
+        actor.name(),
+        &chair,
+        &root.committee,
+        root.id.clone(),
+        &m,
+        link.as_ref(),
+    );
+    let mut receipt = AppendReceipt::new(actor.name(), &event)?;
+    receipt.slot_key = Some(m.key());
+    if !AppendReceipt::matches(event, root) || !receipt.slot_reserved(&ctx.hub).await? {
+        return Ok(None);
+    }
+    Ok(Some((m, link)))
+}
+
+pub(super) async fn submit(
+    input: SubmitBoundTask,
+    link: Option<DelegationLink>,
+    ctx: &ops::Context,
+    p: &ops::Person,
+    caller: Option<&CommitteeId>,
+) -> Result<TaskRef, ApiFailure> {
+    let executor = authorize(ctx, p, caller, &input.mandate, true).await?;
+    let policy = &executor.policy;
+    autonomous::check_link(executor, link.as_ref())?;
+    // A caller-chosen case key must not occupy a claim or completion id.
+    if ctx.mandates.reserved(&policy.committee, &input.id) {
+        return Err(mismatch());
+    }
+    let epoch = ctx.hub.epoch().await?;
+    let root = root_event(
+        &p.0,
+        &policy.chair,
+        &policy.committee,
+        input.id,
+        &input.mandate,
+        link.as_ref(),
+    );
+    let mut receipt = AppendReceipt::new(&p.0, &root)?;
+    receipt.service_dispatch = Some((p.0.clone(), policy.chair.clone()));
+    receipt.service_expiry = Some(policy.expires_at);
+    receipt.slot_key = Some(input.mandate.key());
+    autonomous::guard(&mut receipt, executor, link);
+    let event = ctx.hub.service_note(root, receipt).await?.event;
+    Ok(TaskRef {
+        epoch,
+        committee: event.committee,
+        root: event.seq,
+        id: event.id,
+    })
+}
+
+pub(super) async fn bound(
+    ctx: &ops::Context,
+    p: &ops::Person,
+    caller: Option<&CommitteeId>,
+    task: &TaskRef,
+) -> Result<(Mandate, Option<DelegationLink>), ApiFailure> {
+    let root = task_ref::load(ctx, p, caller, task).await?;
+    if root.summary.from != Address::senior(&p.0) {
+        return Err(denied());
+    }
+    Ok((root.mandate.ok_or_else(denied)?, root.delegation))
+}
+
+// No live executor is needed to read one's own history. Never allocate a slot.
+async fn lookup(
+    ctx: &ops::Context,
+    p: &ops::Person,
+    caller: Option<&CommitteeId>,
+    room: &CommitteeId,
+    m: &Mandate,
+) -> Result<Option<(Receipt, Option<TaskRef>)>, ApiFailure> {
+    p.check(ctx)?;
+    ctx.require_committee_access(p, room, caller).await?;
+    let id = m.execution_id();
+    let Some(claim) = ctx.hub.get_by_id(room, &id).await? else {
+        p.check(ctx)?;
+        ctx.require_committee_access(p, room, caller).await?;
+        return Ok(None);
+    };
+    if claim.from != Address::senior(&p.0)
+        || !ctx
+            .hub
+            .roster_now()
+            .principal(&p.0)
+            .is_some_and(|principal| principal.kind == crate::PrincipalKind::Service)
+    {
+        return Err(denied());
+    }
+    let run = claim.meta.get("service_run").ok_or_else(mismatch)?;
+    if claim.thread.is_some()
+        || claim.kind != Kind::Note
+        || run["policy"] != json!(m.policy_id)
+        || run["slot"] != json!(m.slot)
+    {
+        return Err(mismatch());
+    }
+    let task = run
+        .get("task")
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()
+        .map_err(|_| mismatch())?;
+    let terminal = ctx.hub.get_by_id(room, &outcome_id(&id)).await?;
+    p.check(ctx)?;
+    ctx.require_committee_access(p, room, caller).await?;
+    let (status, outcome) = match terminal {
+        None => (ServiceRunStatus::Claimed, None),
+        Some(e) if e.thread == Some(claim.seq) && e.from == claim.from && e.kind == Kind::Note => {
+            let ok = e
+                .meta
+                .get("service_result")
+                .and_then(|x| x.as_bool())
+                .ok_or_else(mismatch)?;
+            (
+                if ok {
+                    ServiceRunStatus::Succeeded
+                } else {
+                    ServiceRunStatus::Failed
+                },
+                Some(e.seq),
+            )
+        }
+        _ => return Err(mismatch()),
+    };
+    Ok(Some((
+        Receipt {
+            claim: claim.seq,
+            outcome,
+            status,
+        },
+        task,
+    )))
+}
+
+async fn run(
+    m: Mandate,
+    task: Option<TaskRef>,
+    link: Option<DelegationLink>,
+    ctx: &ops::Context,
+    p: &ops::Person,
+    caller: Option<&CommitteeId>,
+) -> Result<ServiceRun, ApiFailure> {
+    let executor = authorize(ctx, p, caller, &m, task.is_some()).await?;
+    let policy = &executor.policy;
+    let room = &policy.committee;
+    autonomous::check_link(executor, link.as_ref())?;
+    let slot = m.slot;
+    let id = m.execution_id();
+    let outcome_id = outcome_id(&id);
+    let mut marker = json!({"policy":policy.id,"slot":slot,"chair":policy.chair});
+    if let Some(r) = &task {
+        marker["task"] = json!(r);
+    }
+    if let Some(link) = &link {
+        marker["delegation"] = json!(link);
+    }
+    let claim = NewEvent::new(
+        room.clone(),
+        Kind::Note,
+        Address::senior(&p.0),
+        "Service task claimed",
+    )
+    .with_id(id.clone())
+    .with_meta(meta::ACTED_BY, json!(p.0))
+    .with_meta("service_run", marker);
+    let mut receipt = AppendReceipt::new(&p.0, &claim)?;
+    receipt.service_dispatch = Some((p.0.clone(), policy.chair.clone()));
+    receipt.service_expiry = Some(policy.expires_at);
+    receipt.service_task = task.clone();
+    autonomous::guard(&mut receipt, executor, link.clone());
+    if ctx.hub.get_by_id(room, &outcome_id).await?.is_some()
+        && ctx.hub.get_by_id(room, &id).await?.is_none()
+    {
+        return Err(mismatch());
+    }
+    let accepted = ctx.hub.service_note(claim, receipt).await?;
+    if accepted.duplicate {
+        let (receipt, saved) = lookup(ctx, p, caller, room, &m)
+            .await?
+            .ok_or_else(mismatch)?;
+        if saved != task {
+            return Err(mismatch());
+        }
+        return Ok(ServiceRun {
+            id,
+            duplicate: true,
+            status: receipt.status,
+            result: None,
+        });
+    }
+    // The claim is durable. Never hand it out again, including after a crash.
+    p.check(ctx)?;
+    if !executor.in_window() {
+        return Err(denied());
+    }
+    let work = ServiceWork {
+        id: id.clone(),
+        slot,
+        service: p.0.clone(),
+        policy: policy.clone(),
+    };
+    let result = auth::consequence(async { executor.run(work, task, link).await }).await;
+    let ok = result.is_ok();
+    let note = NewEvent::new(
+        room.clone(),
+        Kind::Note,
+        Address::senior(&p.0),
+        if ok {
+            "Service task succeeded"
+        } else {
+            "Service task failed"
+        },
+    )
+    .with_id(outcome_id)
+    .in_thread(accepted.event.seq)
+    .with_meta("service_result", json!(ok));
+    let receipt = AppendReceipt::new(&p.0, &note)?;
+    auth::consequence(ctx.hub.service_note(note, receipt)).await?;
+    Ok(ServiceRun {
+        id,
+        duplicate: false,
+        status: if ok {
+            ServiceRunStatus::Succeeded
+        } else {
+            ServiceRunStatus::Failed
+        },
+        result: Some(result),
+    })
+}

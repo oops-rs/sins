@@ -1,0 +1,686 @@
+//! SQLite implementation of the log operations.
+use super::*;
+
+#[async_trait]
+impl LogStore for SqliteStore {
+    async fn acquire_engine(&self) -> Result<Option<EngineLease>, LogError> {
+        let Access::Raw(slot) = &self.access else {
+            return Err(engine_busy());
+        };
+        let slot = slot.clone().try_lock_owned().map_err(|_| engine_busy())?;
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let file = slot.as_ref().map(SqliteFile::lock_engine).transpose()?;
+            let (release, released) = oneshot::channel();
+            let owner = Arc::new(EngineLock {
+                _file: file,
+                _slot: slot,
+                _released: release,
+            });
+            Ok(Some(EngineLease {
+                store: Arc::new(SqliteStore {
+                    conn,
+                    access: Access::Engine(Arc::downgrade(&owner)),
+                }),
+                owner,
+                released,
+            }))
+        })
+        .await
+        .map_err(task_failed)?
+    }
+
+    async fn close(&self) -> Result<(), LogError> {
+        if matches!(self.access, Access::Engine(_)) {
+            return Err(LogError::Invalid(
+                "only the original SQLite store can close its connection".into(),
+            ));
+        }
+        // Aborting a caller cannot stop its spawn_blocking job. Serialize
+        // the final SQLite close with those jobs, even when actors retain
+        // handles. A queued job that acquires the mutex later sees None.
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = conn.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(db) = guard.take()
+                && let Err((db, error)) = db.close()
+            {
+                *guard = Some(db);
+                return Err(LogError::from(error));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(task_failed)?
+    }
+
+    async fn append(&self, event: NewEvent) -> Result<Appended, LogError> {
+        check_storable(&event)?;
+        self.run(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let appended = append_tx(&tx, event)?;
+            tx.commit()?;
+            Ok(appended)
+        })
+        .await
+    }
+
+    async fn append_bound(
+        &self,
+        event: NewEvent,
+        bindings: &[(String, serde_json::Value)],
+    ) -> Result<Option<Appended>, LogError> {
+        if bindings.is_empty() {
+            return self.append(event).await.map(Some);
+        }
+        check_storable(&event)?;
+        let bindings = bindings.to_vec();
+        self.run(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let change = bind_tx(&tx, bindings)?;
+            if change == BindingChange::Conflict {
+                tx.rollback()?;
+                return Ok(None);
+            }
+            let appended = append_tx(&tx, event.clone())?;
+            // Never adopt an old unbound event. Existing reservations without
+            // an event can be completed by a matching retry from an older log.
+            if appended.duplicate
+                && (change == BindingChange::Inserted
+                    || event.into_event(appended.event.seq, appended.event.ts) != appended.event)
+            {
+                tx.rollback()?;
+                return Ok(None);
+            }
+            tx.commit()?;
+            Ok(Some(appended))
+        })
+        .await
+    }
+
+    async fn read(
+        &self,
+        committee: &CommitteeId,
+        after: Seq,
+        limit: usize,
+    ) -> Result<Vec<Event>, LogError> {
+        let committee = committee.as_str().to_string();
+        self.run(move |conn| {
+            // Past i64::MAX nothing is stored.
+            let Ok(after) = seq_to_db(after) else {
+                return Ok(Vec::new());
+            };
+            events(
+                conn,
+                "SELECT envelope FROM events WHERE committee = ?1 AND seq > ?2 \
+                 ORDER BY seq LIMIT ?3",
+                params![committee, after, limit_to_db(limit)],
+            )
+        })
+        .await
+    }
+
+    async fn get(&self, committee: &CommitteeId, seq: Seq) -> Result<Option<Event>, LogError> {
+        let committee = committee.as_str().to_string();
+        self.run(move |conn| {
+            let Ok(seq) = seq_to_db(seq) else {
+                return Ok(None);
+            };
+            Ok(events(
+                conn,
+                "SELECT envelope FROM events WHERE committee = ?1 AND seq = ?2",
+                params![committee, seq],
+            )?
+            .pop())
+        })
+        .await
+    }
+
+    async fn get_by_id(
+        &self,
+        committee: &CommitteeId,
+        id: &EventId,
+    ) -> Result<Option<Event>, LogError> {
+        let committee = committee.to_string();
+        let id = id.to_string();
+        self.run(move |conn| stored_by_id(conn, &committee, &id))
+            .await
+    }
+
+    async fn head(&self, committee: &CommitteeId) -> Result<Seq, LogError> {
+        let committee = committee.as_str().to_string();
+        self.run(move |conn| seq_from_db(last_seq(conn, &committee)?))
+            .await
+    }
+
+    async fn committees(&self) -> Result<Vec<CommitteeId>, LogError> {
+        self.run(|conn| {
+            // BINARY collation is SQLite's default: byte order, as promised.
+            let mut stmt =
+                conn.prepare("SELECT committee FROM committee_heads ORDER BY committee")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.map(|name| decode_committee(name?)).collect()
+        })
+        .await
+    }
+
+    async fn cursor(
+        &self,
+        committee: &CommitteeId,
+        owner: &CursorOwner,
+        name: &str,
+    ) -> Result<Option<Seq>, LogError> {
+        let (committee, owner, name) = (
+            committee.as_str().to_string(),
+            owner.key(),
+            name.to_string(),
+        );
+        self.run(move |conn| {
+            let seq: Option<i64> = conn
+                .query_row(
+                    "SELECT seq FROM cursors WHERE committee = ?1 AND owner = ?2 AND name = ?3",
+                    [committee, owner, name],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            seq.map(seq_from_db).transpose()
+        })
+        .await
+    }
+
+    async fn set_cursor(
+        &self,
+        committee: &CommitteeId,
+        owner: &CursorOwner,
+        name: &str,
+        seq: Seq,
+    ) -> Result<(), LogError> {
+        let (committee, owner, name) = (
+            committee.as_str().to_string(),
+            owner.key(),
+            name.to_string(),
+        );
+        let seq = seq_to_db(seq)?;
+        self.run(move |conn| {
+            conn.execute(
+                "INSERT INTO cursors (committee, owner, name, seq) VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT (committee, owner, name) DO UPDATE SET seq = excluded.seq",
+                params![committee, owner, name, seq],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn epoch(&self) -> Result<String, LogError> {
+        self.run(|conn| Ok(conn.query_row("SELECT epoch FROM log_meta", [], |r| r.get(0))?))
+            .await
+    }
+
+    async fn thread(&self, committee: &CommitteeId, root: Seq) -> Result<Vec<Event>, LogError> {
+        let committee = committee.as_str().to_string();
+        self.run(move |conn| {
+            let Ok(root) = seq_to_db(root) else {
+                return Ok(Vec::new());
+            };
+            events(
+                conn,
+                "SELECT envelope FROM events \
+                 WHERE committee = ?1 AND (seq = ?2 OR (thread = ?2 AND seq > ?2)) ORDER BY seq",
+                params![committee, root],
+            )
+        })
+        .await
+    }
+
+    async fn bindings(&self) -> Result<Vec<Event>, LogError> {
+        self.run(|conn| {
+            events(
+                conn,
+                "SELECT envelope FROM events WHERE kind = 'binding' ORDER BY committee, seq",
+                [],
+            )
+        })
+        .await
+    }
+
+    async fn search(
+        &self,
+        committee: &CommitteeId,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<Event>, LogError> {
+        let terms = search_terms(query);
+        if terms.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let committee = committee.as_str().to_string();
+        self.run(move |conn| {
+            // Newest first; only a hit's envelope is decoded.
+            let mut stmt = conn.prepare_cached(
+                "SELECT body, envelope FROM events WHERE committee = ?1 ORDER BY seq DESC",
+            )?;
+            let mut rows = stmt.query([committee])?;
+            let mut hits = Vec::new();
+            while let Some(row) = rows.next()? {
+                if matches_terms(&row.get::<_, String>(0)?, &terms) {
+                    hits.push(decode_event(&row.get::<_, String>(1)?)?);
+                    if hits.len() == limit {
+                        break;
+                    }
+                }
+            }
+            Ok(hits)
+        })
+        .await
+    }
+
+    async fn put_mirror(&self, mirror: MirrorRef) -> Result<(), LogError> {
+        let seq = seq_to_db(mirror.seq)?;
+        self.run(move |conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO mirrors (committee, seq, platform, target, message_ref, thread_ref) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    mirror.committee.as_str(),
+                    seq,
+                    mirror.platform,
+                    mirror.target,
+                    mirror.message_ref,
+                    mirror.thread_ref,
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn mirrors_of_seq(
+        &self,
+        committee: &CommitteeId,
+        seq: Seq,
+        platform: &str,
+    ) -> Result<Vec<MirrorRef>, LogError> {
+        let (committee, platform) = (committee.as_str().to_string(), platform.to_string());
+        self.run(move |conn| {
+            let Ok(seq) = seq_to_db(seq) else {
+                return Ok(Vec::new());
+            };
+            let mut stmt = conn.prepare_cached(
+                "SELECT committee, seq, platform, target, message_ref, thread_ref FROM mirrors \
+                 WHERE committee = ?1 AND seq = ?2 AND platform = ?3 ORDER BY target",
+            )?;
+            let mut rows = stmt.query(params![committee, seq, platform])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(decode_mirror(row)?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn mirror_of_message(
+        &self,
+        platform: &str,
+        message_ref: &str,
+    ) -> Result<Option<MirrorRef>, LogError> {
+        let (platform, message_ref) = (platform.to_string(), message_ref.to_string());
+        self.run(move |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT committee, seq, platform, target, message_ref, thread_ref FROM mirrors \
+                 WHERE platform = ?1 AND message_ref = ?2 \
+                 ORDER BY committee, seq, target LIMIT 1",
+            )?;
+            let mut rows = stmt.query(params![platform, message_ref])?;
+            rows.next()?.map(decode_mirror).transpose()
+        })
+        .await
+    }
+
+    async fn record_heartbeat(
+        &self,
+        committee: &CommitteeId,
+        heartbeat: Heartbeat,
+        at: DateTime<Utc>,
+    ) -> Result<(), LogError> {
+        let committee = committee.as_str().to_string();
+        let cursor = seq_to_db(heartbeat.cursor)?;
+        self.run(move |conn| {
+            conn.execute(
+                "INSERT INTO heartbeats (committee, agent, sessions, delivered_seq, seen_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (committee, agent) DO UPDATE SET \
+                 sessions = excluded.sessions, delivered_seq = excluded.delivered_seq, \
+                 seen_at = excluded.seen_at",
+                params![
+                    committee,
+                    heartbeat.agent.to_string(),
+                    i64::from(heartbeat.sessions),
+                    cursor,
+                    time_to_db(at),
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn heartbeats(&self, committee: &CommitteeId) -> Result<Vec<HeartbeatRecord>, LogError> {
+        let committee = committee.clone();
+        self.run(move |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT agent, sessions, delivered_seq, seen_at FROM heartbeats \
+                 WHERE committee = ?1 ORDER BY agent",
+            )?;
+            let mut rows = stmt.query([committee.as_str()])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                let agent: SenatorName = row
+                    .get::<_, String>(0)?
+                    .parse()
+                    .map_err(|e| LogError::Corrupt(format!("heartbeat agent: {e}")))?;
+                let sessions: i64 = row.get(1)?;
+                out.push(HeartbeatRecord {
+                    committee: committee.clone(),
+                    heartbeat: Heartbeat {
+                        dir: None,
+                        branch: None,
+                        hosted: None,
+                        paused: false,
+                        agent: agent.clone(),
+                        sessions: u32::try_from(sessions)
+                            .map_err(|_| LogError::Corrupt(format!("sessions {sessions}")))?,
+                        cursor: seq_from_db(row.get(2)?)?,
+                        left: false,
+                    },
+                    agent,
+                    at: time_from_db(&row.get::<_, String>(3)?)?,
+                });
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn last_heartbeat(
+        &self,
+        committee: &CommitteeId,
+        agent: &SenatorName,
+    ) -> Result<Option<HeartbeatRecord>, LogError> {
+        let committee = committee.clone();
+        let agent = agent.clone();
+        self.run(move |conn| {
+            let row: Option<(i64, i64, String)> = conn
+                .query_row(
+                    "SELECT sessions, delivered_seq, seen_at FROM heartbeats \
+                     WHERE committee = ?1 AND agent = ?2",
+                    params![committee.as_str(), agent.to_string()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((sessions, delivered, seen_at)) = row else {
+                return Ok(None);
+            };
+            Ok(Some(HeartbeatRecord {
+                committee,
+                heartbeat: Heartbeat {
+                    dir: None,
+                    branch: None,
+                    hosted: None,
+                    paused: false,
+                    agent: agent.clone(),
+                    sessions: u32::try_from(sessions)
+                        .map_err(|_| LogError::Corrupt(format!("sessions {sessions}")))?,
+                    cursor: seq_from_db(delivered)?,
+                    left: false,
+                },
+                agent,
+                at: time_from_db(&seen_at)?,
+            }))
+        })
+        .await
+    }
+
+    async fn registry(&self, prefix: &str) -> Result<Vec<(String, serde_json::Value)>, LogError> {
+        let prefix = prefix.to_string();
+        self.run(move |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT key, value FROM registry WHERE substr(key, 1, ?2) = ?1 ORDER BY key",
+            )?;
+            let len = i64::try_from(prefix.len()).unwrap_or(i64::MAX);
+            let rows = stmt.query_map(params![prefix, len], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (key, text) = row?;
+                let value = serde_json::from_str(&text)
+                    .map_err(|e| LogError::Corrupt(format!("registry {key}: {e}")))?;
+                out.push((key, value));
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn registry_value(&self, key: &str) -> Result<Option<serde_json::Value>, LogError> {
+        let key = key.to_owned();
+        self.run(move |conn| {
+            let value: Option<String> = conn
+                .query_row("SELECT value FROM registry WHERE key = ?1", [&key], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            value
+                .map(|v| {
+                    serde_json::from_str(&v)
+                        .map_err(|e| LogError::Corrupt(format!("registry {key}: {e}")))
+                })
+                .transpose()
+        })
+        .await
+    }
+
+    async fn insert_registry(&self, key: &str, value: serde_json::Value) -> Result<bool, LogError> {
+        let key = key.to_owned();
+        self.run(move |conn| {
+            let inserted = conn.execute(
+                "INSERT INTO registry (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO NOTHING",
+                params![key, value.to_string()],
+            )?;
+            Ok(inserted == 1)
+        })
+        .await
+    }
+
+    async fn bind_registry(
+        &self,
+        entries: &[(String, serde_json::Value)],
+    ) -> Result<bool, LogError> {
+        if entries.is_empty() {
+            return Ok(true);
+        }
+        let entries = entries.to_vec();
+        self.run(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if bind_tx(&tx, entries)? == BindingChange::Conflict {
+                tx.rollback()?;
+                return Ok(false);
+            }
+            tx.commit()?;
+            Ok(true)
+        })
+        .await
+    }
+
+    async fn put_registry(
+        &self,
+        key: &str,
+        value: Option<serde_json::Value>,
+    ) -> Result<(), LogError> {
+        let key = key.to_string();
+        self.run(move |conn| {
+            match value {
+                Some(value) => conn.execute(
+                    "INSERT INTO registry (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![key, value.to_string()],
+                )?,
+                None => conn.execute("DELETE FROM registry WHERE key = ?1", [key])?,
+            };
+            Ok(())
+        })
+        .await
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum BindingChange {
+    Unchanged,
+    Inserted,
+    Conflict,
+}
+
+fn bind_tx(
+    tx: &rusqlite::Transaction<'_>,
+    entries: Vec<(String, serde_json::Value)>,
+) -> Result<BindingChange, LogError> {
+    let mut change = BindingChange::Unchanged;
+    for (key, value) in entries {
+        let inserted = tx.execute(
+            "INSERT INTO registry (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO NOTHING",
+            params![key, value.to_string()],
+        )?;
+        if inserted == 0 {
+            let text: String =
+                tx.query_row("SELECT value FROM registry WHERE key = ?1", [&key], |r| {
+                    r.get(0)
+                })?;
+            let prior: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|e| LogError::Corrupt(format!("registry {key}: {e}")))?;
+            if prior != value {
+                return Ok(BindingChange::Conflict);
+            }
+        } else {
+            change = BindingChange::Inserted;
+        }
+    }
+
+    Ok(change)
+}
+
+fn append_tx(tx: &rusqlite::Transaction<'_>, event: NewEvent) -> Result<Appended, LogError> {
+    let committee = event.committee.as_str().to_string();
+    let id = event.id.to_string();
+    if let Some(stored) = stored_by_id(tx, &committee, &id)? {
+        return Ok(Appended {
+            event: stored,
+            duplicate: true,
+        });
+    }
+    if let Some(receipt) = crate::storage::store::WebhookReceipt::of(&event) {
+        let envelope: Option<String> = tx
+            .query_row(
+                "SELECT envelope FROM events
+                     WHERE committee = ?1 AND from_addr GLOB 'trigger::*'
+                       AND from_addr = ?2 AND ts >= ?3
+                       AND json_extract(envelope, '$.meta.trigger.payload_sha256') IS NOT NULL
+                       AND (json_extract(envelope, '$.meta.trigger.delivery_id') = ?4
+                         OR json_extract(envelope, '$.meta.trigger.payload_sha256') = ?5)
+                     ORDER BY seq LIMIT 1",
+                params![
+                    committee,
+                    event.from.to_string(),
+                    time_to_db(receipt.since),
+                    receipt.delivery,
+                    receipt.digest
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(envelope) = envelope {
+            return Ok(Appended {
+                event: decode_event(&envelope)?,
+                duplicate: true,
+            });
+        }
+    }
+    let seq = last_seq(tx, &committee)? + 1;
+    tx.prepare_cached(
+        "INSERT INTO committee_heads (committee, last_seq) VALUES (?1, ?2) \
+         ON CONFLICT (committee) DO UPDATE SET last_seq = excluded.last_seq",
+    )?
+    .execute(params![committee, seq])?;
+    let stored = event.into_event(seq_from_db(seq)?, now());
+    let envelope = serde_json::to_string(&stored)
+        .map_err(|e| LogError::Invalid(format!("event does not serialize: {e}")))?;
+    let thread = stored.thread.map(seq_to_db).transpose()?;
+    tx.prepare_cached(
+        "INSERT INTO events (committee, seq, id, ts, kind, from_addr, thread, body, envelope) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+    )?
+    .execute(params![
+        committee,
+        seq,
+        id,
+        time_to_db(stored.ts),
+        stored.kind.as_str(),
+        stored.from.to_string(),
+        thread,
+        stored.body,
+        envelope,
+    ])?;
+    Ok(Appended {
+        event: stored,
+        duplicate: false,
+    })
+}
+
+fn last_seq(conn: &Connection, committee: &str) -> Result<i64, LogError> {
+    Ok(conn
+        .prepare_cached("SELECT last_seq FROM committee_heads WHERE committee = ?1")?
+        .query_row([committee], |row| row.get(0))
+        .optional()?
+        .unwrap_or(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Address, Kind};
+
+    #[tokio::test]
+    async fn event_insert_failure_rolls_back_both_reservations_and_head() -> Result<(), LogError> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("atomic.db");
+        let db = SqliteStore::open(&path).await?;
+        let room = CommitteeId::new("lab").unwrap();
+        let root = NewEvent::new(room.clone(), Kind::Note, Address::Committee, "test");
+        let bindings = ["receipt", "slot"].map(|key| (key.to_owned(), serde_json::json!(1)));
+        db.run(|conn| {
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER fail_bound BEFORE INSERT ON events
+                WHEN (SELECT count(*) FROM registry WHERE key IN ('receipt','slot')) = 2
+                BEGIN SELECT RAISE(ABORT, 'injected bound failure'); END;",
+            )?;
+            Ok(())
+        })
+        .await?;
+        let error = db.append_bound(root.clone(), &bindings).await.unwrap_err();
+        assert!(
+            error.to_string().contains("injected bound failure"),
+            "{error}"
+        );
+        db.close().await?;
+        let db = SqliteStore::open(&path).await?;
+        for (key, _) in &bindings {
+            assert!(db.registry_value(key).await?.is_none());
+        }
+        assert_eq!(db.head(&room).await?, Seq::ZERO);
+        assert!(db.get_by_id(&room, &root.id).await?.is_none());
+        let stored = db.append_bound(root, &bindings).await?.unwrap();
+        assert!(!stored.duplicate);
+        assert_eq!(stored.event.seq, Seq(1));
+        Ok(())
+    }
+}

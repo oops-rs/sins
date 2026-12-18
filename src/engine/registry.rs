@@ -1,0 +1,289 @@
+//! What the server keeps in the store's registry beside the log
+//! ([`LogStore::registry`]): facts that are no committee's events and must
+//! survive a restart.
+//!
+//! | Key | Value |
+//! | --- | --- |
+//! | `seat:<agent>` | `{"owner": "<principal>"}`: who runs the agent |
+//! | `secretaries:<senator>` | `["<secretary>", ...]`, in order |
+//! | `execution-proxies:<person>` | Grants paired with that person's registered secretaries |
+//! | `secretary-team:<person>` | `["<coding-session>", ...]`, in order |
+//! | `child:<name>` | a [`ChildSenate`] |
+//! | `note:<key>` | `true`: a start note already said once |
+//! | `committee-aliases` | `{"<committee>": {"<alias>": "<agent>"}}` ([`CommitteeAliases`]) |
+//! | `senator-aliases` | `{"<alias>": "<agent>"}`: the Senate-wide aliases of before, until migrated |
+//!
+//! Configuration seeds the roster; what was registered at runtime is
+//! loaded over it at start.
+
+use std::collections::BTreeMap;
+
+use crate::alias::CommitteeAliases;
+use crate::api::{ChildSenate, ExecutionProxyGrant};
+use crate::storage::{LogError, LogStore};
+use crate::{Name, SenatorName};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub(crate) const SEAT: &str = "seat:";
+pub(crate) const SECRETARIES: &str = "secretaries:";
+pub(crate) const EXECUTION_PROXIES: &str = "execution-proxies:";
+const SECRETARY_TEAM: &str = "secretary-team:";
+pub(crate) const CHILD: &str = "child:";
+pub(crate) const NOTE: &str = "note:";
+pub(crate) const APPEND_RECEIPT: &str = "append-receipt:";
+const INTELLIGENT_GRANT: &str = "intelligent-grant:";
+
+/// These records are written through the server's checked operations. A
+/// component's generic Hub storage must not grant or revoke authority.
+pub(crate) fn is_privileged(key: &str) -> bool {
+    matches!(key, COMMITTEE_ALIASES | GLOBAL_ALIASES)
+        || [
+            SEAT,
+            SECRETARIES,
+            EXECUTION_PROXIES,
+            SECRETARY_TEAM,
+            CHILD,
+            APPEND_RECEIPT,
+            INTELLIGENT_GRANT,
+            "order-intake-grant:",
+        ]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+}
+
+/// `seat:<agent>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SeatRecord {
+    pub owner: Name,
+}
+
+/// Keep a valid key even when its value is damaged. Dropping the key
+/// could free a taken name or reinstate a configured grant.
+async fn entries<K, V>(store: &dyn LogStore, prefix: &str) -> Result<Vec<(K, Option<V>)>, LogError>
+where
+    K: std::str::FromStr,
+    V: serde::de::DeserializeOwned,
+{
+    let mut out = Vec::new();
+    for (key, value) in store.registry(prefix).await? {
+        let Some(raw) = key.strip_prefix(prefix) else {
+            continue;
+        };
+        let Ok(k) = raw.parse::<K>() else {
+            tracing::warn!(%key, "registry key does not name what it should; skipped");
+            continue;
+        };
+        let decoded = serde_json::from_value::<V>(value).inspect_err(|e| {
+            tracing::warn!(%key, "registry entry does not decode: {e}");
+        });
+        out.push((k, decoded.ok()));
+    }
+    Ok(out)
+}
+
+pub(crate) async fn seats(
+    store: &dyn LogStore,
+) -> Result<Vec<(SenatorName, Option<Name>)>, LogError> {
+    Ok(entries::<SenatorName, SeatRecord>(store, SEAT)
+        .await?
+        .into_iter()
+        .map(|(agent, record)| (agent, record.map(|r| r.owner)))
+        .collect())
+}
+
+/// Only the first registration can establish ownership. A cancelled
+/// request may already have persisted it before publishing to the roster.
+pub(crate) async fn put_seat(
+    store: &dyn LogStore,
+    agent: &SenatorName,
+    owner: &Name,
+) -> Result<(), LogError> {
+    let record = SeatRecord {
+        owner: owner.clone(),
+    };
+    let key = format!("{SEAT}{agent}");
+    let value = serde_json::to_value(&record).map_err(|e| LogError::Invalid(e.to_string()))?;
+    if store.insert_registry(&key, value).await?
+        || store
+            .registry_value(&key)
+            .await?
+            .and_then(|v| serde_json::from_value(v).ok())
+            == Some(record)
+    {
+        return Ok(());
+    }
+    Err(LogError::Invalid(format!("seat {agent} already reserved")))
+}
+
+pub(crate) async fn secretaries(
+    store: &dyn LogStore,
+) -> Result<Vec<(SenatorName, Vec<SenatorName>)>, LogError> {
+    Ok(entries(store, SECRETARIES)
+        .await?
+        .into_iter()
+        .map(|(principal, list)| (principal, list.unwrap_or_default()))
+        .collect())
+}
+
+pub(crate) async fn put_secretaries(
+    store: &dyn LogStore,
+    principal: &SenatorName,
+    secretaries: &[SenatorName],
+) -> Result<(), LogError> {
+    // An empty list overrides a configured default on restart.
+    let value = serde_json::to_value(secretaries).unwrap_or(Value::Null);
+    store
+        .put_registry(&format!("{SECRETARIES}{principal}"), Some(value))
+        .await
+}
+
+pub(crate) async fn execution_proxies(
+    store: &dyn LogStore,
+) -> Result<BTreeMap<SenatorName, Vec<ExecutionProxyGrant>>, LogError> {
+    Ok(entries(store, EXECUTION_PROXIES)
+        .await?
+        .into_iter()
+        .map(|(principal, grants)| (principal, grants.unwrap_or_default()))
+        .collect())
+}
+
+pub(crate) async fn put_execution_proxies(
+    store: &dyn LogStore,
+    principal: &SenatorName,
+    grants: &[ExecutionProxyGrant],
+) -> Result<(), LogError> {
+    let value = serde_json::to_value(grants).unwrap_or(Value::Null);
+    store
+        .put_registry(&format!("{EXECUTION_PROXIES}{principal}"), Some(value))
+        .await
+}
+
+pub(crate) async fn secretary_teams(
+    store: &dyn LogStore,
+) -> Result<Vec<(SenatorName, Vec<SenatorName>)>, LogError> {
+    Ok(entries(store, SECRETARY_TEAM)
+        .await?
+        .into_iter()
+        .filter_map(|(principal, members)| members.map(|members| (principal, members)))
+        .collect())
+}
+
+/// A worker grant can outlive the worker's seat record. Preserve the name
+/// without decoding the task module's private grant data.
+pub(crate) async fn granted_workers(store: &dyn LogStore) -> Result<Vec<SenatorName>, LogError> {
+    Ok(entries::<SenatorName, Value>(store, INTELLIGENT_GRANT)
+        .await?
+        .into_iter()
+        .map(|(worker, _)| worker)
+        .collect())
+}
+
+#[cfg(feature = "host")]
+pub(crate) async fn team_members(
+    store: &dyn LogStore,
+    person: &SenatorName,
+) -> Result<Vec<SenatorName>, LogError> {
+    let key = format!("{SECRETARY_TEAM}{person}");
+    let Some((_, value)) = store
+        .registry(&key)
+        .await?
+        .into_iter()
+        .find(|(k, _)| k == &key)
+    else {
+        return Ok(Vec::new());
+    };
+    serde_json::from_value(value).map_err(|e| LogError::Invalid(e.to_string()))
+}
+
+#[cfg(feature = "host")]
+pub(crate) async fn put_team_members(
+    store: &dyn LogStore,
+    person: &SenatorName,
+    members: &[SenatorName],
+) -> Result<(), LogError> {
+    let value = (!members.is_empty())
+        .then(|| serde_json::to_value(members))
+        .transpose()
+        .map_err(|e| LogError::Invalid(e.to_string()))?;
+    store
+        .put_registry(&format!("{SECRETARY_TEAM}{person}"), value)
+        .await
+}
+
+pub(crate) async fn children(
+    store: &dyn LogStore,
+) -> Result<BTreeMap<Name, ChildSenate>, LogError> {
+    Ok(entries::<Name, ChildSenate>(store, CHILD)
+        .await?
+        .into_iter()
+        .filter_map(|(name, child)| child.map(|child| (name, child)))
+        .collect())
+}
+
+#[cfg(feature = "host")]
+pub(crate) async fn put_child(store: &dyn LogStore, child: &ChildSenate) -> Result<(), LogError> {
+    store
+        .put_registry(
+            &format!("{CHILD}{}", child.name),
+            Some(serde_json::to_value(child).unwrap_or(Value::Null)),
+        )
+        .await
+}
+
+/// Whether the note `key` was said before; marks it said. A store that
+/// keeps no registry says every note at every start.
+pub(crate) async fn first_time(store: &dyn LogStore, key: &str) -> bool {
+    let key = format!("{NOTE}{key}");
+    match store.registry(&key).await {
+        Ok(found) if found.iter().any(|(k, _)| k == &key) => false,
+        _ => {
+            if let Err(e) = store.put_registry(&key, Some(Value::Bool(true))).await {
+                tracing::debug!(%key, "the note will be said again next start: {e}");
+            }
+            true
+        }
+    }
+}
+
+const COMMITTEE_ALIASES: &str = "committee-aliases";
+const GLOBAL_ALIASES: &str = "senator-aliases";
+
+/// Every committee's senator aliases. One registry write replaces the whole
+/// table, so a changed alias and the release of the one it replaced land
+/// together.
+pub(crate) async fn aliases(store: &dyn LogStore) -> Result<CommitteeAliases, LogError> {
+    match entry(store, COMMITTEE_ALIASES).await? {
+        Some(value) => serde_json::from_value(value).map_err(|e| LogError::Invalid(e.to_string())),
+        None => Ok(CommitteeAliases::new()),
+    }
+}
+
+pub(crate) async fn put_aliases(
+    store: &dyn LogStore,
+    aliases: &CommitteeAliases,
+) -> Result<(), LogError> {
+    let value = serde_json::to_value(aliases).map_err(|e| LogError::Invalid(e.to_string()))?;
+    store.put_registry(COMMITTEE_ALIASES, Some(value)).await
+}
+
+/// The Senate-wide aliases kept before aliases were per committee, while
+/// they wait to be migrated (see [`crate::engine::hub::ServerHub::migrate_global_aliases`]).
+pub(crate) async fn global_aliases(
+    store: &dyn LogStore,
+) -> Result<Option<BTreeMap<SenatorName, SenatorName>>, LogError> {
+    entry(store, GLOBAL_ALIASES)
+        .await?
+        .map(|value| serde_json::from_value(value).map_err(|e| LogError::Invalid(e.to_string())))
+        .transpose()
+}
+
+/// Forget the Senate-wide aliases, once the per-committee table holding
+/// them is written.
+pub(crate) async fn drop_global_aliases(store: &dyn LogStore) -> Result<(), LogError> {
+    store.put_registry(GLOBAL_ALIASES, None).await
+}
+
+async fn entry(store: &dyn LogStore, key: &str) -> Result<Option<Value>, LogError> {
+    store.registry_value(key).await
+}

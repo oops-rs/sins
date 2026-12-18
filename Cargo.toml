@@ -1,0 +1,78 @@
+[package]
+name = "sins"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+description = "SINS Is Not Senate — coordination contracts, event storage and an embedded runtime"
+repository = "https://github.com/oops-rs/sins"
+documentation = "https://docs.rs/sins"
+readme = "README.md"
+keywords = ["agents", "coordination", "governance", "event-log", "embedded"]
+categories = ["asynchronous", "data-structures"]
+include = ["src/**", "tests/**", "examples/**", "README.md", "docs/architecture.md", "CHANGELOG.md", "LICENSE", "Cargo.lock"]
+
+[package.metadata.docs.rs]
+features = ["assembly"]
+
+[[example]]
+name = "embedded"
+required-features = ["memory"]
+
+[features]
+default = []
+# Explicit, trusted in-process transport host (no network stack).
+host = ["embedded", "dep:ring", "dep:subtle"]
+# Only the trusted daemon assembly needs component capabilities.
+assembly = ["host"]
+# Internal tests exercise administrative operations through fixtures.
+fixture = ["assembly"]
+log = ["dep:libc", "dep:rusqlite", "dep:tracing", "tokio/rt"]
+
+# Preserve embedded's disk support. Memory alone enables the same engine
+# without SQLite, unless a second consumer also enables log.
+embedded = ["memory", "log"]
+memory = [
+    "dep:tracing", "tokio/macros", "tokio/rt-multi-thread", "tokio/time",
+    "dep:anyhow", "dep:futures", "dep:getrandom", "dep:ractor",
+]
+
+[dependencies]
+anyhow = { version = "1", optional = true }
+futures = { version = "0.3", optional = true }
+getrandom = { version = "0.4", optional = true }
+ractor = { version = "0.16.5", optional = true }
+ring = { version = "0.17", optional = true }
+subtle = { version = "2", optional = true }
+
+async-trait = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+chrono-tz = { version = "0.10", default-features = false, features = ["std", "serde"] }
+hex = "0.4"
+rusqlite = { version = "0.39", features = ["bundled"], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", default-features = false, features = ["sync"], optional = true }
+tracing = { version = "0.1", optional = true }
+ulid = { version = "1", features = ["serde"] }
+unicode-general-category = "1.1"
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[profile.dev]
+debug = false
+split-debuginfo = "off"
+
+[profile.test]
+debug = false
+split-debuginfo = "off"

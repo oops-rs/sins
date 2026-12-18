@@ -1,0 +1,22 @@
+[package]
+name = "kernel-consumer"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[workspace]
+
+[dependencies]
+sins = { path = "../..", features = ["embedded"] }
+async-trait = "0.1"
+futures = "0.3"
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+debug = false
+split-debuginfo = "off"
