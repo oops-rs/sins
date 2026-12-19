@@ -26,7 +26,7 @@ kernel_id=$(cargo pkgid --locked --manifest-path "$scratch/kernel/Cargo.toml" -p
 
 # The consumers use ../.. as their dependency. Recreate that layout outside
 # the checkout so missing packaged sources cannot fall back to the workspace.
-for app in standalone embedded exchange; do
+for app in standalone embedded exchange personal; do
   source="verification/$app"
   consumer="$scratch/kernel/$source"
   mkdir -p "$consumer"

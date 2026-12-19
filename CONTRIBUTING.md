@@ -14,6 +14,7 @@ cargo test --locked --features embedded
 cargo test --locked --features assembly
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --manifest-path verification/embedded/Cargo.toml
+cargo test --locked --manifest-path verification/personal/Cargo.toml --all-targets
 ```
 
 For a public API or packaging change, check the actual archive from a clean checkout with Bash.
