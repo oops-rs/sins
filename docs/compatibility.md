@@ -165,3 +165,14 @@ exercises abrupt exit before a reply, a reply written via the older SDK, new
 credentials on restart, scope checks, request conflicts and single-root
 replay. There is no automatic network enrollment. The stdio test uses direct RPC routes. See [Federation](federation.md)
 for the separate opt-in treaty flow and its verification limits.
+
+### Personal Secretary authorization (unreleased)
+
+The new execution mode `personal_secretary` extends the Rust enum. Update
+exhaustive matches and require a fresh delegation permit for both the personal
+root and its children. Older hosts cannot interpret the mode or retire these
+grants on team changes. Revoke grants before a downgrade and avoid managing
+appointments with mixed versions. No SQLite schema change is required.
+An existing personal appointment now gives no implicit intelligent task
+access through its owner's Speaker role. Configure an explicit intelligent
+grant if the worker still needs those tasks. Desk appointments stay separate.

@@ -108,7 +108,7 @@ impl ServerHub {
         principal: SenatorName,
         request: SetSecretarySession,
     ) -> Result<Secretaries, SecretaryWorkError> {
-        let _guard = self.secretary_gate.lock().await;
+        let guard = self.secretary_gate.clone().lock_owned().await;
         let roster = self.roster_now();
         if &principal != person || !roster.is_person(&principal) {
             return Err(SecretaryWorkError::Forbidden(format!(
@@ -132,13 +132,26 @@ impl ServerHub {
             .map_err(log_error)?;
         if request.appointed && !list.contains(&senator) {
             self.clear_retired_assignments(&principal, &senator).await?;
-            list.push(senator);
+            list.push(senator.clone());
         } else if !request.appointed {
             list.retain(|member| member != &senator);
         }
-        registry::put_team_members(self.store.as_ref(), &principal, &list)
-            .await
-            .map_err(log_error)?;
+        // A cancelled caller must not release either gate while a blocking
+        // registry write is outstanding. Retire authority before membership.
+        let personal = self.seats.personal_gate.clone().write_owned().await;
+        let store = self.store.clone();
+        let owner = principal.clone();
+        let mut list = tokio::spawn(async move {
+            let _guards = (guard, personal);
+            if !request.appointed {
+                crate::engine::personal::dismiss(store.as_ref(), owner.name(), &senator).await?;
+            }
+            registry::put_team_members(store.as_ref(), &owner, &list).await?;
+            Ok::<_, crate::storage::LogError>(list)
+        })
+        .await
+        .map_err(|e| HubError::Other(Box::new(e)))?
+        .map_err(log_error)?;
         list.retain(|member| session_owner(&roster, member).is_some());
         Ok(Secretaries::from_iter(
             (!list.is_empty()).then_some((principal, list)),

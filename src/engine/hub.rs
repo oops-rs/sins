@@ -65,6 +65,8 @@ pub mod intelligent_work;
 mod joint;
 mod naming;
 pub mod orders;
+#[cfg(feature = "host")]
+pub(crate) mod personal_api;
 pub(crate) mod secretary;
 #[cfg(feature = "host")]
 mod secretary_work;

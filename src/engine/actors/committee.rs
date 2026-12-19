@@ -59,6 +59,7 @@ use super::presence::{ConnId, Presence};
 use super::proxy::{AgentProxy, ProxyArgs, ProxyMsg};
 use crate::engine::chairs::ChairView;
 use crate::engine::hub::AppendReceipt;
+use crate::engine::personal;
 use crate::engine::seats::Seats;
 use crate::procedure::{DelegationLink, TaskRef};
 
@@ -470,13 +471,39 @@ impl CommitteeState {
 
     /// Serialized with revocations and seat changes. Read the durable
     /// thread even on duplicate admission and after a lost append reply.
+    async fn current_personal(
+        &self,
+        mandate: &crate::engine::delegation::Mandate<'_>,
+    ) -> Result<bool, LogError> {
+        let Some((actor, id, slot)) = mandate.personal() else {
+            return Ok(true);
+        };
+        let Some(g) = personal::load(self.args.store.as_ref(), &id).await? else {
+            return Ok(false);
+        };
+        Ok(g.principal == mandate.owner
+            && g.committee == self.args.committee
+            && g.secretary == actor
+            && g.chair == *mandate.chair
+            && slot < g.max_requests
+            && mandate.root.id == personal::root_id(&id, slot)
+            && mandate.budget.limit <= g.max_children
+            && mandate.budget.expires_at <= g.expires_at
+            && !self.seats.is_unseated(&actor)
+            && !self.seats.is_unseated(&g.chair))
+    }
+
     async fn delegation_permit(
         &self,
         event: &Event,
         parent: Seq,
         issuing: bool,
     ) -> Result<Option<crate::DelegationPermit>, LogError> {
-        let mut history = self.args.store.thread(&self.args.committee, parent).await?;
+        let mut history = if issuing && event.thread.is_none() {
+            vec![event.clone()]
+        } else {
+            self.args.store.thread(&self.args.committee, parent).await?
+        };
         if issuing && !history.iter().any(|e| e.id == event.id) {
             if history
                 .iter()
@@ -489,7 +516,14 @@ impl CommitteeState {
         let Some(mandate) = crate::engine::delegation::Mandate::read(&history) else {
             return Ok(None);
         };
+        if event.id != mandate.grant.id
+            && let Some(worker) = event.to.first().and_then(Address::as_senator)
+            && personal::privileged(self.args.store.as_ref(), worker).await?
+        {
+            return Ok(None);
+        }
         if (!issuing && self.delegations.get(&mandate.grant.id).is_none())
+            || !self.current_personal(&mandate).await?
             || self.chair.since() > mandate.grant.seq
             || self.archive.archived().is_some()
             || !self.visibility.allows_person(&mandate.owner)
@@ -520,12 +554,14 @@ impl CommitteeState {
             &auth,
             event.thread,
             event.meta.contains_key(crate::meta::DELEGATION_BUDGET),
+            seq,
         ) else {
             return Ok(None);
         };
         if &auth.authorized_by != owner {
             return Ok(None);
         }
+        let _gate = self.args.seats.personal_gate.read().await;
         self.delegation_permit(&event, parent, false).await
     }
 
@@ -558,7 +594,8 @@ impl CommitteeState {
             .is_some_and(|prior| prior.meta.contains_key(crate::meta::DELEGATION_PENDING));
         let roster = self.args.seats.snapshot();
         // Held children still require a valid parent and the same owner.
-        if worker == mandate.chair
+        if !self.current_personal(&mandate).await?
+            || worker == mandate.chair
             || roster.owner_of(worker) != Some(&mandate.owner)
             || self.chair.since() > mandate.grant.seq
             || !self.visibility.allows_person(&mandate.owner)
@@ -574,7 +611,9 @@ impl CommitteeState {
         {
             return Err(lapsed());
         }
-        let held = held || crate::engine::delegation::privileged(&roster, &mandate.owner, worker);
+        let held = held
+            || crate::engine::delegation::privileged(&roster, &mandate.owner, worker)
+            || personal::privileged(self.args.store.as_ref(), worker).await?;
         let usage = mandate.allocate(assignments, joined, held, event)?;
         Ok(Some((parent, usage)))
     }
@@ -684,17 +723,35 @@ impl CommitteeState {
             return Ok(());
         };
         let issuing = event.meta.contains_key(crate::meta::DELEGATION_BUDGET);
-        let Some(parent) = crate::engine::delegation::parent(&auth, event.thread, issuing) else {
+        let Some(parent) =
+            crate::engine::delegation::parent(&auth, event.thread, issuing, self.fanned.next())
+        else {
             return Ok(());
         };
         if issuing
-            && self
+            && let Some(prior) = self
                 .args
                 .store
                 .get_by_id(&event.committee, &event.id)
                 .await?
-                .is_some()
         {
+            if event.thread.is_some() {
+                return Ok(());
+            }
+            // The slot ID fixes one exact personal request. Recompute neither
+            // the stored expiry nor the child count on retry.
+            let mut retry = event.clone();
+            if let Some(budget) = prior.meta.get(crate::meta::DELEGATION_BUDGET) {
+                retry
+                    .meta
+                    .insert(crate::meta::DELEGATION_BUDGET.into(), budget.clone());
+            }
+            if retry.into_event(prior.seq, prior.ts) != prior {
+                return Err(LogError::Invalid(APPEND_CONFLICT.into()));
+            }
+            self.delegation_permit(&prior, prior.seq, false)
+                .await?
+                .ok_or_else(|| LogError::Invalid(crate::engine::delegation::LAPSED.into()))?;
             return Ok(());
         }
         let candidate = event
@@ -1875,6 +1932,30 @@ impl Actor for CommitteeActor {
                     reply_or_log(reply, Err(error));
                     return Ok(());
                 }
+                // Check the durable task under this writer's serialization,
+                // before the final asynchronous credential check. Never ask
+                // our own mailbox for the thread.
+                if let Some(binding) = &receipt
+                    && let Err(error) = state.check_service_task(binding, &event).await
+                {
+                    reply_or_log(reply, Err(error));
+                    return Ok(());
+                }
+                if let Some(proof) = &proof
+                    && let Err(reason) = proof.check(|| state.args.seats.snapshot()).await
+                {
+                    reply_or_log(reply, Err(LogError::Invalid(reason.into())));
+                    return Ok(());
+                }
+                // Never wait on a host verifier while holding the personal grant lock.
+                // Serialize dismissal and revocation through durable admission.
+                let _personal = if event.meta.contains_key(crate::meta::DELEGATION_PENDING)
+                    || event.meta.contains_key(crate::meta::DELEGATION_BUDGET)
+                {
+                    Some(state.args.seats.personal_gate.clone().read_owned().await)
+                } else {
+                    None
+                };
                 let usage = match state.allocate_delegation(&mut event).await {
                     Ok(usage) => usage,
                     Err(error) => {
@@ -1907,31 +1988,15 @@ impl Actor for CommitteeActor {
                     reply_or_log(reply, Err(error));
                     return Ok(());
                 }
-                // Check the durable task under this writer's serialization,
-                // before the final asynchronous credential check. Never ask
-                // our own mailbox for the thread.
-                if let Some(binding) = &receipt
-                    && let Err(error) = state.check_service_task(binding, &event).await
+                if proof
+                    .as_ref()
+                    .is_some_and(|p| !p.grants_current(&state.args.seats.snapshot(), &event))
                 {
-                    reply_or_log(reply, Err(error));
+                    reply_or_log(
+                        reply,
+                        Err(LogError::Invalid(crate::engine::auth::GRANT_LAPSED.into())),
+                    );
                     return Ok(());
-                }
-                // Last admission point before handing off to storage. Once
-                // handed off, revocation or client cancellation cannot undo
-                // an append that may already have become durable.
-                if let Some(proof) = &proof {
-                    if let Err(reason) = proof.check(|| state.args.seats.snapshot()).await {
-                        reply_or_log(reply, Err(LogError::Invalid(reason.into())));
-                        return Ok(());
-                    }
-                    // After the verifier: the roster it could have waited on.
-                    if !proof.grants_current(&state.args.seats.snapshot(), &event) {
-                        reply_or_log(
-                            reply,
-                            Err(LogError::Invalid(crate::engine::auth::GRANT_LAPSED.into())),
-                        );
-                        return Ok(());
-                    }
                 }
                 // The writer owns chair, visibility and seat transitions. Check after
                 // the last verifier await, before even reserving the receipt ID.

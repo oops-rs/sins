@@ -21,7 +21,7 @@ pub struct Delegation {
 pub const DEFAULT_LIMIT: u8 = 8;
 pub const DEFAULT_TTL_SECS: u32 = 86_400;
 
-/// The server stamps this on a direct grant. Limits are immutable, even if
+/// The server stamps this on a direct decision or personal root. Limits are immutable, even if
 /// the server policy changes before a retry or after a restart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DelegationBudget {
@@ -69,9 +69,19 @@ pub fn is_self_request(kind: &Kind, from: &Address, to: &[Address]) -> bool {
     *kind == Kind::Request && from.as_senator().is_some() && to.contains(from)
 }
 
+/// ID of the committee event that supplies the budget. For personal
+/// requests this is the root itself, distinct from the registry grant.
 pub fn grant_id(event: &Event) -> Option<EventId> {
     match ExecutionAuthPayload::of(event)?.mode {
         ExecutionAuthMode::Delegated { grant_id, .. } => Some(grant_id),
+        ExecutionAuthMode::PersonalSecretary { secretary, .. }
+            if event.kind == Kind::Request
+                && event.thread.is_none()
+                && event.from == Address::senator(&secretary)
+                && event.meta.contains_key(crate::meta::DELEGATION_BUDGET) =>
+        {
+            Some(event.id.clone())
+        }
         _ => None,
     }
 }

@@ -28,6 +28,24 @@ pub struct SetSecretarySession {
     pub appointed: bool,
 }
 
+/// Human-issued authority for one owned personal session to originate bounded
+/// requests to one owned Chair. An ID identifies immutable terms for one
+/// appointment. Replacing the terms or reappointing requires a fresh ID.
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SecretaryGrant {
+    pub id: EventId,
+    pub principal: crate::Name,
+    pub secretary: SenatorName,
+    pub committee: CommitteeId,
+    pub chair: SenatorName,
+    pub expires_at: DateTime<Utc>,
+    /// Number of distinct root requests across this grant's lifetime.
+    pub max_requests: u32,
+    /// Maximum children per root, zero for roots without onward delegation.
+    pub max_children: u8,
+}
+
 /// Which intelligent capability a delegated task requires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

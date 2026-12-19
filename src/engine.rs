@@ -27,6 +27,7 @@ pub mod host;
 mod hub;
 mod office;
 mod ops;
+pub(crate) mod personal;
 pub mod procedure;
 mod registry;
 mod rules;

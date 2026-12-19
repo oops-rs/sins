@@ -1,6 +1,7 @@
 use super::{ApiFailure, Context, Person};
 use crate::SenatorName;
 use crate::api::Secretaries;
+pub use crate::engine::hub::personal_api::{dispatch, issue_grant, revoke_grant};
 use crate::secretary_work::{
     SecretaryReminder, SecretaryWorkOp, SecretaryWorkReply, SecretaryWorkRequest,
     SecretaryWorkUpdate, SetSecretarySession,

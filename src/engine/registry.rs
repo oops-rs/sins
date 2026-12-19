@@ -9,6 +9,8 @@
 //! | `secretaries:<senator>` | `["<secretary>", ...]`, in order |
 //! | `execution-proxies:<person>` | Grants paired with that person's registered secretaries |
 //! | `secretary-team:<person>` | `["<coding-session>", ...]`, in order |
+//! | `personal-id:<id>` | permanent reservation pointing to a secretary session |
+//! | `personal-grants:<session>` | personal grants for this session |
 //! | `child:<name>` | a [`ChildSenate`] |
 //! | `note:<key>` | `true`: a start note already said once |
 //! | `committee-aliases` | `{"<committee>": {"<alias>": "<agent>"}}` ([`CommitteeAliases`]) |
@@ -222,18 +224,12 @@ pub(crate) async fn granted_workers(store: &dyn LogStore) -> Result<Vec<SenatorN
         .collect())
 }
 
-#[cfg(feature = "host")]
 pub(crate) async fn team_members(
     store: &dyn LogStore,
     person: &SenatorName,
 ) -> Result<Vec<SenatorName>, LogError> {
     let key = format!("{SECRETARY_TEAM}{person}");
-    let Some((_, value)) = store
-        .registry(&key)
-        .await?
-        .into_iter()
-        .find(|(k, _)| k == &key)
-    else {
+    let Some(value) = store.registry_value(&key).await? else {
         return Ok(Vec::new());
     };
     serde_json::from_value(value).map_err(|e| LogError::Invalid(e.to_string()))

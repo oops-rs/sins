@@ -22,6 +22,8 @@ use tokio::sync::watch;
 
 pub(crate) struct Seats {
     roster: RwLock<Roster>,
+    /// Serialize personal grants and team changes against writer admission.
+    pub(crate) personal_gate: std::sync::Arc<tokio::sync::RwLock<()>>,
     /// The Speaker's office of `roster` as it is now.
     office: watch::Sender<Option<Office>>,
 }
@@ -31,6 +33,7 @@ impl Seats {
         Self {
             office: watch::Sender::new(roster.office()),
             roster: RwLock::new(roster),
+            personal_gate: Default::default(),
         }
     }
 

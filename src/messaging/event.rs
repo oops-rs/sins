@@ -477,7 +477,13 @@ pub struct ExecutionAuthPayload {
 pub enum ExecutionAuthMode {
     /// Confirmed directly by the human principal via signed App / Touch ID.
     Direct,
-    /// One approved child of a direct human decision in this committee.
+    /// A root request issued by the kernel under a personal appointment.
+    PersonalSecretary {
+        secretary: crate::SenatorName,
+        grant_id: EventId,
+        slot: u32,
+    },
+    /// One approved child of an authorized Chair request in this committee.
     Delegated {
         parent: Seq,
         grant_id: EventId,
@@ -515,6 +521,7 @@ impl ExecutionAuthPayload {
         }
         Self::of(event).filter(|auth| {
             auth.target_event_id.is_some()
+                && !matches!(auth.mode, ExecutionAuthMode::PersonalSecretary { .. })
                 && (event.from == Address::Speaker
                     || event
                         .from
@@ -523,6 +530,7 @@ impl ExecutionAuthPayload {
                             ExecutionAuthMode::Direct => from.name() == &auth.authorized_by,
                             ExecutionAuthMode::SecretaryProxy { secretary } => from == secretary,
                             ExecutionAuthMode::Joint { .. }
+                            | ExecutionAuthMode::PersonalSecretary { .. }
                             | ExecutionAuthMode::Delegated { .. } => false,
                         }))
         })
@@ -542,6 +550,7 @@ impl ExecutionAuthPayload {
         match &self.mode {
             ExecutionAuthMode::Delegated { .. } => "delegated",
             ExecutionAuthMode::Direct => "direct",
+            ExecutionAuthMode::PersonalSecretary { .. } => "personal_secretary",
             ExecutionAuthMode::Joint { .. } => "joint",
             ExecutionAuthMode::SecretaryProxy { .. } => "secretary_proxy",
         }
@@ -564,6 +573,13 @@ impl ExecutionAuthPayload {
                 Locale::Zh => format!("经 {who} 授权执行"),
                 Locale::En => format!("authorized by {who}"),
             },
+            ExecutionAuthMode::PersonalSecretary { secretary, .. } => {
+                let sec = Address::senator(secretary).in_text();
+                locale.pick(
+                    format!("个人秘书 {sec} 受 {who} 授权派发"),
+                    format!("dispatched by personal secretary {sec} under {who}'s grant"),
+                )
+            }
             ExecutionAuthMode::SecretaryProxy { secretary } => {
                 let sec = Address::senator(secretary).in_text();
                 match locale {

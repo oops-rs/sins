@@ -1,0 +1,204 @@
+//! Personal grants live outside any one committee. Callers hold the seats'
+//! personal gate across mutations and across final admission in each writer.
+//! A permanent ID reservation points at a session. Only its current grant
+//! list carries authority. Reserving first makes an interrupted issue inert,
+//! and a single list write retires every grant for a dismissed appointment.
+#[cfg(feature = "host")]
+use crate::Name;
+use crate::secretary_work::SecretaryGrant;
+use crate::storage::{LogError, LogStore};
+use crate::{EventId, SenatorName};
+use chrono::Utc;
+
+pub(crate) fn root_id(id: &EventId, slot: u32) -> EventId {
+    EventId::derived(id.timestamp_ms(), &format!("personal-root:v1:{id}:{slot}"))
+}
+
+fn reservation(id: &EventId) -> String {
+    format!("personal-id:{id}")
+}
+
+fn key(worker: &SenatorName) -> String {
+    format!("personal-grants:{worker}")
+}
+
+fn corrupt(err: serde_json::Error) -> LogError {
+    LogError::Corrupt(err.to_string())
+}
+
+async fn grants(
+    store: &dyn LogStore,
+    worker: &SenatorName,
+) -> Result<Vec<SecretaryGrant>, LogError> {
+    let Some(value) = store.registry_value(&key(worker)).await? else {
+        return Ok(Vec::new());
+    };
+    let mut list: Vec<SecretaryGrant> = serde_json::from_value(value).map_err(corrupt)?;
+    if list.iter().any(|g| g.secretary != *worker) {
+        return Err(LogError::Corrupt("personal grant session mismatch".into()));
+    }
+    let now = Utc::now();
+    list.retain(|g| g.expires_at > now);
+    Ok(list)
+}
+
+async fn member(store: &dyn LogStore, grant: &SecretaryGrant) -> Result<bool, LogError> {
+    let who =
+        SenatorName::new(grant.principal.clone()).map_err(|e| LogError::Invalid(e.to_string()))?;
+    Ok(super::registry::team_members(store, &who)
+        .await?
+        .contains(&grant.secretary))
+}
+
+pub(crate) async fn load(
+    store: &dyn LogStore,
+    id: &EventId,
+) -> Result<Option<SecretaryGrant>, LogError> {
+    let Some(value) = store.registry_value(&reservation(id)).await? else {
+        return Ok(None);
+    };
+    let worker = serde_json::from_value(value).map_err(corrupt)?;
+    if let Some(grant) = grants(store, &worker)
+        .await?
+        .into_iter()
+        .find(|g| g.id == *id)
+        && member(store, &grant).await?
+    {
+        return Ok(Some(grant));
+    }
+    Ok(None)
+}
+
+pub(crate) async fn privileged(
+    store: &dyn LogStore,
+    worker: &SenatorName,
+) -> Result<bool, LogError> {
+    Ok(worker.is_session_name() && !grants(store, worker).await?.is_empty())
+}
+
+#[cfg(feature = "host")]
+async fn save(
+    store: &dyn LogStore,
+    worker: &SenatorName,
+    list: &[SecretaryGrant],
+) -> Result<(), LogError> {
+    let value = (!list.is_empty())
+        .then(|| serde_json::to_value(list))
+        .transpose()
+        .map_err(corrupt)?;
+    store.put_registry(&key(worker), value).await
+}
+
+#[cfg(feature = "host")]
+pub(crate) async fn issue(store: &dyn LogStore, grant: &SecretaryGrant) -> Result<(), LogError> {
+    if !grant.secretary.is_session_name()
+        || grant.expires_at <= Utc::now()
+        || !member(store, grant).await?
+    {
+        return Err(LogError::Invalid(
+            "active personal appointment required".into(),
+        ));
+    }
+    let id = reservation(&grant.id);
+    if store.registry_value(&id).await?.is_some() {
+        return if load(store, &grant.id).await?.as_ref() == Some(grant) {
+            Ok(())
+        } else {
+            Err(LogError::Invalid("personal grant ID already used".into()))
+        };
+    }
+    let mut list = grants(store, &grant.secretary).await?;
+    store
+        .put_registry(
+            &id,
+            Some(serde_json::to_value(&grant.secretary).map_err(corrupt)?),
+        )
+        .await?;
+    list.push(grant.clone());
+    save(store, &grant.secretary, &list).await
+}
+
+#[cfg(feature = "host")]
+pub(crate) async fn revoke(
+    store: &dyn LogStore,
+    principal: &Name,
+    id: &EventId,
+) -> Result<(), LogError> {
+    let Some(value) = store.registry_value(&reservation(id)).await? else {
+        return Err(LogError::Invalid("unknown personal grant".into()));
+    };
+    let worker = serde_json::from_value(value).map_err(corrupt)?;
+    let mut list = grants(store, &worker).await?;
+    let Some(index) = list.iter().position(|g| g.id == *id) else {
+        return Ok(());
+    };
+    if &list[index].principal != principal {
+        return Err(LogError::Invalid("wrong personal grant owner".into()));
+    }
+    list.remove(index);
+    save(store, &worker, &list).await
+}
+
+#[cfg(feature = "host")]
+pub(crate) async fn dismiss(
+    store: &dyn LogStore,
+    principal: &Name,
+    worker: &SenatorName,
+) -> Result<(), LogError> {
+    let mut list = grants(store, worker).await?;
+    let before = list.len();
+    list.retain(|g| &g.principal != principal);
+    if list.len() != before {
+        save(store, worker, &list).await?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "host"))]
+mod tests {
+    use super::*;
+    use crate::{engine::registry::put_team_members, storage::MemoryStore};
+
+    #[tokio::test]
+    async fn reservations_survive_revocation_dismissal_and_interrupted_issue() {
+        let store = &MemoryStore::new();
+        let owner: SenatorName = "alice".parse().unwrap();
+        let grant = SecretaryGrant {
+            id: EventId::new(),
+            principal: owner.name().clone(),
+            secretary: "codex-docs".parse().unwrap(),
+            committee: "docs".parse().unwrap(),
+            chair: "lead".parse().unwrap(),
+            expires_at: Utc::now() + chrono::Duration::hours(1),
+            max_requests: 1,
+            max_children: 0,
+        };
+        let worker = &grant.secretary;
+        let team = std::slice::from_ref(worker);
+        assert!(issue(store, &grant).await.is_err());
+        put_team_members(store, &owner, team).await.unwrap();
+        issue(store, &grant).await.unwrap();
+        issue(store, &grant).await.unwrap();
+        assert!(privileged(store, worker).await.unwrap());
+        let mut other = grant.clone();
+        other.max_requests += 1;
+        assert!(issue(store, &other).await.is_err());
+        other.id = EventId::new();
+        issue(store, &other).await.unwrap();
+        revoke(store, owner.name(), &grant.id).await.unwrap();
+        assert!(issue(store, &grant).await.is_err());
+        assert_eq!(load(store, &other.id).await.unwrap().as_ref(), Some(&other));
+        dismiss(store, owner.name(), worker).await.unwrap();
+        put_team_members(store, &owner, &[]).await.unwrap();
+        put_team_members(store, &owner, team).await.unwrap();
+        assert!(issue(store, &other).await.is_err());
+        assert!(!privileged(store, worker).await.unwrap());
+        other.id = EventId::new();
+        store
+            .put_registry(&reservation(&other.id), Some(serde_json::json!(worker)))
+            .await
+            .unwrap();
+        assert!(issue(store, &other).await.is_err());
+        assert!(load(store, &other.id).await.unwrap().is_none());
+    }
+}

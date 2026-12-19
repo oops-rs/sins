@@ -74,3 +74,45 @@ evidence when caching decisions and refuse delivery on a decoding error.
 Older readers ignore the new field and still need the original localized
 reason. Keep both representations during mixed-version operation. No
 database migration or rewrite of historical events is required.
+
+## Personal secretaries
+
+A team appointment gives a registered session access to the team's shared work.
+Intelligent tasks require a separate intelligent grant or an independent office
+role. Clearing a scoped override restores any independently held office rights.
+A team assignment or handoff transfers no execution authority.
+
+The trusted local adapter uses `engine::host::ops::secretary_work` with the
+`host` feature. See [the hosted consumer](../tests/personal.rs). The adapter
+verifies human presence for grant changes and authenticates the originating
+session on dispatch. Only the host's local person identity can call these
+operations. Never derive an actor or consent from chat text.
+
+1. Appoint the session with `put_session`. Present the full terms of
+   `secretary_work::SecretaryGrant` to the person. Call `issue_grant` with
+   a fresh ID for one owned session, committee and owned Chair. Keep the ID
+   and terms for review and revocation. An interrupted reservation without
+   terms is inert. Reconcile before issuing a replacement.
+2. Call `dispatch` with the authenticated session, grant ID, zero-based slot
+   below `max_requests`, and exact body. Keep that slot across retries.
+   One durable request consumes the slot even if the reply is lost.
+   A changed request cannot reuse it. Only the current named Chair qualifies.
+   The root records the Secretary as sender and the person as authorizer.
+3. Use the existing Chair delegation command. Each root gets the lower of
+   the grant and server child ceilings. A disabled delegation policy or zero
+   children permits root work only. A positive budget expires at the earlier
+   of grant expiry and the server deadline. A change of Chair invalidates
+   outstanding permits from the old tenure. The personal grant names a seat
+   holder, so unused slots can be used when that same Chair returns.
+4. Read a fresh delegation permit for the root or child immediately before
+   work and check it with `allows` against the stored event. A receipt or
+   event alone cannot establish current authority. Revoke the personal ID
+   with `revoke_grant` to stop future use across its roots. Dismissing the
+   session retires its personal grants. Reappointment requires fresh IDs.
+   Going offline alone has no such effect. Already committed effects require
+   reconciliation by the host.
+
+The personal gate orders grant changes against committee admission. There is
+no periodic grant sweep. Expired terms are filtered at use and pruned on
+later writes. Permanent ID reservations prevent reuse. The host enforces
+access to actual tools, releases, deployments and other external effects.

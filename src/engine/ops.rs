@@ -339,6 +339,11 @@ impl Context {
                 )));
             }
             match &auth.mode {
+                crate::ExecutionAuthMode::PersonalSecretary { .. } => {
+                    return Err(ApiFailure::forbidden(
+                        "personal secretary authorizations are issued by the server",
+                    ));
+                }
                 crate::ExecutionAuthMode::Delegated { .. } => {
                     return Err(ApiFailure::forbidden(
                         "delegated execution authorizations are issued by the server",
