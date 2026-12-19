@@ -24,7 +24,7 @@ use chrono::Duration as ChronoDuration;
 use serde::{Deserialize, Serialize};
 
 use super::secretary_work::SecretaryWorkError;
-use super::{ServerHub, log_error, registry};
+use super::{ServerHub, log_error};
 
 const TASK_PREFIX: &str = "intelligent-task:";
 const GRANT_PREFIX: &str = "intelligent-grant:";
@@ -419,19 +419,9 @@ impl ServerHub {
                 )
                 .await?);
         }
-        if crate::engine::auth::office(&roster, person, actor) {
-            return Ok(true);
-        }
-        let principal_senator = crate::SenatorName::new(person.clone())
-            .map_err(|e| HubError::Rejected(e.to_string()))?;
-        if !crate::engine::auth::office(&roster, person, &principal_senator) {
-            return Ok(false);
-        }
-        let speaker_team_member = registry::team_members(self.store.as_ref(), &principal_senator)
-            .await
-            .map_err(log_error)?
-            .contains(actor);
-        Ok(speaker_team_member)
+        // Clearing a scoped grant restores only independently held office authority.
+        // Personal team membership grants access to shared work, not intelligent tasks.
+        Ok(crate::engine::auth::office(&roster, person, actor))
     }
 
     /// Enqueue or deduplicate an intelligent task requested by Senate.
@@ -1482,5 +1472,93 @@ impl ServerHub {
                 commit(provisional).await
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{Server, ServerConfig};
+    use crate::secretary_work::SetSecretarySession;
+    use crate::storage::MemoryStore;
+    use crate::{Principal, RosterConfig, SenatorName, roster::SeatedAgent};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn personal_appointment_is_independent_of_intelligent_grants_and_desk() {
+        let person = Name::new("alice").unwrap();
+        let principal = SenatorName::new(person.clone()).unwrap();
+        let worker: SenatorName = "codex-personal".parse().unwrap();
+        let desk: SenatorName = "codex-desk".parse().unwrap();
+        let roster = RosterConfig {
+            principals: vec![Principal::new(person.clone())],
+            speaker: Some("senator::alice".parse().unwrap()),
+            agents: vec![
+                SeatedAgent::new(worker.clone(), person.clone()),
+                SeatedAgent::new(desk.clone(), person.clone()),
+            ],
+            secretaries: [(principal.clone(), vec![desk.clone()])].into(),
+            ..Default::default()
+        };
+        let running = Server::builder(
+            ServerConfig::new(roster, Vec::new()),
+            Arc::new(MemoryStore::new()),
+        )
+        .start_embedded()
+        .await
+        .unwrap();
+        let hub = running.test_hub();
+        let committee = CommitteeId::new("orchard").unwrap();
+        let route = IntelligentTaskKind::RouteSelection;
+        let triage = IntelligentTaskKind::SemanticTriage;
+
+        let appoint = async |member: &SenatorName, appointed: bool| {
+            assert!(
+                hub.set_secretary_session(
+                    &person,
+                    principal.clone(),
+                    SetSecretarySession {
+                        senator: member.clone(),
+                        appointed,
+                    }
+                )
+                .await
+                .is_ok()
+            );
+        };
+        let grant = async |scope| {
+            assert!(
+                hub.set_intelligent_grant_by_person(&person, &principal, worker.clone(), scope)
+                    .await
+                    .is_ok()
+            );
+        };
+        let allowed = async |member: &SenatorName, c: &CommitteeId, kind| {
+            hub.worker_authorized_for_task(&person, member, c, kind)
+                .await
+                .ok()
+                .unwrap()
+        };
+
+        appoint(&worker, true).await;
+        appoint(&desk, true).await;
+        assert!(!allowed(&worker, &committee, Some(route)).await);
+        assert!(allowed(&desk, &committee, Some(route)).await);
+        grant(Some(IntelligentTaskGrant {
+            kinds: [route].into(),
+            committees: Some([committee.clone()].into()),
+        }))
+        .await;
+        assert!(allowed(&worker, &committee, Some(route)).await);
+        assert!(!allowed(&worker, &committee, Some(triage)).await);
+        assert!(!allowed(&worker, &CommitteeId::new("other").unwrap(), Some(route)).await);
+        grant(None).await;
+        for kind in [None, Some(route), Some(triage)] {
+            assert!(!allowed(&worker, &committee, kind).await);
+        }
+        appoint(&desk, false).await;
+        assert!(allowed(&desk, &committee, Some(route)).await);
+        running.shutdown().await.unwrap();
     }
 }
