@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.0 (2026-12-19)
+
+- A trusted local host can issue and revoke a personal Secretary grant and dispatch a bounded Chair request. A grant binds one appointed session to a specific committee and Chair. The existing child budget, expiry and live delivery checks still apply.
+- Dispatch returns a durable receipt. Check a fresh permit before execution. The committee writer reuses authorization reads within a single admission.
+- A Speaker's personal team membership no longer implicitly grants intelligent task access. Retain separately granted intelligent tasks or an independent Desk role where appropriate.
+
+### Upgrading to 0.4.0
+
+1. From 0.2, apply the [0.3 source changes](#migrating-from-020) as well. No intermediate installation or SQLite migration is required for the tested storage paths.
+2. Handle the new `ExecutionAuthMode::PersonalSecretary` variant in exhaustive Rust matches. Use its provenance badge. Keep the actual session distinct from the authorizing person.
+3. Upgrade typed readers first. Keep personal dispatch disabled until every consumer can handle the new mode, including pending work restored after restart. See [compatibility limits](docs/compatibility.md#personal-secretary-authorization).
+4. A personal root carries its own budget. Hosts that only inspect follow-up notes for direct grants must also check the root and query its live permit before enabling Chair delegation.
+
 ## 0.3.0 (2026-12-19)
 
 - Deterministic seat triage records structured grant matches. Service dispatch, execution, secretary proxy and triage paths share internal checks.

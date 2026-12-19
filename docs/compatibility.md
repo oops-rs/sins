@@ -140,8 +140,8 @@ On macOS, an independent consumer using the crates.io archive of `sins = "=0.1.0
 
 Run `python3 verification/compat/run.py` and the stdio tests described in
 `verification/exchange` from the source checkout. Each version uses an
-independent Cargo target. The local SDK matrix covers all nine combinations
-of writer and next reader across published 0.1.0, published 0.2.0 and
+independent Cargo target. The local SDK matrix covers all sixteen combinations
+of writer and next reader across published 0.1.0, 0.2.0, 0.3.0 and
 the candidate. The original writer reopens the log after the second
 process mutates it.
 
@@ -166,7 +166,7 @@ credentials on restart, scope checks, request conflicts and single-root
 replay. There is no automatic network enrollment. The stdio test uses direct RPC routes. See [Federation](federation.md)
 for the separate opt-in treaty flow and its verification limits.
 
-### Personal Secretary authorization (unreleased)
+### Personal Secretary authorization
 
 The new execution mode `personal_secretary` extends the Rust enum. Update
 exhaustive matches and require a fresh delegation permit for both the personal
@@ -176,3 +176,10 @@ appointments with mixed versions. No SQLite schema change is required.
 An existing personal appointment now gives no implicit intelligent task
 access through its owner's Speaker role. Configure an explicit intelligent
 grant if the worker still needs those tasks. Desk appointments stay separate.
+
+The 0.4 SDK upgrade and enabling personal dispatch are separate steps.
+An older client can retain unknown metadata in a raw event while its typed
+task page fails to decode the new execution mode. Revocation does not remove
+history. Keep compatible readers for logs that already contain personal
+requests, including after a rollback. The storage matrix above exercises
+shared operations, not dispatch to legacy readers.
