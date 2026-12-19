@@ -125,7 +125,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if step == "seed" {
                 fs::write(&file, serde_json::to_vec(&expected)?)?;
             }
-            let received: sins::TriagePayload = serde_json::from_slice(&fs::read(file)?)?;
+            let raw: serde_json::Value = serde_json::from_slice(&fs::read(file)?)?;
+            let received: sins::TriagePayload = serde_json::from_value(raw.clone())?;
+            // A structured reader must preserve the complete evidence when
+            // present, and must not invent evidence for a legacy payload.
+            if let Some(evidence) = serde_json::to_value(&expected)?.get("seat_grants") {
+                let stored = raw.get("seat_grants");
+                if let Some(value) = stored {
+                    assert_eq!(value, evidence);
+                }
+                assert_eq!(serde_json::to_value(&received)?.get("seat_grants"), stored);
+            }
             assert_eq!(received.verdict, expected.verdict);
             assert_eq!(received.rule, expected.rule);
             assert_eq!(received.reason, expected.reason);

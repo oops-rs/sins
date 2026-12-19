@@ -32,6 +32,7 @@ jobs:
       - run: cargo +stable test --locked --features embedded
       - run: cargo +stable test --locked --features assembly
       - run: cargo +stable test --locked --manifest-path verification/embedded/Cargo.toml
+      - run: cargo +stable test --locked --all-targets --manifest-path verification/personal/Cargo.toml
 
   features:
     runs-on: ubuntu-latest
@@ -57,7 +58,7 @@ jobs:
         shell: bash
         run: |
           python3 verification/compat/run.py --fetch --output "$RUNNER_TEMP/compat"
-          for version in 0.1.0 0.2.0; do
+          for version in 0.1.0 0.2.0 0.3.0; do
             suffix=""
             if [[ "$version" != 0.1.0 ]]; then suffix="-$version"; fi
             SINS_LEGACY_HOST="$RUNNER_TEMP/compat/published$suffix/target/debug/probe" \

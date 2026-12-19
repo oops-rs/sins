@@ -133,7 +133,7 @@ fn product_version_is_not_an_offer() {
     if let Some(path) = std::env::var_os("SINS_LEGACY_ME") {
         let old: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         let expected = std::env::var("SINS_LEGACY_VERSION").unwrap_or_else(|_| "0.1.0".into());
-        assert!(matches!(expected.as_str(), "0.1.0" | "0.2.0"));
+        assert!(matches!(expected.as_str(), "0.1.0" | "0.2.0" | "0.3.0"));
         assert_eq!(old["version"], expected);
         values.push(old);
     }

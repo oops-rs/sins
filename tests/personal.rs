@@ -148,6 +148,7 @@ async fn a_personal_appointment_alone_never_grants_dispatch() -> Result<()> {
     assert!(send("work").await.is_err());
     assert!(issue_grant(ctx, &managed, g.clone()).await.is_err());
     issue_grant(ctx, &owner, g.clone()).await?;
+    assert!(revoke_grant(ctx, &managed, &g.id).await.is_err());
     let other = "claude-assistant".parse()?;
     for (who, actor, slot) in [
         (&managed, &g.secretary, 0),
@@ -166,7 +167,7 @@ async fn a_personal_appointment_alone_never_grants_dispatch() -> Result<()> {
     assert_eq!(root.from, Address::senator(&g.secretary));
     assert_eq!(root.to, [Address::senator(&g.chair)]);
     assert_eq!(send(&root.body).await?, root);
-    assert!(send("changed").await.is_err());
+    assert_eq!(send("changed").await.unwrap_err().status(), 409);
     appoint(&h, &g, false).await?;
     appoint(&h, &g, true).await?;
     assert!(issue_grant(ctx, &owner, g.clone()).await.is_err());
@@ -220,6 +221,8 @@ async fn personal_budget_survives_restart_and_revocation_stops_pending_children(
         let permit = |seq| invoke(ctx, &owner, None, ReadDelegation(g.committee.clone(), seq));
         assert_eq!(permit(child.seq).await?.is_some(), active);
         if active {
+            // A lost issue reply can be retried after restart without refilling the budget.
+            issue_grant(ctx, &owner, g.clone()).await?;
             assert_eq!(
                 dispatch(ctx, &owner, &g.secretary, &g.id, 0, "work".into()).await?,
                 root
@@ -229,6 +232,9 @@ async fn personal_budget_survives_restart_and_revocation_stops_pending_children(
                 .event;
             assert!(permit(held.seq).await?.is_none());
             revoke_grant(ctx, &owner, &g.id).await?;
+        } else {
+            revoke_grant(ctx, &owner, &g.id).await?;
+            assert!(issue_grant(ctx, &owner, g.clone()).await.is_err());
         }
         assert!(permit(root.seq).await?.is_none());
         assert!(permit(child.seq).await?.is_none());
@@ -325,6 +331,11 @@ async fn chair_change_lapses_the_root_and_a_grantee_cannot_be_a_worker() -> Resu
             assert!(submit(1).await.is_err());
         }
     }
+    // Returning to the same Chair keeps unused slots but retires the old tenure.
+    assert!(submit(0).await.is_err());
+    let next = submit(1).await?;
+    assert_ne!(next.id, root.id);
+    assert!(permit(next.seq).await?.is_some());
     h.runtime.shutdown().await?;
     Ok(())
 }

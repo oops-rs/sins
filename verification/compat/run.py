@@ -14,6 +14,7 @@ ROOT = HERE.parents[1]
 RELEASES = {
     "published": ("0.1.0", "4575bb819f1d3f85b36728c8a505f5764f2d2c684d4a0819fce10d78961aa0db"),
     "published-0.2.0": ("0.2.0", "e9d8d02ec8fa696490b3bfcba451cda58431e150c04d0ed7748cd1d2a72bf244"),
+    "published-0.3.0": ("0.3.0", "f3b8a55aaf7cd627e23dab149dd66d9ef112a1ab632217927bab12d3a6b373de"),
 }
 
 
@@ -28,7 +29,7 @@ def prepare(out: Path, name: str):
     if name == "candidate":
         manifest = manifest.replace('version = "=0.1.0"', f'path = {json.dumps(str(ROOT))}')
     else:
-        # Both releases use the same embedded dependency graph.
+        # These releases use the same embedded dependency graph.
         version, checksum = RELEASES[name]
         manifest = manifest.replace('version = "=0.1.0"', f'version = "={version}"')
         lock = lock.replace('name = "sins"\nversion = "0.1.0"',
@@ -91,7 +92,7 @@ def exercise(root: Path, binaries):
                 subprocess.run([prog, phase], cwd=case, check=True)
             for locale in ("en", "zh"):
                 triage = json.loads((case / f"seat-{locale}.json").read_bytes())
-                if ("seat_grants" in triage) != (writer == "candidate"):
+                if ("seat_grants" in triage) != (writer not in {"published", "published-0.2.0"}):
                     raise RuntimeError(f"unexpected triage shape from {writer}")
             print(f"PASS {writer} -> {reader} -> {writer}", flush=True)
 
