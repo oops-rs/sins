@@ -50,6 +50,19 @@ async fn member(store: &dyn LogStore, grant: &SecretaryGrant) -> Result<bool, Lo
         .contains(&grant.secretary))
 }
 
+/// Read the terms for routing only. The writer independently verifies the
+/// ID reservation and appointment under the personal gate at admission.
+pub(crate) async fn terms(
+    store: &dyn LogStore,
+    worker: &SenatorName,
+    id: &EventId,
+) -> Result<Option<SecretaryGrant>, LogError> {
+    Ok(grants(store, worker)
+        .await?
+        .into_iter()
+        .find(|g| &g.id == id))
+}
+
 pub(crate) async fn load(
     store: &dyn LogStore,
     id: &EventId,
@@ -58,10 +71,7 @@ pub(crate) async fn load(
         return Ok(None);
     };
     let worker = serde_json::from_value(value).map_err(corrupt)?;
-    if let Some(grant) = grants(store, &worker)
-        .await?
-        .into_iter()
-        .find(|g| g.id == *id)
+    if let Some(grant) = terms(store, &worker, id).await?
         && member(store, &grant).await?
     {
         return Ok(Some(grant));
@@ -100,8 +110,11 @@ pub(crate) async fn issue(store: &dyn LogStore, grant: &SecretaryGrant) -> Resul
         ));
     }
     let id = reservation(&grant.id);
-    if store.registry_value(&id).await?.is_some() {
-        return if load(store, &grant.id).await?.as_ref() == Some(grant) {
+    if let Some(value) = store.registry_value(&id).await? {
+        let worker: SenatorName = serde_json::from_value(value).map_err(corrupt)?;
+        return if worker == grant.secretary
+            && terms(store, &worker, &grant.id).await?.as_ref() == Some(grant)
+        {
             Ok(())
         } else {
             Err(LogError::Invalid("personal grant ID already used".into()))

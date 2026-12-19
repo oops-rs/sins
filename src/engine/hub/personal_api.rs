@@ -80,7 +80,8 @@ pub async fn revoke_grant(ctx: &Context, person: &Person, id: &EventId) -> Resul
 
 /// Submit a new Chair request on behalf of an authenticated session. The trusted
 /// adapter must derive actor from session proof, never from message text.
-/// A zero-based slot is also the retry key. Check the live delegation permit at use.
+/// A zero-based slot is also the retry key. The event acknowledges a durable
+/// submission. Read a fresh delegation permit at execution time.
 pub async fn dispatch(
     ctx: &Context,
     person: &Person,
@@ -92,15 +93,11 @@ pub async fn dispatch(
     local(ctx, person)?;
     let hub = &ctx.hub;
     let denied = || ApiFailure::forbidden("personal grant unavailable or out of scope");
-    let g = personal::load(hub.store.as_ref(), id)
+    let g = personal::terms(hub.store.as_ref(), actor, id)
         .await
         .map_err(log_error)?
         .ok_or_else(denied)?;
-    if g.principal != person.0
-        || &g.secretary != actor
-        || slot >= g.max_requests
-        || body.trim().is_empty()
-    {
+    if g.principal != person.0 || slot >= g.max_requests || body.trim().is_empty() {
         return Err(denied());
     }
     ctx.require_committee_access(person, &g.committee, None)
@@ -135,9 +132,6 @@ pub async fn dispatch(
             meta::DELEGATION_BUDGET,
             serde_json::json!(DelegationBudget { limit, expires_at }),
         );
-    let stored = hub.append(event).await?.event;
-    hub.delegation(&stored.committee, stored.seq, &person.0)
-        .await?
-        .ok_or_else(denied)?;
-    Ok(stored)
+    // Both new and replayed requests pass through the serialized writer.
+    Ok(hub.append(event).await?.event)
 }

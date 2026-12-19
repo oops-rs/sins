@@ -85,8 +85,8 @@ A team assignment or handoff transfers no execution authority.
 The trusted local adapter uses `engine::host::ops::secretary_work` with the
 `host` feature. See [the hosted consumer](../tests/personal.rs). The adapter
 verifies human presence for grant changes and authenticates the originating
-session on dispatch. Only the host's local person identity can call these
-operations. Never derive an actor or consent from chat text.
+session on dispatch. Only the host's local person identity can call
+`issue_grant`, `revoke_grant` and `dispatch`. Never derive an actor or consent from chat text.
 
 1. Appoint the session with `put_session`. Present the full terms of
    `secretary_work::SecretaryGrant` to the person. Call `issue_grant` with
@@ -96,6 +96,8 @@ operations. Never derive an actor or consent from chat text.
 2. Call `dispatch` with the authenticated session, grant ID, zero-based slot
    below `max_requests`, and exact body. Keep that slot across retries.
    One durable request consumes the slot even if the reply is lost.
+   The event returned by `dispatch` is a receipt. Revocation after commit
+   can prevent execution while the receipt remains valid.
    A changed request cannot reuse it. Only the current named Chair qualifies.
    The root records the Secretary as sender and the person as authorizer.
 3. Use the existing Chair delegation command. Each root gets the lower of

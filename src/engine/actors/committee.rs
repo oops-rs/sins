@@ -592,29 +592,48 @@ impl CommitteeState {
             .get_by_id(&event.committee, &event.id)
             .await?
             .is_some_and(|prior| prior.meta.contains_key(crate::meta::DELEGATION_PENDING));
-        let roster = self.args.seats.snapshot();
-        // Held children still require a valid parent and the same owner.
-        if !self.current_personal(&mandate).await?
-            || worker == mandate.chair
-            || roster.owner_of(worker) != Some(&mandate.owner)
+        if worker == mandate.chair
             || self.chair.since() > mandate.grant.seq
+            || self.archive.archived().is_some()
             || !self.visibility.allows_person(&mandate.owner)
-            || mandate
-                .permit(
-                    mandate.grant,
-                    &history,
-                    &roster,
-                    self.chair.chair().map(|(seat, _)| seat),
-                    |seat| self.joined.contains(seat),
-                )
-                .is_none()
+            || !self.current_personal(&mandate).await?
         {
             return Err(lapsed());
         }
+        // The writer owns this history and holds personal_gate through commit.
+        // Snapshot the roster after the last registry read and validate the
+        // exact envelope synchronously, including on retries of allocated slots.
+        let personal_worker = personal::privileged(self.args.store.as_ref(), worker).await?;
+        let roster = self.args.seats.snapshot();
+        if roster.owner_of(worker) != Some(&mandate.owner) {
+            return Err(lapsed());
+        }
         let held = held
-            || crate::engine::delegation::privileged(&roster, &mandate.owner, worker)
-            || personal::privileged(self.args.store.as_ref(), worker).await?;
+            || personal_worker
+            || crate::engine::delegation::privileged(&roster, &mandate.owner, worker);
         let usage = mandate.allocate(assignments, joined, held, event)?;
+        let candidate;
+        let check = if usage.slot.is_some() {
+            if personal_worker {
+                return Err(lapsed());
+            }
+            candidate = event
+                .clone()
+                .into_event(self.fanned.next(), crate::storage::now());
+            &candidate
+        } else {
+            // A child awaiting separate approval still needs a live parent.
+            mandate.grant
+        };
+        mandate
+            .permit(
+                check,
+                &history,
+                &roster,
+                self.chair.chair().map(|(seat, _)| seat),
+                |seat| self.joined.contains(seat),
+            )
+            .ok_or_else(lapsed)?;
         Ok(Some((parent, usage)))
     }
 
@@ -622,16 +641,20 @@ impl CommitteeState {
         &mut self,
         parent: Seq,
         mut usage: crate::DelegationUsage,
-        child: &Event,
+        appended: &Appended,
     ) -> Result<(), LogError> {
+        let child = &appended.event;
         usage.child = child.seq;
-        let history = self.args.store.thread(&child.committee, parent).await?;
-        if history.iter().any(|e| {
-            e.meta
-                .get(crate::meta::DELEGATION_USAGE)
-                .is_some_and(|u| u.get("child") == Some(&serde_json::json!(child.seq)))
-        }) {
-            return Ok(());
+        // Only a retry can already have a usage note for this child.
+        if appended.duplicate {
+            let history = self.args.store.thread(&child.committee, parent).await?;
+            if history.iter().any(|e| {
+                e.meta
+                    .get(crate::meta::DELEGATION_USAGE)
+                    .is_some_and(|u| u.get("child") == Some(&serde_json::json!(child.seq)))
+            }) {
+                return Ok(());
+            }
         }
         let disposition = if usage.slot.is_some() {
             "delegated"
@@ -1980,9 +2003,8 @@ impl Actor for CommitteeActor {
                 // Already stored direct decisions remain valid independently
                 // of their lapsed budget. No duplicate issues a new grant.
                 let budget = event.meta.contains_key(crate::meta::DELEGATION_BUDGET);
-                if (budget
-                    || usage.is_some()
-                    || event.meta.contains_key(crate::meta::EXECUTION_AUTH))
+                if usage.is_none()
+                    && (budget || event.meta.contains_key(crate::meta::EXECUTION_AUTH))
                     && let Err(error) = state.check_delegation(&event).await
                 {
                     reply_or_log(reply, Err(error));
@@ -2079,7 +2101,7 @@ impl Actor for CommitteeActor {
                     return Ok(());
                 }
                 if let (Some((parent, usage)), Ok(child)) = (usage, &result)
-                    && let Err(error) = state.record_usage(parent, usage, &child.event).await
+                    && let Err(error) = state.record_usage(parent, usage, child).await
                 {
                     reply_or_log(reply, Err(error));
                     return Ok(());
