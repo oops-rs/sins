@@ -76,9 +76,12 @@ pub async fn issue_grant(
 /// A retry with the same ID and terms keeps the tenure of the first issue and
 /// is refused once that tenure has ended. An ID stays the kind it was issued as.
 ///
-/// A call that is cancelled or times out while it waits for the writer issues
-/// nothing. Once the writer has begun to store the grant it finishes, so a
-/// caller that leaves at that point must reconcile, as for [`issue_grant`].
+/// The writer takes the grant lock, then checks that the caller still waits
+/// for the reply, and writes nothing if it does not. A call that is cancelled
+/// or times out after that check can still take effect, even when it ends
+/// before the first write lands. [`list_grants`] waits for that lock, so
+/// reconcile against what it returns. An ID absent from the listing is not
+/// usable, but it may still be reserved.
 pub async fn issue_tenure_grant(
     ctx: &Context,
     person: &Person,
@@ -316,9 +319,15 @@ mod tests {
         // the bound issue with the chair change behind it. The lock is fair:
         // it gives out no new read once the writer waits for it.
         let waiting = async || {
-            while hub.seats.personal_gate.try_read().is_ok() {
-                tokio::task::yield_now().await;
-            }
+            let queued = async {
+                while hub.seats.personal_gate.try_read().is_ok() {
+                    tokio::task::yield_now().await;
+                }
+            };
+            // The lock decides the order. The limit only ends a broken run.
+            tokio::time::timeout(std::time::Duration::from_secs(5), queued)
+                .await
+                .expect("the writer reaches the gate");
         };
         let held = grant();
         let gate = hub.seats.personal_gate.clone().read_owned().await;
