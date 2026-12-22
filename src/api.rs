@@ -291,6 +291,24 @@ pub struct SetSecretaryScope {
     /// vouches for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acted_by: Option<SenatorName>,
+    /// What the Speaker was shown: [`SecretaryScope::state`], or the default
+    /// for one that was never appointed. If it has changed since, the first
+    /// arrival of this change is refused with [`code::STATE_CHANGED`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected: Option<ScopeState>,
+}
+
+/// What a change of a secretary's committees is decided on. Two readings are
+/// equal only when no change was asked for, and no appointment of the secretary
+/// began or ended, between them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopeState {
+    /// The latest change asked for: [`SecretaryScope::change`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<crate::EventId>,
+    /// The appointment in force on each committee.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub appointments: std::collections::BTreeMap<CommitteeId, crate::EventId>,
 }
 
 /// Which committees a secretary covers, read from their logs.
@@ -307,6 +325,21 @@ pub struct SecretaryScope {
     /// Chairs it appointed on committees it no longer covers. They stay in
     /// office until the Speaker or another secretary replaces them.
     pub chairs: Vec<(CommitteeId, crate::Appointment)>,
+}
+
+impl SecretaryScope {
+    /// What to show whoever decides on a change, and to send back as
+    /// [`SetSecretaryScope::expected`].
+    pub fn state(&self) -> ScopeState {
+        ScopeState {
+            change: Some(self.change.clone()),
+            appointments: self
+                .committees
+                .iter()
+                .map(|(committee, held)| (committee.clone(), held.id.clone()))
+                .collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

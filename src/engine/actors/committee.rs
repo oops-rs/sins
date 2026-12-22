@@ -1835,7 +1835,8 @@ impl CommitteeState {
                 .is_some_and(|expected| expected != &self.views.chair.state())
             {
                 return Err(LogError::Invalid(format!(
-                    "the chair of {committee} changed after this was decided"
+                    "the chair of {committee} {}",
+                    crate::engine::authority::STALE
                 )));
             }
         }

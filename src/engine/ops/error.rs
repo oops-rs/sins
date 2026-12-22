@@ -152,6 +152,9 @@ impl From<HubError> for ApiFailure {
             {
                 Self::forbidden(message)
             }
+            HubError::Rejected(message) if message.ends_with(crate::engine::authority::STALE) => {
+                Self::new(status::CONFLICT, code::STATE_CHANGED, message)
+            }
             HubError::Rejected(message)
                 if message.starts_with(crate::engine::actors::committee::PROPOSAL_CONFLICT)
                     || message == crate::engine::actors::committee::APPEND_CONFLICT =>

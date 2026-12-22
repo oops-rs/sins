@@ -18,8 +18,8 @@ use sins::{
     HandoffBasis, HandoffLapse, Kind, MirrorRef, Name, NewEvent, Origin, Principal, RosterConfig,
     SeatedAgent, SenatorName, Seq, StatusPayload, StatusState,
     api::{
-        AppointChair, ChairInfo, HandoffInfo, Heartbeat, SecretaryScope, SetCommitteeSeat,
-        SetCommitteeVisibility, SetSecretaryScope,
+        AppointChair, ChairInfo, HandoffInfo, Heartbeat, ScopeState, SecretaryScope,
+        SetCommitteeSeat, SetCommitteeVisibility, SetSecretaryScope, code,
     },
     engine::{
         ApiFailure, Server, ServerConfig, TokenConfig, assembly,
@@ -327,6 +327,7 @@ impl Senate {
             secretary: seat(secretary),
             committees: to.iter().map(|c| at(c)).collect(),
             acted_by: None,
+            expected: None,
         };
         set_secretary_scope(&self.0.requests, &self.local(), change).await
     }
@@ -530,6 +531,7 @@ async fn a_secretary_appoints_chairs_only_where_the_speaker_put_it() -> Result {
             secretary: seat("next"),
             committees: vec![ios],
             acted_by: None,
+            expected: None,
         };
         assert!(set_secretary_scope(ctx, &person, change).await.is_err());
         assert!(list_secretary_scopes(ctx, &person, None).await.is_err());
@@ -1047,7 +1049,7 @@ async fn a_late_retry_and_a_stale_decision_never_appoint() -> Result {
     let mut stale = appointing(None, "ios", "worker");
     for expected in [&never.expected, &kept.expected] {
         stale.expected = expected.clone();
-        assert!(appoint_chair(ctx, &alice, stale.clone()).await.is_err());
+        changed(appoint_chair(ctx, &alice, stale.clone()).await);
     }
     s.seat_change("ios", "next", CommitteeSeatAction::Unseat)
         .await?;
@@ -1058,6 +1060,97 @@ async fn a_late_retry_and_a_stale_decision_never_appoint() -> Result {
     );
     stale.expected = state(s.info("ios").await?);
     assert!(appoint_chair(ctx, &alice, stale).await.is_ok());
+    Ok(())
+}
+
+/// A change of what `clerk` covers, decided on `expected`.
+fn covering(to: &[&str], expected: ScopeState) -> SetSecretaryScope {
+    SetSecretaryScope {
+        id: EventId::new(),
+        secretary: seat("clerk"),
+        committees: to.iter().map(|c| at(c)).collect(),
+        acted_by: None,
+        expected: Some(expected),
+    }
+}
+
+#[track_caller]
+fn changed<T: std::fmt::Debug>(reply: Reply<T>) {
+    let refused = reply.unwrap_err();
+    assert_eq!(
+        (refused.status(), refused.code()),
+        (409, code::STATE_CHANGED)
+    );
+}
+
+#[tokio::test]
+async fn a_change_decided_on_an_older_scope_is_refused() -> Result {
+    let s = Senate::ready(memory()).await?;
+    let (ctx, alice) = (&s.0.requests, s.local());
+    let set =
+        async |change: &SetSecretaryScope| set_secretary_scope(ctx, &alice, change.clone()).await;
+    let now = async || {
+        let all = list_secretary_scopes(ctx, &alice, None).await?;
+        Reply::Ok(all.into_iter().find(|s| s.secretary == seat("clerk")))
+    };
+    // Sent before anything was recorded, and lost on the way.
+    let lost = covering(&["ops"], ScopeState::default());
+    let first = covering(&["ios", "web"], ScopeState::default());
+    let shown = set(&first).await?;
+    changed(set(&lost).await);
+
+    // A retry is answered by its ID, whatever has happened to its condition.
+    assert_eq!(set(&first).await?, shown);
+    let late = covering(&["ios", "web", "ops"], shown.state());
+    let second = covering(&["web"], shown.state());
+    let shown = set(&second).await?;
+    assert_eq!(set(&second).await?, shown);
+    // The removal of ios stands: a late first arrival and a late retry.
+    changed(set(&late).await);
+    changed(set(&first).await);
+    assert_eq!(now().await?.as_ref(), Some(&shown), "nothing was written");
+    let events = s.events("ops").await?;
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.meta.contains_key(meta::SECRETARY_APPOINTMENT))
+    );
+
+    // Losing its seat ends an appointment without any change of the scope.
+    let late = covering(&["web", "ios"], shown.state());
+    s.seat_change("web", "clerk", CommitteeSeatAction::Unseat)
+        .await?;
+    changed(set(&late).await);
+    let shown = now().await?.unwrap();
+    assert_eq!(covered(&shown), Vec::<&str>::new());
+
+    // Dismissed, then an old appointment arrives.
+    let late = covering(&["ios"], shown.state());
+    let none = set(&covering(&[], shown.state())).await?;
+    changed(set(&late).await);
+    // Not asked to compare, a change replaces whatever there is.
+    let mut plain = late;
+    plain.expected = None;
+    assert_eq!(covered(&set(&plain).await?), ["ios"]);
+    changed(set(&covering(&[], none.state())).await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn of_two_changes_decided_on_one_scope_only_one_is_made() -> Result {
+    let s = Senate::ready(memory()).await?;
+    let (ctx, alice) = (&s.0.requests, s.local());
+    let mut shown = ScopeState::default();
+    for _ in 0..20 {
+        let (a, b) = (covering(&["ios"], shown.clone()), covering(&["web"], shown));
+        let (a, b) = tokio::join!(
+            set_secretary_scope(ctx, &alice, a),
+            set_secretary_scope(ctx, &alice, b)
+        );
+        let (made, refused) = if a.is_ok() { (a, b) } else { (b, a) };
+        changed(refused);
+        shown = made?.state();
+    }
     Ok(())
 }
 
@@ -1123,6 +1216,7 @@ async fn a_speaker_that_is_an_agent_decides_in_its_own_session() -> Result {
         secretary: seat("next"),
         committees: vec![at("ios")],
         acted_by: None,
+        expected: None,
     };
     assert!(
         set_secretary_scope(ctx, &alice, scope.clone())

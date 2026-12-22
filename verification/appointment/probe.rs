@@ -131,6 +131,7 @@ async fn main() -> Result<()> {
             secretary: clerk.clone(),
             committees: vec![committee.clone(), web.clone()],
             acted_by: None,
+            expected: None,
         };
         let scope = host::ops::roles::set_secretary_scope(ctx, &owner, scope).await?;
         assert!(scope.pending.is_empty());

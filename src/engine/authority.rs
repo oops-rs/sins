@@ -121,6 +121,10 @@ pub(crate) fn speaker_basis(roster: &Roster, by: &Address) -> Option<Appointment
     })
 }
 
+/// Ends the refusal of a decision made on a state that is gone. The caller
+/// gets it as [`STATE_CHANGED`](crate::api::code::STATE_CHANGED).
+pub(crate) const STALE: &str = "changed after this was decided";
+
 /// Appointments replace the older grants. While appointed authority is on, no
 /// new one is issued or widened. What was issued before runs out by its own
 /// rules, and can be narrowed or revoked.

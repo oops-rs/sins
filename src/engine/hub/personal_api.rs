@@ -92,9 +92,13 @@ async fn decided_by(
 /// with the same ID to resume; the server also resumes when it starts. Once a
 /// later change is stored, an earlier ID is refused.
 ///
+/// With [`SetSecretaryScope::expected`], a change decided on a state that is gone
+/// is refused when it first arrives, and nothing is written.
+///
 /// Removing a secretary keeps the chairs it appointed and lists them.
 ///
 /// [`SecretaryScope::pending`]: crate::api::SecretaryScope::pending
+/// [`SetSecretaryScope::expected`]: crate::api::SetSecretaryScope::expected
 pub async fn set_secretary_scope(
     ctx: &Context,
     person: &Person,
@@ -126,7 +130,10 @@ pub async fn set_secretary_scope(
         done: false,
         earlier: Vec::new(),
     };
-    Ok(ctx.hub.set_secretary_scope(secretary, record).await?)
+    let done = ctx
+        .hub
+        .set_secretary_scope(secretary, record, change.expected);
+    Ok(done.await?)
 }
 
 /// Every secretary the Speaker appointed and what it covers now. An

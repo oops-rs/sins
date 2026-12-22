@@ -8,6 +8,8 @@
 use std::collections::BTreeMap;
 
 use super::{ServerHub, log_error};
+#[cfg(feature = "host")]
+use crate::api::ScopeState;
 use crate::api::{ChairInfo, PendingScope, SecretaryScope};
 use crate::engine::actors::committee::{CommitteeMsg, SecretaryChange};
 use crate::engine::registry::{self, ScopeRecord};
@@ -166,11 +168,31 @@ impl ServerHub {
         self: &std::sync::Arc<Self>,
         secretary: SenatorName,
         mut record: ScopeRecord,
+        expected: Option<ScopeState>,
     ) -> Result<SecretaryScope, HubError> {
         let gate = self.scope_gate.clone().lock_owned().await;
         let prior = registry::scope(self.store.as_ref(), &secretary)
             .await
             .map_err(log_error)?;
+        let seen = self.chairs_everywhere().await?;
+        let stale = || {
+            Err(HubError::Rejected(format!(
+                "{}: what {secretary} covers {}",
+                record.id,
+                crate::engine::authority::STALE
+            )))
+        };
+        // Its first arrival. Afterwards the ID alone answers a retry.
+        if prior.as_ref().is_none_or(|prior| prior.id != record.id)
+            && let Some(expected) = expected
+        {
+            let now = prior.as_ref().map_or_else(ScopeState::default, |prior| {
+                scope(&secretary, prior, &seen, BTreeMap::new()).state()
+            });
+            if now != expected {
+                return stale();
+            }
+        }
         match prior {
             Some(prior) if prior.id == record.id => {
                 if (&prior.by, &prior.committees) != (&record.by, &record.committees) {
@@ -182,10 +204,7 @@ impl ServerHub {
                 record = prior;
             }
             Some(prior) if prior.earlier.contains(&record.id) => {
-                return Err(HubError::Rejected(format!(
-                    "a later change replaced {}",
-                    record.id
-                )));
+                return stale();
             }
             Some(prior) => {
                 record.earlier = prior.earlier;
@@ -195,7 +214,6 @@ impl ServerHub {
         }
         // Refused before it is stored: otherwise switching the rule on later
         // would complete it. Removals are always possible.
-        let seen = self.chairs_everywhere().await?;
         let adds = outstanding(&secretary, &record, &seen)
             .iter()
             .any(|(_, removal)| !removal);

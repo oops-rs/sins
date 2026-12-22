@@ -142,6 +142,12 @@ same ID resumes it. An ID that a later change replaced is refused. An ended
 appointment never resumes: appointed again, the secretary gets a new one.
 Removing its seat also ends its appointment on that committee.
 
+Send `SecretaryScope::state` back in `expected`, as shown to the Speaker, or its
+default for one never appointed. If a change arrives first after that state is
+gone, it is refused with 409 and the code `state_changed`, and nothing is
+written. `AppointChair::expected` is refused the same way. Show the present state
+and ask again.
+
 When a secretary is removed, the chairs it appointed stay, and
 `SecretaryScope::chairs` lists them for review. When the Speaker changes, a
 secretary keeps what it covers, and only the new Speaker can add to it. An
