@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.6.1 (2026-12-23)
+
+No API or stored format changes since 0.6.0.
 
 - A registry lookup by prefix on SQLite reads only the entries that match. It used to read the whole registry, for example on each request between committees while appointed authority is on. Stored data is unchanged.
 - On SQLite, a person whose name is not ASCII now sees the work of their secretaries, and its reminders are delivered. The lookup confused letters with bytes and found nothing. Work stored earlier appears after the upgrade, with any reminder still pending.
