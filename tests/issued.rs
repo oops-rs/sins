@@ -189,7 +189,7 @@ impl LogStore for Probe {
             .await
     }
     async fn head(&self, c: &CommitteeId) -> Stored<Seq> {
-        self.inner.head(c).await
+        self.run("head".into(), self.inner.head(c)).await
     }
     async fn committees(&self) -> Stored<Vec<CommitteeId>> {
         self.inner.committees().await
@@ -1162,7 +1162,12 @@ async fn a_lost_chair_reply_must_not_keep_the_old_tenure_alive() -> Result {
     let p = inner.pause("append chair");
     let (changed, read) = tokio::join!(d.seat_chair("worker"), async {
         p.reached.await.unwrap();
+        outer.take();
         let mut read = Box::pin(d.permit(noted("root")));
+        // It looks the committee up on another thread before it is queued.
+        while !outer.take().contains(&"head".into()) {
+            stays_pending(&mut read).await;
+        }
         stays_pending(&mut read).await;
         p.release.send(()).unwrap();
         read.await
