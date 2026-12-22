@@ -64,13 +64,18 @@ The reported error E0432 in the original doctest is expected.
 
 ```sh
 bash compare.sh original a823f36cda5f03aa4a8cdc9c58c0ad8c4970c3d7
-bash compare.sh keyed 3e298481cb5c25b97b099be2e298fb583b0858b6
+bash compare.sh keyed HEAD
 ```
 
+The keyed tests also call `settle_invites`, so they need a revision that has
+it. Plain create appears in the keyed build only in `settle_late_seat`, to
+make an unkeyed room to settle.
+
 On aarch64-apple-darwin with Rust 1.100.1, O passed 27 integration tests
-and the compile-fail doctest. The keyed candidate passed 24 integration
+and the compile-fail doctest. The keyed candidate passed 25 integration
 tests. Both passed Clippy with warnings denied. O has five extra ablations.
-The candidate has two extra checks for key scope and private contexts.
+The candidate has three extra checks for key scope, private contexts and
+late seats.
 
 A plus separates rooms. Every case runs on both memory and SQLite except
 the process restarts (SQLite) and the missing operation (compile time).
@@ -100,6 +105,7 @@ of the next.
 | Legacy record and events | 111 | 111, zero writes |
 | Key, origin, session and other person with own session | No keyed API | Five independent rooms, each 111, stable on retry |
 | Private caller with public origin, private origin with no caller | No keyed API | 110, redacted 403, zero writes |
+| Late seat in a keyed and an unkeyed room, `settle_invites` before and after it connects, then again | No such call | 110 + 110, then 111 + 111, zero writes on the repeat and for a stranger |
 | Old SDK | Missing import, zero calls | No fallback |
 
 The changed inputs vary topic, profile, seat order, linked threads, SLA,
