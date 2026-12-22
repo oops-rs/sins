@@ -86,6 +86,23 @@ pub(crate) async fn privileged(
     Ok(worker.is_session_name() && !grants(store, worker).await?.is_empty())
 }
 
+/// Every grant [`load`] would accept for this principal. Reads only the
+/// person's own team and drops terms another person holds on a shared session.
+/// `issue` reserves an ID before saving terms, so listed terms are reserved.
+#[cfg(feature = "host")]
+pub(crate) async fn list(
+    store: &dyn LogStore,
+    principal: &Name,
+) -> Result<Vec<SecretaryGrant>, LogError> {
+    let who = SenatorName::new(principal.clone()).map_err(|e| LogError::Invalid(e.to_string()))?;
+    let mut out = Vec::new();
+    for worker in super::registry::team_members(store, &who).await? {
+        let held = grants(store, &worker).await?;
+        out.extend(held.into_iter().filter(|g| &g.principal == principal));
+    }
+    Ok(out)
+}
+
 #[cfg(feature = "host")]
 async fn save(
     store: &dyn LogStore,
@@ -213,5 +230,65 @@ mod tests {
             .unwrap();
         assert!(issue(store, &other).await.is_err());
         assert!(load(store, &other.id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_listing_matches_admission_and_never_crosses_principals() {
+        let store = &MemoryStore::new();
+        let people: [SenatorName; 2] = ["alice".parse().unwrap(), "bob".parse().unwrap()];
+        let sessions: [SenatorName; 2] = [
+            "codex-docs".parse().unwrap(),
+            "claude-docs".parse().unwrap(),
+        ];
+        // Both people appoint the shared session. Only Alice appoints the other.
+        put_team_members(store, &people[0], &sessions)
+            .await
+            .unwrap();
+        put_team_members(store, &people[1], &sessions[..1])
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let mut all = Vec::new();
+        for session in &sessions {
+            let mut saved = Vec::new();
+            for person in &people {
+                for hours in [-1, 1] {
+                    let grant = SecretaryGrant {
+                        id: EventId::new(),
+                        principal: person.name().clone(),
+                        secretary: session.clone(),
+                        committee: "docs".parse().unwrap(),
+                        chair: "lead".parse().unwrap(),
+                        expires_at: now + chrono::Duration::hours(hours),
+                        max_requests: 1,
+                        max_children: 0,
+                    };
+                    let id = reservation(&grant.id);
+                    store
+                        .put_registry(&id, Some(serde_json::json!(session)))
+                        .await
+                        .unwrap();
+                    saved.push(grant);
+                }
+            }
+            save(store, session, &saved).await.unwrap();
+            all.extend(saved);
+        }
+        for (person, count) in people.iter().zip([2, 1]) {
+            let mut admitted = Vec::new();
+            for grant in all.iter().filter(|g| &g.principal == person.name()) {
+                admitted.extend(load(store, &grant.id).await.unwrap());
+            }
+            assert_eq!(admitted.len(), count);
+            assert_eq!(list(store, person.name()).await.unwrap(), admitted);
+        }
+        let stranger = "carol".parse().unwrap();
+        assert!(list(store, &stranger).await.unwrap().is_empty());
+        // Unreadable terms are an error, never a shorter list.
+        store
+            .put_registry(&key(&sessions[1]), Some(serde_json::json!([{}])))
+            .await
+            .unwrap();
+        assert!(list(store, people[0].name()).await.is_err());
     }
 }
