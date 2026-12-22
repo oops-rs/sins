@@ -1,10 +1,11 @@
 //! Trusted local host operations for person-appointed sessions.
-use super::log_error;
+use super::{CommitteeMsg, log_error};
 use crate::engine::{
     ops::{self, ApiFailure, Context, Person},
     personal,
 };
 use crate::secretary_work::SecretaryGrant;
+use crate::storage::LogError;
 use crate::{
     Address, DelegationBudget, Event, EventId, ExecutionAuthMode, ExecutionAuthPayload, Kind,
     NewEvent, SenatorName, meta,
@@ -19,13 +20,9 @@ fn local(ctx: &Context, person: &Person) -> Result<(), ApiFailure> {
     Ok(())
 }
 
-/// Install one immutable grant after the host confirms its exact terms with the person.
-/// Retrying with the same ID and terms is safe. Use a fresh ID after revocation.
-pub async fn issue_grant(
-    ctx: &Context,
-    person: &Person,
-    grant: SecretaryGrant,
-) -> Result<(), ApiFailure> {
+/// The checks every issue starts with. The Chair is read again where the
+/// grant is stored.
+async fn offered(ctx: &Context, person: &Person, grant: &SecretaryGrant) -> Result<(), ApiFailure> {
     local(ctx, person)?;
     ops::require_committee(&grant.committee)?;
     if grant.principal != person.0
@@ -37,10 +34,21 @@ pub async fn issue_grant(
     }
     ctx.require_committee_access(person, &grant.committee, None)
         .await?;
-    let hub = ctx.hub.clone();
-    if hub.chair(&grant.committee).await?.chair.as_ref() != Some(&grant.chair) {
+    if ctx.hub.chair(&grant.committee).await?.chair.as_ref() != Some(&grant.chair) {
         return Err(ApiFailure::forbidden("grant requires the current Chair"));
     }
+    Ok(())
+}
+
+/// Install one immutable grant after the host confirms its exact terms with the person.
+/// Retrying with the same ID and terms is safe. Use a fresh ID after revocation.
+pub async fn issue_grant(
+    ctx: &Context,
+    person: &Person,
+    grant: SecretaryGrant,
+) -> Result<(), ApiFailure> {
+    offered(ctx, person, &grant).await?;
+    let hub = ctx.hub.clone();
     let gate = hub.seats.personal_gate.clone().write_owned().await;
     person.check(ctx)?;
     let roster = hub.roster_now();
@@ -55,11 +63,45 @@ pub async fn issue_grant(
     // A cancelled caller must not release the lock while SQLite is still writing.
     tokio::spawn(async move {
         let _gate = gate;
-        personal::issue(hub.store.as_ref(), &grant).await
+        personal::issue(hub.store.as_ref(), &grant, None).await
     })
     .await
     .map_err(|_| ApiFailure::stopped())?
+    .map(drop)
     .map_err(|e| log_error(e).into())
+}
+
+/// Like [`issue_grant`], for a grant that ends with the Chair's current tenure.
+/// Once the Chair changes, no slot of the grant can be used again, even if
+/// the same Chair returns. The Chair must hold an explicit appointment.
+///
+/// The committee's writer stores the grant in order with every chair change.
+/// A retry with the same ID and terms keeps the tenure of the first issue and
+/// is refused once that tenure has ended. An ID stays the kind it was issued as.
+pub async fn issue_tenure_grant(
+    ctx: &Context,
+    person: &Person,
+    grant: SecretaryGrant,
+) -> Result<(), ApiFailure> {
+    offered(ctx, person, &grant).await?;
+    let hub = &ctx.hub;
+    if !personal::owned(&hub.roster_now(), &grant) {
+        return Err(ApiFailure::forbidden(personal::UNOWNED));
+    }
+    let grant = Box::new(grant);
+    hub.ask_writer(&grant.committee, |reply| {
+        CommitteeMsg::IssuePersonal(grant.clone(), reply)
+    })
+    .await?
+    .map_err(|e| match e {
+        LogError::Invalid(reason)
+            if [personal::UNOWNED, personal::UNAPPOINTED, personal::ENDED]
+                .contains(&reason.as_str()) =>
+        {
+            ApiFailure::forbidden(reason)
+        }
+        e => log_error(e).into(),
+    })
 }
 
 /// Retire the grant and all outstanding permits issued under it.
@@ -134,4 +176,136 @@ pub async fn dispatch(
         );
     // Both new and replayed requests pass through the serialized writer.
     Ok(hub.append(event).await?.event)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{Server, ServerConfig, TokenConfig, host, registry};
+    use crate::{Name, Principal, RosterConfig, SeatedAgent};
+    use tokio::sync::oneshot::{self, Receiver};
+
+    type Reply = Receiver<Result<(), LogError>>;
+
+    /// Messages reach the writer in the order they are sent here, before any
+    /// is handled: the order of a bound issue and a chair change is exact.
+    #[tokio::test]
+    async fn the_writer_orders_a_bound_issue_with_chair_changes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let owner = Name::new("alice")?;
+        let [lead, worker, secretary] =
+            ["lead", "worker", "codex-assistant"].map(|s| s.parse::<SenatorName>().unwrap());
+        let roster = RosterConfig {
+            principals: vec![Principal::new(owner.clone())],
+            agents: [&lead, &worker, &secretary]
+                .map(|s| SeatedAgent::new(s.clone(), owner.clone()))
+                .into(),
+            ..Default::default()
+        };
+        let config = ServerConfig::new(
+            roster,
+            vec![TokenConfig::with_token(owner.clone(), "test-only")],
+        );
+        let store = crate::storage::connect("memory:").await?;
+        let h: host::Hosted<(), ()> = host::launch(
+            Server::builder(config, store),
+            Some(owner.clone()),
+            [owner.clone()].into(),
+            |_| Ok(()),
+            async { Ok(()) },
+        )
+        .await?;
+        let ctx = &h.requests;
+        let person = h.local.as_ref().unwrap().identify(ctx)?;
+        let hub = &ctx.hub;
+        let committee: crate::CommitteeId = "ios".parse()?;
+        for agent in [&lead, &worker] {
+            let from = Address::senator(agent);
+            hub.append(NewEvent::new(committee.clone(), Kind::Note, from, "ready"))
+                .await?;
+        }
+        hub.set_chair(&committee, lead.clone()).await?;
+        let team = std::slice::from_ref(&secretary);
+        registry::put_team_members(hub.store.as_ref(), &"alice".parse()?, team).await?;
+        let grant = || SecretaryGrant {
+            id: EventId::new(),
+            principal: owner.clone(),
+            secretary: secretary.clone(),
+            committee: committee.clone(),
+            chair: lead.clone(),
+            expires_at: Utc::now() + TimeDelta::hours(1),
+            max_requests: 1,
+            max_children: 0,
+        };
+        let writer = hub.writer(&committee).await?;
+        let seat = |senator: &SenatorName| -> Reply {
+            let (reply, done) = oneshot::channel();
+            let (senator, by) = (senator.clone(), Address::Committee);
+            let (locale, reply) = (hub.locale, reply.into());
+            let message = CommitteeMsg::SetChair {
+                senator,
+                by,
+                locale,
+                reply,
+            };
+            writer.cast(message).unwrap();
+            done
+        };
+        let issue = |grant: &SecretaryGrant| -> Reply {
+            let (reply, done) = oneshot::channel();
+            let message = CommitteeMsg::IssuePersonal(Box::new(grant.clone()), reply.into());
+            writer.cast(message).unwrap();
+            done
+        };
+        let submit = async |g: &SecretaryGrant| {
+            dispatch(ctx, &person, &g.secretary, &g.id, 0, "work".into()).await
+        };
+        let refusal = |reply: Result<(), LogError>| match reply {
+            Err(LogError::Invalid(reason)) => reason,
+            other => panic!("not a refusal: {other:?}"),
+        };
+
+        // The caller's checks pass, then the Chair changes ahead of the issue.
+        let late = grant();
+        offered(ctx, &person, &late).await?;
+        let (change, issued) = (seat(&worker), issue(&late));
+        change.await??;
+        assert_eq!(refusal(issued.await?), personal::UNAPPOINTED);
+
+        // The Chair returns ahead of the issue: the grant belongs to the new tenure.
+        let returned = grant();
+        let (change, issued) = (seat(&lead), issue(&returned));
+        change.await??;
+        issued.await??;
+        // A refused issue reserved nothing, so its ID can still be issued.
+        issue(&late).await??;
+
+        // The issue is ahead of a change and a return: the grant is over.
+        let early = grant();
+        let (issued, change, back) = (issue(&early), seat(&worker), seat(&lead));
+        issued.await??;
+        change.await??;
+        back.await??;
+        assert_eq!(submit(&early).await.unwrap_err().status(), 403);
+        assert_eq!(refusal(issue(&early).await?), personal::ENDED);
+        for old in [&late, &returned] {
+            assert_eq!(submit(old).await.unwrap_err().status(), 403);
+        }
+
+        // A revocation or a default issue holds the gate. The writer stops at
+        // the gate inside the bound issue with the chair change behind it.
+        let held = grant();
+        let gate = hub.seats.personal_gate.clone().write_owned().await;
+        let (issued, change) = (issue(&held), seat(&worker));
+        drop(gate);
+        issued.await??;
+        change.await??;
+        seat(&lead).await??;
+        assert_eq!(submit(&held).await.unwrap_err().status(), 403);
+        let fresh = grant();
+        issue(&fresh).await??;
+        submit(&fresh).await?;
+        h.runtime.shutdown().await?;
+        Ok(())
+    }
 }

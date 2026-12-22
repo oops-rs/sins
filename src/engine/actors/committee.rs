@@ -147,6 +147,13 @@ pub(crate) enum CommitteeMsg {
     #[cfg(feature = "host")]
     /// Read behind any pending append, even if its RPC caller was cancelled.
     ReadEffect(Seq, RpcReplyPort<Result<Option<Event>, LogError>>),
+    #[cfg(feature = "host")]
+    /// Issue a personal grant bound to the Chair's tenure, in order with
+    /// every chair change. The caller has checked the person and the terms.
+    IssuePersonal(
+        Box<crate::secretary_work::SecretaryGrant>,
+        RpcReplyPort<Result<(), LogError>>,
+    ),
     Delegation(
         Seq,
         Name,
@@ -478,9 +485,14 @@ impl CommitteeState {
         let Some((actor, id, slot)) = mandate.personal() else {
             return Ok(true);
         };
-        let Some(g) = personal::load(self.args.store.as_ref(), &id).await? else {
+        let Some((g, tenure)) = personal::load(self.args.store.as_ref(), &id).await? else {
             return Ok(false);
         };
+        if let Some(tenure) = &tenure
+            && !self.in_tenure(tenure).await?
+        {
+            return Ok(false);
+        }
         Ok(g.principal == mandate.owner
             && g.committee == self.args.committee
             && g.secretary == actor
@@ -491,6 +503,45 @@ impl CommitteeState {
             && mandate.budget.expires_at <= g.expires_at
             && !self.seats.is_unseated(&actor)
             && !self.seats.is_unseated(&g.chair))
+    }
+
+    /// Whether the Chair appointed at `tenure` has chaired without a break
+    /// since. Only an explicit appointment qualifies: every later change to
+    /// it is a chair or seat event this writer commits itself, so the live
+    /// fold and a replay agree. A fallback Chair also depends on the roster.
+    async fn in_tenure(&self, tenure: &personal::Tenure) -> Result<bool, LogError> {
+        Ok(self
+            .chair
+            .chair()
+            .is_some_and(|(_, source)| source == crate::ChairSource::Set)
+            && self.chair.since() <= tenure.head
+            && tenure.epoch == self.args.store.epoch().await?)
+    }
+
+    /// Issue a grant that ends with the current Chair's tenure. Chair changes
+    /// pass through this writer, so none can fall between reading the tenure
+    /// and storing it. A retry keeps the tenure of the first issue.
+    #[cfg(feature = "host")]
+    async fn issue_personal(
+        &self,
+        grant: &crate::secretary_work::SecretaryGrant,
+    ) -> Result<(), LogError> {
+        let _gate = self.args.seats.personal_gate.write().await;
+        let refused = |reason: &str| Err(LogError::Invalid(reason.into()));
+        if !personal::owned(&self.args.seats.snapshot(), grant) {
+            return refused(personal::UNOWNED);
+        }
+        if self.chair.chair() != Some((&grant.chair, crate::ChairSource::Set)) {
+            return refused(personal::UNAPPOINTED);
+        }
+        let tenure = personal::Tenure {
+            epoch: self.args.store.epoch().await?,
+            head: self.chair.head(),
+        };
+        match personal::issue(self.args.store.as_ref(), grant, Some(tenure)).await? {
+            Some(held) if self.in_tenure(&held).await? => Ok(()),
+            _ => refused(personal::ENDED),
+        }
     }
 
     async fn delegation_permit(
@@ -2198,6 +2249,10 @@ impl Actor for CommitteeActor {
                     reply,
                     state.args.store.get(&state.args.committee, seq).await,
                 );
+            }
+            #[cfg(feature = "host")]
+            CommitteeMsg::IssuePersonal(grant, reply) => {
+                reply_or_log(reply, state.issue_personal(&grant).await);
             }
             CommitteeMsg::IsArchived(reply) => {
                 reply_or_log(reply, state.archive.archived());

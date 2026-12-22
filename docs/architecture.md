@@ -106,6 +106,12 @@ session on dispatch. Only the host's local person identity can call
    of grant expiry and the server deadline. A change of Chair invalidates
    outstanding permits from the old tenure. The personal grant names a seat
    holder, so unused slots can be used when that same Chair returns.
+   To end the whole grant with the tenure instead, issue it with
+   `issue_tenure_grant`. The Chair must hold an explicit appointment. Once
+   the Chair changes, by appointment, seat removal or succession, no slot of
+   that grant can be used again, even if the same Chair returns. A restart
+   within the tenure keeps the grant. A retry of the issue keeps the first
+   tenure and is refused after it ends. Use a fresh ID for the next tenure.
 4. Read a fresh delegation permit for the root or child immediately before
    work and check it with `allows` against the stored event. A receipt or
    event alone cannot establish current authority. Revoke the personal ID
