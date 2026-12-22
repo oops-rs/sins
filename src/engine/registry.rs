@@ -92,6 +92,8 @@ pub(crate) fn is_privileged(key: &str) -> bool {
             "sins:federation:",
             INTELLIGENT_GRANT,
             "order-intake-grant:",
+            "personal-id:",
+            "personal-grants:",
         ]
         .iter()
         .any(|prefix| key.starts_with(prefix))
@@ -325,4 +327,21 @@ pub(crate) async fn drop_global_aliases(store: &dyn LogStore) -> Result<(), LogE
 
 async fn entry(store: &dyn LogStore, key: &str) -> Result<Option<Value>, LogError> {
     store.registry_value(key).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_privileged;
+
+    #[test]
+    fn personal_grant_records_are_privileged() {
+        // Only issue_grant and revoke_grant may reserve an ID or change terms.
+        for key in [
+            "personal-id:01J0000000000000000000000",
+            "personal-grants:docs",
+        ] {
+            assert!(is_privileged(key), "{key}");
+        }
+        assert!(!is_privileged("personal-notes:docs"));
+    }
 }
