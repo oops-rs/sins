@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `issue_tenure_grant` issues a personal Secretary grant that ends with the Chair's current tenure. After any change of Chair no slot of that grant can be used, even if the same Chair returns. It requires an explicitly appointed Chair. Grants from `issue_grant` keep their 0.4.0 meaning and storage. See the [downgrade limits](docs/compatibility.md#personal-secretary-authorization).
+- A chair change whose commit result is uncertain now rebuilds the committee writer from the log. Previously the writer could keep granting permits of the old tenure until it restarted.
+
 ## 0.4.0 (2026-12-19)
 
 - A trusted local host can issue and revoke a personal Secretary grant and dispatch a bounded Chair request. A grant binds one appointed session to a specific committee and Chair. The existing child budget, expiry and live delivery checks still apply.

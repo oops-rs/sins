@@ -896,7 +896,6 @@ async fn a_host_start_gate_leaves_nothing_to_start_after_revocation() -> Result<
 /// The chair event is durable but its reply is lost, and nobody retries.
 /// A permit read must follow the log, not the writer's previous fold.
 #[tokio::test]
-#[ignore = "v0.4.0 defect: SetChair keeps its fold after an uncertain commit"]
 async fn a_lost_chair_reply_must_not_keep_the_old_tenure_alive() -> Result<()> {
     let store = Probe::memory();
     let h = open(store.clone()).await?;
