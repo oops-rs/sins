@@ -78,6 +78,25 @@ pub async fn revoke_grant(ctx: &Context, person: &Person, id: &EventId) -> Resul
     .map_err(|e| log_error(e).into())
 }
 
+/// The calling person's own registered grants, unused ones included. Expired,
+/// revoked and dismissed grants are absent, as is an interrupted issue.
+///
+/// This is a reading, not an authorization. It checks neither the current Chair,
+/// seats, committee access nor used slots, and it can be stale once returned.
+/// [`dispatch`] rechecks the grant, and execution still needs a fresh delegation permit.
+pub async fn list_grants(
+    ctx: &Context,
+    person: &Person,
+) -> Result<Vec<SecretaryGrant>, ApiFailure> {
+    local(ctx, person)?;
+    // Wait for a grant change whose caller has already gone away.
+    let _gate = ctx.hub.seats.personal_gate.read().await;
+    person.check(ctx)?;
+    personal::list(ctx.hub.store.as_ref(), &person.0)
+        .await
+        .map_err(|e| log_error(e).into())
+}
+
 /// Submit a new Chair request on behalf of an authenticated session. The trusted
 /// adapter must derive actor from session proof, never from message text.
 /// A zero-based slot is also the retry key. The event acknowledges a durable

@@ -5,7 +5,7 @@ use sins::{
     Event,
     engine::{
         host::{
-            ops::secretary_work::{dispatch, issue_grant, revoke_grant},
+            ops::secretary_work::{dispatch, issue_grant, list_grants, revoke_grant},
             procedure::invoke,
         },
         procedure::{ReadDelegation, ReadEvents},
@@ -67,10 +67,17 @@ async fn a_revocation_reaches_every_slot_but_only_its_committee_grant() -> Resul
     for e in &work {
         assert_eq!(allowed(&h, e).await?, e.committee == web.committee);
     }
+    let owner = h.local.as_ref().unwrap().identify(&h.requests)?;
+    assert_eq!(
+        list_grants(&h.requests, &owner).await?,
+        std::slice::from_ref(&web)
+    );
     appoint(&h, &web, false).await?;
     h.runtime.shutdown().await?;
     let h = open(&url).await?;
     appoint(&h, &web, true).await?;
+    let owner = h.local.as_ref().unwrap().identify(&h.requests)?;
+    assert!(list_grants(&h.requests, &owner).await?.is_empty());
     for e in &work {
         assert!(!allowed(&h, e).await?);
     }

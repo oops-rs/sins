@@ -86,7 +86,7 @@ The trusted local adapter uses `engine::host::ops::secretary_work` with the
 `host` feature. See [the hosted consumer](../tests/personal.rs). The adapter
 verifies human presence for grant changes and authenticates the originating
 session on dispatch. Only the host's local person identity can call
-`issue_grant`, `revoke_grant` and `dispatch`. Never derive an actor or consent from chat text.
+`issue_grant`, `list_grants`, `revoke_grant` and `dispatch`. Never derive an actor or consent from chat text.
 
 1. Appoint the session with `put_session`. Present the full terms of
    `secretary_work::SecretaryGrant` to the person. Call `issue_grant` with
@@ -113,6 +113,18 @@ session on dispatch. Only the host's local person identity can call
    session retires its personal grants. Reappointment requires fresh IDs.
    Going offline alone has no such effect. Already committed effects require
    reconciliation by the host.
+
+`list_grants` returns the calling person's own registered, unexpired terms for
+sessions on their current team, including grants that were never used. Use it to
+find a grant whose receipt was lost or to settle an unknown issue or revocation.
+It has no remaining count. Count distinct slots in the committee's complete
+history, and treat a partial history as unknown. Unused slots are not a promise:
+the listing does not check the Chair, seats or committee access and may be stale
+once returned. It never replaces the checks in steps 2 and 4. An absent ID is
+not usable, but absence alone does not say why. Compare the receipt's expiry.
+Retry an unknown issue with its original ID and terms only while the person's
+consent still stands. An ID reserved by an interrupted issue refuses the retry
+and needs a fresh ID. `revoke_grant` rejects an ID that never arrived.
 
 The personal gate orders grant changes against committee admission. There is
 no periodic grant sweep. Expired terms are filtered at use and pruned on
