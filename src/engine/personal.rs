@@ -91,22 +91,26 @@ async fn grants(
     store: &dyn LogStore,
     worker: &SenatorName,
 ) -> Result<Vec<SecretaryGrant>, LogError> {
-    grants_at(store, worker, Utc::now()).await
+    let stored = store.registry_value(&key(worker)).await?;
+    unexpired(stored, worker, None)
 }
 
-/// The session's grants that have not expired at `now`.
-async fn grants_at(
-    store: &dyn LogStore,
+/// The grants in a session's stored list that have not expired. Without `at`
+/// the clock is read here, after the store has answered, so a grant that ran
+/// out during a slow read is already gone. Only [`list`] passes an instant.
+fn unexpired(
+    stored: Option<serde_json::Value>,
     worker: &SenatorName,
-    now: chrono::DateTime<Utc>,
+    at: Option<chrono::DateTime<Utc>>,
 ) -> Result<Vec<SecretaryGrant>, LogError> {
-    let Some(value) = store.registry_value(&key(worker)).await? else {
+    let Some(value) = stored else {
         return Ok(Vec::new());
     };
     let mut list: Vec<SecretaryGrant> = serde_json::from_value(value).map_err(corrupt)?;
     if list.iter().any(|g| g.secretary != *worker) {
         return Err(LogError::Corrupt("personal grant session mismatch".into()));
     }
+    let now = at.unwrap_or_else(Utc::now);
     list.retain(|g| g.expires_at > now);
     Ok(list)
 }
@@ -168,7 +172,8 @@ pub(crate) async fn list(
     let now = Utc::now();
     let mut out = Vec::new();
     for worker in super::registry::team_members(store, &who).await? {
-        let held = grants_at(store, &worker, now).await?;
+        let stored = store.registry_value(&key(&worker)).await?;
+        let held = unexpired(stored, &worker, Some(now))?;
         out.extend(held.into_iter().filter(|g| &g.principal == principal));
     }
     Ok(out)
@@ -269,6 +274,32 @@ pub(crate) async fn dismiss(
 mod tests {
     use super::*;
     use crate::{engine::registry::put_team_members, storage::MemoryStore};
+
+    /// The clock cannot be set, so this takes the stored list as the read
+    /// returned it: its grant ran out after a caller would have looked at
+    /// the clock before reading. Only the listing's own instant keeps it.
+    #[test]
+    fn a_grant_that_ran_out_during_the_read_is_gone() {
+        let before = Utc::now();
+        let grant = SecretaryGrant {
+            id: EventId::new(),
+            principal: "alice".parse().unwrap(),
+            secretary: "codex-docs".parse().unwrap(),
+            committee: "docs".parse().unwrap(),
+            chair: "lead".parse().unwrap(),
+            expires_at: before + chrono::Duration::nanoseconds(1),
+            max_requests: 1,
+            max_children: 0,
+        };
+        let worker = &grant.secretary;
+        let stored = || Some(serde_json::json!([grant]));
+        while Utc::now() <= grant.expires_at {
+            std::hint::spin_loop();
+        }
+        assert!(unexpired(stored(), worker, None).unwrap().is_empty());
+        let listed = unexpired(stored(), worker, Some(before)).unwrap();
+        assert_eq!(listed, std::slice::from_ref(&grant));
+    }
 
     #[tokio::test]
     async fn reservations_survive_revocation_dismissal_and_interrupted_issue() {
