@@ -4,6 +4,8 @@ Subject: SINS `v0.4.1` candidate (`2df6db9`) compared against `v0.4.0` (`a823f36
 Scope: `engine::host::ops::secretary_work::{list_grants, issue_tenure_grant}`, exact listing and tenure-issue boundary semantics, and documentation fidelity across `docs/architecture.md`, `docs/compatibility.md`, and `CHANGELOG.md`.
 Product source changed: none. Probe suite: [tests/api_min.rs](../../tests/api_min.rs).
 
+Status on `release/0.4.1-candidate`: the documentation findings on `CHANGELOG.md` (listing wording, writer rebuild scope, registry guard scope) and the missing `issue_tenure_grant` in `docs/architecture.md` were corrected in `99999a1`. The cancellation wording was already conservative and is unchanged. The internal rustdoc on `personal::list` was left as is to keep `src/` frozen for this candidate.
+
 ## Verdicts
 
 | Public host API | Verdict | Signature & type footprint | Summary |
