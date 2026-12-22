@@ -107,6 +107,22 @@ pub(crate) struct HandoffState {
     pub lapsed: Option<crate::HandoffLapse>,
 }
 
+pub(crate) type HandoffTargets = Vec<(CommitteeId, Vec<EventId>)>;
+type ListReply<T> = RpcReplyPort<Result<(Vec<HandoffListed>, T), LogError>>;
+
+/// One request in a listing. `settled`: when it was accepted or, if it ended
+/// for good, when it first did.
+pub(crate) struct HandoffListed {
+    pub root: Seq,
+    pub id: EventId,
+    pub from: SenatorName,
+    pub title: String,
+    pub handoff: crate::Handoff,
+    pub chair: SenatorName,
+    pub state: HandoffState,
+    pub settled: Option<chrono::DateTime<chrono::Utc>>,
+}
+
 #[derive(Clone)]
 pub(crate) struct Appoint {
     /// The event's own id, so a retry finds what the first call wrote.
@@ -177,6 +193,25 @@ pub(crate) enum CommitteeMsg {
     ReadHandoff {
         root: Seq,
         reply: RpcReplyPort<Result<Option<HandoffState>, LogError>>,
+    },
+    /// The requests handed to chairs here that wait or were settled after
+    /// `since`, and per committee this one sent to, the copies it has not seen
+    /// arrive.
+    ListHandoffs {
+        since: chrono::DateTime<chrono::Utc>,
+        reply: ListReply<HandoffTargets>,
+    },
+    /// The same for what `source` sent here, and which of `copies` arrived.
+    HandoffsFrom {
+        source: CommitteeId,
+        since: chrono::DateTime<chrono::Utc>,
+        copies: Vec<EventId>,
+        reply: ListReply<Vec<EventId>>,
+    },
+    /// The sending side of these copies, each with whether it arrived.
+    SentHandoffs {
+        copies: Vec<(EventId, bool)>,
+        reply: RpcReplyPort<std::collections::BTreeMap<EventId, crate::engine::handoffs::Sent>>,
     },
     /// Register a live stream for `agent`. Replies with the proxy that owns it
     /// once every later commit is guaranteed to reach `sender`.
@@ -654,12 +689,9 @@ impl CommitteeState {
     /// Whether the thread was archived, refused or taken over after `seq`.
     async fn closed_after(&self, root: Seq, seq: Seq) -> Result<bool, LogError> {
         let thread = self.args.store.thread(&self.args.committee, root).await?;
-        Ok(thread.iter().filter(|later| later.seq > seq).any(|later| {
-            later.meta.contains_key(crate::meta::EXECUTION_REFUSED)
-                || crate::StatusPayload::of(later).is_some_and(|s| {
-                    s.state == crate::StatusState::Archived || s.takeover.is_some()
-                })
-        }))
+        Ok(thread
+            .iter()
+            .any(|later| later.seq > seq && crate::engine::handoffs::closes(later)))
     }
 
     /// Whether `event` may carry a [`crate::Handoff`]: the server's copy of a
@@ -707,7 +739,7 @@ impl CommitteeState {
         if held.accepted.is_some() {
             return Ok(None);
         }
-        let source = handoff.source.as_ref().map(|s| &s.committee);
+        let source = held.source();
         if source.is_some() && self.views.visibility.is_private() {
             return Ok(Some(Lapse::Private));
         }
@@ -827,12 +859,8 @@ impl CommitteeState {
                 (Address::Committee, [Address::Senator(chair)], Some(from))
                     if handoff.source.is_some() =>
                 {
-                    let held = Held {
-                        handoff,
-                        from: from.clone(),
-                        chair: chair.clone(),
-                        accepted: None,
-                    };
+                    let (from, chair) = (from.clone(), chair.clone());
+                    let held = Held::new(handoff, from, chair, &event.id, &event.body);
                     match self.handoff_lapse(&held).await? {
                         Some(why) => refused(&format!("this request was not delivered: {why}")),
                         None => Ok(()),
@@ -854,27 +882,23 @@ impl CommitteeState {
             appointment: secretary.id.clone(),
             sending: None,
         };
-        let held = Held {
-            handoff: crate::Handoff::new(basis, term.id.clone()),
-            from: from.clone(),
-            chair: chair.clone(),
-            accepted: None,
-        };
+        let handoff = crate::Handoff::new(basis, term.id.clone());
+        let (from, chair) = (from.clone(), chair.clone());
+        let held = Held::new(handoff, from, chair, &event.id, &event.body);
         if self.handoff_lapse(&held).await?.is_none() {
             event.meta.insert(key.into(), held.handoff.value());
         }
         Ok(())
     }
 
-    /// Where the request at `root` stands: when it was accepted, and why it
+    /// Where the request stands: when it was accepted, and why it
     /// cannot go on, if it cannot.
     async fn handoff_state(
         &self,
-        root: Seq,
         held: &crate::engine::handoffs::Held,
     ) -> Result<HandoffState, LogError> {
         let lapsed = match self.handoff_lapse(held).await? {
-            None if self.closed_after(root, root).await? => Some(crate::HandoffLapse::Closed),
+            None if held.closed => Some(crate::HandoffLapse::Closed),
             lapsed => lapsed,
         };
         Ok(HandoffState {
@@ -886,9 +910,77 @@ impl CommitteeState {
     async fn read_handoff(&self, root: Seq) -> Result<Option<HandoffState>, LogError> {
         let _gate = self.args.seats.personal_gate.read().await;
         match self.views.handoffs.get(root) {
-            Some(held) => self.handoff_state(root, held).await.map(Some),
+            Some(held) => self.handoff_state(held).await.map(Some),
             None => Ok(None),
         }
+    }
+
+    /// The requests handed to this committee, or only those `from` one other,
+    /// that wait, that may wait again, or that were settled after `since`.
+    async fn list_handoffs(
+        &mut self,
+        from: Option<CommitteeId>,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<HandoffListed>, LogError> {
+        let gate = self.args.seats.personal_gate.clone();
+        let _gate = gate.read().await;
+        let current = |state: &Self| -> Vec<Seq> {
+            let all = state.views.handoffs.current(since);
+            all.filter(|(_, held)| from.is_none() || held.source() == from.as_ref())
+                .map(|(root, _)| root)
+                .collect()
+        };
+        // A mandate's end is not in this log.
+        let mut mandates = std::collections::BTreeMap::<CommitteeId, Vec<Seq>>::new();
+        for root in current(self) {
+            if let Some(held) = self.views.handoffs.get(root)
+                && held.accepted.is_none()
+                && let crate::HandoffBasis::Joint { name } = &held.handoff.basis
+            {
+                mandates.entry(name.clone()).or_default().push(root);
+            }
+        }
+        for (name, roots) in mandates {
+            let joint = crate::engine::registry::joint(self.args.store.as_ref(), &name).await?;
+            if let Some(at) = joint.and_then(|joint| joint.ended(chrono::Utc::now())) {
+                for root in roots {
+                    self.views.handoffs.end(root, at);
+                }
+            }
+        }
+        let mut listed = Vec::new();
+        for root in current(self) {
+            let Some(held) = self.views.handoffs.get(root) else {
+                continue;
+            };
+            let state = self.handoff_state(held).await?;
+            let settled = match (held.settled(), state.lapsed) {
+                (None, Some(crate::HandoffLapse::Archived)) => self.archived_at().await?,
+                (settled, _) => settled,
+            };
+            if settled.is_some_and(|at| at <= since) {
+                continue;
+            }
+            listed.push(HandoffListed {
+                root,
+                id: held.id.clone(),
+                from: held.from.clone(),
+                title: held.title.clone(),
+                handoff: held.handoff.clone(),
+                chair: held.chair.clone(),
+                state,
+                settled,
+            });
+        }
+        Ok(listed)
+    }
+
+    async fn archived_at(&self) -> Result<Option<chrono::DateTime<chrono::Utc>>, LogError> {
+        let Some(seq) = self.views.archive.archived() else {
+            return Ok(None);
+        };
+        let event = self.args.store.get(&self.args.committee, seq).await?;
+        Ok(event.map(|event| event.ts))
     }
 
     /// The chair takes on a request handed to it. Decided here, in order with
@@ -905,7 +997,7 @@ impl CommitteeState {
         let Some(held) = self.views.handoffs.get(root).filter(|h| h.chair == chair) else {
             return refused("it was not handed to this chair");
         };
-        if let Some(why) = self.handoff_state(root, held).await?.lapsed {
+        if let Some(why) = self.handoff_state(held).await?.lapsed {
             return refused(&why.to_string());
         }
         if let Some((seq, _)) = held.accepted
@@ -944,7 +1036,7 @@ impl CommitteeState {
         };
         if held.accepted.is_none()
             || self.args.seats.snapshot().owner_of(&held.chair) != Some(owner)
-            || self.handoff_state(event.seq, held).await?.lapsed.is_some()
+            || self.handoff_state(held).await?.lapsed.is_some()
         {
             return Ok(None);
         }
@@ -2830,6 +2922,27 @@ impl Actor for CommitteeActor {
             }
             CommitteeMsg::ReadHandoff { root, reply } => {
                 let _ = reply.send(state.read_handoff(root).await);
+            }
+            CommitteeMsg::ListHandoffs { since, reply } => {
+                let listed = state.list_handoffs(None, since).await;
+                let _ = reply.send(listed.map(|l| (l, state.views.handoffs.targets())));
+            }
+            CommitteeMsg::HandoffsFrom {
+                source,
+                since,
+                mut copies,
+                reply,
+            } => {
+                copies.retain(|id| state.views.handoffs.arrived(id));
+                let listed = state.list_handoffs(Some(source), since).await;
+                let _ = reply.send(listed.map(|l| (l, copies)));
+            }
+            CommitteeMsg::SentHandoffs { copies, reply } => {
+                let handoffs = &mut state.views.handoffs;
+                let sent = copies
+                    .into_iter()
+                    .filter_map(|(id, arrived)| handoffs.sent(&id, arrived).map(|s| (id, s)));
+                let _ = reply.send(sent.collect());
             }
             CommitteeMsg::AcceptHandoff { root, chair, reply } => {
                 let result = state.accept_handoff(root, chair).await;

@@ -272,6 +272,38 @@ pub struct HandoffInfo {
     pub lapsed: Option<crate::HandoffLapse>,
 }
 
+/// One request in a listing of those handed to or from a committee's chairs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct HandoffEntry {
+    /// Its root on the committee that was asked about.
+    pub root: Seq,
+    pub direction: HandoffDirection,
+    /// The other committee. `None`: a secretary put it to the chair of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<CommitteeId>,
+    /// The senator who asked.
+    pub from: SenatorName,
+    /// The first line of its text, shortened.
+    pub title: String,
+    pub info: HandoffInfo,
+    /// When it was accepted or, if it ended for good, when it first did: its
+    /// thread was closed, an appointment it depends on ended, or the mandate
+    /// did. `None` while it waits, and where no record says when it lapsed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum HandoffDirection {
+    /// Put to this committee's chair.
+    Received,
+    /// Sent from here to the chair of another committee.
+    Sent,
+}
+
 /// What an [`AppointChair`] came to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]

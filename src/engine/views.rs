@@ -51,7 +51,7 @@ impl CommitteeViews {
             CommitteeSeatChange::of(event).filter(|change| self.seats.apply(change, event.seq));
         self.chair.observe(event);
         self.delegations.observe(event);
-        self.handoffs.observe(event);
+        self.handoffs.observe(event, &self.chair);
         self.archive.observe(event);
         self.visibility.observe(event);
         self.seat_policy.observe(event);

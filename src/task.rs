@@ -779,7 +779,7 @@ fn note_directed(
     });
 }
 
-fn untitled(body: &str) -> String {
+pub(crate) fn untitled(body: &str) -> String {
     let line = body.lines().next().unwrap_or_default().trim();
     let mut out: String = line.chars().take(UNTITLED_CHARS).collect();
     if line.chars().count() > UNTITLED_CHARS {

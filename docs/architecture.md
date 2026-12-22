@@ -191,7 +191,22 @@ depends on that chair's appointment alone. No later appointment takes it over,
 not even of the same chair, so the sender asks again.
 
 `ReadHandoff` tells both committees whether a request was delivered, accepted or
-has lapsed, and why.
+has lapsed, and why. `ReadHandoffs` lists the requests a committee received and
+those it sent to others: all that wait, delivered or not, and all settled after
+the time given. `HandoffEntry::settled` is when a request was accepted or, once
+it has ended for good, when it first did. Closing its thread, the end of an
+appointment it depends on and the end of its mandate are final. Work that was
+accepted long ago is therefore listed again when it ends.
+
+A lapse that may pass, such as a private or archived committee or the switch
+being off, is not final: the request can wait again. An archived committee gives
+the time of its archiving. For the others no record says for certain when they began, so
+`settled` is `None` and the request stays listed. A sent request that was never
+delivered also stays listed until the sender repeats it and it arrives.
+
+Listing works on what each writer holds in memory. Its cost grows with the
+requests it returns and the committees asked, not with their history. The first
+listing after a start also checks which of the requests sent earlier arrived.
 
 One person must run both the sender and the chair. Another person's chair still
 needs that person's consent. Without that, an appointed chair or something both

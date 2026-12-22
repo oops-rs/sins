@@ -6,7 +6,7 @@ use std::{
     collections::BTreeSet,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
     },
 };
 
@@ -18,8 +18,9 @@ use sins::{
     HandoffBasis, HandoffLapse, Kind, MirrorRef, Name, NewEvent, Origin, Principal, RosterConfig,
     SeatedAgent, SenatorName, Seq, StatusPayload, StatusState,
     api::{
-        AppointChair, ChairInfo, HandoffInfo, Heartbeat, ScopeState, SecretaryScope,
-        SetCommitteeSeat, SetCommitteeVisibility, SetSecretaryScope, code,
+        AppointChair, ChairInfo, HandoffDirection, HandoffEntry, HandoffInfo, Heartbeat,
+        ScopeState, SecretaryScope, SetCommitteeArchive, SetCommitteeSeat, SetCommitteeVisibility,
+        SetSecretaryScope, code,
     },
     engine::{
         ApiFailure, Server, ServerConfig, TokenConfig, assembly,
@@ -30,7 +31,7 @@ use sins::{
         },
         procedure::{
             AcceptHandoff, AppendEvent, GetChair, PutChair, ReadDelegation, ReadEvents,
-            ReadHandoff, SendHeartbeat, SetSeat, SetVisibility,
+            ReadHandoff, ReadHandoffs, SendHeartbeat, SetArchive, SetSeat, SetVisibility,
         },
     },
     meta,
@@ -53,6 +54,8 @@ struct Faulty {
     hold: Mutex<Option<At>>,
     held: Notify,
     go_on: Notify,
+    /// How often a log or the registry was read.
+    reads: AtomicUsize,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -74,6 +77,7 @@ impl Faulty {
             hold: Default::default(),
             held: Default::default(),
             go_on: Default::default(),
+            reads: Default::default(),
         })
     }
 
@@ -121,18 +125,23 @@ impl LogStore for Faulty {
         self.inner.append_bound(event, bindings).await
     }
     async fn read(&self, c: &CommitteeId, after: Seq, limit: usize) -> Stored<Vec<Event>> {
+        self.reads.fetch_add(1, Relaxed);
         self.inner.read(c, after, limit).await
     }
     async fn get(&self, c: &CommitteeId, seq: Seq) -> Stored<Option<Event>> {
+        self.reads.fetch_add(1, Relaxed);
         self.inner.get(c, seq).await
     }
     async fn get_by_id(&self, c: &CommitteeId, id: &EventId) -> Stored<Option<Event>> {
+        self.reads.fetch_add(1, Relaxed);
         self.inner.get_by_id(c, id).await
     }
     async fn head(&self, c: &CommitteeId) -> Stored<Seq> {
+        self.reads.fetch_add(1, Relaxed);
         self.inner.head(c).await
     }
     async fn committees(&self) -> Stored<Vec<CommitteeId>> {
+        self.reads.fetch_add(1, Relaxed);
         self.inner.committees().await
     }
     async fn cursor(&self, c: &CommitteeId, o: &CursorOwner, n: &str) -> Stored<Option<Seq>> {
@@ -145,12 +154,15 @@ impl LogStore for Faulty {
         self.inner.epoch().await
     }
     async fn thread(&self, c: &CommitteeId, root: Seq) -> Stored<Vec<Event>> {
+        self.reads.fetch_add(1, Relaxed);
         self.inner.thread(c, root).await
     }
     async fn bindings(&self) -> Stored<Vec<Event>> {
+        self.reads.fetch_add(1, Relaxed);
         self.inner.bindings().await
     }
     async fn search(&self, c: &CommitteeId, query: &str, limit: usize) -> Stored<Vec<Event>> {
+        self.reads.fetch_add(1, Relaxed);
         self.inner.search(c, query, limit).await
     }
     async fn put_mirror(&self, mirror: MirrorRef) -> Stored<()> {
@@ -181,9 +193,11 @@ impl LogStore for Faulty {
         self.inner.last_heartbeat(c, agent).await
     }
     async fn registry(&self, prefix: &str) -> Stored<Vec<(String, serde_json::Value)>> {
+        self.reads.fetch_add(1, Relaxed);
         self.inner.registry(prefix).await
     }
     async fn registry_value(&self, key: &str) -> Stored<Option<serde_json::Value>> {
+        self.reads.fetch_add(1, Relaxed);
         let found = self.inner.registry_value(key).await;
         if key.starts_with("joint:") {
             self.pause(At::Mandate).await;
@@ -330,13 +344,17 @@ impl Senate {
     }
 
     async fn beat(&self, committee: &str, agent: &str, owner: &str) -> Result {
+        self.heartbeat(committee, agent, owner, false).await
+    }
+
+    async fn heartbeat(&self, committee: &str, agent: &str, owner: &str, left: bool) -> Result {
         let beat = Heartbeat {
             agent: seat(agent),
             dir: None,
             branch: None,
             sessions: 1,
             cursor: Seq::ZERO,
-            left: false,
+            left,
             paused: false,
             hosted: None,
         };
@@ -1798,6 +1816,314 @@ async fn the_sender_can_tell_why_a_request_lapsed() -> Result {
             .await
             .is_err()
     );
+    Ok(())
+}
+
+/// What a listing says of each request, by root.
+type Seen = (Seq, bool, Option<HandoffLapse>, Option<DateTime<Utc>>);
+
+fn seen(entries: &[HandoffEntry]) -> Vec<Seen> {
+    let all = entries.iter();
+    all.map(|e| (e.root, e.info.accepted.is_some(), e.info.lapsed, e.settled))
+        .collect()
+}
+
+impl Senate {
+    async fn list(&self, committee: &str, since: DateTime<Utc>) -> Reply<Vec<HandoffEntry>> {
+        let read = ReadHandoffs {
+            committee: at(committee),
+            since,
+        };
+        let alice = self.remote("alice");
+        let listed = Box::pin(invoke(&self.0.requests, &alice, None, read)).await?;
+        // It never says anything else than the read of one.
+        for entry in &listed {
+            let one = ReadHandoff(at(committee), entry.root);
+            let one = Box::pin(invoke(&self.0.requests, &alice, None, one)).await?;
+            assert_eq!(one.as_ref(), Some(&entry.info));
+        }
+        Ok(listed)
+    }
+
+    async fn close(&self, root: &Event, by: &str) -> Reply<Event> {
+        let status = StatusPayload::new(StatusState::Archived);
+        let close = NewEvent::new(root.committee.clone(), Kind::Status, senator(by), "")
+            .in_thread(root.seq)
+            .with_meta(meta::STATUS, serde_json::json!(status));
+        self.send(close).await
+    }
+
+    async fn last(&self, committee: &str) -> Result<DateTime<Utc>> {
+        Ok(self.events(committee).await?.last().unwrap().ts)
+    }
+}
+
+const ALWAYS: DateTime<Utc> = DateTime::<Utc>::MIN_UTC;
+
+#[tokio::test]
+async fn a_listing_shows_both_directions_and_every_outcome_with_its_time() -> Result {
+    let dir = tempfile::tempdir()?;
+    let url = format!("sqlite:{}", dir.path().join("log.db").display());
+    let store = Faulty::over(storage::connect(&url).await?);
+    let s = Senate::staffed(store.clone()).await?;
+    let ask = || async {
+        let mut ask = across("ios", "ios-lead", "web");
+        ask.body = "ship the build\nwith notes".into();
+        let sent = s.send(ask).await?;
+        let copy = s.delivered("web", &sent).await?.expect("delivered");
+        Result::Ok((sent, copy))
+    };
+    let local = s.send(request("web", "clerk", "web-lead")).await?;
+    let waiting = ask().await?;
+    let taken = ask().await?;
+    let accepted = s.accept(&taken.1, "web-lead").await?.ts;
+    let refused = ask().await?;
+    let closed = s.close(&refused.1, "web-lead").await?.ts;
+    // Accepted and closed since: the end counts, and only the first one.
+    let finished = ask().await?;
+    s.accept(&finished.1, "web-lead").await?;
+    let done = s.close(&finished.1, "web-lead").await?.ts;
+    s.close(&finished.1, "web-lead").await?;
+    let cut_off = across("ios", "ios-lead", "web");
+    store.fail(&["web"]);
+    assert!(s.send(cut_off.clone()).await.is_err());
+    store.fail(&[]);
+    let events = s.events("ios").await?;
+    let cut_off = events.iter().find(|e| e.id == cut_off.id).unwrap();
+
+    let (gone, shut) = (HandoffLapse::ChairReplaced, HandoffLapse::Closed);
+    let web = s.list("web", ALWAYS).await?;
+    assert_eq!(
+        seen(&web),
+        [
+            (local.seq, false, None, None),
+            (waiting.1.seq, false, None, None),
+            (taken.1.seq, true, None, Some(accepted)),
+            (refused.1.seq, false, Some(shut), Some(closed)),
+            (finished.1.seq, true, Some(shut), Some(done)),
+        ]
+    );
+    let ios = s.list("ios", ALWAYS).await?;
+    assert_eq!(
+        seen(&ios),
+        [
+            (waiting.0.seq, false, None, None),
+            (taken.0.seq, true, None, Some(accepted)),
+            (refused.0.seq, false, Some(shut), Some(closed)),
+            (finished.0.seq, true, Some(shut), Some(done)),
+            (cut_off.seq, false, None, None),
+        ]
+    );
+    let delivered: Vec<_> = ios.iter().map(|e| e.info.delivered).collect();
+    assert_eq!(delivered, [true, true, true, true, false]);
+    let about = |e: &HandoffEntry| (e.direction, e.peer.clone(), e.from.clone(), e.title.clone());
+    let ship = || "ship the build".to_owned();
+    use HandoffDirection::{Received, Sent};
+    assert_eq!(
+        about(&web[0]),
+        (Received, None, seat("clerk"), "build it".into())
+    );
+    assert_eq!(
+        about(&web[1]),
+        (Received, Some(at("ios")), seat("ios-lead"), ship())
+    );
+    assert_eq!(
+        about(&ios[0]),
+        (Sent, Some(at("web")), seat("ios-lead"), ship())
+    );
+    assert_eq!(
+        serde_json::from_value::<Vec<HandoffEntry>>(serde_json::to_value(&ios)?)?,
+        ios
+    );
+
+    // Strictly after `since`. What waits is always there.
+    let roots = |listed: Vec<HandoffEntry>| listed.iter().map(|e| e.root).collect::<Vec<_>>();
+    let open = [waiting.0.seq, cut_off.seq];
+    let just_before = closed - chrono::TimeDelta::nanoseconds(1);
+    assert!(roots(s.list("ios", just_before).await?).contains(&refused.0.seq));
+    assert!(!roots(s.list("ios", closed).await?).contains(&refused.0.seq));
+    assert_eq!(roots(s.list("ios", done).await?), open);
+
+    // A new chair ends what is left. What had ended keeps its time.
+    s.appoint("web", "next").await?;
+    let moved = s.last("web").await?;
+    let web = s.list("web", ALWAYS).await?;
+    let ends = [moved, moved, moved, closed, done];
+    assert!(web.iter().all(|e| e.info.lapsed == Some(gone)));
+    assert_eq!(
+        web.iter().map(|e| e.settled.unwrap()).collect::<Vec<_>>(),
+        ends
+    );
+    assert_eq!(s.list("web", done).await?.len(), 3);
+
+    // The log alone says all this.
+    let ios = s.list("ios", ALWAYS).await?;
+    s.stop().await?;
+    let s = Senate::open(storage::connect(&url).await?, "alice").await?;
+    for agent in ["ios-lead", "next"] {
+        s.beat("web", agent, "alice").await?;
+    }
+    assert_eq!(s.list("web", ALWAYS).await?, web);
+    assert_eq!(s.list("ios", ALWAYS).await?, ios);
+    s.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_listing_dates_each_lapse_or_says_that_it_cannot() -> Result {
+    let store = memory();
+    let s = chaired(store.clone()).await?;
+    let lapse = |listed: &[HandoffEntry], root: Seq| {
+        let entry = listed.iter().find(|e| e.root == root)?;
+        Some((entry.info.lapsed, entry.settled))
+    };
+    // Mandates: dissolved, and expired. Neither end is in the log.
+    mandate(&s, "first", serde_json::json!({})).await?;
+    let sent = s.send(across("ios", "ios-lead", "web")).await?;
+    dissolve(&s, "first").await?;
+    let ended = async |name: &str| -> Result<sins::joint::JointCommittee> {
+        let row = store.registry_value(&format!("joint:{name}")).await?;
+        Ok(serde_json::from_value(row.unwrap())?)
+    };
+    let at_first = ended("first").await?.dissolved_at.unwrap();
+    mandate(&s, "second", serde_json::json!({"ttl_secs": 1})).await?;
+    let brief = s.send(across("ios", "ios-lead", "web")).await?;
+    let expires = ended("second").await?.expires_at.expect("a limit");
+    let wait = (expires - Utc::now()).to_std().unwrap_or_default();
+    tokio::time::sleep(wait + std::time::Duration::from_millis(5)).await;
+    let joint = Some(HandoffLapse::JointEnded);
+    let copy = s.delivered("web", &sent).await?.unwrap();
+    // Closed later: the mandate had ended before.
+    s.close(&copy, "web-lead").await?;
+    for _ in 0..2 {
+        let listed = s.list("ios", ALWAYS).await?;
+        assert_eq!(lapse(&listed, sent.seq), Some((joint, Some(at_first))));
+        assert_eq!(lapse(&listed, brief.seq), Some((joint, Some(expires))));
+    }
+    assert!(s.list("ios", expires).await?.is_empty());
+
+    // A secretary who is removed.
+    s.cover(&["ios", "web"]).await?;
+    let local = s.send(request("web", "clerk", "web-lead")).await?;
+    let taken = s.send(request("web", "clerk", "web-lead")).await?;
+    let accepted = s.accept(&taken, "web-lead").await?.ts;
+    s.cover(&["ios"]).await?;
+    let removed = s.last("web").await?;
+    let listed = s.list("web", ALWAYS).await?;
+    let secretary = Some(HandoffLapse::SecretaryRemoved);
+    assert_eq!(lapse(&listed, local.seq), Some((secretary, Some(removed))));
+    assert_eq!(lapse(&listed, taken.seq), Some((None, Some(accepted))));
+
+    // These may pass, and then the request waits again. Until then one with a
+    // known time obeys `since`, and one without is always there.
+    s.cover(&["ios", "web"]).await?;
+    let sent = s.send(across("ios", "ios-lead", "web")).await?;
+    let copy = s.delivered("web", &sent).await?.unwrap();
+    let now = Utc::now;
+    let archive = async |archived| -> Result {
+        // Only a committee without sessions can be archived.
+        let present = async |left| -> Result {
+            for agent in AGENTS {
+                let owner = if agent == "bob-agent" { "bob" } else { "alice" };
+                s.heartbeat("web", agent, owner, left).await?;
+            }
+            Ok(())
+        };
+        if archived {
+            present(true).await?;
+        }
+        let change = SetCommitteeArchive {
+            archived,
+            id: EventId::new(),
+        };
+        let change = SetArchive(at("web"), change);
+        Box::pin(invoke(&s.0.requests, &s.local(), None, change)).await?;
+        if !archived {
+            present(false).await?;
+        }
+        Ok(())
+    };
+    archive(true).await?;
+    let shut = s.last("web").await?;
+    let archived = Some((Some(HandoffLapse::Archived), Some(shut)));
+    assert_eq!(lapse(&s.list("web", ALWAYS).await?, copy.seq), archived);
+    assert_eq!(lapse(&s.list("ios", ALWAYS).await?, sent.seq), archived);
+    assert_eq!(lapse(&s.list("web", shut).await?, copy.seq), None);
+    archive(false).await?;
+    assert_eq!(
+        lapse(&s.list("web", now()).await?, copy.seq),
+        Some((None, None))
+    );
+
+    s.1.set_appointed_authority(false).await?;
+    let off = Some((Some(HandoffLapse::SwitchedOff), None));
+    assert_eq!(lapse(&s.list("web", now()).await?, copy.seq), off);
+    s.1.set_appointed_authority(true).await?;
+    let hide = SetCommitteeVisibility {
+        private: true,
+        members: None,
+        id: EventId::new(),
+    };
+    Box::pin(invoke(
+        &s.0.requests,
+        &s.local(),
+        None,
+        SetVisibility(at("web"), hide),
+    ))
+    .await?;
+    let private = Some((Some(HandoffLapse::Private), None));
+    assert_eq!(lapse(&s.list("web", now()).await?, copy.seq), private);
+
+    // Whoever may not read the committee is told nothing.
+    for committee in ["web", "nowhere"] {
+        let read = ReadHandoffs {
+            committee: at(committee),
+            since: ALWAYS,
+        };
+        let bob = Box::pin(invoke(&s.0.requests, &s.remote("bob"), None, read)).await;
+        let one = ReadHandoff(at(committee), copy.seq);
+        let one = Box::pin(invoke(&s.0.requests, &s.remote("bob"), None, one)).await;
+        match (bob, one) {
+            (Err(all), Err(one)) => assert_eq!(all.to_string(), one.to_string()),
+            (Ok(all), Ok(None)) => assert!(all.is_empty() && committee == "nowhere"),
+            other => panic!("{other:?}"),
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_listing_reads_no_more_after_thousands_of_requests() -> Result {
+    let store = Faulty::over(memory());
+    let s = Senate::staffed(store.clone()).await?;
+    let mut counts = Vec::new();
+    for many in [5, 3000] {
+        for _ in 0..many {
+            let sent = s.send(across("ios", "ios-lead", "web")).await?;
+            let head = store.head(&at("web")).await?;
+            let copy = store.get(&at("web"), head).await?.expect("delivered");
+            assert_eq!(Origin::of(&copy).map(|o| o.thread), Some(sent.seq));
+            s.close(&copy, "web-lead").await?;
+        }
+        let since = s.last("web").await?;
+        s.send(across("ios", "ios-lead", "web")).await?;
+        for committee in ["ios", "web"] {
+            let read = ReadHandoffs {
+                committee: at(committee),
+                since,
+            };
+            store.reads.store(0, Relaxed);
+            let alice = s.remote("alice");
+            let listed = Box::pin(invoke(&s.0.requests, &alice, None, read)).await?;
+            counts.push((listed.len(), store.reads.load(Relaxed)));
+        }
+    }
+    let (few, many) = counts.split_at(2);
+    assert_eq!((few[0].0, many[0].0), (1, 2), "only what waits");
+    println!("reads after 5 and after 3000: {few:?} {many:?}");
+    for (few, many) in few.iter().zip(many) {
+        assert_eq!(few.1, many.1);
+    }
     Ok(())
 }
 

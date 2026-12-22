@@ -192,7 +192,7 @@ pub(crate) async fn handoff_info(
     }))
 }
 
-fn copy_id(source: &Event) -> EventId {
+pub(crate) fn copy_id(source: &Event) -> EventId {
     EventId::derived(
         u64::try_from(source.ts.timestamp_millis()).unwrap_or_default(),
         &format!("chair-discussion:{}:{}", source.committee, source.id),
@@ -201,7 +201,7 @@ fn copy_id(source: &Event) -> EventId {
 
 /// The seat a discussion's first event was put to: the chair, whoever a
 /// request marked [`Handoff`] named.
-fn pinned_chair(root: &Event) -> Option<Locator> {
+pub(crate) fn pinned_chair(root: &Event) -> Option<Locator> {
     if !root.is_chair_discussion() {
         return None;
     }

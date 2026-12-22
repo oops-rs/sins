@@ -1,6 +1,8 @@
 //! Authenticated task board reads and thread commands.
 use super::{AppendEvent, ops};
-use crate::api::{AppendResponse, HandoffInfo, ThreadOperation, ThreadsPage, ThreadsQuery};
+use crate::api::{
+    AppendResponse, HandoffEntry, HandoffInfo, ThreadOperation, ThreadsPage, ThreadsQuery,
+};
 use crate::{
     Address, BatchContext, BatchContextQuery, CommitteeId, DelegationPermit, EventId, SenatorName,
     Seq,
@@ -30,6 +32,23 @@ procedure!(ReadDelegation => Option<DelegationPermit>, |input, ctx, p, caller|
 pub struct ReadHandoff(pub CommitteeId, pub Seq);
 procedure!(ReadHandoff => Option<HandoffInfo>, |input, ctx, p, caller|
     ops::common::read_handoff(ctx, p, caller, input.0, input.1)
+);
+
+/// The requests handed to chairs that `committee` received or sent, by root.
+/// [`ReadHandoff`] says the same about one.
+///
+/// Lists all that wait, delivered or not, and all settled after `since`
+/// ([`HandoffEntry::settled`](crate::api::HandoffEntry::settled)). One that
+/// lapsed for a reason that may pass, with no record of when, is always listed.
+///
+/// The work grows with what it lists and with the number of committees asked,
+/// not with their history.
+pub struct ReadHandoffs {
+    pub committee: CommitteeId,
+    pub since: chrono::DateTime<chrono::Utc>,
+}
+procedure!(ReadHandoffs => Vec<HandoffEntry>, |input, ctx, p, caller|
+    ops::common::read_handoffs(ctx, p, caller, input.committee, input.since)
 );
 
 /// Take on, as `chair`, the request handed to it at `root`

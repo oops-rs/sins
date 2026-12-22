@@ -31,8 +31,8 @@ use crate::alias::{AliasMatch, AliasName, CommitteeAliases, QualifiedAlias};
 #[cfg(feature = "host")]
 use crate::api::ChildSeat;
 use crate::api::{
-    ChairInfo, ChildSenate, CommitteeSeatInfo, ExecutionProxyGrant, Heartbeat, PresencePage,
-    Resolved, Secretaries,
+    ChairInfo, ChildSenate, CommitteeSeatInfo, ExecutionProxyGrant, HandoffDirection, HandoffEntry,
+    HandoffInfo, Heartbeat, PresencePage, Resolved, Secretaries,
 };
 use crate::hub::SCAN_PAGE;
 use crate::storage::{CursorOwner, LogError, LogStore};
@@ -998,6 +998,93 @@ impl ServerHub {
         self.ask_writer(committee, |reply| CommitteeMsg::ReadHandoff { root, reply })
             .await?
             .map_err(log_error)
+    }
+
+    /// The requests handed to and from `committee` that wait or were settled
+    /// after `since`. What became of one it sent is in the receiving log.
+    pub(crate) async fn handoffs(
+        &self,
+        committee: &CommitteeId,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<HandoffEntry>, HubError> {
+        let (received, targets) = self
+            .ask_writer(committee, |reply| CommitteeMsg::ListHandoffs {
+                since,
+                reply,
+            })
+            .await?
+            .map_err(log_error)?;
+        let info = |handoff, chair, state: Option<HandoffState>| HandoffInfo {
+            handoff,
+            chair,
+            delivered: state.is_some(),
+            accepted: state.as_ref().and_then(|s| s.accepted),
+            lapsed: state.and_then(|s| s.lapsed),
+        };
+        let mut entries: Vec<_> = received
+            .into_iter()
+            .map(|r| HandoffEntry {
+                root: r.root,
+                direction: HandoffDirection::Received,
+                peer: r.handoff.source.as_ref().map(|s| s.committee.clone()),
+                from: r.from,
+                title: r.title,
+                info: info(r.handoff, r.chair, Some(r.state)),
+                settled: r.settled,
+            })
+            .collect();
+        // Every copy to look up, whether it arrived, and how it stands.
+        let mut copies = Vec::new();
+        let mut states = BTreeMap::new();
+        for (target, missing) in targets {
+            let (listed, arrived) = self
+                .ask_writer(&target, |reply| CommitteeMsg::HandoffsFrom {
+                    source: committee.clone(),
+                    since,
+                    copies: missing.clone(),
+                    reply,
+                })
+                .await?
+                .map_err(log_error)?;
+            copies.extend(missing.into_iter().map(|id| {
+                let arrived = arrived.contains(&id);
+                (id, arrived)
+            }));
+            for one in listed {
+                copies.push((one.id.clone(), true));
+                states.insert(one.id, (one.state, one.settled));
+            }
+        }
+        let sent: BTreeMap<_, _> = self
+            .ask_writer(committee, |reply| CommitteeMsg::SentHandoffs {
+                copies: copies.clone(),
+                reply,
+            })
+            .await?;
+        let arrived: BTreeSet<_> = copies
+            .into_iter()
+            .filter(|(_, a)| *a)
+            .map(|(id, _)| id)
+            .collect();
+        for (id, sent) in sent {
+            let state = states.remove(&id);
+            // It arrived, and was settled before `since`.
+            if state.is_none() && arrived.contains(&id) {
+                continue;
+            }
+            let (state, settled) = state.map_or((None, None), |(s, at)| (Some(s), at));
+            entries.push(HandoffEntry {
+                root: sent.root,
+                direction: HandoffDirection::Sent,
+                peer: Some(sent.to),
+                from: sent.from,
+                title: sent.title,
+                info: info(sent.handoff, sent.chair, state),
+                settled,
+            });
+        }
+        entries.sort_by_key(|entry| entry.root);
+        Ok(entries)
     }
 
     /// The committee's chair accepts a request handed to it.
