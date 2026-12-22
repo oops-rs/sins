@@ -9,8 +9,29 @@ use std::{
     path::PathBuf,
 };
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+// Debug builds of the SDK's futures outgrow the 1 MiB main-thread stack on
+// Windows (STATUS_STACK_OVERFLOW). Run the host on a thread with room to spare.
+fn main() {
+    let outcome = std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(run())
+                .map_err(|error| error.to_string())
+        })
+        .expect("host thread")
+        .join()
+        .expect("host thread panicked");
+    if let Err(error) = outcome {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let database = PathBuf::from(args.next().unwrap());
     let receiver = args.next().unwrap();
