@@ -1233,6 +1233,67 @@ async fn probe_reads_leave_the_whole_store_untouched() -> Result<()> {
 }
 
 #[tokio::test]
+async fn recovery_includes_fully_seated_rooms() -> Result<()> {
+    let store = FaultStore::new();
+    let h = seeded(&store).await?;
+    store.crash_after(1, false);
+    assert!(make(&h, false, &["home::senator::lead"]).await.is_err());
+    store.heal();
+    let rooms = conference::list(h.requests.clone(), person(&h, "alice")).await?;
+    let room = &rooms.conferences[0];
+    assert!(store.log(room.id.as_str()).await.is_empty());
+    assert!(
+        room.seats
+            .iter()
+            .all(|s| matches!(s.status, SeatStatus::Seated { .. }))
+    );
+    if room.state != ConferenceState::Adjourned {
+        settle(&h, "alice", &room.id).await?;
+    }
+    h.runtime.shutdown().await?;
+    assert_eq!(store.log(room.id.as_str()).await.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn settling_recognizes_a_legacy_invite_after_an_interrupted_refresh() -> Result<()> {
+    let store = FaultStore::new();
+    let id = ConferenceId::new("conf-legacy")?;
+    let target = "web::senator::scout";
+    let old = json!({
+        "id": id, "topic": "Old", "convener": "senator::lead",
+        "state": "convening", "floor": sins::FloorState::default(),
+        "created_at": "2026-01-01T00:00:00Z", "invited_indices": [],
+        "seats": [{"target": target, "committee": "web", "status": {"state": "absent"}}]
+    });
+    store
+        .inner
+        .put_registry("conference:conf-legacy", Some(old))
+        .await?;
+    let h = seeded(&store).await?;
+    // 0.4 refresh appended this event, then crashed before saving the seat.
+    let payload = json!({
+        "conference_id": id, "topic": "Old", "convener": "senator::lead",
+        "target": target, "linked_threads": []
+    });
+    let invite = NewEvent::new(
+        "web".parse()?,
+        Kind::Note,
+        Address::Speaker,
+        format!("Conference invited: Old ({target}) — senate://conference/{id}"),
+    )
+    .with_to(vec!["senator::scout".parse()?])
+    .with_meta("conference_id", json!(id))
+    .with_meta("conference_invite", payload);
+    store.inner.append(invite).await?;
+    let _online = connect(&h, "web", "scout").await?;
+    assert_eq!(settle(&h, "alice", &id).await?, [Written]);
+    h.runtime.shutdown().await?;
+    assert_eq!(store.invites("web").await.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn settling_rejects_a_managed_agent_name() -> Result<()> {
     let store = FaultStore::new();
     let h = seeded(&store).await?;
@@ -1276,6 +1337,56 @@ async fn settling_rechecks_a_bearer_before_recovering_the_opening() -> Result<()
     .await;
     assert_eq!(error.status(), 401);
     assert_eq!(auth.0.load(SeqCst), 2);
+    assert_eq!(store.writes.load(SeqCst), writes);
+    h.runtime.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn settlement_continues_past_a_private_or_refusing_first_seat() -> Result<()> {
+    for private in [true, false] {
+        let store = FaultStore::new();
+        let h = seeded(&store).await?;
+        store.crash_after(2, false);
+        assert!(make(&h, true, &SEATS).await.is_err());
+        store.heal();
+        let id = room_of("alice", "senator::lead", "home", "k");
+        if private {
+            hide(&h, "ios").await?;
+        } else {
+            let occupied =
+                sins::derived_ids::derived_event_id(&["conference-invite", id.as_str(), SEATS[0]]);
+            let note = NewEvent::new(
+                "ios".parse()?,
+                Kind::Note,
+                Address::senior(&Name::new("carol")?),
+                "other note",
+            )
+            .with_id(occupied);
+            invoke(&h.requests, &person(&h, "carol"), None, AppendEvent(note)).await?;
+        }
+        assert_eq!(settle(&h, "bob", &id).await?, [NotSent, Written]);
+        assert!(store.invites("ios").await.is_empty());
+        assert_eq!(store.invites("web").await.len(), 1);
+        h.runtime.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn settlement_skips_a_missing_opening_after_adjournment() -> Result<()> {
+    let store = FaultStore::new();
+    let h = seeded(&store).await?;
+    store.crash_after(1, false);
+    assert!(make(&h, true, &SEATS).await.is_err());
+    store.heal();
+    let (slot, mut record) = store.rooms().await.pop().unwrap();
+    assert!(record["opening"].is_object());
+    record["state"] = json!("adjourned");
+    store.inner.put_registry(&slot, Some(record)).await?;
+    let id = room_of("alice", "senator::lead", "home", "k");
+    let writes = store.writes.load(SeqCst);
+    assert_eq!(settle(&h, "alice", &id).await?, [NotSent, NotSent]);
     assert_eq!(store.writes.load(SeqCst), writes);
     h.runtime.shutdown().await?;
     Ok(())

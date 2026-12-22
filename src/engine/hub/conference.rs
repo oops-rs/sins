@@ -599,6 +599,39 @@ impl ServerHub {
         )
     }
 
+    /// A 0.4 refresh appended an invite under a random ID before saving
+    /// the seat. Search only when about to send to a legacy absent seat.
+    async fn legacy_invite_written(
+        &self,
+        committee: &CommitteeId,
+        room: &ConferenceId,
+        target: &Locator,
+    ) -> Result<bool, HubError> {
+        let head = self.head(committee).await?;
+        let mut after = crate::Seq::ZERO;
+        let room = json!(room);
+        let target = json!(target);
+        while after < head {
+            let page = self.read(committee, after, super::SCAN_PAGE).await?;
+            let Some(last) = page.last() else {
+                return Err(HubError::Other("incomplete legacy invite history".into()));
+            };
+            if page.iter().any(|event| {
+                event.from == Address::Speaker
+                    && event.meta.get(meta::CONFERENCE_ID) == Some(&room)
+                    && event
+                        .meta
+                        .get(meta::CONFERENCE_INVITE)
+                        .and_then(|invite| invite.get("target"))
+                        == Some(&target)
+            }) {
+                return Ok(true);
+            }
+            after = last.seq;
+        }
+        Ok(false)
+    }
+
     /// Bring one seat's invite as far as it can go now. A refusal by the
     /// seat's committee is a `BadRequest`. Unless `live`, only look it up.
     async fn settle_invite(
@@ -657,6 +690,29 @@ impl ServerHub {
             // Nowhere to write. The holder still sees the room in its list.
             record.seats[idx].status = SeatStatus::Pending;
             return Ok(InviteDelivery::NotSent);
+        };
+        let recipient = if record.marks_written_invites {
+            recipient
+        } else {
+            if self
+                .legacy_invite_written(committee, &record.id, &seat.target)
+                .await?
+            {
+                self.mark_invited(record, idx);
+                return Ok(InviteDelivery::Written);
+            }
+            // Recheck eligibility after the potentially long history read.
+            if !self.may_invite_late(record).await? || self.is_committee_private(committee).await? {
+                return Ok(InviteDelivery::NotSent);
+            }
+            match self
+                .seat_presence(&seat, &self.roster_now(), committees)
+                .await?
+            {
+                SeatPresence::Online(current) => current,
+                SeatPresence::Offline => return Ok(InviteDelivery::AwaitingPresence),
+                SeatPresence::Ineligible => return Ok(InviteDelivery::NotSent),
+            }
         };
         let event = self.invite_event(committee, recipient, record, &seat.target)?;
         self.commit(event).await?;
