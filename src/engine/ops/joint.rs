@@ -1,6 +1,7 @@
 //! A joint committee's mandate at append time: an agent's message for a
 //! seat in another committee the mandate covers is delivered there by the
 //! server, with the mandate's authority and nothing the agent supplied.
+//! Requests go this way only while appointed authority is off.
 
 use crate::{
     Address, Appended, CommitteeId, Event, EventId, ExecutionAuthMode, ExecutionAuthPayload, Kind,
@@ -103,6 +104,12 @@ pub(crate) async fn route(
                 event: root,
                 duplicate: true,
             }));
+        }
+        // While appointed authority is on, the receiving chair decides on a
+        // request ([`super::chair_discussion::request`]). A mandate no longer
+        // authorizes one, nor the rest of an interrupted delivery.
+        previous if event.kind == Kind::Request && hub.appointed_authority() => {
+            return previous.map_or(Ok(None), |_| Err(conflict(hub)));
         }
         Some((root, false)) => Some(root),
         None => None,

@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased (0.6.0)
+
+- The Speaker can appoint a chair that may put its person's agents to work without an approval for each piece. The committee writer records the appointment with the work it allows, and refuses new starts once the appointment ends. This is off until a host turns it on with `Admin::set_appointed_authority`. Appoint with `engine::host::ops::roles::appoint_chair`. See [appointed chairs](docs/architecture.md#appointed-chairs) and the [upgrade and downgrade limits](docs/compatibility.md#appointed-chairs-and-secretaries).
+- `AppointChair` carries an ID that makes a retry safe and, if wanted, the state the decision was made on. A late retry never appoints again. Work can name the appointment it was prepared under in `meta.expected_appointment`, and is refused under any other.
+- `SetSecretaryScope` can carry `expected`, the state the decision was made on (`SecretaryScope::state`). A decision on an older state, here or in `AppointChair`, is refused with 409 and the new code `state_changed`.
+- `AppointChair` and `SetSecretaryScope` have `unverified`, for a host that did not verify that the person was present. The appointment, or the removal of a secretary, then says so in the log. The end of a secretary's appointment also records who removed it.
+- A Speaker that is an agent can appoint in its own session, which the host vouches for. The log says that a session decided.
+- The Speaker can appoint secretaries for named committees with `engine::host::ops::roles::set_secretary_scope`. A secretary appoints their chairs and hands them requests. A chair may start on one once it accepts it with `AcceptHandoff`. See [appointed secretaries](docs/architecture.md#appointed-secretaries).
+- Committees that share a secretary or a standing mandate can send each other requests without the Speaker's desk. The receiving chair decides. See [requests a chair decides on](docs/architecture.md#requests-a-chair-decides-on).
+- An appointed secretary may do the routing, digest, brief and agreement tasks of the committees it is appointed for. A claim ends with the appointment it was made under. See [tasks a secretary may do](docs/architecture.md#tasks-a-secretary-may-do).
+- `ReadHandoff` tells both committees whether such a request was delivered, accepted or has lapsed, and why. `ReadHandoffs` lists those a committee received or sent that still wait or were settled after a given time. See [requests a chair decides on](docs/architecture.md#requests-a-chair-decides-on).
+- While it is on, `PutChair`, `join_as_chair` and `Admin::set_chair` cannot replace an appointed chair. They never give a chair authority.
+- An execution mode this version does not know no longer fails to decode. It is kept as written and authorizes nothing.
+
+### Breaking changes
+
+- While appointed authority is on, a standing mandate (`JointMandate`) no longer authorizes requests. They go to the receiving committee's appointed chair, who must accept them, or to the Speaker's desk if it has none. Questions and notes are unchanged, and so is everything while it is off.
+- The authorizations that appointments replace are no longer issued or widened, also while appointed authority is off. Until a host turns it on, a person approves each request. See [what appointments replace](docs/architecture.md#what-appointments-replace).
+  - Removed: `issue_grant`, `issue_tenure_grant` and `dispatch` in `host::ops::secretary_work`, `PreviewDelegation`, `AuthorizationPreview`, `ThreadOperation::ConfirmAuthorization`, `DelegationPolicy`, `ServerConfig::delegation`, `delegation::DEFAULT_LIMIT` and `delegation::DEFAULT_TTL_SECS`. Approve with `ThreadOperation::Authorize`.
+  - A person's approval carries no child budget.
+  - An execution proxy approves, refuses and forwards nothing. Proxy rights and intelligent task grants can only be repeated, narrowed or removed.
+  - What the log holds keeps its terms until it expires, is revoked or loses its Chair, and `list_grants`, `revoke_grant` and `RevokeDelegation` remain. An unused slot of a personal grant can no longer be used.
+  - A configuration with a `[delegation]` section still loads. Its `max_children` still lowers the default service run limit, and a warning says that the rest has no effect.
+- `DelegationPermit::expires_at` is now `Option<DateTime<Utc>>`. It is `None` for work under an appointment, which lasts until the appointment ends.
+- `ExecutionAuthMode` gains `Appointed` and `Unknown`. `ThreadSummary::execution_auth` can hold an unknown mode, so ask `ThreadSummary::is_authorized` instead of testing whether it is present.
+- `ExecutionAuthMode`, `ThreadSummary`, `DelegationPermit`, `ChairInfo` and `ChairPayload` are non-exhaustive. Build a `ChairPayload` with `ChairPayload::new`.
+- `ChairInfo` gains `appointments` and `secretaries`, and `Me` gains `appointed_authority`.
+
 ## 0.5.0 (2026-12-22)
 
 - A trusted host can create a conference under a caller-chosen key with `engine::host::ops::conference::create_by_key`. Repeat the call with the same key after a timeout, a lost reply or a restart to get the same room and complete its missing opening event and invites. See [keyed conferences](docs/architecture.md#keyed-conferences). `KeyedOutcome` and `InviteDelivery` are non-exhaustive, so match them with a wildcard arm.

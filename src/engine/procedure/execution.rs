@@ -140,7 +140,7 @@ async fn authorize<'a>(
         || !executor.in_window()
         || roster.owner_of(&policy.chair) != Some(&p.0)
         || !ctx.permits_dispatch(&p.0, caller, room, &policy.chair)
-        || !auth::office(&roster, &p.0, service)
+        || !crate::engine::authority::office(&roster, &p.0, service)
     {
         return Err(denied());
     }

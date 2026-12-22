@@ -28,7 +28,7 @@ use serde_json::json;
 use crate::address::Address;
 use crate::batch_plan::{authorize_dispatch, is_dispatch};
 use crate::derived_ids::derived_event_id;
-use crate::event::{Event, ExecutionAuthPayload, Kind, NewEvent, StatusState, meta};
+use crate::event::{Event, Kind, NewEvent, StatusState, meta};
 use crate::ids::{CommitteeId, Seq};
 use crate::locale::Locale;
 use crate::locator::Origin;
@@ -171,7 +171,7 @@ pub fn is_untriaged_speaker_request_relay(event: &Event, roster: &Roster) -> boo
         && event.from == Address::Speaker
         && event.on_behalf_of.is_some()
         && Origin::of(event).is_none()
-        && ExecutionAuthPayload::of(event).is_none()
+        && !crate::access::authority::authorizes(event)
         && !event.is_chair_discussion()
         && event.to.iter().any(|a| roster.is_agent_address(a))
         && !event.meta.contains_key(meta::TRIAGE)

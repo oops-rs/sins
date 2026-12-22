@@ -16,12 +16,14 @@ pub use mandates::{MandateRegistry, RegisteredMandate};
 mod observation;
 pub use observation::Reader as Observer;
 mod auth;
+mod authority;
 mod budget;
 pub use budget::{BudgetSchedule, BudgetWindow};
 mod chairs;
 mod config;
 mod delegation;
 pub mod embedded;
+mod handoffs;
 #[cfg(feature = "host")]
 pub mod host;
 mod hub;
@@ -39,12 +41,13 @@ mod service;
 pub use service::{
     DelegatedWork, ServiceExecutionPolicy, ServiceSpeakerPolicy, ServiceWork, TaskWork,
 };
+mod views;
 mod watchdog;
 
 pub use auth::{Authenticate, StaticTokens, bearer_token};
 pub use config::{
-    ConfigError, DEFAULT_PRESENCE_GRACE_SECS, DelegationPolicy, SeatPolicyConfig, ServerConfig,
-    TokenConfig, WatchdogConfig, redact_url,
+    ConfigError, DEFAULT_PRESENCE_GRACE_SECS, SeatPolicyConfig, ServerConfig, TokenConfig,
+    WatchdogConfig, redact_url,
 };
 pub use embedded::{Credentials, Embedded, EmbeddedClient, Subscription};
 pub(crate) use hub::ServerHub;

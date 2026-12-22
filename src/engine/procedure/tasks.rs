@@ -1,27 +1,17 @@
 //! Authenticated task board reads and thread commands.
 use super::{AppendEvent, ops};
-use crate::api::{AppendResponse, ThreadOperation, ThreadsPage, ThreadsQuery};
-use crate::delegation::AuthorizationPreview;
+use crate::api::{
+    AppendResponse, HandoffEntry, HandoffInfo, ThreadOperation, ThreadsPage, ThreadsQuery,
+};
 use crate::{
-    Address, BatchContext, BatchContextQuery, CommitteeId, DelegationPermit, EventId, Seq,
+    Address, BatchContext, BatchContextQuery, CommitteeId, DelegationPermit, EventId, SenatorName,
+    Seq,
 };
 
 /// Read the task board visible to the caller.
 pub struct ReadThreads(pub CommitteeId, pub ThreadsQuery);
 procedure!(ReadThreads => ThreadsPage, |input, ctx, p, caller|
     ops::threads(ctx, p, caller, input.0, Ok(input.1))
-);
-
-/// Preview a grant's ceiling. Reading the preview never grants authority.
-pub struct PreviewDelegation(pub CommitteeId, pub Seq);
-procedure!(PreviewDelegation => AuthorizationPreview, |input, ctx, p, caller|
-    ops::common::delegation_preview(
-        ctx.clone(),
-        p.for_call(),
-        caller.cloned(),
-        Ok(input.0.to_string()),
-        Ok(ops::common::DelegationQuery { seq: input.1 }),
-    )
 );
 
 /// Look up the calling principal's delegation permit for a thread.
@@ -34,6 +24,45 @@ procedure!(ReadDelegation => Option<DelegationPermit>, |input, ctx, p, caller|
         Ok(input.0.to_string()),
         Ok(ops::common::DelegationQuery { seq: input.1 }),
     )
+);
+
+/// Whether the request handed to a chair at this sequence waits, was accepted
+/// or has lapsed, and why ([`HandoffInfo`]). Ask on the committee it was sent
+/// from or on the chair's. `None` for any other event.
+pub struct ReadHandoff(pub CommitteeId, pub Seq);
+procedure!(ReadHandoff => Option<HandoffInfo>, |input, ctx, p, caller|
+    ops::common::read_handoff(ctx, p, caller, input.0, input.1)
+);
+
+/// The requests handed to chairs that `committee` received or sent, by root.
+/// [`ReadHandoff`] says the same about one.
+///
+/// Lists all that wait, delivered or not, and all settled after `since`
+/// ([`HandoffEntry::settled`](crate::api::HandoffEntry::settled)). One that
+/// lapsed for a reason that may pass, with no record of when, is always listed.
+///
+/// The work grows with what it lists and with the number of committees asked,
+/// not with their history.
+pub struct ReadHandoffs {
+    pub committee: CommitteeId,
+    pub since: chrono::DateTime<chrono::Utc>,
+}
+procedure!(ReadHandoffs => Vec<HandoffEntry>, |input, ctx, p, caller|
+    ops::common::read_handoffs(ctx, p, caller, input.committee, input.since)
+);
+
+/// Take on, as `chair`, the request handed to it at `root`
+/// ([`Handoff`](crate::Handoff)). Refused once it has lapsed ([`ReadHandoff`]
+/// says why). Accepting twice is safe and returns the first acceptance.
+///
+/// [`ReadDelegation`] gives a permit for the request only after this.
+pub struct AcceptHandoff {
+    pub committee: CommitteeId,
+    pub root: Seq,
+    pub chair: SenatorName,
+}
+procedure!(AcceptHandoff => AppendResponse, |input, ctx, p, caller|
+    ops::common::accept_handoff(ctx, p, caller, input.committee, input.root, input.chair)
 );
 
 /// Read both histories and current roster needed for a dispatch check.

@@ -204,7 +204,7 @@ impl TaskBoard {
                 escalation: None,
                 directed: Vec::new(),
                 desk_person: root_desk_person(event),
-                execution_auth: crate::ExecutionAuthPayload::of(event),
+                execution_auth: crate::ExecutionAuthPayload::decode(&event.meta),
                 origin: crate::Origin::of(event),
                 answer_seq: None,
                 answer_line: None,
@@ -254,7 +254,7 @@ impl TaskBoard {
         }
         // An already-forwarded request authorized after the fact: the
         // server checked the grant against this root when it was written.
-        if thread.execution_auth.is_none()
+        if !thread.is_authorized()
             && let Some(grant) = crate::ExecutionAuthPayload::grant_of(event)
         {
             thread.execution_auth = Some(grant);

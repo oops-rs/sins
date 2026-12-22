@@ -11,6 +11,7 @@
 //! | `secretary-team:<person>` | `["<coding-session>", ...]`, in order |
 //! | `personal-id:<id>` | permanent reservation pointing to a secretary session |
 //! | `personal-grants:<session>` | personal grants for this session |
+//! | `secretary-scope:<secretary>` | a [`ScopeRecord`]: the latest change of the committees it covers |
 //! | `child:<name>` | a [`ChildSenate`] |
 //! | `note:<key>` | `true`: a start note already said once |
 //! | `committee-aliases` | `{"<committee>": {"<alias>": "<agent>"}}` ([`CommitteeAliases`]) |
@@ -19,12 +20,12 @@
 //! Configuration seeds the roster; what was registered at runtime is
 //! loaded over it at start.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::alias::CommitteeAliases;
 use crate::api::{ChildSenate, ExecutionProxyGrant};
 use crate::storage::{LogError, LogStore};
-use crate::{Name, SenatorName};
+use crate::{CommitteeId, EventId, Name, SenatorName};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -77,26 +78,31 @@ pub(crate) const CHILD: &str = "child:";
 pub(crate) const NOTE: &str = "note:";
 pub(crate) const APPEND_RECEIPT: &str = "append-receipt:";
 const INTELLIGENT_GRANT: &str = "intelligent-grant:";
+const APPOINTED_AUTHORITY: &str = "appointed-authority";
+const SECRETARY_SCOPE: &str = "secretary-scope:";
 
 /// These records are written through the server's checked operations. A
 /// component's generic Hub storage must not grant or revoke authority.
 pub(crate) fn is_privileged(key: &str) -> bool {
-    matches!(key, ORGANIZATION | COMMITTEE_ALIASES | GLOBAL_ALIASES)
-        || [
-            SEAT,
-            SECRETARIES,
-            EXECUTION_PROXIES,
-            SECRETARY_TEAM,
-            CHILD,
-            APPEND_RECEIPT,
-            "sins:federation:",
-            INTELLIGENT_GRANT,
-            "order-intake-grant:",
-            "personal-id:",
-            "personal-grants:",
-        ]
-        .iter()
-        .any(|prefix| key.starts_with(prefix))
+    matches!(
+        key,
+        ORGANIZATION | COMMITTEE_ALIASES | GLOBAL_ALIASES | APPOINTED_AUTHORITY
+    ) || [
+        SEAT,
+        SECRETARIES,
+        EXECUTION_PROXIES,
+        SECRETARY_TEAM,
+        CHILD,
+        APPEND_RECEIPT,
+        "sins:federation:",
+        INTELLIGENT_GRANT,
+        SECRETARY_SCOPE,
+        "order-intake-grant:",
+        "personal-id:",
+        "personal-grants:",
+    ]
+    .iter()
+    .any(|prefix| key.starts_with(prefix))
 }
 
 /// `seat:<agent>`.
@@ -161,6 +167,83 @@ pub(crate) async fn put_seat(
         return Ok(());
     }
     Err(LogError::Invalid(format!("seat {agent} already reserved")))
+}
+
+/// Whether chairs may authorize work under an appointment. Off unless the host
+/// switched it on; a value that cannot be read is an error, never "on".
+pub(crate) async fn appointed_authority(store: &dyn LogStore) -> Result<bool, LogError> {
+    match store.registry_value(APPOINTED_AUTHORITY).await? {
+        None => Ok(false),
+        Some(Value::Bool(on)) => Ok(on),
+        Some(_) => Err(LogError::Corrupt(
+            "the appointed authority setting is not a boolean".into(),
+        )),
+    }
+}
+
+pub(crate) async fn put_appointed_authority(
+    store: &dyn LogStore,
+    on: bool,
+) -> Result<(), LogError> {
+    store
+        .put_registry(APPOINTED_AUTHORITY, Some(Value::Bool(on)))
+        .await
+}
+
+/// The latest change of the committees one secretary covers, kept so that an
+/// interrupted one resumes. Who covers what is read from the logs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ScopeRecord {
+    pub id: EventId,
+    pub by: SenatorName,
+    pub committees: BTreeSet<CommitteeId>,
+    /// The host did not verify that a person was present.
+    #[serde(default)]
+    pub unverified: bool,
+    /// Every committee has recorded it. Nothing resumes it after that.
+    pub done: bool,
+    /// Where the secretary was in office when the change was first made. The
+    /// change keeps those appointments; one that ends afterwards is not made
+    /// again. `None` in a record that does not say: it appoints nobody.
+    #[serde(default)]
+    pub kept: Option<BTreeSet<CommitteeId>>,
+    /// Changes before this one. A late retry of one must not undo this one.
+    #[serde(default)]
+    pub earlier: Vec<EventId>,
+}
+
+pub(crate) async fn scopes(
+    store: &dyn LogStore,
+) -> Result<Vec<(SenatorName, ScopeRecord)>, LogError> {
+    Ok(entries(store, SECRETARY_SCOPE)
+        .await?
+        .into_iter()
+        .filter_map(|(secretary, record)| Some((secretary, record?)))
+        .collect())
+}
+
+#[cfg(feature = "host")]
+pub(crate) async fn scope(
+    store: &dyn LogStore,
+    secretary: &SenatorName,
+) -> Result<Option<ScopeRecord>, LogError> {
+    store
+        .registry_value(&format!("{SECRETARY_SCOPE}{secretary}"))
+        .await?
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| LogError::Corrupt(format!("the scope of {secretary}: {e}")))
+}
+
+pub(crate) async fn put_scope(
+    store: &dyn LogStore,
+    secretary: &SenatorName,
+    record: &ScopeRecord,
+) -> Result<(), LogError> {
+    let value = serde_json::to_value(record).map_err(|e| LogError::Invalid(e.to_string()))?;
+    store
+        .put_registry(&format!("{SECRETARY_SCOPE}{secretary}"), Some(value))
+        .await
 }
 
 pub(crate) async fn secretaries(
@@ -329,13 +412,28 @@ async fn entry(store: &dyn LogStore, key: &str) -> Result<Option<Value>, LogErro
     store.registry_value(key).await
 }
 
+/// The standing mandate `name`, whether or not it has ended.
+pub(crate) async fn joint(
+    store: &dyn LogStore,
+    name: &crate::CommitteeId,
+) -> Result<Option<crate::joint::JointCommittee>, LogError> {
+    store
+        .registry_value(&format!("joint:{name}"))
+        .await?
+        .map(|value| {
+            serde_json::from_value(value)
+                .map_err(|e| LogError::Invalid(format!("standing mandate {name}: {e}")))
+        })
+        .transpose()
+}
+
 #[cfg(test)]
 mod tests {
     use super::is_privileged;
 
     #[test]
     fn personal_grant_records_are_privileged() {
-        // Only issue_grant and revoke_grant may reserve an ID or change terms.
+        // Only revoking or dismissing may change a personal grant.
         for key in [
             "personal-id:01J0000000000000000000000",
             "personal-grants:docs",

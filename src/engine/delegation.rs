@@ -10,24 +10,9 @@ use crate::{
 use serde_json::json;
 use std::collections::BTreeMap;
 
-use crate::engine::auth::Grant;
+use crate::engine::authority::Grant;
 
 pub(crate) const LAPSED: &str = "delegation missing, expired, revoked or out of scope";
-
-/// An assignment must not carry a second path to authorize work or
-/// speak for the office. Check the current roster on every handoff.
-pub(crate) fn privileged(roster: &Roster, owner: &Name, seat: &SenatorName) -> bool {
-    roster
-        .secretaries()
-        .values()
-        .any(|list| list.contains(seat))
-        || roster.is_active_execution_proxy(seat, chrono::Utc::now())
-        || roster.may_act_for_office(owner, seat)
-}
-
-pub(crate) fn eligible(root: &Event, roster: &Roster) -> bool {
-    !root.meta.contains_key(meta::EXECUTION_AUTH) && ordinary_request(root, roster)
-}
 
 fn ordinary_request(root: &Event, roster: &Roster) -> bool {
     root.thread.is_none()
@@ -43,36 +28,6 @@ fn ordinary_request(root: &Event, roster: &Roster) -> bool {
         ]
         .iter()
         .any(|key| root.meta.contains_key(*key))
-}
-
-/// Shared by confirmation and final admission. The writer independently
-/// checks the chair and roster when committing an issued budget.
-pub(crate) async fn offered_budget(
-    hub: &crate::engine::ServerHub,
-    root: &Event,
-    roster: &Roster,
-    person: &Name,
-) -> Result<Option<DelegationBudget>, crate::HubError> {
-    let policy = hub.delegation_policy;
-    if policy.max_children == 0
-        || policy.ttl_seconds == 0
-        || !eligible(root, roster)
-        || !roster.principal(person).is_some_and(|p| p.kind.is_person())
-    {
-        return Ok(None);
-    }
-    let Some(chair) = root.to[0].as_senator() else {
-        return Ok(None);
-    };
-    if roster.owner_of(chair) != Some(person)
-        || hub.chair(&root.committee).await?.chair.as_ref() != Some(chair)
-    {
-        return Ok(None);
-    }
-    Ok(Some(DelegationBudget {
-        limit: policy.max_children,
-        expires_at: chrono::Utc::now() + chrono::Duration::seconds(policy.ttl_seconds.into()),
-    }))
 }
 
 pub(crate) struct Mandate<'a> {
@@ -94,7 +49,7 @@ impl<'a> Mandate<'a> {
     pub fn read(history: &'a [Event]) -> Option<Self> {
         let root = history.first()?;
         let chair = root.to.first()?.as_senator()?;
-        let (grant, owner, personal) = if root.meta.contains_key(meta::EXECUTION_AUTH) {
+        let (grant, owner, personal) = if crate::access::authority::is_stamped(&root.meta) {
             let auth = ExecutionAuthPayload::of(root)?;
             let ExecutionAuthMode::PersonalSecretary {
                 secretary,
@@ -316,7 +271,7 @@ impl<'a> Mandate<'a> {
                 grant_id: self.grant.id.clone(),
                 owner: self.owner.clone(),
                 seat: worker.unwrap_or_else(|| self.chair.clone()),
-                expires_at: self.budget.expires_at,
+                expires_at: Some(self.budget.expires_at),
             })
     }
 }
@@ -397,7 +352,7 @@ impl Index {
                     && !a.children.iter().any(|c| c.worker == change.senator)
             });
         }
-        if !event.meta.contains_key(meta::EXECUTION_AUTH) {
+        if !crate::access::authority::is_stamped(&event.meta) {
             return;
         }
         if event.meta.contains_key(meta::DELEGATION_BUDGET) {

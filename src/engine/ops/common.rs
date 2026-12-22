@@ -127,7 +127,7 @@ pub async fn set_alias(
     let office = || {
         request.acted_by.as_ref().is_some_and(|agent| {
             state.hub.built_in() != Some(agent)
-                && crate::engine::auth::office(&roster, &person.0, agent)
+                && crate::engine::authority::office(&roster, &person.0, agent)
         })
     };
     if let Err(error) = &runs_it
@@ -192,50 +192,52 @@ pub async fn batch_context(
         agents: roster.agents(),
     })
 }
-pub async fn delegation_preview(
-    state: Context,
-    person: Person,
-    caller: Option<crate::CommitteeId>,
-    path: Result<String, ApiFailure>,
-    params: Result<DelegationQuery, ApiFailure>,
-) -> Result<crate::delegation::AuthorizationPreview, ApiFailure> {
-    person.check(&state)?;
-    let committee = committee_id(&path?)?;
+pub(in crate::engine) async fn read_handoff(
+    state: &Context,
+    person: &Person,
+    caller: Option<&crate::CommitteeId>,
+    committee: crate::CommitteeId,
+    root: crate::Seq,
+) -> Result<Option<crate::api::HandoffInfo>, ApiFailure> {
+    person.check(state)?;
+    super::require_committee(&committee)?;
     state
-        .require_committee_access(&person, &committee, caller.as_ref())
+        .require_committee_access(person, &committee, caller)
         .await?;
-    let event = state
-        .hub
-        .get(&committee, params?.seq)
-        .await?
-        .ok_or_else(|| ApiFailure::bad_request("no such thread"))?;
-    let history = state
-        .hub
-        .thread(&committee, event.thread.unwrap_or(event.seq))
+    super::chair_discussion::handoff_info(&state.hub, &committee, root).await
+}
+pub(in crate::engine) async fn read_handoffs(
+    state: &Context,
+    person: &Person,
+    caller: Option<&crate::CommitteeId>,
+    committee: crate::CommitteeId,
+    since: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<crate::api::HandoffEntry>, ApiFailure> {
+    person.check(state)?;
+    super::require_committee(&committee)?;
+    state
+        .require_committee_access(person, &committee, caller)
         .await?;
-    let root = history
-        .first()
-        .ok_or_else(|| ApiFailure::bad_request("no root"))?;
-    let budget = if let Some(prior) = history
-        .iter()
-        .find(|e| crate::ExecutionAuthPayload::grant_of(e).is_some())
-    {
-        prior
-            .meta
-            .get(crate::meta::DELEGATION_BUDGET)
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-    } else {
-        crate::engine::delegation::offered_budget(
-            &state.hub,
-            root,
-            &state.hub.roster().await?,
-            &person.0,
-        )
-        .await?
-    };
-    Ok(crate::delegation::AuthorizationPreview {
-        root_id: root.id.clone(),
-        budget,
+    Ok(state.hub.handoffs(&committee, since).await?)
+}
+pub(in crate::engine) async fn accept_handoff(
+    state: &Context,
+    person: &Person,
+    caller: Option<&crate::CommitteeId>,
+    committee: crate::CommitteeId,
+    root: crate::Seq,
+    chair: crate::SenatorName,
+) -> Result<crate::api::AppendResponse, ApiFailure> {
+    person.check(state)?;
+    super::require_committee(&committee)?;
+    state
+        .require_committee_access(person, &committee, caller)
+        .await?;
+    state.act_as(person, &chair).await?;
+    let accepted = state.hub.accept_handoff(&committee, root, chair).await?;
+    Ok(crate::api::AppendResponse {
+        event: accepted.event,
+        duplicate: accepted.duplicate,
     })
 }
 pub async fn delegation(

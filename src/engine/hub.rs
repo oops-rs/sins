@@ -31,13 +31,13 @@ use crate::alias::{AliasMatch, AliasName, CommitteeAliases, QualifiedAlias};
 #[cfg(feature = "host")]
 use crate::api::ChildSeat;
 use crate::api::{
-    ChairInfo, ChildSenate, CommitteeSeatInfo, ExecutionProxyGrant, Heartbeat, PresencePage,
-    Resolved, Secretaries,
+    ChairInfo, ChildSenate, CommitteeSeatInfo, ExecutionProxyGrant, HandoffDirection, HandoffEntry,
+    HandoffInfo, Heartbeat, PresencePage, Resolved, Secretaries,
 };
 use crate::hub::SCAN_PAGE;
 use crate::storage::{CursorOwner, LogError, LogStore};
 use crate::{
-    Address, AgentPresence, Appended, Awaiting, Brief, BriefBuilder, ChairSource, CheckpointFacts,
+    Address, AgentPresence, Appended, Awaiting, Brief, BriefBuilder, CheckpointFacts,
     CheckpointRecord, Checkpoints, CommitteeId, CommitteeSeatChange, DocketItem, DocketPage,
     DutyFold, Event, EventId, HubError, Kind, Locale, Locator, MemoryHit, MirrorRef, Name,
     NewEvent, Office, Origin, Principal, Roster, RosterError, SeatFacts, SeatGrantFold, SenatePath,
@@ -48,7 +48,7 @@ use ractor::rpc::CallResult;
 use ractor::{ActorRef, MessagingErr};
 use tokio::sync::{broadcast, mpsc};
 
-use crate::engine::actors::committee::CommitteeMsg;
+use crate::engine::actors::committee::{Appoint, CommitteeMsg, HandoffState};
 use crate::engine::actors::presence::{ConnId, Presence};
 use crate::engine::actors::proxy::ProxyMsg;
 use crate::engine::actors::supervisor::{Registry, SupervisorMsg};
@@ -68,6 +68,7 @@ pub mod orders;
 #[cfg(feature = "host")]
 pub(crate) mod personal_api;
 pub(crate) mod secretary;
+mod secretary_scope;
 #[cfg(feature = "host")]
 mod secretary_work;
 pub(super) mod server;
@@ -119,7 +120,6 @@ pub struct ServerHub {
     seats: Arc<Seats>,
     locale: Locale,
     seat_duty_policy: crate::SeatDutyPolicy,
-    pub(crate) delegation_policy: crate::engine::DelegationPolicy,
     seat_policy: crate::engine::config::SeatPolicyConfig,
     owners: Vec<Name>,
     /// Who worked the desk first when the server started (the older
@@ -134,6 +134,8 @@ pub struct ServerHub {
     children: RwLock<BTreeMap<Name, ChildSenate>>,
     aliases: tokio::sync::RwLock<CommitteeAliases>,
     pub(crate) joint_gate: tokio::sync::Mutex<()>,
+    /// Serializes changes of which committees a secretary covers.
+    scope_gate: Arc<tokio::sync::Mutex<()>>,
     #[cfg(feature = "host")]
     conference_gate: tokio::sync::Mutex<()>,
     conference_changes: tokio::sync::watch::Sender<()>,
@@ -615,6 +617,14 @@ impl ServerHub {
         check
             .set_secretaries(principal.clone(), secretaries.clone())
             .map_err(|e| HubError::Rejected(e.to_string()))?;
+        if let Some(wanted) = &execution_proxies
+            && !crate::engine::authority::proxies_within(
+                wanted,
+                check.execution_proxies_of(&principal),
+            )
+        {
+            return Err(HubError::Rejected(crate::engine::authority::RETIRED.into()));
+        }
         let final_proxies = match execution_proxies {
             Some(grants) => {
                 check
@@ -868,7 +878,7 @@ impl ServerHub {
         acted_by: Option<&SenatorName>,
     ) -> bool {
         let roster = self.seats.snapshot();
-        let office = |by: &SenatorName| crate::engine::auth::office(&roster, person, by);
+        let office = |by: &SenatorName| crate::engine::authority::office(&roster, person, by);
         roster.may_act_as(person, primary).is_ok()
             || acted_by.is_some_and(office)
             || SenatorName::try_from(person.clone()).is_ok_and(|me| office(&me))
@@ -958,7 +968,139 @@ impl ServerHub {
             committee: committee.clone(),
             chair: found.map(|(s, _)| s.clone()),
             source: found.map(|(_, how)| how),
+            appointments: cached.fold.appointments().to_vec(),
+            secretaries: cached.fold.secretaries().appointments().to_vec(),
         })
+    }
+
+    pub fn appointed_authority(&self) -> bool {
+        self.seats.appointed_authority()
+    }
+
+    /// Switch appointed authority on or off for the whole Senate. Off takes
+    /// effect before it is stored and on only after, so a failure either way
+    /// leaves it off in this process.
+    pub async fn set_appointed_authority(&self, on: bool) -> Result<(), HubError> {
+        let _gate = self.seats.personal_gate.write().await;
+        self.seats.set_appointed_authority(false);
+        registry::put_appointed_authority(self.store.as_ref(), on)
+            .await
+            .map_err(log_error)?;
+        self.seats.set_appointed_authority(on);
+        Ok(())
+    }
+
+    pub(crate) async fn handoff_state(
+        &self,
+        committee: &CommitteeId,
+        root: Seq,
+    ) -> Result<Option<HandoffState>, HubError> {
+        self.ask_writer(committee, |reply| CommitteeMsg::ReadHandoff { root, reply })
+            .await?
+            .map_err(log_error)
+    }
+
+    /// The requests handed to and from `committee` that wait or were settled
+    /// after `since`. What became of one it sent is in the receiving log.
+    pub(crate) async fn handoffs(
+        &self,
+        committee: &CommitteeId,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<HandoffEntry>, HubError> {
+        let (received, targets) = self
+            .ask_writer(committee, |reply| CommitteeMsg::ListHandoffs {
+                since,
+                reply,
+            })
+            .await?
+            .map_err(log_error)?;
+        let info = |handoff, chair, state: Option<HandoffState>| HandoffInfo {
+            handoff,
+            chair,
+            delivered: state.is_some(),
+            accepted: state.as_ref().and_then(|s| s.accepted),
+            lapsed: state.and_then(|s| s.lapsed),
+        };
+        let mut entries: Vec<_> = received
+            .into_iter()
+            .map(|r| HandoffEntry {
+                root: r.root,
+                direction: HandoffDirection::Received,
+                peer: r.handoff.source.as_ref().map(|s| s.committee.clone()),
+                from: r.from,
+                title: r.title,
+                info: info(r.handoff, r.chair, Some(r.state)),
+                settled: r.settled,
+            })
+            .collect();
+        // Every copy to look up, whether it arrived, and how it stands.
+        let mut copies = Vec::new();
+        let mut states = BTreeMap::new();
+        for (target, missing) in targets {
+            let (listed, arrived) = self
+                .ask_writer(&target, |reply| CommitteeMsg::HandoffsFrom {
+                    source: committee.clone(),
+                    since,
+                    copies: missing.clone(),
+                    reply,
+                })
+                .await?
+                .map_err(log_error)?;
+            copies.extend(missing.into_iter().map(|id| {
+                let arrived = arrived.contains(&id);
+                (id, arrived)
+            }));
+            for one in listed {
+                copies.push((one.id.clone(), true));
+                states.insert(one.id, (one.state, one.settled));
+            }
+        }
+        let sent: BTreeMap<_, _> = self
+            .ask_writer(committee, |reply| CommitteeMsg::SentHandoffs {
+                copies: copies.clone(),
+                reply,
+            })
+            .await?;
+        let arrived: BTreeSet<_> = copies
+            .into_iter()
+            .filter(|(_, a)| *a)
+            .map(|(id, _)| id)
+            .collect();
+        for (id, sent) in sent {
+            let state = states.remove(&id);
+            // It arrived, and was settled before `since`.
+            if state.is_none() && arrived.contains(&id) {
+                continue;
+            }
+            let (state, settled) = state.map_or((None, None), |(s, at)| (Some(s), at));
+            entries.push(HandoffEntry {
+                root: sent.root,
+                direction: HandoffDirection::Sent,
+                peer: Some(sent.to),
+                from: sent.from,
+                title: sent.title,
+                info: info(sent.handoff, sent.chair, state),
+                settled,
+            });
+        }
+        entries.sort_by_key(|entry| entry.root);
+        Ok(entries)
+    }
+
+    /// The committee's chair accepts a request handed to it.
+    pub(crate) async fn accept_handoff(
+        &self,
+        committee: &CommitteeId,
+        root: Seq,
+        chair: SenatorName,
+    ) -> Result<Appended, HubError> {
+        self.ask_writer(committee, |reply| CommitteeMsg::AcceptHandoff {
+            root,
+            chair: chair.clone(),
+            reply,
+        })
+        .await?
+        .map_err(log_error)
     }
 
     /// Make `senator` the committee's chair. The writer records and addresses
@@ -979,6 +1121,39 @@ impl ServerHub {
         senator: SenatorName,
         by: Address,
     ) -> Result<ChairInfo, HubError> {
+        self.write_chair(committee, senator, by, None).await?;
+        self.chair(committee).await
+    }
+
+    #[cfg(feature = "host")]
+    pub(crate) async fn appoint_chair(
+        &self,
+        committee: &CommitteeId,
+        senator: SenatorName,
+        by: Address,
+        appoint: Appoint,
+    ) -> Result<crate::api::AppointedChair, HubError> {
+        let seq = self
+            .write_chair(committee, senator, by, Some(appoint))
+            .await?;
+        let chair = self.chair(committee).await?;
+        // The one in force right after that event, made by it or kept.
+        let appointment = chair
+            .appointments
+            .iter()
+            .find(|a| a.since <= seq && a.ended.is_none_or(|end| end > seq))
+            .cloned()
+            .ok_or_else(|| HubError::Unavailable("the appointment is not readable yet".into()))?;
+        Ok(crate::api::AppointedChair { appointment, chair })
+    }
+
+    async fn write_chair(
+        &self,
+        committee: &CommitteeId,
+        senator: SenatorName,
+        by: Address,
+        appoint: Option<Appoint>,
+    ) -> Result<Seq, HubError> {
         let senator = self.primary_name(&senator, Some(committee)).await?;
         if !self.seats.snapshot().knows(&senator) {
             return Err(HubError::Rejected(format!(
@@ -989,16 +1164,12 @@ impl ServerHub {
         self.ask_writer(committee, |reply| CommitteeMsg::SetChair {
             senator: senator.clone(),
             by: by.clone(),
+            appoint: appoint.clone(),
             locale: self.locale,
             reply,
         })
         .await?
-        .map_err(log_error)?;
-        Ok(ChairInfo {
-            committee: committee.clone(),
-            chair: Some(senator),
-            source: Some(ChairSource::Set),
-        })
+        .map_err(log_error)
     }
 
     /// This Senate's name.
@@ -2472,7 +2643,7 @@ impl ServerHub {
                 .into_iter()
                 .filter(|thread| {
                     !thread.answered
-                        && thread.execution_auth.is_none()
+                        && !thread.is_authorized()
                         && thread.escalation.is_none()
                         && thread.takeover.is_none()
                         && match (&thread.kind, thread.triage) {
@@ -2974,7 +3145,12 @@ impl AppendReceipt {
         let grant = self.command
             && (event.meta.contains_key(meta::EXECUTION_REFUSED)
                 || event.meta.contains_key(meta::DELEGATION_REVOKED)
-                || (event.thread.is_some() && event.meta.contains_key(meta::EXECUTION_AUTH))
+                || (event.thread.is_some()
+                    && crate::access::authority::is_stamped(&event.meta)
+                    && !matches!(
+                        crate::ExecutionAuthPayload::of_new(&event).map(|a| a.mode),
+                        Some(crate::ExecutionAuthMode::Appointed { .. })
+                    ))
                 || matches!(
                     crate::ExecutionAuthPayload::of_new(&event).map(|a| a.mode),
                     Some(crate::ExecutionAuthMode::Delegated { .. })

@@ -304,6 +304,11 @@ impl ServerBuilder {
         if let Some(policy) = &service_speaker {
             policy.validate(&roster)?;
         }
+        if config.has_former_delegation() {
+            tracing::warn!(
+                "[delegation] no longer issues budgets; its max_children only caps service runs. Set service_run_limit instead"
+            );
+        }
         mandates.validate(
             &roster,
             service_speaker.as_ref(),
@@ -345,6 +350,7 @@ impl ServerBuilder {
             }
         }
         let seats = Arc::new(Seats::new(roster));
+        seats.set_appointed_authority(registry::appointed_authority(store.as_ref()).await?);
         let epoch = store
             .epoch()
             .await
@@ -388,7 +394,6 @@ impl ServerBuilder {
             seats,
             locale: config.locale,
             seat_duty_policy: config.seat_duty_policy,
-            delegation_policy: config.delegation,
             seat_policy: config.seat_policy.clone(),
             owners: config.owners.clone(),
             speaker,
@@ -401,6 +406,7 @@ impl ServerBuilder {
             children: RwLock::new(loaded),
             aliases: tokio::sync::RwLock::new(aliases),
             joint_gate: tokio::sync::Mutex::new(()),
+            scope_gate: Arc::default(),
             #[cfg(feature = "host")]
             conference_gate: tokio::sync::Mutex::new(()),
             conference_changes: tokio::sync::watch::channel(()).0,
@@ -448,6 +454,7 @@ impl ServerBuilder {
             hub.migrate_global_aliases()
                 .await
                 .map_err(|e| ServerError::Aliases(e.to_string()))?;
+            hub.resume_secretary_scopes().await;
             hub.catch_up_deterministic_triage().await;
 
             let bound = bind.await?;

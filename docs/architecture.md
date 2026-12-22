@@ -14,10 +14,12 @@ See the [standalone service](../verification/standalone/src/main.rs) for a bound
 
 ## Budget boundaries
 
-An eligible direct human approval stamps a child count and deadline on one Chair request.
+A person's approval carries no child budget. One that an earlier version
+stamped keeps its count and deadline.
 An explicit service run ceiling applies independently to each execution
-policy or scheduled window at startup. The compatibility default is
-`min(delegation.max_children, 8)`. Both charter preflight and recovered
+policy or scheduled window at startup. It is 8 unless `service_run_limit` is
+set. A former `[delegation]` section with a lower `max_children` still lowers
+that default. Both charter preflight and recovered
 roster validation use the same limit. The policy's declared run count
 is bound to its ID, along with the other policy terms. Claims, retries and revocation keep their existing keys.
 
@@ -75,6 +77,183 @@ Older readers ignore the new field and still need the original localized
 reason. Keep both representations during mixed-version operation. No
 database migration or rewrite of historical events is required.
 
+## Appointed chairs
+
+A chair coordinates its committee. It may also put agents to work without an
+approval for each piece, but only under an appointment by the Speaker or by a
+[secretary](#appointed-secretaries) the Speaker appointed for that committee.
+
+1. The host switches the rule on with `Admin::set_appointed_authority`, once
+   every client can read its records. It is off by default and the choice is
+   stored. No sitting chair gains authority from the switch.
+2. The host confirms the appointment with the Speaker, a person at this
+   machine, and calls `engine::host::ops::roles::appoint_chair`. When a
+   secretary decides, or a Speaker that is an agent, the host names it in
+   `acted_by`. It must first check that the call comes from that agent's own
+   session: agents share their person's token, so SINS cannot tell them apart.
+   The log records that a session decided, not a person. `PutChair`,
+   `Admin::set_chair` and the first-agent rule only name a chair that
+   coordinates.
+3. The chair sends an ordinary `request` to one agent of the same person,
+   seated on the committee. The writer checks the appointment in the committee's
+   own log and stamps the request with `ExecutionAuthMode::Appointed`, naming
+   the event that made the appointment. Clients cannot write this stamp.
+   Agents that act for the Speaker's office, hold a personal grant or are a
+   secretary of this committee, and other people's agents, get no stamp. Such a
+   request waits for approval as before.
+4. Before the work starts, the host asks for a permit with `ReadDelegation`
+   and checks it with `allows`. The permit has no expiry. It is given only
+   while the same appointment is in force, the switch is on, the worker is
+   still eligible and the task is open.
+
+An appointment is one term. Appointing the sitting chair again keeps it.
+Replacing the chair or removing its seat ends it for good, and a chair that
+returns gets a new one. The stamp stays in the log as the record of why the work
+was allowed to start, even after its term ended. A retried request keeps the
+answer of its first attempt. Work prepared in one term can name it in
+`meta.expected_appointment`. The writer then stamps it with that appointment or
+refuses it, and never keeps it as an ordinary request.
+
+`AppointChair::id` makes the call safe to repeat: a late retry returns what the
+first call did, even if that appointment has ended, and appoints nobody again.
+`AppointChair::expected` carries the state the decision was made on
+(`ChairInfo::state`). The call is refused if the chair, the latest appointment
+or its end changed before it was written.
+
+If the host did not verify that the person was present, for example because the
+machine's owner turned that off, it sets `unverified`. The event then says so,
+in its text and in `AppointmentBasis::Speaker`. `SetSecretaryScope` has the same
+field, recorded where the secretary is appointed and where it is removed, also
+when the server finishes the change later. It is a record only. It changes no
+authority, a retry need not repeat it, and it is refused with `acted_by`.
+
+While the switch is on, only another appointment replaces an appointed chair. A chair stays appointed when the Speaker changes.
+`ChairInfo::appointments` lists every term with who made it, so a new Speaker
+can review them.
+
+SINS authenticates people, not sessions. Any client holding a person's
+credential can write as any of that person's agents, the chair included. The
+host must bind each session to its own seat.
+
+## Appointed secretaries
+
+The Speaker can have an agent look after several committees. Such a secretary
+appoints and replaces their chairs and hands them work. It cannot assign work to
+other agents, appoint itself, or change what it or another secretary covers.
+The switch for appointed chairs covers these rules too.
+
+`engine::host::ops::roles::set_secretary_scope` takes the whole list of
+committees with one ID. Each committee's log records its own appointment and its
+end. The change is stored first and applied one committee at a time, removals
+before additions, and no addition while a removal has failed. What is not
+written yet is listed in `SecretaryScope::pending`. Startup or a retry with the
+same ID resumes it. An ID that a later change replaced is refused. An ended
+appointment never resumes: appointed again, the secretary gets a new one. This
+also holds for an appointment that a pending change kept: if it ends before the
+change is complete, neither startup nor a retry makes it again. Removing its
+seat also ends its appointment on that committee.
+
+Send `SecretaryScope::state` back in `expected`, as shown to the Speaker, or its
+default for one never appointed. If a change arrives first after that state is
+gone, it is refused with 409 and the code `state_changed`, and nothing is
+written. `AppointChair::expected` is refused the same way. Show the present state
+and ask again. One gap remains: a secretary that loses its seat in the moment
+between this check and the writing can be appointed again by that change.
+
+When a secretary is removed, the chairs it appointed stay, and
+`SecretaryScope::chairs` lists them for review. When the Speaker changes, a
+secretary keeps what it covers, and only the new Speaker can add to it. An
+unfinished addition by the earlier Speaker is not applied.
+
+## Requests a chair decides on
+
+While appointed authority is on, some requests go straight to the appointed
+chair of a committee. Each carries `meta.handoff`, written by the server, and no
+execution authorization:
+
+- From a secretary to the chair of a committee it covers.
+- To another committee that one secretary covers too. The sender is an
+  appointed chair or that secretary, and addresses `<committee>::chair`.
+- To another committee under a standing mandate (`JointMandate`) whose scope is
+  `execute`. Its `participants` say who may send. A request that names another
+  seat still goes to the chair, with that seat in `Handoff::asked_for`.
+
+Between committees, the receiving one gets a copy that names the sender, the
+committee, when it was sent and what it rests on. Private committees take no
+part.
+
+The chair it was put to decides. No person is asked, and `ReadDelegation` gives
+no permit until that chair calls `AcceptHandoff`. The writer then checks what
+the request rests on, in order with its end. If the secretary was removed or the
+mandate ended first, the request has lapsed, also when the secretary is
+appointed again. An accepted one is the chair's own work: from then on it
+depends on that chair's appointment alone. No later appointment takes it over,
+not even of the same chair, so the sender asks again.
+
+`ReadHandoff` tells both committees whether a request was delivered, accepted or
+has lapsed, and why. `ReadHandoffs` lists the requests a committee received and
+those it sent to others: all that wait, delivered or not, and all settled after
+the time given. `HandoffEntry::settled` is when a request was accepted or, once
+it has ended for good, when it first did. Closing its thread, the end of an
+appointment it depends on and the end of its mandate are final. Work that was
+accepted long ago is therefore listed again when it ends.
+
+A lapse that may pass, such as a private or archived committee or the switch
+being off, is not final: the request can wait again. An archived committee gives
+the time of its archiving. For the others no record says for certain when they began, so
+`settled` is `None` and the request stays listed. A sent request that was never
+delivered also stays listed until the sender repeats it and it arrives.
+
+Listing works on what each writer holds in memory. Its cost grows with the
+requests it returns and the committees asked, not with their history. The first
+listing after a start also checks which of the requests sent earlier arrived.
+
+One person must run both the sender and the chair. Another person's chair still
+needs that person's consent. Without that, an appointed chair or something both
+committees share, the request goes to the Speaker's desk as before.
+
+Questions and notes under a standing mandate are unchanged. So are its requests
+while appointed authority is off: the mandate itself authorizes them, for any
+seat it covers. Work it authorized before the switch was turned on stays
+authorized.
+
+Each committee decides on its own log. The receiving committee does not see that
+the secretary was removed only at the sending one after the request was
+delivered. Nor does a committee see that a worker is a secretary elsewhere.
+
+## Tasks a secretary may do
+
+While appointed authority is on, an appointed secretary may list, claim and
+submit `RouteSelection`, `MemoryDigest`, `BriefTop` and `AgreementCheck` tasks of
+the committees it is appointed for. `SemanticTriage` and `OfflineCover` stay with
+the Speaker's office. An intelligent task grant or an office role still counts
+as before, and is looked at first.
+
+The appointment is checked when a task is claimed and again when its result is
+stored, in order with its end. A claim belongs to the appointment it was made
+under. If the secretary is removed and appointed again, that claim and its
+retries are refused with 409, and it claims the task again as a new attempt.
+
+## What appointments replace
+
+Appointments replaced the authorizations below. They are no longer issued or
+widened, whether appointed authority is on or off. Until a host turns it on, a
+person approves each request.
+
+| Older authorization | Now | Use instead |
+|---|---|---|
+| Personal grant and the requests under it | The calls are gone. A grant can be listed and revoked | `set_secretary_scope`, and an ordinary request the chair accepts |
+| Child budget on a person's approval | The approval counts, without a budget | `appoint_chair` |
+| Approval, refusal or forward by an execution proxy | Refused with 403 | The person, or a secretary's appointment |
+| Execution proxy rights (`SetSecretaries`) | Can be repeated, shortened or removed | A secretary's appointment |
+| Intelligent task grant (`SetIntelligentGrant`) | Can be repeated, narrowed or removed | A secretary's appointment, for four kinds of task |
+
+Work authorized before keeps its terms. A personal request or a budget lasts
+until it expires or is revoked, or until the Chair changes, and its chair can
+still delegate under it. A slot that no request used can no longer be used. Work
+a proxy approved is still authorized. Repeating an approval that is in the log
+returns the stored one to the person who gave it. Anyone else gets 409.
+
 ## Personal secretaries
 
 A team appointment gives a registered session access to the team's shared work.
@@ -82,93 +261,25 @@ Intelligent tasks require a separate intelligent grant or an independent office
 role. Clearing a scoped override restores any independently held office rights.
 A team assignment or handoff transfers no execution authority.
 
-The trusted local adapter uses `engine::host::ops::secretary_work` with the
-`host` feature. See [the hosted consumer](../tests/personal.rs). The adapter
-verifies human presence for grant changes and authenticates the originating
-session on dispatch. Only the host's local person identity can call
-`issue_grant`, `issue_tenure_grant`, `list_grants`, `revoke_grant` and
-`dispatch`. Never derive an actor or consent from chat text.
+SINS 0.4 and 0.5 issued personal grants: a session could send a bounded number
+of requests to one Chair on its person's behalf. No new one is issued. For those
+a log still holds, `engine::host::ops::secretary_work` keeps `list_grants` and
+`revoke_grant`, which only the host's local person can call.
 
-1. Appoint the session with `put_session`. Present the full terms of
-   `secretary_work::SecretaryGrant` to the person. Call `issue_grant` with
-   a fresh ID for one owned session, committee and owned Chair. Keep the ID
-   and terms for review and revocation. An interrupted reservation without
-   terms is inert. Reconcile before issuing a replacement.
-2. Call `dispatch` with the authenticated session, grant ID, zero-based slot
-   below `max_requests`, and exact body. Keep that slot across retries.
-   One durable request consumes the slot even if the reply is lost.
-   The event returned by `dispatch` is a receipt. Revocation after commit
-   can prevent execution while the receipt remains valid.
-   A changed request cannot reuse it. Only the current named Chair qualifies.
-   The root records the Secretary as sender and the person as authorizer.
-3. Use the existing Chair delegation command. Each root gets the lower of
-   the grant and server child ceilings. A disabled delegation policy or zero
-   children permits root work only. A positive budget expires at the earlier
-   of grant expiry and the server deadline. A change of Chair invalidates
-   outstanding permits from the old tenure. The personal grant names a seat
-   holder, so unused slots can be used when that same Chair returns.
-   To end the whole grant with the tenure instead, issue it with
-   `issue_tenure_grant`. The Chair must hold an explicit appointment. Once
-   the Chair changes, by appointment, seat removal or succession, no slot of
-   that grant can be used again, even if the same Chair returns. A restart
-   within the tenure keeps the grant. A retry of the issue keeps the first
-   tenure and is refused after it ends. Use a fresh ID for the next tenure.
-   The tenure is the one in office when the committee's writer handles the
-   issue, not when the person confirmed the terms. If the Chair left and
-   returned in between, the grant binds the new tenure.
-4. Read a fresh delegation permit for the root or child immediately before
-   work and check it with `allows` against the stored event. A receipt or
-   event alone cannot establish current authority. Revoke the personal ID
-   with `revoke_grant` to stop future use across its roots. Dismissing the
-   session retires that person's grants on it. Reappointment requires fresh IDs.
-   Going offline alone has no such effect. Already committed effects require
-   reconciliation by the host.
-
-`list_grants` returns the calling person's own registered, unexpired terms for
-sessions on their current team, including grants that were never used. Use it to
-find a grant whose receipt was lost or to settle an unknown issue or revocation.
-It has no remaining count. Count distinct slots in the committee's complete
-history, and treat a partial history as unknown. Unused slots are not a promise:
-the listing does not check the Chair, seats or committee access and may be stale
-once returned. It never replaces the checks in steps 2 and 4. Once outstanding calls settle, an absent ID is
-not usable at the time of the reading. Absence alone does not say why. Compare the receipt's expiry.
-Retry an unknown issue with its original ID and terms only while the person's
-consent still stands. An ID reserved by an interrupted issue refuses the retry
-and needs a fresh ID. `revoke_grant` rejects an ID that never arrived.
-
-A grant from `issue_tenure_grant` stays listed after its tenure ends, though no
-slot can be used again. The listing does not say which call issued a grant.
-Record the kind in the host's own receipt. The end of the tenure does not
-delete the terms. While they are unexpired, the Secretary session still
-cannot act as an ordinary delegated worker on other tasks, as with any
-personal grant it holds. The session can be an ordinary worker again only
-once it holds no unexpired personal grant, from either call, and meets the
-usual worker conditions. Revoke each remaining grant with `revoke_grant`,
-dismiss the session, or wait for expiry.
-
-The committee's writer checks whether the caller of `issue_tenure_grant` is
-still waiting after it takes the personal gate. If the call was cancelled or
-timed out by then, the writer writes nothing. A cancel or timeout after that
-check can still commit, even before the first write lands, and a failed
-second write can leave only the reservation. `list_grants` waits for the
-gate, so it shows the real result once the writer is done. An absent entry
-does not prove that the ID is unreserved.
+- `list_grants` returns the person's own unexpired terms on current team
+  sessions, also when every slot is used or the grant's tenure has ended.
+- `revoke_grant` ends the grant and every permit under it. Dismissing the
+  session ends all its grants. Appointing it again restores none.
+- Read a fresh delegation permit immediately before work and check it with
+  `allows` against the stored event. A change of Chair ends the permits of the
+  old tenure, also when the same Chair returns.
+- While a session holds an unexpired personal grant it cannot be an ordinary
+  delegated worker.
 
 Hosts must handle these boundaries themselves:
 
-- An issue with an unknown outcome is settled with its original ID, kind,
-  terms and slots, never with a fresh ID alone. After a 5xx, retry once with
-  the same ID and terms. A 400 can mean an interrupted reservation, a revoked
-  ID, or the same ID already holding different terms that may still be
-  live. A 403 can mean the Chair changed before the issue. Let in-flight
-  calls finish, then compare `list_grants` with the receipt. Issue a fresh
-  ID only after `revoke_grant` has succeeded for the original or, with no
-  call in flight, reports it unknown. It succeeds for a bare reservation, which stays
-  inert. An
-  unknown outcome must never become two live grants.
-- A dispatch that answers 403, 500 or 503 may still have committed. A 503 can be
-  a timeout while the original call is still queued. Let in-flight calls
-  finish first, then read the committee history. After that the log decides.
+- After an uncertain dismissal or revocation, repeat the call. It is settled
+  once a repeat succeeds.
 - Revocation writes no committee event. A host that watches only the event
   log does not see it, and a permit read earlier still passes `allows`.
   Take a host lock around "read permit, record start" and hold it for

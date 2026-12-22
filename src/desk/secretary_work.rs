@@ -106,6 +106,17 @@ pub struct IntelligentTaskGrant {
 }
 
 impl IntelligentTaskGrant {
+    /// Whether this allows nothing that `held` does not.
+    #[cfg(feature = "host")]
+    pub(crate) fn within(&self, held: &Self) -> bool {
+        self.kinds.is_subset(&held.kinds)
+            && held.committees.as_ref().is_none_or(|held| {
+                self.committees
+                    .as_ref()
+                    .is_some_and(|wanted| wanted.is_subset(held))
+            })
+    }
+
     pub fn allows(&self, kind: IntelligentTaskKind, committee: &CommitteeId) -> bool {
         self.kinds.contains(&kind)
             && self

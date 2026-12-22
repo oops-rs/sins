@@ -212,6 +212,13 @@ impl JointCommittee {
         }
     }
 
+    /// When it was dissolved or expired, whichever came first.
+    #[cfg(feature = "memory")]
+    pub(crate) fn ended(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let expired = self.expires_at.filter(|time| *time <= now);
+        self.dissolved_at.into_iter().chain(expired).min()
+    }
+
     pub fn covers(
         &self,
         from: &CommitteeId,

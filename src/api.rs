@@ -192,12 +192,208 @@ use crate::task::ThreadSummary;
 /// `GET` / `PUT .../chair`: a committee's chair and how it was found
 /// ([`crate::chair`]). `chair` is `None` for a committee with no event yet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ChairInfo {
     pub committee: CommitteeId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chair: Option<SenatorName>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<ChairSource>,
+    /// Every term in which a chair here could authorize work, oldest first.
+    /// Work stamped with an ended one was authorized when it was assigned.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub appointments: Vec<crate::Appointment>,
+    /// Every secretary the Speaker appointed for this committee, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secretaries: Vec<crate::SecretaryAppointment>,
+}
+
+impl ChairInfo {
+    /// The appointment in force: `None` when the chair only coordinates.
+    pub fn appointment(&self) -> Option<&crate::Appointment> {
+        self.appointments.last().filter(|a| a.ended.is_none())
+    }
+
+    /// What to show whoever decides on a chair, and to send back as
+    /// [`AppointChair::expected`].
+    pub fn state(&self) -> crate::ChairState {
+        crate::ChairState {
+            chair: self.chair.clone(),
+            latest: self.appointments.last().cloned(),
+        }
+    }
+
+    /// The appointment `secretary` holds on this committee now.
+    pub fn secretary(&self, secretary: &SenatorName) -> Option<&crate::SecretaryAppointment> {
+        crate::secretary::current(&self.secretaries, secretary)
+    }
+}
+
+/// Appoint `senator` chair of `committee`, with authority to assign its work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppointChair {
+    /// Reuse it to retry. A retry returns what the first call did and never
+    /// appoints again, even after that appointment has ended.
+    pub id: crate::EventId,
+    pub committee: CommitteeId,
+    pub senator: SenatorName,
+    /// The agent session that decided: a secretary of the committee, or a
+    /// Speaker that is an agent. The host vouches for it. `None`: the calling
+    /// person decided, as the Speaker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acted_by: Option<SenatorName>,
+    /// The state the decision was made on ([`ChairInfo::state`]). The call is
+    /// refused when the committee's log says otherwise by then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected: Option<crate::ChairState>,
+    /// The person decided and the host did not verify that they were present,
+    /// for example because the machine's owner turned that off. The log says
+    /// so. It changes no authority and no retry, and is refused with
+    /// `acted_by`: a session is never a person's presence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unverified: bool,
+}
+
+/// Where a request handed to a chair ([`Handoff`](crate::Handoff)) stands. With
+/// neither `accepted` nor `lapsed` it waits for the chair.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct HandoffInfo {
+    pub handoff: crate::Handoff,
+    /// The chair it was put to.
+    pub chair: SenatorName,
+    /// `false`: recorded where it was sent, but the delivery was cut off.
+    /// Repeating the request finishes it or says why it cannot be.
+    pub delivered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted: Option<chrono::DateTime<chrono::Utc>>,
+    /// Why the chair can no longer accept it, or go on with it once accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lapsed: Option<crate::HandoffLapse>,
+}
+
+/// One request in a listing of those handed to or from a committee's chairs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct HandoffEntry {
+    /// Its root on the committee that was asked about.
+    pub root: Seq,
+    pub direction: HandoffDirection,
+    /// The other committee. `None`: a secretary put it to the chair of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<CommitteeId>,
+    /// The senator who asked.
+    pub from: SenatorName,
+    /// The first line of its text, shortened.
+    pub title: String,
+    pub info: HandoffInfo,
+    /// When it was accepted or, if it ended for good, when it first did: its
+    /// thread was closed, an appointment it depends on ended, or the mandate
+    /// did. `None` while it waits, and where no record says when it lapsed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum HandoffDirection {
+    /// Put to this committee's chair.
+    Received,
+    /// Sent from here to the chair of another committee.
+    Sent,
+}
+
+/// What an [`AppointChair`] came to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct AppointedChair {
+    /// The appointment the call made, or the one it found in force and kept.
+    /// On a retry it may have ended since.
+    pub appointment: crate::Appointment,
+    /// The committee's chair now.
+    pub chair: ChairInfo,
+}
+
+/// The whole set of committees `secretary` is to cover, as the Speaker
+/// confirmed it. An empty set dismisses it.
+///
+/// Reuse `id` to retry. Committees that gain it record `id` as its
+/// appointment there; one it already covers keeps the appointment it has.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetSecretaryScope {
+    pub id: crate::EventId,
+    pub secretary: SenatorName,
+    pub committees: Vec<CommitteeId>,
+    /// The Speaker's own session, when the Speaker is an agent. The host
+    /// vouches for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acted_by: Option<SenatorName>,
+    /// What the Speaker was shown: [`SecretaryScope::state`], or the default
+    /// for one that was never appointed. If it has changed since, the first
+    /// arrival of this change is refused with [`code::STATE_CHANGED`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected: Option<ScopeState>,
+    /// As in [`AppointChair::unverified`]. Recorded where the secretary is
+    /// appointed and where it is removed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unverified: bool,
+}
+
+/// What a change of a secretary's committees is decided on. Two readings are
+/// equal only when no change was asked for, and no appointment of the secretary
+/// began or ended, between them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopeState {
+    /// The latest change asked for: [`SecretaryScope::change`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<crate::EventId>,
+    /// The appointment in force on each committee.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub appointments: std::collections::BTreeMap<CommitteeId, crate::EventId>,
+}
+
+/// Which committees a secretary covers, read from their logs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SecretaryScope {
+    pub secretary: SenatorName,
+    /// The latest change asked for.
+    pub change: crate::EventId,
+    pub committees: Vec<(CommitteeId, crate::SecretaryAppointment)>,
+    /// Committees that have not recorded that change yet. Until one that
+    /// loses the secretary leaves this list, it still acts there.
+    pub pending: Vec<PendingScope>,
+    /// Chairs it appointed on committees it no longer covers. They stay in
+    /// office until the Speaker or another secretary replaces them.
+    pub chairs: Vec<(CommitteeId, crate::Appointment)>,
+}
+
+impl SecretaryScope {
+    /// What to show whoever decides on a change, and to send back as
+    /// [`SetSecretaryScope::expected`].
+    pub fn state(&self) -> ScopeState {
+        ScopeState {
+            change: Some(self.change.clone()),
+            appointments: self
+                .committees
+                .iter()
+                .map(|(committee, held)| (committee.clone(), held.id.clone()))
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct PendingScope {
+    pub committee: CommitteeId,
+    /// Whether the secretary is to be removed there, rather than added.
+    pub removal: bool,
+    /// Why the last attempt failed, when there was one since the server
+    /// started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// `PUT .../chair`: make `senator` the committee's chair. Allowed for a
@@ -802,6 +998,11 @@ pub struct Me {
     /// none.
     #[serde(default, skip_serializing_if = "crate::SeatDutyPolicy::is_off")]
     pub seat_duty_policy: crate::SeatDutyPolicy,
+    /// Whether chairs may authorize work under an appointment here. While it
+    /// is on, task views can carry an authorization that clients older than
+    /// 0.6 cannot decode, so a host should turn such clients away.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub appointed_authority: bool,
 }
 
 impl Me {
@@ -899,10 +1100,6 @@ pub enum ThreadOperation {
         #[serde(default)]
         refuse: bool,
     },
-    /// A normal approval capped by the terms shown at confirmation.
-    ConfirmAuthorization {
-        preview: crate::delegation::AuthorizationPreview,
-    },
     RevokeDelegation,
     Delegate {
         worker: crate::SenatorName,
@@ -935,7 +1132,6 @@ impl ThreadOperation {
                 authorize: true,
                 ..
             } | Self::Authorize { .. }
-                | Self::ConfirmAuthorization { .. }
                 | Self::RevokeDelegation
         )
     }

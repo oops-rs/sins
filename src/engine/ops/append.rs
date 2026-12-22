@@ -405,7 +405,7 @@ async fn check_execution_auth_grant(state: &Context, event: &NewEvent) -> Result
     if &root.id != target {
         return refused("target_event_id does not name the thread's root");
     }
-    if crate::ExecutionAuthPayload::of(&root).is_some() {
+    if crate::access::authority::authorizes(&root) {
         return refused("the forwarded request already carries an execution authorization");
     }
     let other_grant = state
@@ -531,6 +531,18 @@ fn reject_server_provenance(event: &NewEvent, as_speaker: bool) -> Result<(), Ap
         return Err(ApiFailure::forbidden(
             "joint provenance is issued by the server",
         ));
+    }
+    if let Some(key) = [
+        meta::SECRETARY_APPOINTMENT,
+        meta::HANDOFF,
+        meta::HANDOFF_ACCEPTED,
+    ]
+    .iter()
+    .find(|key| event.meta.contains_key(**key))
+    {
+        return Err(ApiFailure::forbidden(format!(
+            "meta.{key} is written by the server when it checks a secretary's appointment"
+        )));
     }
     if event.meta.contains_key(meta::CHAIR_DISCUSSION) {
         return Err(ApiFailure::forbidden(format!(

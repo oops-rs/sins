@@ -112,7 +112,9 @@ pub mod task;
 // Preserve the original module paths for Senate and independent consumers.
 pub use access::{batch_plan, delegation, seat_grant};
 pub use api::{trigger, worker};
-pub use committee::{chair, committee_seat, continuity, duty, external_bot_seat, managed, roster};
+pub use committee::{
+    chair, committee_seat, continuity, duty, external_bot_seat, handoff, managed, roster, secretary,
+};
 pub use desk::{brief, docket, orchestration, secretary_dispatch, secretary_work};
 pub use governance::{action, agenda, joint, proposal, standing_order};
 pub use identity::organization::SenateId;
@@ -135,7 +137,7 @@ pub use batch_plan::{
     is_dispatch,
 };
 pub use brief::{Brief, BriefBuilder};
-pub use chair::{ChairFold, ChairPayload, ChairSource};
+pub use chair::{Appointment, AppointmentBasis, ChairFold, ChairPayload, ChairSource, ChairState};
 pub use committee_seat::{
     ArchiveFold, CommitteeArchive, CommitteeSeatAction, CommitteeSeatChange, CommitteeSeatPolicy,
     CommitteeSeatPolicyChange, CommitteeSeats, CommitteeVisibility, CommitteeVisibilityState,
@@ -181,6 +183,7 @@ pub use external_bot_seat::{
     ExternalBotSeatFold, bot_call_id, bot_call_id_of,
 };
 pub use governance::GovernanceFold;
+pub use handoff::{Handoff, HandoffBasis, HandoffLapse, HandoffSource};
 pub use hub::{
     Appended, HubError, MirrorRef, ReassignRefused, reassign_event, reassign_transition,
 };
@@ -213,6 +216,7 @@ pub use seat_grant::{
     authorize_request as authorize_seat_grant_request, default_grant_ttl, human_request_caller,
     max_grant_ttl, seat_grant_reason, seat_grant_triage,
 };
+pub use secretary::{SecretaryAction, SecretaryAppointment, SecretaryFold, SecretaryPayload};
 pub use secretary_dispatch::{SecretaryAvailability, select_away_cover_secretary};
 pub use senate::{KEYWORDS, KeywordError, SenatePath, SenatePathError, check_not_keyword};
 pub use senator::{SenatorName, SenatorNameError};

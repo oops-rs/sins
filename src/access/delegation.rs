@@ -18,23 +18,13 @@ pub struct Delegation {
     pub expires_at: DateTime<Utc>,
 }
 
-pub const DEFAULT_LIMIT: u8 = 8;
-pub const DEFAULT_TTL_SECS: u32 = 86_400;
-
-/// The server stamps this on a direct decision or personal root. Limits are immutable, even if
-/// the server policy changes before a retry or after a restart.
+/// Child requests a person's approval or a personal root allowed, as versions
+/// before 0.6 stamped it. No new one is issued. One that has not expired can
+/// still be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DelegationBudget {
     pub limit: u8,
     pub expires_at: DateTime<Utc>,
-}
-
-/// What the person was shown. This is a ceiling on an authorization,
-/// never enough by itself to issue a grant.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuthorizationPreview {
-    pub root_id: EventId,
-    pub budget: Option<DelegationBudget>,
 }
 
 /// A historical receipt in the parent thread. The child root, not this
@@ -53,12 +43,16 @@ pub struct DelegationUsage {
 /// The current result of a server-side delivery check. Never persisted by
 /// receivers. Revoking delegation leaves the direct parent approval intact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct DelegationPermit {
     pub event_id: EventId,
+    /// The grant, or the chair's [`Appointment`](crate::Appointment).
     pub grant_id: EventId,
     pub owner: Name,
     pub seat: SenatorName,
-    pub expires_at: DateTime<Utc>,
+    /// Absent for work under an appointment, which lasts until it ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 /// A request a senator addressed only to itself: how a chair whose task
@@ -69,11 +63,17 @@ pub fn is_self_request(kind: &Kind, from: &Address, to: &[Address]) -> bool {
     *kind == Kind::Request && from.as_senator().is_some() && to.contains(from)
 }
 
-/// ID of the committee event that supplies the budget. For personal
-/// requests this is the root itself, distinct from the registry grant.
+/// ID of the committee event a permit rests on: the one that supplies the
+/// budget, or the chair's appointment, also when the chair accepted the work
+/// from elsewhere. For personal requests this is the root itself, distinct
+/// from the registry grant.
 pub fn grant_id(event: &Event) -> Option<EventId> {
+    if let Some(handoff) = crate::Handoff::of(event) {
+        return Some(handoff.term);
+    }
     match ExecutionAuthPayload::of(event)?.mode {
         ExecutionAuthMode::Delegated { grant_id, .. } => Some(grant_id),
+        ExecutionAuthMode::Appointed { appointment, .. } => Some(appointment),
         ExecutionAuthMode::PersonalSecretary { secretary, .. }
             if event.kind == Kind::Request
                 && event.thread.is_none()
@@ -99,6 +99,6 @@ impl DelegationPermit {
             && &self.owner == owner
             && &self.seat == seat
             && event.to == [Address::senator(seat)]
-            && now < self.expires_at
+            && self.expires_at.is_none_or(|end| now < end)
     }
 }

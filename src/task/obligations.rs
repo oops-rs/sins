@@ -263,7 +263,7 @@ pub fn classify_recipient(
 ) -> RecipientStatus {
     let agent = people.as_agent(&facts.recipient);
     let gated = obligations.gated
-        && thread.execution_auth.is_none()
+        && !thread.is_authorized()
         && match thread.triage {
             None => true,
             Some(TriageVerdict::NeedsHuman) => {

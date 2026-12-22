@@ -295,7 +295,7 @@ impl Context {
             }
         };
         if office.built_in.as_ref() == Some(&acted_by)
-            || !crate::engine::auth::office(&roster, &person.0, &acted_by)
+            || !crate::engine::authority::office(&roster, &person.0, &acted_by)
         {
             return Err(ApiFailure::forbidden(format!(
                 "{} may not act for the office of the Speaker {speaker} as {}: only the Speaker, or a secretary of the Speaker that {} runs",
@@ -339,14 +339,19 @@ impl Context {
                 )));
             }
             match &auth.mode {
-                crate::ExecutionAuthMode::PersonalSecretary { .. } => {
-                    return Err(ApiFailure::forbidden(
-                        "personal secretary authorizations are issued by the server",
-                    ));
+                crate::ExecutionAuthMode::PersonalSecretary { .. }
+                | crate::ExecutionAuthMode::SecretaryProxy { .. } => {
+                    return Err(ApiFailure::forbidden(crate::engine::authority::RETIRED));
                 }
                 crate::ExecutionAuthMode::Delegated { .. } => {
                     return Err(ApiFailure::forbidden(
                         "delegated execution authorizations are issued by the server",
+                    ));
+                }
+                crate::ExecutionAuthMode::Appointed { .. }
+                | crate::ExecutionAuthMode::Unknown(_) => {
+                    return Err(ApiFailure::forbidden(
+                        "this kind of execution authorization is issued by the server",
                     ));
                 }
                 crate::ExecutionAuthMode::Joint { .. } => {
@@ -374,36 +379,6 @@ impl Context {
                         ));
                     }
                 }
-                crate::ExecutionAuthMode::SecretaryProxy { secretary } => {
-                    if &acted_by != secretary {
-                        return Err(ApiFailure::forbidden(
-                            "secretary_proxy execution_auth must be written by the named secretary",
-                        ));
-                    }
-                    if !roster.is_active_execution_proxy(secretary, chrono::Utc::now()) {
-                        return Err(ApiFailure::forbidden(format!(
-                            "{} does not hold an active execution proxy grant",
-                            Address::senator(secretary)
-                        )));
-                    }
-                    let owner_person = office
-                        .desk_owner()
-                        .filter(|owner| {
-                            roster
-                                .principal(owner.name())
-                                .is_some_and(|p| p.kind.is_person())
-                        })
-                        .map(|owner| owner.name());
-                    if owner_person != Some(&auth.authorized_by) {
-                        return Err(ApiFailure::forbidden(
-                            "secretary_proxy authorized_by must match the Speaker's human principal",
-                        ));
-                    }
-                    crate::engine::auth::rely(crate::engine::auth::Grant::Proxy {
-                        secretary: secretary.clone(),
-                        authorized_by: auth.authorized_by.clone(),
-                    });
-                }
             }
         }
         // Who asked for the person's in-person act: on that act only (its
@@ -417,7 +392,7 @@ impl Context {
                 .and_then(|s| s.parse::<SenatorName>().ok())
                 .filter(|secretary| {
                     office.works_desk(secretary)
-                        && crate::engine::auth::office(&roster, &person.0, secretary)
+                        && crate::engine::authority::office(&roster, &person.0, secretary)
                 });
             if !in_person || initiated.is_none() {
                 return Err(ApiFailure::forbidden(format!(
@@ -552,6 +527,7 @@ pub async fn me(
         epoch: state.hub.epoch().await?,
         version: Some(state.product_version.to_owned()),
         seat_duty_policy: state.hub.seat_duty_policy(),
+        appointed_authority: state.hub.appointed_authority(),
     })
 }
 

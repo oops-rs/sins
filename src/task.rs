@@ -183,7 +183,8 @@ impl TriagePayload {
 /// Whether `event` is a root the bridge must hold for a triage verdict: a
 /// `question` or `request` that starts a thread, is addressed to at least one
 /// agent (a senator not among `people`), was not written by the Speaker,
-/// belongs to no direct chair discussion, and carries no verdict of its own.
+/// belongs to no direct chair discussion, was not handed to a chair by its
+/// secretary ([`crate::Handoff`]), and carries no verdict of its own.
 ///
 /// A `request` a trigger wrote (`from` = `trigger::<name>`, see
 /// [`is_trigger_address`]) to the committee's `chair` is held too: a
@@ -196,7 +197,7 @@ pub fn needs_triage(event: &Event, people: &People) -> bool {
     matches!(event.kind, Kind::Question | Kind::Request)
         && event.thread.is_none()
         && event.from != Address::Speaker
-        && crate::ExecutionAuthPayload::of(event).is_none()
+        && !crate::access::authority::authorizes(event)
         // A standing order's run carries the person's approval that
         // enacted the order: it is not judged again.
         && crate::standing_order::OrderRunPayload::of(event).is_none()
@@ -204,6 +205,8 @@ pub fn needs_triage(event: &Event, people: &People) -> bool {
         // dispatch on that approval.
         && crate::action::ActionDispatchPayload::of(event).is_none()
         && !event.is_chair_discussion()
+        // It waits for the chair it was put to, which decides.
+        && crate::Handoff::of(event).is_none()
         && (event.to.iter().any(|a| people.is_agent_address(a))
             || is_trigger_request_to_chair(event))
         && !event.meta.contains_key(meta::TRIAGE)
@@ -261,6 +264,7 @@ pub struct TaskOwner {
 
 /// One task thread as [`TaskBoard`] sees it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ThreadSummary {
     /// The root's seq, which is the thread's id.
     pub root: Seq,
@@ -320,7 +324,9 @@ pub struct ThreadSummary {
     /// Person who authorized/approved the root on the Speaker's desk (`meta::DESK_PERSON`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desk_person: Option<Name>,
-    /// Execution authorization attached to the root (`meta::EXECUTION_AUTH`).
+    /// Execution authorization attached to the root (`meta::EXECUTION_AUTH`),
+    /// even one this version does not accept. Being present is not enough to
+    /// proceed: ask [`ThreadSummary::is_authorized`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_auth: Option<crate::ExecutionAuthPayload>,
     /// Cross-committee origin carried on a forwarded root (`meta::ORIGIN`).
@@ -472,8 +478,12 @@ impl ThreadSummary {
         if let Some(owner) = &self.next_owner {
             return owner.clone();
         }
-        if let Some(auth) = &self.execution_auth {
-            return Address::senior(&auth.authorized_by);
+        if let Some(approver) = self
+            .execution_auth
+            .as_ref()
+            .and_then(crate::access::authority::approver)
+        {
+            return Address::senior(approver);
         }
         if let Some(person) = &self.desk_person {
             return Address::senior(person);
@@ -555,11 +565,20 @@ impl ThreadSummary {
         self.state != StatusState::Archived && self.waits().is_none()
     }
 
+    /// Whether an execution authorization this version accepts is attached to
+    /// the thread. Prefer this to testing `execution_auth` for presence: a
+    /// mode from a later version must not count as authorization.
+    pub fn is_authorized(&self) -> bool {
+        self.execution_auth
+            .as_ref()
+            .is_some_and(crate::access::authority::accepts)
+    }
+
     /// Authorization is separate from reported progress. Completion uses the
     /// usual settled-thread check, including pending acceptance and reopen.
     pub fn forwarded_request_state(&self) -> Option<ForwardedRequestState> {
         let authorized_forward =
-            self.execution_auth.is_some() && matches!(self.kind, Kind::Request | Kind::Question);
+            self.is_authorized() && matches!(self.kind, Kind::Request | Kind::Question);
         if self.origin.is_none()
             || !((self.from == Address::Speaker && self.kind == Kind::Request)
                 || authorized_forward)
@@ -572,7 +591,7 @@ impl ThreadSummary {
         if self.state == StatusState::Archived {
             return None;
         }
-        Some(if self.execution_auth.is_some() {
+        Some(if self.is_authorized() {
             ForwardedRequestState::Authorized
         } else {
             ForwardedRequestState::AwaitingAuthorization
@@ -621,7 +640,7 @@ fn is_root_sponsored_by(
 ) -> bool {
     person_of(from).as_ref() == Some(person)
         || desk_person == Some(person)
-        || execution_auth.is_some_and(|auth| &auth.authorized_by == person)
+        || execution_auth.and_then(crate::access::authority::approver) == Some(person)
 }
 
 fn root_desk_person(event: &Event) -> Option<Name> {
@@ -760,7 +779,7 @@ fn note_directed(
     });
 }
 
-fn untitled(body: &str) -> String {
+pub(crate) fn untitled(body: &str) -> String {
     let line = body.lines().next().unwrap_or_default().trim();
     let mut out: String = line.chars().take(UNTITLED_CHARS).collect();
     if line.chars().count() > UNTITLED_CHARS {

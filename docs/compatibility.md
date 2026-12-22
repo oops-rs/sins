@@ -130,7 +130,7 @@ These are semantic categories. Bindings may map them to existing ApiError codes 
 
 | Stage | Status | Evidence |
 | --- | --- | --- |
-| S6.0, S6.1 | Done | `verification/compat`: published 0.1.0, 0.2.0, 0.3.0, 0.4.0 and the candidate. See [Implementation matrix](#implementation-matrix). |
+| S6.0, S6.1 | Done | `verification/compat`: published 0.1.0, 0.2.0, 0.3.0, 0.4.0, 0.5.0 and the candidate. See [Implementation matrix](#implementation-matrix). |
 | S6.2 | Done | `verification/exchange/tests/stdio.rs`: both directions over host-owned pipes. |
 | S6.3 | Done for the loopback binding | `verification/exchange/tests/loopback.rs`: two processes on 127.0.0.1 with separate homes, stores, local credentials and bearer tokens. In both directions the reply is lost after commit (exit 42), the receiver restarts on the same store with a rotated token and refuses the old one, and resolve recovers the ticket. 16 concurrent identical replays released by one barrier get the same ticket. After route revocation submit, resolve and read return only the bare `-32001` refusal. Each key has exactly one root, and a restart that serves duplicates appends no more events than an idle restart. |
 | S6.4 | Done with one independent host | `verification/peer`: a Python standard-library receiver written from these documents without SINS code. `verification/exchange/HOST.md` defines the host contract. Point `SINS_EXCHANGE_HOST_CMD` at the peer to run the loopback gate and all nine ablations against it, including the cross-kernel comparison. Its README lists the points where the documents allow more than one reading. |
@@ -162,8 +162,8 @@ On macOS, an independent consumer using the crates.io archive of `sins = "=0.1.0
 
 Run `python3 verification/compat/run.py` and the stdio tests described in
 `verification/exchange` from the source checkout. Each version uses an
-independent Cargo target. The local SDK matrix covers all twenty-five combinations
-of writer and next reader across published 0.1.0, 0.2.0, 0.3.0, 0.4.0 and
+independent Cargo target. The local SDK matrix covers all thirty-six combinations
+of writer and next reader across published 0.1.0, 0.2.0, 0.3.0, 0.4.0, 0.5.0 and
 the candidate. The original writer reopens the log after the second
 process mutates it.
 
@@ -188,34 +188,61 @@ credentials on restart, scope checks, request conflicts and single-root
 replay. There is no automatic network enrollment. The stdio test uses direct RPC routes. See [Federation](federation.md)
 for the separate opt-in treaty flow and its verification limits.
 
-### Personal Secretary authorization
+### Appointed chairs and secretaries
 
-Introduced in 0.4.0, the execution mode `personal_secretary` extends the Rust enum. Update
-exhaustive matches and require a fresh delegation permit for both the personal
-root and its children. Hosts before 0.4.0 cannot interpret the mode or retire these
-grants on team changes. Revoke grants before a downgrade and avoid managing
-appointments with mixed versions. No SQLite schema change is required.
-An existing personal appointment now gives no implicit intelligent task
-access through its owner's Speaker role. Configure an explicit intelligent
-grant if the worker still needs those tasks. Desk appointments stay separate.
+The execution mode `appointed` and the `by` and `basis` fields of a chair
+event are new after 0.5.0, and so are `meta.secretary_appointment`,
+`meta.handoff` and `meta.handoff_accepted`. No SQLite migration is needed.
+Chair events written by any earlier release still name the chair, but appoint
+nobody.
 
-A grant from `issue_tenure_grant` keeps its tenure with the ID reservation.
-Default grants are stored as 0.4.0 stores them. 0.4.0 cannot read a bound
-reservation and never treats it as a default grant. Using that ID there
-fails: usually with a storage error (500), and with 403 where 0.4.0 refuses
-for another reason first, for example a child allocation after a Chair
-change or a dispatch after the session was dismissed. After a downgrade to
-0.4.0, dismiss the session to retire such grants or let them expire. A later
-upgrade finds them as they were left. Releases before 0.4.0 give no permit for
-any personal grant and do not retire one: a session dismissed and appointed
-again there can regain access to unexpired grants after the upgrade
-if their other conditions still hold. An ended tenure stays ended. Revoke every
-grant before such a downgrade. `verification/tenure` runs published releases
-against logs written by this version.
+- Earlier releases open such a log, keep every event as written and give no
+  permit for work a chair assigned under its appointment or accepted from a
+  secretary.
+- Their typed task view (`ThreadsPage`) cannot decode work a chair assigned. Raw
+  events decode. Upgrade every client before switching appointed authority on.
+  SINS does not see client versions, so the host has to turn older ones away.
+  `Me::appointed_authority` says whether the switch is on.
+- To them a request a secretary handed over is an ordinary one that waits for
+  approval, and one from another committee is a discussion without a permit.
+- A standing mandate authorizes requests again on an earlier release, and here
+  while appointed authority is off. Dissolve it first if it should not.
+- They do not protect an appointed chair. Naming another chair there ends the
+  appointment for good. Otherwise it is in force again after the upgrade, and so
+  is a secretary's.
+- Before going back to an earlier release, switch appointed authority off and
+  let work under it finish or stop. The earlier release does not know the
+  work was authorized. Remove secretaries too if they should not be in office
+  after the next upgrade.
 
-The 0.4 SDK upgrade and enabling personal dispatch are separate steps.
-An older client can retain unknown metadata in a raw event while its typed
-task page fails to decode the new execution mode. Revocation does not remove
-history. Keep compatible readers for logs that already contain personal
-requests, including after a rollback. The storage matrix above exercises
-shared operations, not dispatch to legacy readers.
+This version keeps an execution mode or basis it does not know as written, and
+treats it as no authorization. `verification/appointment` runs each published
+release against a log written by this version.
+
+### Older authorizations
+
+Earlier versions issued child budgets on a person's approval, execution proxies
+and, since 0.4.0, personal Secretary grants (`personal_secretary`). This version
+issues none of them and reads all of them. What is stored keeps its terms, apart
+from two limits: an unused slot of a personal grant can no longer be used, and a
+proxy decides nothing.
+
+Until appointed authority is turned on, the log can go back to 0.5.0. The older
+authorizations still in force there work again, unused slots and proxies
+included. Revoke what should not return. Once it has been on, see
+[appointed chairs and secretaries](#appointed-chairs-and-secretaries).
+
+Going back further:
+
+- 0.4.0 cannot read a grant that is bound to a Chair's tenure. Using it there
+  fails, usually with 500, and it is never taken for an unbound one. Dismiss the
+  session to retire it. A later upgrade finds it as it was left.
+- Releases before 0.4.0 give no permit for any personal grant and retire none: a
+  session dismissed and appointed again there finds its unexpired grants usable
+  after an upgrade. Revoke every grant before such a downgrade. With a Speaker,
+  their triage also suspends a personal request no child was started for.
+- An ended tenure stays ended.
+
+`verification/tenure` lets 0.5.0 write such a log, opens it with every published
+release and this version, and goes back to 0.5.0. Keep readers that know the
+modes for as long as the log holds them.

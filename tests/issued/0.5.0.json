@@ -1,0 +1,51 @@
+{
+ "approval": 15,
+ "approved": 12,
+ "approved_child": 16,
+ "bound": {
+  "chair": "lead",
+  "committee": "ios",
+  "expires_at": "2100-01-01T00:00:00Z",
+  "id": "01MAEKWKH2GQGQZY8ZP3MVGXCG",
+  "max_children": 2,
+  "max_requests": 4,
+  "principal": "alice",
+  "secretary": "codex-assistant"
+ },
+ "child": 10,
+ "plain": {
+  "chair": "lead",
+  "committee": "ios",
+  "expires_at": "2100-01-01T00:00:00Z",
+  "id": "01MAEKWKH2X4RFG52FV2AEASV4",
+  "max_children": 2,
+  "max_requests": 4,
+  "principal": "alice",
+  "secretary": "codex-assistant"
+ },
+ "plain_root": 8,
+ "proxied": 18,
+ "proxy_approval": 21,
+ "revoked": {
+  "chair": "lead",
+  "committee": "ios",
+  "expires_at": "2100-01-01T00:00:00Z",
+  "id": "01MAEKWKH219MQMVWBBVHQ10AX",
+  "max_children": 2,
+  "max_requests": 4,
+  "principal": "alice",
+  "secretary": "codex-assistant"
+ },
+ "revoked_root": 9,
+ "root": 7,
+ "task_grant": {
+  "committees": [
+   "ios"
+  ],
+  "kinds": [
+   "route_selection",
+   "brief_top"
+  ]
+ },
+ "waiting": 22
+}
