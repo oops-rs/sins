@@ -120,7 +120,7 @@ session on dispatch. Only the host's local person identity can call
    work and check it with `allows` against the stored event. A receipt or
    event alone cannot establish current authority. Revoke the personal ID
    with `revoke_grant` to stop future use across its roots. Dismissing the
-   session retires its personal grants. Reappointment requires fresh IDs.
+   session retires that person's grants on it. Reappointment requires fresh IDs.
    Going offline alone has no such effect. Already committed effects require
    reconciliation by the host.
 
@@ -130,8 +130,8 @@ find a grant whose receipt was lost or to settle an unknown issue or revocation.
 It has no remaining count. Count distinct slots in the committee's complete
 history, and treat a partial history as unknown. Unused slots are not a promise:
 the listing does not check the Chair, seats or committee access and may be stale
-once returned. It never replaces the checks in steps 2 and 4. An absent ID is
-not usable, but absence alone does not say why. Compare the receipt's expiry.
+once returned. It never replaces the checks in steps 2 and 4. Once outstanding calls settle, an absent ID is
+not usable at the time of the reading. Absence alone does not say why. Compare the receipt's expiry.
 Retry an unknown issue with its original ID and terms only while the person's
 consent still stands. An ID reserved by an interrupted issue refuses the retry
 and needs a fresh ID. `revoke_grant` rejects an ID that never arrived.

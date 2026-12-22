@@ -2,18 +2,18 @@
 
 ## 0.4.1 (candidate, not released)
 
-- `issue_tenure_grant` issues a personal Secretary grant that ends with the Chair's current tenure. After any change of Chair no slot of that grant can be used, even if the same Chair returns. It requires an explicitly appointed Chair. If the call is cancelled or times out before the committee's writer takes the personal gate, nothing is written. A cancel after that point can still commit. Grants from `issue_grant` keep their 0.4.0 meaning and storage. See the [downgrade limits](docs/compatibility.md#personal-secretary-authorization).
-- `list_grants` lets a trusted local host list the calling person's own registered, unexpired personal grants, including unused and exhausted ones and tenure-bound grants whose tenure has ended. It is a reading, not an authorization. Dispatch and the delegation permit still decide.
+- `issue_tenure_grant` issues a personal Secretary grant that ends with the Chair's current tenure. After any change of Chair no slot of that grant can be used, even if the same Chair returns. It requires an explicitly appointed Chair. The committee writer takes the personal gate, reads the log epoch and checks whether the caller is still waiting. If the caller has gone, it writes nothing. Cancellation or timeout after that check can still leave a committed grant or a bare ID reservation. Grants from `issue_grant` keep their 0.4.0 meaning and storage. See the [downgrade limits](docs/compatibility.md#personal-secretary-authorization).
+- `list_grants` lets a trusted local host list the calling person's own registered, unexpired personal grants on current team sessions, including unused and exhausted ones and tenure-bound grants whose tenure has ended. It is a reading, not an authorization. Dispatch and the delegation permit still decide.
 - The engine's generic registry write now rejects personal grant records. Only `issue_grant`, `issue_tenure_grant`, `revoke_grant` and dismissing the Secretary session change them. This was not reachable from production callers in 0.4.0.
-- An explicit chair appointment or seat change whose commit result is uncertain now rebuilds the committee writer from the log. The caller still gets 500, as in 0.4.0. Calls queued behind the change now get 503 while the writer rebuilds, then permits of the old tenure are refused. Previously the writer kept granting them, and admitted new roots under the old Chair, until it restarted. Retry reads after a 503; settle a dispatch that got 503 by its root ID before issuing another. An implicit fallback Chair (first agent or creator) can still lag the log until restart after an uncertain commit; it only causes refusals, and tenure-bound grants require an explicit Chair.
+- After an uncertain explicit chair appointment the committee writer now rebuilds from the log, as it already did for seat changes in 0.4.0. If the appointment committed but the store lost its reply, the caller still gets 500. Calls queued behind it can receive 503. Once rebuilt, the writer refuses permits from an ended tenure. Previously it could keep granting them and admit new roots under the old Chair until restart. Retry reads after a 503. Before issuing another dispatch, let pending calls finish and check the history for the original grant ID and slot. An implicit fallback Chair (first agent or creator) can still lag the log after an uncertain commit and cause refusals until restart. Tenure-bound grants require an explicit Chair.
 
 ### Verification and documentation
 
 These change no library code.
 
-- `verification/exchange` adds a loopback host, the shared host contract (`HOST.md`), the S6.3 recovery gate and one test for each compatibility ablation. Set `SINS_EXCHANGE_HOST_CMD` to run them against another host.
+- `verification/exchange` adds a loopback host, the shared host contract (`HOST.md`), the S6.3 recovery gate and one test for each compatibility ablation. Set `SINS_EXCHANGE_HOST_CMD` to run the loopback and ablation suites against another host.
 - `verification/peer` adds an independent Python receiver built from the documents, for S6.4.
-- `docs/rpc.md` now says how a request through an unexported destination is refused: SINS answers `-32001`, and another receiver may answer `-32002`.
+- `docs/rpc.md` now says how a request through an unexported destination is refused: SINS answers `-32001`, and another receiver may answer `-32002` for an already bound ID.
 - CI's legacy loop runs `cargo test` on `verification/exchange`, so the new suites run once per published version.
 
 ## 0.4.0 (2026-12-19)

@@ -64,7 +64,7 @@ extends, row reads again. It covers tasks, cursors, receipts, a mandate and its 
 
 | Opened with | Bound grant | Default grant | Rest of the log | Dismiss, then appoint again |
 | --- | --- | --- | --- | --- |
-| 0.1.0, 0.2.0, 0.3.0 | No permit, child refused (403) | No permit, child refused (403) | Readable, appends work | **Both kinds are usable again after an upgrade** |
+| 0.1.0, 0.2.0, 0.3.0 | No permit, child refused (403) | No permit, child refused (403) | Readable, appends work | **Both kinds can be usable again after an upgrade within the same tenure** |
 | 0.4.0 | Every use fails: 500, or 403 where another check refuses first | Works as before | Readable, appends work | Both kinds retired |
 | 0.4.1 | Works inside its tenure | Works as before | Readable, appends work | Both kinds retired |
 
@@ -98,9 +98,11 @@ The ignored test runs inside `downgrade.sh`, where it passed.
 
 - **Tenure-bound grants.** `issue_tenure_grant` issues a personal Secretary grant that ends with the
   Chair's current tenure. It stays ended if the same Chair returns. The Chair must be explicitly appointed.
-- **Grant listing.** `list_grants` returns the calling person's registered, unexpired grants, including
+  The writer checks for a waiting caller after taking the personal gate and reading the epoch. Cancellation
+  after that check can still leave a grant or an ID reservation.
+- **Grant listing.** `list_grants` returns the calling person's registered, unexpired grants on current team sessions, including
   unused and exhausted ones and bound grants whose tenure is over. It authorizes nothing.
-- **Fixed: authority after an uncertain chair change.** If a chair change was stored but its reply was
+- **Fixed: authority after an uncertain chair change.** If an explicit chair appointment was stored but its reply was
   lost, the committee writer kept the old Chair until a restart or another chair change. Old permits
   stayed valid and new requests were admitted under that Chair. The writer now rebuilds from the log.
 - Grants from `issue_grant`, their storage and the SQLite schema are unchanged.
@@ -108,7 +110,7 @@ The ignored test runs inside `downgrade.sh`, where it passed.
 ## Migration from 0.4.0
 
 1. Run `cargo update -p sins --precise 0.4.1`. No source, feature or database change is needed.
-2. Expect 503 from calls that wait behind a chair change whose result is uncertain. Retry reads. Settle
+2. Allow for 503 from calls that wait behind an explicit chair appointment whose result is uncertain. Retry reads. Settle
    writes with their original ID, as for any unknown outcome.
 3. Tenure binding is opt-in. An existing grant cannot be converted. Issue a new ID with
    `issue_tenure_grant` and revoke the old one.
@@ -123,13 +125,15 @@ SQLite needs no reverse migration. Stop the engine before changing the version.
 `=0.4.0`. If none was ever issued, just pin the version.
 
 **To 0.4.0, already done:** a bound grant is unusable there, and `revoke_grant` also answers 500. To
-retire it, dismiss its session with `put_session`. That retires **every** grant of the session,
+retire it, dismiss its session with `put_session`. That retires every grant the dismissing person holds on the session,
 including default ones. Otherwise let it expire. A bound grant left alone is usable again after an
 upgrade if its tenure still holds.
 
 **To 0.3.0 or earlier:** revoke all personal grants first, of both kinds. These releases cannot retire
-them, and dismissing the session there does not last: appointing it again makes them usable after an
-upgrade. 0.4.0 has the same limit with default grants.
+them. Reappointment can restore access after upgrade if the other conditions still hold. An ended
+tenure stays ended. This risk also applies when rolling back from 0.4.0 to an earlier version with
+default grants. Keep a compatible typed reader for existing personal requests. Revocation leaves
+their history intact.
 
 A rollback also brings back the chair-change defect. On 0.4.0, after a 5xx from a chair change, stop
 dispatching in that committee, read the Chair, and restart the engine or repeat the change until it

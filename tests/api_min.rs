@@ -3,7 +3,6 @@
 //! `secretary_work::issue_tenure_grant`. Synthetic identities and disposable
 //! in-memory or `tempfile` SQLite stores only; deterministic ordering, no sleeps.
 use std::{
-    collections::BTreeSet,
     future::Future,
     sync::{Arc, Mutex},
 };
@@ -53,6 +52,7 @@ enum Fault {
 struct Probe {
     inner: Arc<dyn LogStore>,
     faults: Mutex<Vec<(String, Fault)>>,
+    expired: Mutex<Option<EventId>>,
 }
 
 struct Paused {
@@ -65,6 +65,7 @@ impl Probe {
         Arc::new(Self {
             inner,
             faults: Mutex::default(),
+            expired: Mutex::default(),
         })
     }
 
@@ -199,8 +200,20 @@ impl LogStore for Probe {
         self.inner.registry(prefix).await
     }
     async fn registry_value(&self, key: &str) -> Stored<Option<serde_json::Value>> {
-        self.run(format!("get {key}"), self.inner.registry_value(key))
-            .await
+        let mut value = self
+            .run(format!("get {key}"), self.inner.registry_value(key))
+            .await?;
+        if key.starts_with("personal-grants:")
+            && let Some(id) = self.expired.lock().unwrap().as_ref()
+            && let Some(serde_json::Value::Array(terms)) = &mut value
+        {
+            for grant in terms {
+                if grant["id"] == serde_json::json!(id) {
+                    grant["expires_at"] = serde_json::json!(DateTime::<Utc>::UNIX_EPOCH);
+                }
+            }
+        }
+        Ok(value)
     }
     async fn registry_slots(&self, prefix: &str, limit: u8) -> Stored<Vec<u8>> {
         self.inner.registry_slots(prefix, limit).await
@@ -1052,7 +1065,6 @@ async fn list_grants_exact_semantics_and_worker_privilege_across_states() -> Res
     };
     let short_lived = SecretaryGrant {
         secretary: name("claude-assistant"),
-        expires_at: Utc::now() + TimeDelta::milliseconds(15),
         ..sample_grant()
     };
     // `codex-assistant` holds ONLY one strict tenure-bound grant whose tenure will end.
@@ -1098,7 +1110,7 @@ async fn list_grants_exact_semantics_and_worker_privilege_across_states() -> Res
         500
     );
 
-    // End `tenure_ended` via lead -> worker -> lead, and wait for `short_lived` to expire.
+    // End `tenure_ended` via lead -> worker -> lead.
     for chair in ["worker", "lead"] {
         invoke(
             ctx,
@@ -1112,27 +1124,14 @@ async fn list_grants_exact_semantics_and_worker_privilege_across_states() -> Res
         )
         .await?;
     }
-    while Utc::now() <= short_lived.expires_at {
-        tokio::task::yield_now().await;
-    }
-
-    let listed_ids: BTreeSet<EventId> = list_grants(ctx, &owner())
-        .await?
-        .into_iter()
-        .map(|g| g.id)
-        .collect();
-    let expected: BTreeSet<EventId> = [
-        zero_use.id.clone(),
-        partly_used.id.clone(),
-        exhausted.id.clone(),
-        tenure_ended.id.clone(),
-    ]
-    .into();
-    assert_eq!(
-        listed_ids, expected,
-        "zero-use, partly-used, exhausted and tenure-ended grants stay listed; \
-         revoked, expired and interrupted grants are absent"
-    );
+    // Simulate expired terms on read so scheduling cannot expire the grant before issue.
+    assert!(list_grants(ctx, &owner()).await?.contains(&short_lived));
+    *probe.expired.lock().unwrap() = Some(short_lived.id);
+    let mut listed = list_grants(ctx, &owner()).await?;
+    let mut expected = vec![zero_use, partly_used, exhausted, tenure_ended.clone()];
+    listed.sort_by_key(|g| g.id.clone());
+    expected.sort_by_key(|g| g.id.clone());
+    assert_eq!(listed, expected);
 
     // Bare reservation refuses retry (400) and accepts revoke_grant (200), staying inert.
     assert_eq!(

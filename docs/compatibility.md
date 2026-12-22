@@ -112,17 +112,18 @@ These are semantic categories. Bindings may map them to existing ApiError codes 
 
 **Data matrix.** Use copies of synthetic SQLite databases produced by each version and portable event fixtures. Test old write → new read → new write → restart, fresh creation, interrupted migration, a newer schema presented to an older reader, and backup rollback. Compare normalized public decisions and receipt identity. Preserve unknown data on supported round trips. For unknown authority-bearing fields, deny the affected operation or require a new profile. Do not silently discard a condition. A downgrade is supported only when explicitly tested. Do not assume the presence of a compatible SQLite header makes every registry namespace readable.
 
-**Ablations.** Each row changes one factor relative to the successful two-host scenario. `verification/exchange/tests/ablations.rs` runs one test per row. See [S6 results](#s6-results) for what they establish.
+**Ablations.** The rows vary the successful two-host scenario. `verification/exchange/tests/ablations.rs` runs one test per row. See [S6 results](#s6-results) for what they establish.
 
 | Change | Expected observation |
 | --- | --- |
 | Change only product version strings | Same agreed behavior |
 | Keep the same kernel version, remove receiver support | Detect incompatibility before writing |
 | Use a different kernel behind the same conforming adapter | Same normalized outcome |
-| Remove the durable mapping, then lose a receipt | Receiver fails the recovery requirement and cannot claim the profile |
+| Use volatile storage, then lose a receipt | Receiver cannot recover after restart and offers only the session profile |
 | Change epoch between discovery and commit | No root in the new log |
 | Withdraw access between submission and read | No newly disclosed task data |
-| Reuse a request ID with a changed destination or body | Conflict and unchanged root count |
+| Reuse a request ID with a different exported destination | Conflict and unchanged root count |
+| Reuse a request ID with a changed body | Conflict and unchanged root count |
 | Stop the remote process | No impact on unrelated local work |
 
 ### S6 results
@@ -133,6 +134,8 @@ These are semantic categories. Bindings may map them to existing ApiError codes 
 | S6.2 | Done | `verification/exchange/tests/stdio.rs`: both directions over host-owned pipes. |
 | S6.3 | Done for the loopback binding | `verification/exchange/tests/loopback.rs`: two processes on 127.0.0.1 with separate homes, stores, local credentials and bearer tokens. In both directions the reply is lost after commit (exit 42), the receiver restarts on the same store with a rotated token and refuses the old one, and resolve recovers the ticket. 16 concurrent identical replays released by one barrier get the same ticket. After route revocation submit, resolve and read return only the bare `-32001` refusal. Each key has exactly one root, and a restart that serves duplicates appends no more events than an idle restart. |
 | S6.4 | Done with one independent host | `verification/peer`: a Python standard-library receiver written from these documents without SINS code. `verification/exchange/HOST.md` defines the host contract. Point `SINS_EXCHANGE_HOST_CMD` at the peer to run the loopback gate and all nine ablations against it, including the cross-kernel comparison. Its README lists the points where the documents allow more than one reading. |
+
+The memory test replaces both the mapping and the task store and changes the epoch. It demonstrates session loss without isolating the effect of losing just the mapping.
 
 Each of the nine ablation rows passes on the SINS host and on the independent peer. Broken copies of the peer, each with one defect added, each failed at least one test.
 
@@ -187,9 +190,9 @@ for the separate opt-in treaty flow and its verification limits.
 
 ### Personal Secretary authorization
 
-The new execution mode `personal_secretary` extends the Rust enum. Update
+Introduced in 0.4.0, the execution mode `personal_secretary` extends the Rust enum. Update
 exhaustive matches and require a fresh delegation permit for both the personal
-root and its children. Older hosts cannot interpret the mode or retire these
+root and its children. Hosts before 0.4.0 cannot interpret the mode or retire these
 grants on team changes. Revoke grants before a downgrade and avoid managing
 appointments with mixed versions. No SQLite schema change is required.
 An existing personal appointment now gives no implicit intelligent task
@@ -205,7 +208,8 @@ change or a dispatch after the session was dismissed. After a downgrade to
 0.4.0, dismiss the session to retire such grants or let them expire. A later
 upgrade finds them as they were left. Releases before 0.4.0 give no permit for
 any personal grant and do not retire one: a session dismissed and appointed
-again there finds its unexpired grants usable after the upgrade. Revoke every
+again there can regain access to unexpired grants after the upgrade
+if their other conditions still hold. An ended tenure stays ended. Revoke every
 grant before such a downgrade. `verification/tenure` runs published releases
 against logs written by this version.
 

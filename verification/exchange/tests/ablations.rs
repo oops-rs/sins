@@ -26,7 +26,7 @@ fn normalized_exchange(host_command: Vec<String>, flags: &[&str]) -> Value {
         let task = intent(&offer, &profile, "case-19");
         let outcome = json!({
             "offers": offer["offers"],
-            "resolve_before": peer.resolve(&task).get("result"),
+            "resolve_before": peer.resolve(&task).get("result").expect("resolve must succeed"),
         });
         let receipt = ticket(&peer.submit(&task), &task);
         (task, receipt, outcome)
@@ -231,7 +231,11 @@ fn reused_request_id_with_a_changed_destination_conflicts() {
         // Not exported to this peer. The wire contract does not say whether the
         // route or the key is checked first, so accept either refusal.
         let refused = code(&peer.submit(&changed));
-        assert!(matches!(refused, Some(-32001 | -32002)), "{refused:?}");
+        if configured_host().is_none() {
+            assert_eq!(refused, Some(-32001));
+        } else {
+            assert!(matches!(refused, Some(-32001 | -32002)), "{refused:?}");
+        }
         // Exported, but the key already belongs to the first destination.
         org.grant(&token, "sender", "triage");
         assert_eq!(code(&peer.submit(&changed)), Some(-32002));

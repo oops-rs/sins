@@ -269,7 +269,7 @@ async fn listed(app: &App, g: &SecretaryGrant) -> Result<bool> {
 
 /// A default issue paused in its write holds the grant lock. The writer stops
 /// at that lock inside the first bound issue, with the second one behind it.
-/// Both callers then go away. No timeout is involved.
+/// Each caller drops its issue future on an external timeout.
 async fn an_issue_abandoned_before_its_write_never_happens(log: Log) -> Result<()> {
     let run = log.open().await?;
     let (app, probe) = &run;
