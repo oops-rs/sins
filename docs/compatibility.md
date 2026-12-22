@@ -219,34 +219,30 @@ This version keeps an execution mode or basis it does not know as written, and
 treats it as no authorization. `verification/appointment` runs each published
 release against a log written by this version.
 
-### Personal Secretary authorization
+### Older authorizations
 
-Introduced in 0.4.0, the execution mode `personal_secretary` extends the Rust enum. Update
-exhaustive matches and require a fresh delegation permit for both the personal
-root and its children. Hosts before 0.4.0 cannot interpret the mode or retire these
-grants on team changes. Revoke grants before a downgrade and avoid managing
-appointments with mixed versions. No SQLite schema change is required.
-An existing personal appointment now gives no implicit intelligent task
-access through its owner's Speaker role. Configure an explicit intelligent
-grant if the worker still needs those tasks. Desk appointments stay separate.
+Earlier versions issued child budgets on a person's approval, execution proxies
+and, since 0.4.0, personal Secretary grants (`personal_secretary`). This version
+issues none of them and reads all of them. What is stored keeps its terms, apart
+from two limits: an unused slot of a personal grant can no longer be used, and a
+proxy decides nothing.
 
-A grant from `issue_tenure_grant` keeps its tenure with the ID reservation.
-Default grants are stored as 0.4.0 stores them. 0.4.0 cannot read a bound
-reservation and never treats it as a default grant. Using that ID there
-fails: usually with a storage error (500), and with 403 where 0.4.0 refuses
-for another reason first, for example a child allocation after a Chair
-change or a dispatch after the session was dismissed. After a downgrade to
-0.4.0, dismiss the session to retire such grants or let them expire. A later
-upgrade finds them as they were left. Releases before 0.4.0 give no permit for
-any personal grant and do not retire one: a session dismissed and appointed
-again there can regain access to unexpired grants after the upgrade
-if their other conditions still hold. An ended tenure stays ended. Revoke every
-grant before such a downgrade. `verification/tenure` runs published releases
-against logs written by this version.
+Until appointed authority is turned on, the log can go back to 0.5.0. The older
+authorizations still in force there work again, unused slots and proxies
+included. Revoke what should not return. Once it has been on, see
+[appointed chairs and secretaries](#appointed-chairs-and-secretaries).
 
-The 0.4 SDK upgrade and enabling personal dispatch are separate steps.
-An older client can retain unknown metadata in a raw event while its typed
-task page fails to decode the new execution mode. Revocation does not remove
-history. Keep compatible readers for logs that already contain personal
-requests, including after a rollback. The storage matrix above exercises
-shared operations, not dispatch to legacy readers.
+Going back further:
+
+- 0.4.0 cannot read a grant that is bound to a Chair's tenure. Using it there
+  fails, usually with 500, and it is never taken for an unbound one. Dismiss the
+  session to retire it. A later upgrade finds it as it was left.
+- Releases before 0.4.0 give no permit for any personal grant and retire none: a
+  session dismissed and appointed again there finds its unexpired grants usable
+  after an upgrade. Revoke every grant before such a downgrade. With a Speaker,
+  their triage also suspends a personal request no child was started for.
+- An ended tenure stays ended.
+
+`verification/tenure` lets 0.5.0 write such a log, opens it with every published
+release and this version, and goes back to 0.5.0. Keep readers that know the
+modes for as long as the log holds them.

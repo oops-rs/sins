@@ -192,52 +192,6 @@ pub async fn batch_context(
         agents: roster.agents(),
     })
 }
-pub async fn delegation_preview(
-    state: Context,
-    person: Person,
-    caller: Option<crate::CommitteeId>,
-    path: Result<String, ApiFailure>,
-    params: Result<DelegationQuery, ApiFailure>,
-) -> Result<crate::delegation::AuthorizationPreview, ApiFailure> {
-    person.check(&state)?;
-    let committee = committee_id(&path?)?;
-    state
-        .require_committee_access(&person, &committee, caller.as_ref())
-        .await?;
-    let event = state
-        .hub
-        .get(&committee, params?.seq)
-        .await?
-        .ok_or_else(|| ApiFailure::bad_request("no such thread"))?;
-    let history = state
-        .hub
-        .thread(&committee, event.thread.unwrap_or(event.seq))
-        .await?;
-    let root = history
-        .first()
-        .ok_or_else(|| ApiFailure::bad_request("no root"))?;
-    let budget = if let Some(prior) = history
-        .iter()
-        .find(|e| crate::ExecutionAuthPayload::grant_of(e).is_some())
-    {
-        prior
-            .meta
-            .get(crate::meta::DELEGATION_BUDGET)
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-    } else {
-        crate::engine::delegation::offered_budget(
-            &state.hub,
-            root,
-            &state.hub.roster().await?,
-            &person.0,
-        )
-        .await?
-    };
-    Ok(crate::delegation::AuthorizationPreview {
-        root_id: root.id.clone(),
-        budget,
-    })
-}
 pub(in crate::engine) async fn read_handoff(
     state: &Context,
     person: &Person,

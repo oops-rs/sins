@@ -298,11 +298,11 @@ Import `sins::procedure` or use the prelude. For example, given a client and a c
 | Identity | `Identify`, `WhoAmI`, `ReadDirectory`, `ReadFederationMemory`, `ReadPresence`, `SendHeartbeat`, `ListAliases`, `ListCommitteeAliases`, `AssignAlias`, `DeleteAlias`, `ResolveName` |
 | Memory | `ReadMemory`, `SearchEvents`, `ReadBrief`, `LatestCheckpoint`, `GetCursor`, `PutCursor` |
 | Seats | `GetSeat`, `SetSeat`, `GetSeatPolicy`, `SetSeatPolicy`, `ListBotSeats`, `SetBotSeat`, `SetArchive`, `GetVisibility`, `SetVisibility`, `ListSeatGrants` |
-| Tasks | `ReadThreads`, `PreviewDelegation`, `ReadDelegation`, `ReadHandoff`, `AcceptHandoff`, `ReadBatchContext`, `TaskCommand` |
+| Tasks | `ReadThreads`, `ReadDelegation`, `ReadHandoff`, `AcceptHandoff`, `ReadBatchContext`, `TaskCommand` |
 
 A public committee opens on its first accepted event. Use SetVisibility for a private committee. Membership, seat ownership and live participation are separate. Establish chair and worker participation with SendHeartbeat or an agent subscription. Setting a chair or posting a note alone does not establish both participants.
 
-The [independent task example](https://github.com/oops-rs/sins/blob/v0.5.0/verification/embedded/tests/tasks.rs) demonstrates preview, bounded approval, delegation to an agent of the same owner, command retry, revocation and restart. Use a stable event ID across retries. A request receipt alone never guarantees a valid execution permit. ReadDelegation uses the sequence of the grant or delegated request. ReadDirectory excludes external host cards. ReadFederationMemory searches locally visible records and does not establish a network connection.
+The [independent task example](https://github.com/oops-rs/sins/blob/main/verification/embedded/tests/tasks.rs) demonstrates a request, its approval and a command retry. Use a stable event ID across retries. A request receipt alone never guarantees a valid execution permit. ReadDelegation uses the sequence of the grant or delegated request. ReadDirectory excludes external host cards. ReadFederationMemory searches locally visible records and does not establish a network connection.
 
 ## Service Speaker
 
@@ -379,18 +379,11 @@ The application supplies count_local_reports and its trusted inputs. The closure
 
 ### Service execution budgets
 
-Call `.service_run_limit(32)` on the charter or set `config.service_run_limit = Some(32)` on the runtime configuration to let the host accept service policies with up to 32 runs each, independently of human delegation. The policy still supplies its own positive `max_runs`. A policy with four runs has four slots even if the ceiling is 32. A scheduled policy gets that budget in each window. All workers and their parent share those slots.
+Call `.service_run_limit(32)` on the charter or set `config.service_run_limit = Some(32)` on the runtime configuration to let the host accept service policies with up to 32 runs each. The policy still supplies its own positive `max_runs`. A policy with four runs has four slots even if the ceiling is 32. A scheduled policy gets that budget in each window. All workers and their parent share those slots.
 
-For a host that loads the runtime configuration from TOML, this example allows up to 32 runs per service policy while disabling new human delegation budgets.
+In TOML, that is `service_run_limit = 32`, a top-level key.
 
-```toml
-service_run_limit = 32
-
-[delegation]
-max_children = 0
-```
-
-- Omit the top-level key for the existing ceiling of `min(delegation.max_children, 8)`. Explicit limits range from 0 through 255. A zero ceiling rejects any installed executor at startup. A Speaker with only a dispatch route can still start.
+- Omit the key for a ceiling of 8. A `[delegation]` section from an earlier version still loads: its `max_children` lowers that default if it is less, and nothing else in it has an effect. Explicit limits range from 0 through 255. A zero ceiling rejects any installed executor at startup. A Speaker with only a dispatch route can still start.
 - Raising the ceiling does not refill a policy or change its fingerprint. Lowering it below an installed policy's budget rejects startup. Remove that registration or use a new policy ID for changed terms. A host running an older version may ignore the new key. Before rolling back, verify its registrations against the old limit, especially when disabling execution.
 
 A grant has a maximum lifetime of 90 days. The ID and terms bind on startup. The runtime does not inspect the closure's code, enforce an OS sandbox or interrupt a running callback on expiry. Allocate distinct slots for distinct work. Resubmitting a slot returns its status without replaying output. Only the first invocation returns the callback's result. Failed or interrupted work consumes the slot. An unresolved Claimed status can also mean a concurrent call is in progress. Reconcile by work ID before issuing another slot.

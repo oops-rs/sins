@@ -1,7 +1,6 @@
 //! Authenticated task board reads and thread commands.
 use super::{AppendEvent, ops};
 use crate::api::{AppendResponse, HandoffInfo, ThreadOperation, ThreadsPage, ThreadsQuery};
-use crate::delegation::AuthorizationPreview;
 use crate::{
     Address, BatchContext, BatchContextQuery, CommitteeId, DelegationPermit, EventId, SenatorName,
     Seq,
@@ -11,18 +10,6 @@ use crate::{
 pub struct ReadThreads(pub CommitteeId, pub ThreadsQuery);
 procedure!(ReadThreads => ThreadsPage, |input, ctx, p, caller|
     ops::threads(ctx, p, caller, input.0, Ok(input.1))
-);
-
-/// Preview a grant's ceiling. Reading the preview never grants authority.
-pub struct PreviewDelegation(pub CommitteeId, pub Seq);
-procedure!(PreviewDelegation => AuthorizationPreview, |input, ctx, p, caller|
-    ops::common::delegation_preview(
-        ctx.clone(),
-        p.for_call(),
-        caller.cloned(),
-        Ok(input.0.to_string()),
-        Ok(ops::common::DelegationQuery { seq: input.1 }),
-    )
 );
 
 /// Look up the calling principal's delegation permit for a thread.

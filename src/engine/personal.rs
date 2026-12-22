@@ -52,22 +52,6 @@ fn key(worker: &SenatorName) -> String {
     format!("personal-grants:{worker}")
 }
 
-#[cfg(feature = "host")]
-pub(crate) const UNOWNED: &str = "personal grants require owned agents";
-#[cfg(feature = "host")]
-pub(crate) const UNAPPOINTED: &str =
-    "a tenure-bound grant requires its Chair to hold an explicit appointment";
-#[cfg(feature = "host")]
-pub(crate) const ENDED: &str = "the Chair tenure of this personal grant has ended";
-
-/// The person owns both seats, and the office's own secretary never qualifies.
-#[cfg(feature = "host")]
-pub(crate) fn owned(roster: &crate::Roster, grant: &SecretaryGrant) -> bool {
-    roster.owner_of(&grant.chair) == Some(&grant.principal)
-        && roster.owner_of(&grant.secretary) == Some(&grant.principal)
-        && roster.built_in() != Some(&grant.secretary)
-}
-
 fn corrupt(err: serde_json::Error) -> LogError {
     LogError::Corrupt(err.to_string())
 }
@@ -161,7 +145,7 @@ pub(crate) async fn privileged(
 
 /// Every grant [`load`] would accept for this principal. Reads only the
 /// person's own team and drops terms another person holds on a shared session.
-/// `issue` reserves an ID before saving terms, so listed terms are reserved.
+/// An ID was reserved before its terms were saved, so listed terms are reserved.
 #[cfg(feature = "host")]
 pub(crate) async fn list(
     store: &dyn LogStore,
@@ -190,56 +174,6 @@ async fn save(
         .transpose()
         .map_err(corrupt)?;
     store.put_registry(&key(worker), value).await
-}
-
-/// Whether this very grant was issued already and is still registered.
-#[cfg(feature = "host")]
-pub(crate) async fn issued(store: &dyn LogStore, grant: &SecretaryGrant) -> Result<bool, LogError> {
-    let held = terms(store, &grant.secretary, &grant.id).await?;
-    Ok(held.as_ref() == Some(grant))
-}
-
-/// Returns the binding the ID holds. A retry must name the same terms and
-/// the same kind of grant. It keeps the first binding and ignores `tenure`.
-#[cfg(feature = "host")]
-pub(crate) async fn issue(
-    store: &dyn LogStore,
-    grant: &SecretaryGrant,
-    tenure: Option<Tenure>,
-) -> Result<Option<Tenure>, LogError> {
-    if !grant.secretary.is_session_name()
-        || grant.expires_at <= Utc::now()
-        || !member(store, grant).await?
-    {
-        return Err(LogError::Invalid(
-            "active personal appointment required".into(),
-        ));
-    }
-    if let Some((worker, held)) = reserved(store, &grant.id).await? {
-        return if worker == grant.secretary
-            && held.is_some() == tenure.is_some()
-            && terms(store, &worker, &grant.id).await?.as_ref() == Some(grant)
-        {
-            Ok(held)
-        } else {
-            Err(LogError::Invalid("personal grant ID already used".into()))
-        };
-    }
-    let mut list = grants(store, &grant.secretary).await?;
-    let secretary = grant.secretary.clone();
-    let value = match tenure.clone() {
-        Some(tenure) => Reservation::Bound(Bound { secretary, tenure }),
-        None => Reservation::Open(secretary),
-    };
-    store
-        .put_registry(
-            &reservation(&grant.id),
-            Some(serde_json::to_value(value).map_err(corrupt)?),
-        )
-        .await?;
-    list.push(grant.clone());
-    save(store, &grant.secretary, &list).await?;
-    Ok(tenure)
 }
 
 #[cfg(feature = "host")]
@@ -309,52 +243,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reservations_survive_revocation_dismissal_and_interrupted_issue() {
-        let store = &MemoryStore::new();
-        let owner: SenatorName = "alice".parse().unwrap();
-        let grant = SecretaryGrant {
-            id: EventId::new(),
-            principal: owner.name().clone(),
-            secretary: "codex-docs".parse().unwrap(),
-            committee: "docs".parse().unwrap(),
-            chair: "lead".parse().unwrap(),
-            expires_at: Utc::now() + chrono::Duration::hours(1),
-            max_requests: 1,
-            max_children: 0,
-        };
-        let worker = &grant.secretary;
-        let team = std::slice::from_ref(worker);
-        assert!(issue(store, &grant, None).await.is_err());
-        put_team_members(store, &owner, team).await.unwrap();
-        issue(store, &grant, None).await.unwrap();
-        issue(store, &grant, None).await.unwrap();
-        assert!(privileged(store, worker).await.unwrap());
-        let mut other = grant.clone();
-        other.max_requests += 1;
-        assert!(issue(store, &other, None).await.is_err());
-        other.id = EventId::new();
-        issue(store, &other, None).await.unwrap();
-        revoke(store, owner.name(), &grant.id).await.unwrap();
-        assert!(issue(store, &grant, None).await.is_err());
-        assert_eq!(
-            load(store, &other.id).await.unwrap(),
-            Some((other.clone(), None))
-        );
-        dismiss(store, owner.name(), worker).await.unwrap();
-        put_team_members(store, &owner, &[]).await.unwrap();
-        put_team_members(store, &owner, team).await.unwrap();
-        assert!(issue(store, &other, None).await.is_err());
-        assert!(!privileged(store, worker).await.unwrap());
-        other.id = EventId::new();
-        store
-            .put_registry(&reservation(&other.id), Some(serde_json::json!(worker)))
-            .await
-            .unwrap();
-        assert!(issue(store, &other, None).await.is_err());
-        assert!(load(store, &other.id).await.unwrap().is_none());
-    }
-
-    #[tokio::test]
     async fn a_listing_matches_admission_and_never_crosses_principals() {
         let store = &MemoryStore::new();
         let people: [SenatorName; 2] = ["alice".parse().unwrap(), "bob".parse().unwrap()];
@@ -406,90 +294,17 @@ mod tests {
         }
         let stranger = "carol".parse().unwrap();
         assert!(list(store, &stranger).await.unwrap().is_empty());
+        // On a shared session too, only the principal revokes a grant.
+        let hers = &list(store, people[0].name()).await.unwrap()[0];
+        assert!(revoke(store, people[1].name(), &hers.id).await.is_err());
+        assert!(load(store, &hers.id).await.unwrap().is_some());
+        revoke(store, people[0].name(), &hers.id).await.unwrap();
+        assert!(load(store, &hers.id).await.unwrap().is_none());
         // Unreadable terms are an error, never a shorter list.
         store
             .put_registry(&key(&sessions[1]), Some(serde_json::json!([{}])))
             .await
             .unwrap();
         assert!(list(store, people[0].name()).await.is_err());
-    }
-
-    /// The tenure is part of the reservation, the first write. A retry reads
-    /// it back and never replaces it, and an ID keeps the kind it was issued as.
-    #[tokio::test]
-    async fn a_reservation_keeps_its_first_tenure_and_kind() {
-        let dir = tempfile::tempdir().unwrap();
-        let url = format!("sqlite:{}", dir.path().join("history.db").display());
-        let open = || crate::storage::connect(&url);
-        let owner: SenatorName = "alice".parse().unwrap();
-        let grant = || SecretaryGrant {
-            id: EventId::new(),
-            principal: owner.name().clone(),
-            secretary: "codex-docs".parse().unwrap(),
-            committee: "docs".parse().unwrap(),
-            chair: "lead".parse().unwrap(),
-            expires_at: Utc::now() + chrono::Duration::hours(1),
-            max_requests: 1,
-            max_children: 0,
-        };
-        let tenure = |head| Tenure {
-            epoch: "log".into(),
-            head: Seq(head),
-        };
-        let (plain, bound, cut) = (grant(), grant(), grant());
-        let worker = &plain.secretary.clone();
-        let db = open().await.unwrap();
-        let store = db.as_ref();
-        put_team_members(store, &owner, std::slice::from_ref(worker))
-            .await
-            .unwrap();
-
-        assert_eq!(issue(store, &plain, None).await.unwrap(), None);
-        // A default reservation is the value 0.4.0 wrote and reads.
-        let stored = store.registry_value(&reservation(&plain.id)).await.unwrap();
-        assert_eq!(stored, Some(serde_json::json!(worker)));
-        assert!(issue(store, &plain, Some(tenure(7))).await.is_err());
-        assert_eq!(
-            load(store, &plain.id).await.unwrap(),
-            Some((plain.clone(), None))
-        );
-
-        let first = issue(store, &bound, Some(tenure(7))).await.unwrap();
-        assert_eq!(first, Some(tenure(7)));
-        assert_eq!(issue(store, &bound, Some(tenure(9))).await.unwrap(), first);
-        assert!(issue(store, &bound, None).await.is_err());
-
-        // Interrupted: the ID and its tenure are stored, the terms are not.
-        let held = Reservation::Bound(Bound {
-            secretary: worker.clone(),
-            tenure: tenure(7),
-        });
-        store
-            .put_registry(&reservation(&cut.id), serde_json::to_value(held).ok())
-            .await
-            .unwrap();
-        db.close().await.unwrap();
-
-        let db = open().await.unwrap();
-        let store = db.as_ref();
-        assert_eq!(load(store, &bound.id).await.unwrap(), Some((bound, first)));
-        assert_eq!(load(store, &plain.id).await.unwrap(), Some((plain, None)));
-        for kind in [None, Some(tenure(9))] {
-            assert!(issue(store, &cut, kind).await.is_err());
-        }
-        assert!(load(store, &cut.id).await.unwrap().is_none());
-        assert!(terms(store, worker, &cut.id).await.unwrap().is_none());
-        // A value this version does not know is refused, never read as unbound.
-        let unknown =
-            serde_json::json!({"secretary": worker, "tenure": {"epoch": "log", "head": 7, "v": 2}});
-        store
-            .put_registry(&reservation(&cut.id), Some(unknown))
-            .await
-            .unwrap();
-        assert!(matches!(
-            load(store, &cut.id).await,
-            Err(LogError::Corrupt(_))
-        ));
-        db.close().await.unwrap();
     }
 }

@@ -428,7 +428,7 @@ mod tests {
 
     #[test]
     fn personal_grant_records_are_privileged() {
-        // Only issue_grant and revoke_grant may reserve an ID or change terms.
+        // Only revoking or dismissing may change a personal grant.
         for key in [
             "personal-id:01J0000000000000000000000",
             "personal-grants:docs",

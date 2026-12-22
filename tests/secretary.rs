@@ -1793,9 +1793,12 @@ mod tasks {
             }
         }
 
-        async fn task_grant(&self, worker: &str, grant: Option<IntelligentTaskGrant>) -> Reply<()> {
+        async fn drop_task_grant(&self, worker: &str) -> Reply<()> {
             let worker = seat(worker);
-            let set = SecretaryWorkOp::SetIntelligentGrant { worker, grant };
+            let set = SecretaryWorkOp::SetIntelligentGrant {
+                worker,
+                grant: None,
+            };
             self.work("alice", set).await.map(drop)
         }
     }
@@ -1927,14 +1930,16 @@ mod tasks {
 
     #[tokio::test]
     async fn work_that_rests_on_a_task_grant_does_not_depend_on_the_appointment() -> Result {
-        let s = Senate::ready(memory()).await?;
-        s.1.set_appointed_authority(false).await?;
+        // As an earlier version stored it. No call issues one.
         let grant = IntelligentTaskGrant {
             kinds: [Task::RouteSelection].into(),
             committees: Some([at("ios")].into()),
         };
-        s.task_grant("clerk", Some(grant)).await?;
-        s.1.set_appointed_authority(true).await?;
+        let store = memory();
+        store
+            .put_registry("intelligent-grant:clerk", Some(serde_json::json!(grant)))
+            .await?;
+        let s = Senate::ready(store).await?;
         let task = s.task("ios", Task::RouteSelection).await?;
         let claimed = s.claim("clerk", &task, &EventId::new()).await?;
         // The appointment adds to the grant, and its end takes nothing from it.
@@ -1946,7 +1951,7 @@ mod tasks {
 
         let task = s.task("ios", Task::RouteSelection).await?;
         let claimed = s.claim("clerk", &task, &EventId::new()).await?;
-        s.task_grant("clerk", None).await?;
+        s.drop_task_grant("clerk").await?;
         assert_eq!(s.submit("clerk", &claimed).await.unwrap_err().status(), 403);
         Ok(())
     }

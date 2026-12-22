@@ -385,9 +385,7 @@ impl ServerHub {
                 }
             }
         }
-        let _switch = self.seats.personal_gate.read().await;
         if let Some(wanted) = &stored
-            && self.appointed_authority()
             && !self
                 .load_intelligent_grant(&worker)
                 .await?
@@ -1630,13 +1628,6 @@ mod tests {
                 .is_ok()
             );
         };
-        let grant = async |scope| {
-            assert!(
-                hub.set_intelligent_grant_by_person(&person, &principal, worker.clone(), scope)
-                    .await
-                    .is_ok()
-            );
-        };
         let allowed = async |member: &SenatorName, c: &CommitteeId, kind| {
             hub.worker_authorized_for_task(&person, member, c, kind)
                 .await
@@ -1648,15 +1639,20 @@ mod tests {
         appoint(&desk, true).await;
         assert!(!allowed(&worker, &committee, Some(route)).await);
         assert!(allowed(&desk, &committee, Some(route)).await);
-        grant(Some(IntelligentTaskGrant {
-            kinds: [route].into(),
-            committees: Some([committee.clone()].into()),
-        }))
-        .await;
+        // As an earlier version stored it. No call issues one.
+        let stored = serde_json::json!({"kinds": [route], "committees": [committee]});
+        hub.store
+            .put_registry(&grant_key(&worker), Some(stored))
+            .await
+            .unwrap();
         assert!(allowed(&worker, &committee, Some(route)).await);
         assert!(!allowed(&worker, &committee, Some(triage)).await);
         assert!(!allowed(&worker, &CommitteeId::new("other").unwrap(), Some(route)).await);
-        grant(None).await;
+        assert!(
+            hub.set_intelligent_grant_by_person(&person, &principal, worker.clone(), None)
+                .await
+                .is_ok()
+        );
         for kind in [None, Some(route), Some(triage)] {
             assert!(!allowed(&worker, &committee, kind).await);
         }

@@ -14,10 +14,6 @@ use crate::engine::authority::Grant;
 
 pub(crate) const LAPSED: &str = "delegation missing, expired, revoked or out of scope";
 
-pub(crate) fn eligible(root: &Event, roster: &Roster) -> bool {
-    !crate::access::authority::is_stamped(&root.meta) && ordinary_request(root, roster)
-}
-
 fn ordinary_request(root: &Event, roster: &Roster) -> bool {
     root.thread.is_none()
         && root.kind == Kind::Request
@@ -32,38 +28,6 @@ fn ordinary_request(root: &Event, roster: &Roster) -> bool {
         ]
         .iter()
         .any(|key| root.meta.contains_key(*key))
-}
-
-/// Shared by confirmation and final admission. The writer independently
-/// checks the chair and roster when committing an issued budget.
-pub(crate) async fn offered_budget(
-    hub: &crate::engine::ServerHub,
-    root: &Event,
-    roster: &Roster,
-    person: &Name,
-) -> Result<Option<DelegationBudget>, crate::HubError> {
-    let policy = hub.delegation_policy;
-    // The approval stands without one while appointments take its place.
-    if hub.appointed_authority()
-        || policy.max_children == 0
-        || policy.ttl_seconds == 0
-        || !eligible(root, roster)
-        || !roster.principal(person).is_some_and(|p| p.kind.is_person())
-    {
-        return Ok(None);
-    }
-    let Some(chair) = root.to[0].as_senator() else {
-        return Ok(None);
-    };
-    if roster.owner_of(chair) != Some(person)
-        || hub.chair(&root.committee).await?.chair.as_ref() != Some(chair)
-    {
-        return Ok(None);
-    }
-    Ok(Some(DelegationBudget {
-        limit: policy.max_children,
-        expires_at: chrono::Utc::now() + chrono::Duration::seconds(policy.ttl_seconds.into()),
-    }))
 }
 
 pub(crate) struct Mandate<'a> {

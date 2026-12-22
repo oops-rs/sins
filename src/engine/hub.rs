@@ -120,7 +120,6 @@ pub struct ServerHub {
     seats: Arc<Seats>,
     locale: Locale,
     seat_duty_policy: crate::SeatDutyPolicy,
-    pub(crate) delegation_policy: crate::engine::DelegationPolicy,
     seat_policy: crate::engine::config::SeatPolicyConfig,
     owners: Vec<Name>,
     /// Who worked the desk first when the server started (the older
@@ -618,9 +617,7 @@ impl ServerHub {
         check
             .set_secretaries(principal.clone(), secretaries.clone())
             .map_err(|e| HubError::Rejected(e.to_string()))?;
-        let _switch = self.seats.personal_gate.read().await;
         if let Some(wanted) = &execution_proxies
-            && self.appointed_authority()
             && !crate::engine::authority::proxies_within(
                 wanted,
                 check.execution_proxies_of(&principal),

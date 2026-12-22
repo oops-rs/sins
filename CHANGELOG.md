@@ -17,7 +17,12 @@
 ### Breaking changes
 
 - While appointed authority is on, a standing mandate (`JointMandate`) no longer authorizes requests. They go to the receiving committee's appointed chair, who must accept them, or to the Speaker's desk if it has none. Questions and notes are unchanged, and so is everything while it is off.
-- While appointed authority is on, the older authorizations it replaces are no longer issued or widened: personal Secretary grants and new requests under them, child budgets on a person's approval, approvals by an execution proxy, and intelligent task grants. Such a call gets 403 with the reason. A person's approval still counts, without a budget. What was issued before keeps its own rules and can be narrowed or revoked. Nothing changes while it is off. A later release removes these calls. See [what appointments replace](docs/architecture.md#what-appointments-replace).
+- The authorizations that appointments replace are no longer issued or widened, also while appointed authority is off. Until a host turns it on, a person approves each request. See [what appointments replace](docs/architecture.md#what-appointments-replace).
+  - Removed: `issue_grant`, `issue_tenure_grant` and `dispatch` in `host::ops::secretary_work`, `PreviewDelegation`, `AuthorizationPreview`, `ThreadOperation::ConfirmAuthorization`, `DelegationPolicy`, `ServerConfig::delegation`, `delegation::DEFAULT_LIMIT` and `delegation::DEFAULT_TTL_SECS`. Approve with `ThreadOperation::Authorize`.
+  - A person's approval carries no child budget.
+  - An execution proxy approves, refuses and forwards nothing. Proxy rights and intelligent task grants can only be repeated, narrowed or removed.
+  - What the log holds keeps its terms until it expires, is revoked or loses its Chair, and `list_grants`, `revoke_grant` and `RevokeDelegation` remain. An unused slot of a personal grant can no longer be used.
+  - A configuration with a `[delegation]` section still loads. Its `max_children` still lowers the default service run limit, and a warning says that the rest has no effect.
 - `DelegationPermit::expires_at` is now `Option<DateTime<Utc>>`. It is `None` for work under an appointment, which lasts until the appointment ends.
 - `ExecutionAuthMode` gains `Appointed` and `Unknown`. `ThreadSummary::execution_auth` can hold an unknown mode, so ask `ThreadSummary::is_authorized` instead of testing whether it is present.
 - `ExecutionAuthMode`, `ThreadSummary`, `DelegationPermit`, `ChairInfo` and `ChairPayload` are non-exhaustive. Build a `ChairPayload` with `ChairPayload::new`.

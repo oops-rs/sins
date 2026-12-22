@@ -1,5 +1,6 @@
-"""What published releases do with a log that holds a tenure-bound grant, and
-what this checkout makes of the log afterwards (Python 3.11+, offline)."""
+"""What published releases do with the older authorizations 0.5.0 wrote to a log,
+what this checkout makes of them afterwards, and what 0.5.0 finds after this
+checkout had the log (Python 3.11+, offline)."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -16,6 +17,7 @@ sys.path.insert(0, str(HERE.parent / "compat"))
 from run import RELEASES  # noqa: E402
 
 VERSIONS = dict(RELEASES.values())
+ISSUER = "0.5.0"  # The last release that issued them.
 
 
 def build(out: Path, version: str | None) -> Path:
@@ -24,13 +26,13 @@ def build(out: Path, version: str | None) -> Path:
     source = f'version = "={version}"' if version else f"path = {json.dumps(str(ROOT))}"
     (out / "Cargo.toml").write_text(
         '[package]\nname = "older"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n'
-        '[workspace]\n[features]\nold = []\n[[bin]]\nname = "older"\npath = "older.rs"\n'
+        '[workspace]\n[features]\nold = []\nissue = []\n[[bin]]\nname = "older"\npath = "older.rs"\n'
         f'[dependencies]\nsins = {{ {source}, features = ["host"] }}\nserde_json = "1"\n'
         'tokio = { version = "1", features = ["macros", "rt"] }\n')
     shutil.copyfile(HERE / "older.rs", out / "older.rs")
     # The checkout's lock pins every dependency. Only SINS itself is replaced.
     shutil.copyfile(ROOT / "Cargo.lock", out / "Cargo.lock")
-    features = ["--features", "old"] if version else []
+    features = ["--features", "old,issue" if version == ISSUER else "old"] if version else []
     subprocess.run(["cargo", "build", "--offline", "--quiet", "--target-dir", out / "target",
                     *features], cwd=out, check=True)
     lock = tomllib.loads((out / "Cargo.lock").read_text())
@@ -61,11 +63,15 @@ def expected(version: str | None, store: str, act: str) -> tuple[dict, dict]:
     retired = act == "dismiss" or act == "reappoint" and personal
     ended = not live or act == "rechair"
     current = not retired and not ended
+    # Releases without personal grants take a root nobody has started for an
+    # undecided request, and the Speaker's triage suspends it.
+    idle = current and personal
     after = {
-        "listed bound": not retired, "listed plain": not retired,
-        "dispatch bound": "ok" if current else 403,
-        "dispatch plain": 403 if retired else "ok",
-        "permit root": current, "permit child": current, "permit plain_root": current,
+        "listed bound": not retired, "listed plain": not retired, "listed revoked": False,
+        "permit root": current, "permit child": current, "permit plain_root": idle,
+        "permit revoked_root": False, "permit approved_child": not ended,
+        "delegate plain_root": "ok" if idle else 403,
+        "delegate approved": 403 if ended else "ok",
     }
     return there, after
 
@@ -83,13 +89,12 @@ def check(version: str | None, store: str, act: str, there: dict, after: dict):
 def main(out: Path):
     seed = out / "stores"
     seed.mkdir()
-    subprocess.run(["cargo", "test", "--locked", "--offline", "--quiet", "--features", "host",
-                    "--test", "tenure", "stores_for_the_downgrade_lab"],
-                   cwd=ROOT, env=dict(os.environ, SINS_TENURE_STORES=str(seed)), check=True)
     with ThreadPoolExecutor(3) as pool:
         jobs = {v: pool.submit(build, out / f"build-{v or 'checkout'}", v)
                 for v in (*VERSIONS, None)}
         binaries = {v: job.result() for v, job in jobs.items()}
+    record = {s: probe(binaries[ISSUER], "seed", seed / f"{s}.db") for s in ("same", "returned")}
+    (seed / "grants.json").write_text(json.dumps(record, indent=1) + "\n")
     seen = {}
     for version, binary in binaries.items():
         name = version or "checkout"
@@ -104,6 +109,17 @@ def main(out: Path):
             (out / "observed.json").write_text(json.dumps(seen, indent=1) + "\n")
             check(version, store, act, then, after)
             print(f"PASS {name}: {act} {store}.db", flush=True)
+    # Back to 0.5.0 after this checkout has read and written the log, the switch off.
+    case = out / "rollback"
+    shutil.copytree(seed, case)
+    probe(binaries[None], "read", case / "same.db")
+    back = probe(binaries[ISSUER], "resume", case / "same.db")
+    want = {"permit root": True, "permit child": True, "permit plain_root": True,
+            "permit revoked_root": False, "permit approved_child": True, "dispatch bound": "ok",
+            "dispatch plain": "ok", "delegate approved": "ok", "proxy approves": "ok"}
+    if {key: back.get(key) for key in want} != want:
+        raise RuntimeError(f"rollback: {back}, expected {want}")
+    print(f"PASS checkout: back to {ISSUER}", flush=True)
 
 
 if __name__ == "__main__":

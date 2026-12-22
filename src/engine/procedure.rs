@@ -19,8 +19,8 @@
 //!
 //! Use [SendHeartbeat] or an agent subscription to establish participation.
 //! Writing a note alone is not evidence that an agent has joined.
-//! [PreviewDelegation] reports the offered terms. [TaskCommand] submits a
-//! decision or assignment and [ReadDelegation] checks a recorded permit.
+//! [TaskCommand] submits a decision or assignment and [ReadDelegation] checks
+//! a recorded permit.
 use super::ops;
 use super::{ApiFailure, Client, Credentials, Subscription};
 use crate::api::{AppendResponse, EventsPage, EventsQuery, StreamQuery};

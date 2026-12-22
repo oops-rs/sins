@@ -18,23 +18,13 @@ pub struct Delegation {
     pub expires_at: DateTime<Utc>,
 }
 
-pub const DEFAULT_LIMIT: u8 = 8;
-pub const DEFAULT_TTL_SECS: u32 = 86_400;
-
-/// The server stamps this on a direct decision or personal root. Limits are immutable, even if
-/// the server policy changes before a retry or after a restart.
+/// Child requests a person's approval or a personal root allowed, as versions
+/// before 0.6 stamped it. No new one is issued. One that has not expired can
+/// still be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DelegationBudget {
     pub limit: u8,
     pub expires_at: DateTime<Utc>,
-}
-
-/// What the person was shown. This is a ceiling on an authorization,
-/// never enough by itself to issue a grant.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuthorizationPreview {
-    pub root_id: EventId,
-    pub budget: Option<DelegationBudget>,
 }
 
 /// A historical receipt in the parent thread. The child root, not this

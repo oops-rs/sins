@@ -1068,10 +1068,6 @@ pub enum ThreadOperation {
         #[serde(default)]
         refuse: bool,
     },
-    /// A normal approval capped by the terms shown at confirmation.
-    ConfirmAuthorization {
-        preview: crate::delegation::AuthorizationPreview,
-    },
     RevokeDelegation,
     Delegate {
         worker: crate::SenatorName,
@@ -1104,7 +1100,6 @@ impl ThreadOperation {
                 authorize: true,
                 ..
             } | Self::Authorize { .. }
-                | Self::ConfirmAuthorization { .. }
                 | Self::RevokeDelegation
         )
     }

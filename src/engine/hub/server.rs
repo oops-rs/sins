@@ -304,6 +304,11 @@ impl ServerBuilder {
         if let Some(policy) = &service_speaker {
             policy.validate(&roster)?;
         }
+        if config.has_former_delegation() {
+            tracing::warn!(
+                "[delegation] no longer issues budgets; its max_children only caps service runs. Set service_run_limit instead"
+            );
+        }
         mandates.validate(
             &roster,
             service_speaker.as_ref(),
@@ -389,7 +394,6 @@ impl ServerBuilder {
             seats,
             locale: config.locale,
             seat_duty_policy: config.seat_duty_policy,
-            delegation_policy: config.delegation,
             seat_policy: config.seat_policy.clone(),
             owners: config.owners.clone(),
             speaker,

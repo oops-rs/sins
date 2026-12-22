@@ -339,10 +339,9 @@ impl Context {
                 )));
             }
             match &auth.mode {
-                crate::ExecutionAuthMode::PersonalSecretary { .. } => {
-                    return Err(ApiFailure::forbidden(
-                        "personal secretary authorizations are issued by the server",
-                    ));
+                crate::ExecutionAuthMode::PersonalSecretary { .. }
+                | crate::ExecutionAuthMode::SecretaryProxy { .. } => {
+                    return Err(ApiFailure::forbidden(crate::engine::authority::RETIRED));
                 }
                 crate::ExecutionAuthMode::Delegated { .. } => {
                     return Err(ApiFailure::forbidden(
@@ -379,36 +378,6 @@ impl Context {
                             "direct execution_auth must be issued by the authenticated human principal and match meta.desk_person",
                         ));
                     }
-                }
-                crate::ExecutionAuthMode::SecretaryProxy { secretary } => {
-                    if &acted_by != secretary {
-                        return Err(ApiFailure::forbidden(
-                            "secretary_proxy execution_auth must be written by the named secretary",
-                        ));
-                    }
-                    if !roster.is_active_execution_proxy(secretary, chrono::Utc::now()) {
-                        return Err(ApiFailure::forbidden(format!(
-                            "{} does not hold an active execution proxy grant",
-                            Address::senator(secretary)
-                        )));
-                    }
-                    let owner_person = office
-                        .desk_owner()
-                        .filter(|owner| {
-                            roster
-                                .principal(owner.name())
-                                .is_some_and(|p| p.kind.is_person())
-                        })
-                        .map(|owner| owner.name());
-                    if owner_person != Some(&auth.authorized_by) {
-                        return Err(ApiFailure::forbidden(
-                            "secretary_proxy authorized_by must match the Speaker's human principal",
-                        ));
-                    }
-                    crate::engine::auth::rely(crate::engine::authority::Grant::Proxy {
-                        secretary: secretary.clone(),
-                        authorized_by: auth.authorized_by.clone(),
-                    });
                 }
             }
         }

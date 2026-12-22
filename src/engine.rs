@@ -46,8 +46,8 @@ mod watchdog;
 
 pub use auth::{Authenticate, StaticTokens, bearer_token};
 pub use config::{
-    ConfigError, DEFAULT_PRESENCE_GRACE_SECS, DelegationPolicy, SeatPolicyConfig, ServerConfig,
-    TokenConfig, WatchdogConfig, redact_url,
+    ConfigError, DEFAULT_PRESENCE_GRACE_SECS, SeatPolicyConfig, ServerConfig, TokenConfig,
+    WatchdogConfig, redact_url,
 };
 pub use embedded::{Credentials, Embedded, EmbeddedClient, Subscription};
 pub(crate) use hub::ServerHub;

@@ -32,7 +32,6 @@ jobs:
       - run: cargo +stable test --locked --features embedded
       - run: cargo +stable test --locked --features assembly
       - run: cargo +stable test --locked --manifest-path verification/embedded/Cargo.toml
-      - run: cargo +stable test --locked --all-targets --manifest-path verification/personal/Cargo.toml
 
   features:
     runs-on: ubuntu-latest

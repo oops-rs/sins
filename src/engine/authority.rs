@@ -131,10 +131,11 @@ pub(crate) fn speaker_basis(
 /// gets it as [`STATE_CHANGED`](crate::api::code::STATE_CHANGED).
 pub(crate) const STALE: &str = "changed after this was decided";
 
-/// Appointments replace the older grants. While appointed authority is on, no
-/// new one is issued or widened. What was issued before runs out by its own
-/// rules, and can be narrowed or revoked.
-pub(crate) const RETIRED: &str = "appointed authority is on in this Senate: appoint a chair or a secretary instead of issuing this older kind of authorization";
+/// Appointments replaced the older grants. No new one is issued or widened.
+/// What an earlier version issued runs out by its own rules, and can be
+/// narrowed or revoked.
+pub(crate) const RETIRED: &str =
+    "this older kind of authorization is no longer issued: appoint a chair or a secretary instead";
 
 /// Whether `event` would issue an older kind of authorization: a budget for
 /// child requests, a personal secretary's request, or a proxy's approval.
@@ -177,11 +178,6 @@ pub(crate) enum Grant {
         worker: Option<crate::SenatorName>,
         expires_at: chrono::DateTime<chrono::Utc>,
     },
-    /// A desk secretary's execution proxy, issued by this person.
-    Proxy {
-        secretary: crate::SenatorName,
-        authorized_by: Name,
-    },
 }
 
 impl Grant {
@@ -204,28 +200,8 @@ impl Grant {
                     && chrono::Utc::now() < *expires_at
             }
             Self::Office(acted_by) => roster.may_act_for_office(person, acted_by),
-            Self::Proxy {
-                secretary,
-                authorized_by,
-            } => proxy_matches(roster, secretary, authorized_by, chrono::Utc::now()),
         }
     }
-}
-
-/// Check both facts against one office snapshot. Each admission and write
-/// must supply the current roster and time, including after an await.
-pub(crate) fn proxy_matches(
-    roster: &crate::Roster,
-    secretary: &crate::SenatorName,
-    authorized_by: &Name,
-    now: chrono::DateTime<chrono::Utc>,
-) -> bool {
-    roster.office().is_some_and(|office| {
-        office
-            .desk_owner()
-            .is_some_and(|owner| owner.name() == authorized_by)
-            && office.has_active_execution_proxy(secretary, now)
-    })
 }
 
 /// Whether `person` may act for the Speaker's office as `acted_by`; when it
@@ -235,46 +211,5 @@ pub(crate) fn office(roster: &crate::Roster, person: &Name, acted_by: &crate::Se
     grant.holds(roster, person) && {
         crate::engine::auth::rely(grant);
         true
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn name(s: &str) -> Name {
-        Name::new(s).expect("a valid name")
-    }
-
-    #[test]
-    fn proxy_matches_only_the_issuing_desk_before_expiry() {
-        use crate::{ExecutionProxyGrant, Principal, Roster, SenatorName, roster::SpeakerName};
-
-        let owner: SenatorName = "alice".parse().unwrap();
-        let agent: SenatorName = "clerk".parse().unwrap();
-        let mut roster = Roster::new(vec![Principal::new(name("alice"))], vec![])
-            .unwrap()
-            .with_speaker(SpeakerName::id("senator::alice".parse().unwrap()))
-            .unwrap();
-        roster.seat(agent.clone(), owner.name()).unwrap();
-        roster
-            .set_secretaries(owner.clone(), vec![agent.clone()])
-            .unwrap();
-        let expiry = chrono::DateTime::UNIX_EPOCH;
-        let before = expiry - chrono::Duration::seconds(1);
-        roster
-            .set_execution_proxies(
-                owner.clone(),
-                vec![ExecutionProxyGrant {
-                    secretary: agent.clone(),
-                    expires_at: Some(expiry),
-                }],
-            )
-            .unwrap();
-        assert!(proxy_matches(&roster, &agent, owner.name(), before));
-        assert!(!proxy_matches(&roster, &agent, &name("bob"), before));
-        assert!(!proxy_matches(&roster, &agent, owner.name(), expiry));
-        roster.set_execution_proxies(owner.clone(), vec![]).unwrap();
-        assert!(!proxy_matches(&roster, &agent, owner.name(), before));
     }
 }

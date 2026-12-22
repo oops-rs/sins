@@ -227,14 +227,6 @@ impl Proof {
                 ExecutionAuthMode::Appointed { chair, .. } => {
                     return roster.owner_of(chair) == Some(&self.person);
                 }
-                ExecutionAuthMode::SecretaryProxy { secretary } => {
-                    return crate::engine::authority::proxy_matches(
-                        roster,
-                        secretary,
-                        &auth.authorized_by,
-                        chrono::Utc::now(),
-                    );
-                }
                 _ => {}
             }
         }

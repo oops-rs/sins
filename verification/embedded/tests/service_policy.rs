@@ -52,7 +52,7 @@ async fn open(
     dispatch: bool,
 ) -> Result<Kernel, ServerError> {
     let mut cfg = config(dir);
-    cfg.delegation.max_children = 2;
+    cfg.service_run_limit = Some(2);
     service_builder(cfg, &policy, owner, dispatch)
         .await
         .service_executor(policy, |_| async {
@@ -134,19 +134,18 @@ async fn service_ceiling_is_independent_and_respects_policy_slots()
     let dir = tempfile::tempdir()?;
     let ci = Credentials::bearer(CI);
     // Keep the policy fixed when comparing implicit and explicit limits.
-    for (children, limit, runs, accepted) in [
-        (0, None, 1, false),
-        (0, Some(1), 1, true),
-        (255, None, 9, false),
-        (255, Some(9), 9, true),
-        (8, Some(0), 1, false),
-        (8, Some(1), 2, false),
-        (0, Some(255), 255, true),
-        (0, Some(255), 2, true),
+    for (limit, runs, accepted) in [
+        (None, 8, true),
+        (None, 9, false),
+        (Some(0), 1, false),
+        (Some(1), 1, true),
+        (Some(1), 2, false),
+        (Some(9), 9, true),
+        (Some(255), 2, true),
+        (Some(255), 255, true),
     ] {
         let mut cfg = config(dir.path());
         cfg.database_url = "memory:".into();
-        cfg.delegation.max_children = children;
         cfg.service_run_limit = limit;
         let p = ServiceExecutionPolicy {
             max_runs: runs,
@@ -160,7 +159,7 @@ async fn service_ceiling_is_independent_and_respects_policy_slots()
         if !accepted {
             assert!(
                 matches!(started, Err(ServerError::Config(_))),
-                "{children}/{limit:?}/{runs}"
+                "{limit:?}/{runs}"
             );
             continue;
         }

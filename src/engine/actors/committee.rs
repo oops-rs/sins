@@ -208,13 +208,6 @@ pub(crate) enum CommitteeMsg {
     #[cfg(feature = "host")]
     /// Read behind any pending append, even if its RPC caller was cancelled.
     ReadEffect(Seq, RpcReplyPort<Result<Option<Event>, LogError>>),
-    #[cfg(feature = "host")]
-    /// Issue a personal grant bound to the Chair's tenure, in order with
-    /// every chair change. The caller has checked the person and the terms.
-    IssuePersonal(
-        Box<crate::secretary_work::SecretaryGrant>,
-        RpcReplyPort<Result<(), LogError>>,
-    ),
     Delegation(
         Seq,
         Name,
@@ -569,48 +562,6 @@ impl CommitteeState {
             .is_some_and(|(_, source)| source == crate::ChairSource::Set)
             && self.views.chair.since() <= tenure.head
             && tenure.epoch == epoch
-    }
-
-    /// Issue a grant that ends with the current Chair's tenure. Chair changes
-    /// pass through this writer, so none can fall between reading the tenure
-    /// and storing it. A retry keeps the tenure of the first issue.
-    ///
-    /// A caller that has gone away by the time the gate is held, cancelled or
-    /// timed out while this message was queued, gets no grant, as a cancelled
-    /// `issue_grant` gets none. After that check the issue finishes under the
-    /// gate, so a caller that leaves later still has its grant stored.
-    #[cfg(feature = "host")]
-    async fn issue_personal(
-        &self,
-        grant: &crate::secretary_work::SecretaryGrant,
-        abandoned: impl Fn() -> bool,
-    ) -> Result<(), LogError> {
-        let _gate = self.args.seats.personal_gate.write().await;
-        let refused = |reason: &str| Err(LogError::Invalid(reason.into()));
-        let epoch = self.args.store.epoch().await?;
-        if abandoned() {
-            return refused("the caller left before the personal grant was issued");
-        }
-        if !personal::owned(&self.args.seats.snapshot(), grant) {
-            return refused(personal::UNOWNED);
-        }
-        if self.args.seats.appointed_authority()
-            && !personal::issued(self.args.store.as_ref(), grant).await?
-        {
-            return refused(crate::engine::authority::RETIRED);
-        }
-        if self.views.chair.chair() != Some((&grant.chair, crate::ChairSource::Set)) {
-            return refused(personal::UNAPPOINTED);
-        }
-        let head = self.views.chair.head();
-        let tenure = personal::Tenure {
-            epoch: epoch.clone(),
-            head,
-        };
-        match personal::issue(self.args.store.as_ref(), grant, Some(tenure)).await? {
-            Some(held) if self.in_tenure(&held, &epoch) => Ok(()),
-            _ => refused(personal::ENDED),
-        }
     }
 
     /// Stamp a chair's assignment with the appointment it is made under. A
@@ -1156,22 +1107,8 @@ impl CommitteeState {
         &self,
         event: &Event,
         parent: Seq,
-        issuing: bool,
     ) -> Result<Option<crate::DelegationPermit>, LogError> {
-        let mut history = if issuing && event.thread.is_none() {
-            vec![event.clone()]
-        } else {
-            self.args.store.thread(&self.args.committee, parent).await?
-        };
-        if issuing && !history.iter().any(|e| e.id == event.id) {
-            if history
-                .iter()
-                .any(|e| crate::ExecutionAuthPayload::grant_of(e).is_some())
-            {
-                return Ok(None);
-            }
-            history.push(event.clone());
-        }
+        let history = self.args.store.thread(&self.args.committee, parent).await?;
         let Some(mandate) = crate::engine::delegation::Mandate::read(&history) else {
             return Ok(None);
         };
@@ -1181,7 +1118,7 @@ impl CommitteeState {
         {
             return Ok(None);
         }
-        if (!issuing && self.views.delegations.get(&mandate.grant.id).is_none())
+        if self.views.delegations.get(&mandate.grant.id).is_none()
             || !self.current_personal(&mandate).await?
             || self.views.chair.since() > mandate.grant.seq
             || self.views.archive.archived().is_some()
@@ -1231,7 +1168,7 @@ impl CommitteeState {
             return Ok(None);
         }
         let _gate = self.args.seats.personal_gate.read().await;
-        self.delegation_permit(&event, parent, false).await
+        self.delegation_permit(&event, parent).await
     }
 
     async fn allocate_delegation(
@@ -1405,10 +1342,6 @@ impl CommitteeState {
                 event
                     .meta
                     .insert(meta::DELEGATION_BUDGET.into(), stamp.clone());
-            } else {
-                // A concurrent direct approval without a budget won.
-                // A locally computed offer must not change its terms.
-                event.meta.remove(meta::DELEGATION_BUDGET);
             }
             if !AppendReceipt::matches(event.clone(), stored) {
                 return Err(LogError::Invalid(APPEND_CONFLICT.into()));
@@ -1417,12 +1350,11 @@ impl CommitteeState {
         Ok(())
     }
 
-    /// Refuse a new authorization of a kind that appointments replaced, in
-    /// order with the switch. A retry of a stored one is no new one.
+    /// Refuse a new authorization of a kind that appointments replaced. A
+    /// retry of a stored one is no new one.
     async fn refuse_retired(&self, event: &NewEvent) -> Result<(), LogError> {
         use crate::engine::authority::{RETIRED, issues_retired};
-        if self.args.seats.appointed_authority()
-            && issues_retired(event)
+        if issues_retired(event)
             && self
                 .args
                 .store
@@ -1436,45 +1368,18 @@ impl CommitteeState {
     }
 
     async fn check_delegation(&self, event: &NewEvent) -> Result<(), LogError> {
-        let Some(auth) = crate::ExecutionAuthPayload::of_new(event) else {
-            return Ok(());
-        };
-        let issuing = event.meta.contains_key(crate::meta::DELEGATION_BUDGET);
         let Some(parent) =
-            crate::engine::delegation::parent(&auth, event.thread, issuing, self.fanned.next())
+            crate::ExecutionAuthPayload::of_new(event).and_then(|auth| match auth.mode {
+                crate::ExecutionAuthMode::Delegated { parent, .. } => Some(parent),
+                _ => None,
+            })
         else {
             return Ok(());
         };
-        if issuing
-            && let Some(prior) = self
-                .args
-                .store
-                .get_by_id(&event.committee, &event.id)
-                .await?
-        {
-            if event.thread.is_some() {
-                return Ok(());
-            }
-            // The slot ID fixes one exact personal request. Recompute neither
-            // the stored expiry nor the child count on retry.
-            let mut retry = event.clone();
-            if let Some(budget) = prior.meta.get(crate::meta::DELEGATION_BUDGET) {
-                retry
-                    .meta
-                    .insert(crate::meta::DELEGATION_BUDGET.into(), budget.clone());
-            }
-            if retry.into_event(prior.seq, prior.ts) != prior {
-                return Err(LogError::Invalid(APPEND_CONFLICT.into()));
-            }
-            self.delegation_permit(&prior, prior.seq, false)
-                .await?
-                .ok_or_else(|| LogError::Invalid(crate::engine::delegation::LAPSED.into()))?;
-            return Ok(());
-        }
         let candidate = event
             .clone()
             .into_event(self.fanned.next(), crate::storage::now());
-        self.delegation_permit(&candidate, parent, issuing)
+        self.delegation_permit(&candidate, parent)
             .await?
             .ok_or_else(|| LogError::Invalid(crate::engine::delegation::LAPSED.into()))?;
         Ok(())
@@ -3005,11 +2910,6 @@ impl Actor for CommitteeActor {
                     reply,
                     state.args.store.get(&state.args.committee, seq).await,
                 );
-            }
-            #[cfg(feature = "host")]
-            CommitteeMsg::IssuePersonal(grant, reply) => {
-                let result = state.issue_personal(&grant, || reply.is_closed()).await;
-                reply_or_log(reply, result);
             }
             CommitteeMsg::IsArchived(reply) => {
                 reply_or_log(reply, state.views.archive.archived());
