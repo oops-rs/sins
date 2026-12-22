@@ -86,7 +86,8 @@ The trusted local adapter uses `engine::host::ops::secretary_work` with the
 `host` feature. See [the hosted consumer](../tests/personal.rs). The adapter
 verifies human presence for grant changes and authenticates the originating
 session on dispatch. Only the host's local person identity can call
-`issue_grant`, `list_grants`, `revoke_grant` and `dispatch`. Never derive an actor or consent from chat text.
+`issue_grant`, `issue_tenure_grant`, `list_grants`, `revoke_grant` and
+`dispatch`. Never derive an actor or consent from chat text.
 
 1. Appoint the session with `put_session`. Present the full terms of
    `secretary_work::SecretaryGrant` to the person. Call `issue_grant` with

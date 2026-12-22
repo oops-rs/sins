@@ -3,9 +3,9 @@
 ## 0.4.1 (candidate, not released)
 
 - `issue_tenure_grant` issues a personal Secretary grant that ends with the Chair's current tenure. After any change of Chair no slot of that grant can be used, even if the same Chair returns. It requires an explicitly appointed Chair. If the call is cancelled or times out before the committee's writer takes the personal gate, nothing is written. A cancel after that point can still commit. Grants from `issue_grant` keep their 0.4.0 meaning and storage. See the [downgrade limits](docs/compatibility.md#personal-secretary-authorization).
-- `list_grants` lets a trusted local host list the calling person's own current personal grants, including unused ones. It is a reading, not an authorization. Dispatch and the delegation permit still decide.
-- The generic registry write now rejects personal grant records. Only `issue_grant`, `issue_tenure_grant`, `revoke_grant` and dismissing the Secretary session change them. This was not reachable from production callers in 0.4.0.
-- A chair change whose commit result is uncertain now rebuilds the committee writer from the log. Previously the writer could keep granting permits of the old tenure until it restarted.
+- `list_grants` lets a trusted local host list the calling person's own registered, unexpired personal grants, including unused and exhausted ones and tenure-bound grants whose tenure has ended. It is a reading, not an authorization. Dispatch and the delegation permit still decide.
+- The engine's generic registry write now rejects personal grant records. Only `issue_grant`, `issue_tenure_grant`, `revoke_grant` and dismissing the Secretary session change them. This was not reachable from production callers in 0.4.0.
+- An explicit chair appointment or seat change whose commit result is uncertain now rebuilds the committee writer from the log. Previously the writer could keep granting permits of the old tenure until it restarted. An implicit fallback Chair (first agent or creator) can still lag the log until restart after an uncertain commit; it only causes refusals, and tenure-bound grants require an explicit Chair.
 
 ### Verification and documentation
 
