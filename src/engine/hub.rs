@@ -48,7 +48,7 @@ use ractor::rpc::CallResult;
 use ractor::{ActorRef, MessagingErr};
 use tokio::sync::{broadcast, mpsc};
 
-use crate::engine::actors::committee::{Appoint, CommitteeMsg};
+use crate::engine::actors::committee::{Appoint, CommitteeMsg, HandoffState};
 use crate::engine::actors::presence::{ConnId, Presence};
 use crate::engine::actors::proxy::ProxyMsg;
 use crate::engine::actors::supervisor::{Registry, SupervisorMsg};
@@ -981,6 +981,16 @@ impl ServerHub {
             .map_err(log_error)?;
         self.seats.set_appointed_authority(on);
         Ok(())
+    }
+
+    pub(crate) async fn handoff_state(
+        &self,
+        committee: &CommitteeId,
+        root: Seq,
+    ) -> Result<Option<HandoffState>, HubError> {
+        self.ask_writer(committee, |reply| CommitteeMsg::ReadHandoff { root, reply })
+            .await?
+            .map_err(log_error)
     }
 
     /// The committee's chair accepts a request handed to it.

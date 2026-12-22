@@ -74,12 +74,12 @@ pub fn is_self_request(kind: &Kind, from: &Address, to: &[Address]) -> bool {
 }
 
 /// ID of the committee event a permit rests on: the one that supplies the
-/// budget, or the chair's appointment. For a request handed to a chair it is
-/// the secretary's appointment on this committee. For personal requests this
-/// is the root itself, distinct from the registry grant.
+/// budget, or the chair's appointment, also when the chair accepted the work
+/// from elsewhere. For personal requests this is the root itself, distinct
+/// from the registry grant.
 pub fn grant_id(event: &Event) -> Option<EventId> {
     if let Some(handoff) = crate::Handoff::of(event) {
-        return Some(handoff.appointment);
+        return Some(handoff.term);
     }
     match ExecutionAuthPayload::of(event)?.mode {
         ExecutionAuthMode::Delegated { grant_id, .. } => Some(grant_id),

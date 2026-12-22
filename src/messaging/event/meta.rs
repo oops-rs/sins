@@ -153,7 +153,7 @@ pub const EXPECTED_APPOINTMENT: &str = "expected_appointment";
 /// ([`SecretaryPayload`](crate::secretary::SecretaryPayload)).
 pub const SECRETARY_APPOINTMENT: &str = "secretary_appointment";
 /// On a `request` a secretary or another committee's chair put to this
-/// committee's chair ([`Handoff`](crate::secretary::Handoff)). Written by
+/// committee's chair ([`Handoff`](crate::Handoff)). Written by
 /// the server only.
 pub const HANDOFF: &str = "handoff";
 /// On the `status` by which a chair accepted a [`HANDOFF`]: the id of the

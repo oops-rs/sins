@@ -6,12 +6,14 @@
 - `AppointChair` carries an ID that makes a retry safe and, if wanted, the state the decision was made on. A late retry never appoints again. Work can name the appointment it was prepared under in `meta.expected_appointment`, and is refused under any other.
 - A Speaker that is an agent can appoint in its own session, which the host vouches for. The log says that a session decided.
 - The Speaker can appoint secretaries for named committees with `engine::host::ops::roles::set_secretary_scope`. A secretary appoints their chairs and hands them requests. A chair may start on one once it accepts it with `AcceptHandoff`. See [appointed secretaries](docs/architecture.md#appointed-secretaries).
-- Chairs of committees that share a secretary can send each other requests without the Speaker's desk. The receiving chair decides.
+- Committees that share a secretary or a standing mandate can send each other requests without the Speaker's desk. The receiving chair decides. See [requests a chair decides on](docs/architecture.md#requests-a-chair-decides-on).
+- `ReadHandoff` tells both committees whether such a request was delivered, accepted or has lapsed, and why.
 - While it is on, `PutChair`, `join_as_chair` and `Admin::set_chair` cannot replace an appointed chair. They never give a chair authority.
 - An execution mode this version does not know no longer fails to decode. It is kept as written and authorizes nothing.
 
 ### Breaking changes
 
+- While appointed authority is on, a standing mandate (`JointMandate`) no longer authorizes requests. They go to the receiving committee's appointed chair, who must accept them, or to the Speaker's desk if it has none. Questions and notes are unchanged, and so is everything while it is off.
 - `DelegationPermit::expires_at` is now `Option<DateTime<Utc>>`. It is `None` for work under an appointment, which lasts until the appointment ends.
 - `ExecutionAuthMode` gains `Appointed` and `Unknown`. `ThreadSummary::execution_auth` can hold an unknown mode, so ask `ThreadSummary::is_authorized` instead of testing whether it is present.
 - `ExecutionAuthMode`, `ThreadSummary`, `DelegationPermit`, `ChairInfo` and `ChairPayload` are non-exhaustive. Build a `ChairPayload` with `ChairPayload::new`.

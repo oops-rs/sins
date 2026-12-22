@@ -73,6 +73,7 @@ async fn main() -> Result<()> {
     let ctx = &h.requests;
     let owner = h.local.as_ref().unwrap().identify(ctx)?;
     let committee = CommitteeId::new("ios")?;
+    let web = CommitteeId::new("web")?;
     let lead: SenatorName = "lead".parse()?;
     let worker: SenatorName = "worker".parse()?;
     let clerk: SenatorName = "clerk".parse()?;
@@ -87,7 +88,19 @@ async fn main() -> Result<()> {
         }
         let beat: Heartbeat =
             serde_json::from_value(json!({"agent": agent, "sessions": 1, "cursor": 0}))?;
-        invoke(ctx, &owner, None, SendHeartbeat(committee.clone(), beat)).await?;
+        invoke(
+            ctx,
+            &owner,
+            None,
+            SendHeartbeat(committee.clone(), beat.clone()),
+        )
+        .await?;
+        if act == "seed" {
+            let from = Address::senator(agent);
+            let note = NewEvent::new(web.clone(), Kind::Note, from, "ready");
+            invoke(ctx, &owner, None, AppendEvent(note)).await?;
+            invoke(ctx, &owner, None, SendHeartbeat(web.clone(), beat)).await?;
+        }
     }
     let mut request = NewEvent::new(
         committee.clone(),
@@ -116,7 +129,7 @@ async fn main() -> Result<()> {
         let scope = sins::api::SetSecretaryScope {
             id: EventId::new(),
             secretary: clerk.clone(),
-            committees: vec![committee.clone()],
+            committees: vec![committee.clone(), web.clone()],
             acted_by: None,
         };
         let scope = host::ops::roles::set_secretary_scope(ctx, &owner, scope).await?;
@@ -125,8 +138,24 @@ async fn main() -> Result<()> {
         accept(ctx, &owner, &accepted.event).await?;
         handed.id = EventId::new();
         let waiting = invoke(ctx, &owner, None, AppendEvent(handed.clone())).await?;
-        let both = [accepted.event, waiting.event];
-        fs::write(dir.join("handed.json"), serde_json::to_vec(&both)?)?;
+        // The chair of another committee asks as well.
+        let chair = sins::api::AppointChair {
+            id: EventId::new(),
+            committee: web.clone(),
+            senator: worker.clone(),
+            acted_by: None,
+            expected: None,
+        };
+        host::ops::roles::appoint_chair(ctx, &owner, chair).await?;
+        let from = Address::senator(&worker);
+        let ask = NewEvent::new(web.clone(), Kind::Request, from, "build it")
+            .with_meta(sins::meta::INTENDED, "ios::chair".into());
+        invoke(ctx, &owner, None, AppendEvent(ask)).await?;
+        let last = ReadEvents(committee.clone(), Default::default());
+        let last = invoke(ctx, &owner, None, last).await?.events.pop().unwrap();
+        assert!(sins::Handoff::of(&last).is_some_and(|h| h.source.is_some()));
+        let handed = [accepted.event, waiting.event, last];
+        fs::write(dir.join("handed.json"), serde_json::to_vec(&handed)?)?;
         let page = ReadThreads(committee.clone(), ThreadsQuery::default());
         let page = invoke(ctx, &owner, None, page).await?;
         let all = ReadEvents(committee.clone(), Default::default());
@@ -157,8 +186,8 @@ async fn main() -> Result<()> {
     out.insert("authorized".into(), json!(task.execution_auth.is_some()));
     let permit = invoke(ctx, &owner, None, ReadDelegation(committee.clone(), seq)).await;
     out.insert("permit".into(), seen(permit, |p| json!(p.is_some())));
-    let handoffs: [Event; 2] = serde_json::from_slice(&fs::read(dir.join("handed.json"))?)?;
-    for (event, name) in handoffs.iter().zip(["accepted", "waiting"]) {
+    let handoffs: [Event; 3] = serde_json::from_slice(&fs::read(dir.join("handed.json"))?)?;
+    for (event, name) in handoffs.iter().zip(["accepted", "waiting", "crossing"]) {
         let read = ReadDelegation(committee.clone(), event.seq);
         let permit = invoke(ctx, &owner, None, read).await;
         out.insert(
@@ -180,8 +209,10 @@ async fn main() -> Result<()> {
             "secretary".into(),
             json!(secretary.secretary(&clerk).is_some()),
         );
-        let done = accept(ctx, &owner, &handoffs[1]).await;
-        out.insert("accept".into(), seen(done, |()| json!("ok")));
+        for (event, name) in handoffs[1..].iter().zip(["accept", "accept crossing"]) {
+            let done = accept(ctx, &owner, event).await;
+            out.insert(name.into(), seen(done, |()| json!("ok")));
+        }
     }
     let view = fs::read(dir.join("threads.json"))?;
     let view = serde_json::from_slice::<ThreadsPage>(&view).is_ok();

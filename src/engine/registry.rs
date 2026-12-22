@@ -404,6 +404,21 @@ async fn entry(store: &dyn LogStore, key: &str) -> Result<Option<Value>, LogErro
     store.registry_value(key).await
 }
 
+/// The standing mandate `name`, whether or not it has ended.
+pub(crate) async fn joint(
+    store: &dyn LogStore,
+    name: &crate::CommitteeId,
+) -> Result<Option<crate::joint::JointCommittee>, LogError> {
+    store
+        .registry_value(&format!("joint:{name}"))
+        .await?
+        .map(|value| {
+            serde_json::from_value(value)
+                .map_err(|e| LogError::Invalid(format!("standing mandate {name}: {e}")))
+        })
+        .transpose()
+}
+
 #[cfg(test)]
 mod tests {
     use super::is_privileged;

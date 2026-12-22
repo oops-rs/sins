@@ -14,11 +14,11 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sins::{
     Address, Admin, Administration, Appended, AppointmentBasis, CommitteeId, CommitteeSeatAction,
-    DelegationPermit, Event, EventId, ExecutionAuthMode, ExecutionAuthPayload, Handoff, Kind,
-    MirrorRef, Name, NewEvent, Origin, Principal, RosterConfig, SeatedAgent, SenatorName, Seq,
-    StatusPayload, StatusState,
+    DelegationPermit, Event, EventId, ExecutionAuthMode, ExecutionAuthPayload, Handoff,
+    HandoffBasis, HandoffLapse, Kind, MirrorRef, Name, NewEvent, Origin, Principal, RosterConfig,
+    SeatedAgent, SenatorName, Seq, StatusPayload, StatusState,
     api::{
-        AppointChair, ChairInfo, Heartbeat, SecretaryScope, SetCommitteeSeat,
+        AppointChair, ChairInfo, HandoffInfo, Heartbeat, SecretaryScope, SetCommitteeSeat,
         SetCommitteeVisibility, SetSecretaryScope,
     },
     engine::{
@@ -30,24 +30,29 @@ use sins::{
         },
         procedure::{
             AcceptHandoff, AppendEvent, GetChair, PutChair, ReadDelegation, ReadEvents,
-            SendHeartbeat, SetSeat, SetVisibility,
+            ReadHandoff, SendHeartbeat, SetSeat, SetVisibility,
         },
     },
     meta,
     storage::{self, CursorOwner, HeartbeatRecord, LogError, LogStore, MemoryStore},
 };
+use tokio::sync::Notify;
 
 type Host = host::Hosted<(), ()>;
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Reply<T> = std::result::Result<T, ApiFailure>;
 type Stored<T> = std::result::Result<T, LogError>;
 
-/// Refuses to append a secretary's appointment, its end or a request handed
-/// over on some committees, or stores it and loses the reply.
+/// Refuses to append a secretary's appointment, its end or a copy from
+/// elsewhere on some committees, or stores it and loses the reply.
 struct Faulty {
     inner: Arc<dyn LogStore>,
     failing: Mutex<BTreeSet<CommitteeId>>,
     lose_reply: AtomicBool,
+    /// Stop after the next read of one mandate, until told to go on.
+    hold: AtomicBool,
+    held: Notify,
+    go_on: Notify,
 }
 
 impl Faulty {
@@ -56,6 +61,9 @@ impl Faulty {
             inner,
             failing: Default::default(),
             lose_reply: Default::default(),
+            hold: Default::default(),
+            held: Default::default(),
+            go_on: Default::default(),
         })
     }
 
@@ -74,7 +82,7 @@ impl LogStore for Faulty {
     }
     async fn append(&self, event: NewEvent) -> Stored<Appended> {
         let hit = (event.meta.contains_key(meta::SECRETARY_APPOINTMENT)
-            || event.meta.contains_key(meta::HANDOFF))
+            || event.meta.contains_key(meta::ORIGIN))
             && self.failing.lock().unwrap().contains(&event.committee);
         if !hit {
             return self.inner.append(event).await;
@@ -155,7 +163,12 @@ impl LogStore for Faulty {
         self.inner.registry(prefix).await
     }
     async fn registry_value(&self, key: &str) -> Stored<Option<serde_json::Value>> {
-        self.inner.registry_value(key).await
+        let found = self.inner.registry_value(key).await;
+        if key.starts_with("joint:") && self.hold.swap(false, Relaxed) {
+            self.held.notify_one();
+            self.go_on.notified().await;
+        }
+        found
     }
     async fn registry_slots(&self, prefix: &str, limit: u8) -> Stored<Vec<u8>> {
         self.inner.registry_slots(prefix, limit).await
@@ -369,6 +382,13 @@ impl Senate {
         Ok(accepted.event)
     }
 
+    async fn state(&self, event: &Event) -> Reply<HandoffInfo> {
+        let read = ReadHandoff(event.committee.clone(), event.seq);
+        let alice = self.remote("alice");
+        let read = Box::pin(invoke(&self.0.requests, &alice, None, read)).await?;
+        Ok(read.expect("a handed request"))
+    }
+
     async fn permit(&self, event: &Event) -> Reply<Option<DelegationPermit>> {
         let read = ReadDelegation(event.committee.clone(), event.seq);
         Box::pin(invoke(&self.0.requests, &self.remote("alice"), None, read)).await
@@ -421,6 +441,23 @@ impl Senate {
 
     async fn stop(self) -> Result {
         Ok(self.0.runtime.shutdown().await?)
+    }
+}
+
+fn senator(name: &str) -> Address {
+    Address::senator(&seat(name))
+}
+
+/// The secretary's appointments a handed request rests on, here and there.
+fn secretary_basis(event: &Event) -> (EventId, Option<EventId>) {
+    match Handoff::of(event).expect("handed over").basis {
+        HandoffBasis::Secretary {
+            secretary,
+            appointment,
+            sending,
+            ..
+        } if secretary == seat("clerk") => (appointment, sending),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -551,7 +588,7 @@ async fn a_chair_starts_on_a_secretarys_request_only_once_it_accepts() -> Result
         .unwrap()
         .id
         .clone();
-    assert_eq!(Handoff::of(&root).expect("handed over").appointment, held);
+    assert_eq!(secretary_basis(&root), (held.clone(), None));
     assert_eq!(
         ExecutionAuthPayload::of(&root),
         None,
@@ -676,18 +713,14 @@ async fn chairs_one_secretary_covers_ask_each_other_directly() -> Result {
     assert_eq!(copy.from, Address::Committee, "never in the Speaker's name");
     assert_eq!(copy.on_behalf_of, Some(sent.from.clone()));
     let handoff = Handoff::of(&copy).expect("handed over");
+    let web = s.info("web").await?;
+    let ios = s.info("ios").await?;
+    let here = web.secretary(&seat("clerk")).unwrap().id.clone();
+    let there = ios.secretary(&seat("clerk")).unwrap().id.clone();
+    assert_eq!(secretary_basis(&copy), (here, Some(there)));
+    assert_eq!(handoff.term, web.appointment().unwrap().id);
     let source = handoff.source.expect("from elsewhere");
-    let ios = s
-        .info("ios")
-        .await?
-        .secretary(&seat("clerk"))
-        .unwrap()
-        .id
-        .clone();
-    assert_eq!(
-        (source.committee, source.appointment, source.sent),
-        (at("ios"), ios, sent.ts)
-    );
+    assert_eq!((source.committee, source.sent), (at("ios"), sent.ts));
     assert_eq!(ExecutionAuthPayload::of(&copy), None);
     assert_eq!(s.permit(&copy).await?, None);
 
@@ -1156,19 +1189,289 @@ async fn a_delivery_cut_off_is_finished_only_under_the_same_appointments() -> Re
     Ok(())
 }
 
-#[tokio::test]
-async fn a_standing_mandate_still_comes_first() -> Result {
-    let s = Senate::staffed(memory()).await?;
-    let mandate = serde_json::from_value(serde_json::json!({
-        "name": "apps", "committees": ["ios", "web"],
-    }))?;
+/// Open a standing mandate between ios and web.
+async fn mandate(s: &Senate, name: &str, more: serde_json::Value) -> Result {
+    let mut mandate = serde_json::json!({"name": name, "committees": ["ios", "web"]});
+    let more = more.as_object().unwrap().clone();
+    mandate.as_object_mut().unwrap().extend(more);
+    let mandate = serde_json::from_value(mandate)?;
     host::ops::mandates::open(s.0.requests.clone(), s.local(), mandate).await?;
+    Ok(())
+}
+
+async fn dissolve(s: &Senate, name: &str) -> Result {
+    let ctx = s.0.requests.clone();
+    host::ops::mandates::dissolve(ctx, s.local(), at(name), None).await?;
+    Ok(())
+}
+
+/// Chairs the Speaker appointed on ios and web, and no secretary.
+async fn chaired(store: Arc<dyn LogStore>) -> Result<Senate> {
+    let s = Senate::ready(store).await?;
+    s.appoint("ios", "ios-lead").await?;
+    s.appoint("web", "web-lead").await?;
+    Ok(s)
+}
+
+#[tokio::test]
+async fn under_a_standing_mandate_the_receiving_chair_decides() -> Result {
+    let s = chaired(memory()).await?;
+    let none = serde_json::json!({});
+    mandate(&s, "chairs", none.clone()).await?;
     let sent = s.send(across("ios", "ios-lead", "web")).await?;
-    assert_eq!(Handoff::of(&sent), None);
-    let copies = s.events("web").await?;
-    let copy = copies.iter().find(|e| e.kind == Kind::Request).unwrap();
-    assert!(copy.meta.contains_key(meta::JOINT));
-    assert_eq!(Handoff::of(copy), None);
+    let copy = s.delivered("web", &sent).await?.expect("delivered");
+    assert_eq!(
+        (&copy.from, &copy.to[..]),
+        (&Address::Committee, &[senator("web-lead")][..])
+    );
+    let basis = HandoffBasis::Joint { name: at("chairs") };
+    assert_eq!(Handoff::of(&copy).unwrap().basis, basis);
+    assert_eq!(
+        (ExecutionAuthPayload::of(&copy), s.permit(&copy).await?),
+        (None, None)
+    );
+    assert!(!copy.meta.contains_key(meta::JOINT));
+    let waiting = s.state(&sent).await?;
+    assert_eq!(
+        (waiting.delivered, waiting.accepted, waiting.lapsed),
+        (true, None, None)
+    );
+    let done = s.accept(&copy, "web-lead").await?;
+    assert!(s.permit(&copy).await?.is_some());
+    for event in [&sent, &copy] {
+        assert_eq!(s.state(event).await?.accepted, Some(done.ts));
+    }
+
+    // Only the chair asks under this one, and only about these committees.
+    s.appoint("ops", "ops-lead").await?;
+    for (from, to) in [("worker", "web"), ("ios-lead", "ops")] {
+        let sent = s.send(across("ios", from, to)).await?;
+        assert_eq!(sent.to, [Address::Speaker], "{from} -> {to}");
+    }
+
+    // Everybody may ask under this one. Whom they name, the chair decides.
+    mandate(&s, "all", serde_json::json!({"participants": "all"})).await?;
+    let named = NewEvent::new(at("ios"), Kind::Request, senator("worker"), "build it")
+        .with_meta(meta::INTENDED, "web::senator::next".into());
+    let sent = s.send(named.clone()).await?;
+    let member = s.delivered("web", &sent).await?.expect("delivered");
+    assert_eq!(member.to, [senator("web-lead")]);
+    assert_eq!(Handoff::of(&member).unwrap().asked_for, Some(seat("next")));
+    assert!(s.accept(&member, "next").await.is_err());
+    assert_eq!(s.send(named).await?, sent, "a retry finds the first");
+    // The answer finds its way back all the same.
+    let answer = NewEvent::new(at("web"), Kind::Answer, senator("web-lead"), "later");
+    s.send(answer.in_thread(member.seq)).await?;
+    let back = s.events("ios").await?;
+    assert!(
+        back.iter()
+            .any(|e| e.thread == Some(sent.seq) && e.body == "later")
+    );
+
+    // Its end takes back what was not accepted, and only that.
+    let kept = s.send(across("ios", "ios-lead", "web")).await?;
+    dissolve(&s, "chairs").await?;
+    dissolve(&s, "all").await?;
+    for sent in [&sent, &kept] {
+        assert_eq!(s.state(sent).await?.lapsed, Some(HandoffLapse::JointEnded));
+    }
+    assert!(s.accept(&member, "web-lead").await.is_err());
+    assert!(s.permit(&copy).await?.is_some());
+    mandate(&s, "short", serde_json::json!({"ttl_secs": 1})).await?;
+    let sent = s.send(across("ios", "ios-lead", "web")).await?;
+    let copy = s.delivered("web", &sent).await?.expect("delivered");
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    assert!(s.accept(&copy, "web-lead").await.is_err(), "expired");
+
+    // Without an appointed chair of the same person, the desk takes it.
+    mandate(&s, "last", none).await?;
+    s.appoint("web", "bob-agent").await?;
+    let foreign = s.send(across("ios", "ios-lead", "web")).await?;
+    s.seat_change("web", "bob-agent", CommitteeSeatAction::Unseat)
+        .await?;
+    let nobody = s.send(across("ios", "ios-lead", "web")).await?;
+    for sent in [foreign, nobody] {
+        assert_eq!(sent.to, [Address::Speaker]);
+        assert_eq!(s.delivered("web", &sent).await?, None);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_mandate_keeps_its_old_rule_while_the_switch_is_off() -> Result {
+    let store = Faulty::over(memory());
+    let s = chaired(store.clone()).await?;
+    mandate(&s, "apps", serde_json::json!({"participants": "all"})).await?;
+    s.1.set_appointed_authority(false).await?;
+    let ask = |to: &str| {
+        NewEvent::new(at("ios"), Kind::Request, senator("worker"), "build it")
+            .with_meta(meta::INTENDED, format!("web::{to}").into())
+    };
+    let direct = ask("senator::next");
+    let sent = s.send(direct.clone()).await?;
+    let copy = s.delivered("web", &sent).await?.expect("delivered");
+    assert_eq!(
+        (&copy.from, &copy.to[..]),
+        (&Address::Speaker, &[senator("next")][..])
+    );
+    let auth = ExecutionAuthPayload::of(&copy).expect("authorized");
+    assert!(matches!(auth.mode, ExecutionAuthMode::Joint { name } if name == at("apps")));
+    let cut_off = ask("chair");
+    store.fail(&["web"]);
+    assert!(s.send(cut_off.clone()).await.is_err());
+    store.fail(&[]);
+
+    // What was delivered stands. What was not gets no authority any more.
+    s.1.set_appointed_authority(true).await?;
+    assert_eq!(s.send(direct).await?, sent);
+    assert_eq!(s.delivered("web", &sent).await?, Some(copy));
+    let before = s.events("web").await?.len();
+    assert!(s.send(cut_off).await.is_err());
+    assert_eq!(s.events("web").await?.len(), before);
+    // Questions go as they did.
+    let mut question = ask("senator::next");
+    question.kind = Kind::Question;
+    s.send(question).await?;
+    let asked = s.events("web").await?.pop().unwrap();
+    assert_eq!(
+        (&asked.from, &asked.to[..]),
+        (&Address::Speaker, &[senator("next")][..])
+    );
+    // A handed request is not sent again under the old rule either.
+    let handed = ask("chair");
+    let sent = s.send(handed.clone()).await?;
+    s.1.set_appointed_authority(false).await?;
+    assert_eq!(
+        s.state(&sent).await?.lapsed,
+        Some(HandoffLapse::SwitchedOff)
+    );
+    let before = s.events("web").await?.len();
+    assert_eq!(s.send(handed).await?, sent);
+    assert_eq!(s.events("web").await?.len(), before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_end_of_a_mandate_and_an_acceptance_are_decided_in_one_order() -> Result {
+    let s = chaired(memory()).await?;
+    let mut seen = [0; 2];
+    for round in 0..60 {
+        let name = format!("m{round}");
+        mandate(&s, &name, serde_json::json!({})).await?;
+        let sent = s.send(across("ios", "ios-lead", "web")).await?;
+        let copy = s.delivered("web", &sent).await?.expect("delivered");
+        let end = async {
+            for _ in 0..round {
+                tokio::task::yield_now().await;
+            }
+            dissolve(&s, &name).await
+        };
+        let (accepted, ended) = tokio::join!(s.accept(&copy, "web-lead"), end);
+        ended?;
+        let lapsed = s.state(&sent).await?.lapsed;
+        let want = accepted.is_err().then_some(HandoffLapse::JointEnded);
+        assert_eq!(lapsed, want);
+        assert_eq!(s.permit(&copy).await?.is_some(), accepted.is_ok());
+        seen[usize::from(accepted.is_ok())] += 1;
+    }
+    assert!(
+        seen.iter().all(|n| *n > 0),
+        "one order never happened: {seen:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_mandate_does_not_end_while_an_acceptance_rests_on_it() -> Result {
+    let store = Faulty::over(memory());
+    let s = chaired(store.clone()).await?;
+    mandate(&s, "apps", serde_json::json!({})).await?;
+    let sent = s.send(across("ios", "ios-lead", "web")).await?;
+    let copy = s.delivered("web", &sent).await?.expect("delivered");
+    store.hold.store(true, Relaxed);
+    let end = async {
+        store.held.notified().await;
+        let mut end = std::pin::pin!(dissolve(&s, "apps"));
+        // The writer has read the mandate and not written the acceptance.
+        let early = std::time::Duration::from_millis(100);
+        let _ = tokio::time::timeout(early, &mut end).await;
+        let stored = store.inner.registry_value("joint:apps").await?.unwrap();
+        let waits = stored["dissolved_at"].is_null();
+        store.go_on.notify_one();
+        end.await?;
+        Result::Ok(waits)
+    };
+    let (accepted, waits) = tokio::join!(s.accept(&copy, "web-lead"), end);
+    assert!(waits?, "ended between the check and the acceptance");
+    accepted?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_sender_can_tell_why_a_request_lapsed() -> Result {
+    let store = Faulty::over(memory());
+    let s = Senate::staffed(store.clone()).await?;
+    let local = s.send(request("web", "clerk", "web-lead")).await?;
+    let sent = s.send(across("ios", "ios-lead", "web")).await?;
+    let taken = s.send(across("ios", "ios-lead", "web")).await?;
+    let copy = s.delivered("web", &taken).await?.expect("delivered");
+    let done = s.accept(&copy, "web-lead").await?;
+    let state = s.state(&sent).await?;
+    assert_eq!((state.chair, state.lapsed), (seat("web-lead"), None));
+
+    // The chair leaves and returns: a new term, which revives nothing.
+    s.appoint("web", "next").await?;
+    for back in [false, true] {
+        if back {
+            s.appoint("web", "web-lead").await?;
+        }
+        for event in [&local, &sent, &taken] {
+            let state = s.state(event).await?;
+            assert_eq!(state.lapsed, Some(HandoffLapse::ChairReplaced));
+            assert_eq!(state.accepted.is_some(), event.id == taken.id);
+        }
+    }
+    assert!(s.accept(&local, "web-lead").await.is_err());
+    assert_eq!(s.permit(&copy).await?, None);
+    assert_eq!(s.state(&taken).await?.accepted, Some(done.ts));
+
+    let sent = s.send(across("ios", "ios-lead", "web")).await?;
+    let late = across("ios", "ios-lead", "web");
+    store.fail(&["web"]);
+    assert!(s.send(late.clone()).await.is_err());
+    store.fail(&[]);
+    let receipt = s.events("ios").await?.into_iter().find(|e| e.id == late.id);
+    let undelivered = s.state(&receipt.unwrap()).await?;
+    assert_eq!((undelivered.delivered, undelivered.lapsed), (false, None));
+    s.cover(&["ios"]).await?;
+    assert_eq!(
+        s.state(&sent).await?.lapsed,
+        Some(HandoffLapse::SecretaryRemoved)
+    );
+    // Any other event is no such request, and outsiders are not told.
+    let read = ReadHandoff(at("web"), done.seq);
+    assert_eq!(
+        invoke(&s.0.requests, &s.remote("alice"), None, read).await?,
+        None
+    );
+    let hide = SetCommitteeVisibility {
+        private: true,
+        members: None,
+        id: EventId::new(),
+    };
+    invoke(
+        &s.0.requests,
+        &s.local(),
+        None,
+        SetVisibility(at("ios"), hide),
+    )
+    .await?;
+    let read = ReadHandoff(at("ios"), sent.seq);
+    assert!(
+        invoke(&s.0.requests, &s.remote("bob"), None, read)
+            .await
+            .is_err()
+    );
     Ok(())
 }
 
@@ -1199,15 +1502,13 @@ async fn the_stored_shape_is_fixed() -> Result {
         chair.meta["chair"]["basis"],
         serde_json::json!({"kind": "secretary", "secretary": "clerk", "appointment": held})
     );
-    assert_eq!(
-        sent.meta[meta::HANDOFF],
-        serde_json::json!({"secretary": "clerk", "appointment": held, "receiving": held})
-    );
-    assert_eq!(
-        copy.meta[meta::HANDOFF],
-        serde_json::json!({"secretary": "clerk", "appointment": held,
-            "source": {"committee": "ios", "appointment": held, "sent": sent.ts}})
-    );
+    let mut mark = serde_json::json!({
+        "basis": {"kind": "secretary", "secretary": "clerk", "appointment": held, "sending": held},
+        "term": term.id,
+    });
+    assert_eq!(sent.meta[meta::HANDOFF], mark);
+    mark["source"] = serde_json::json!({"committee": "ios", "sent": sent.ts});
+    assert_eq!(copy.meta[meta::HANDOFF], mark);
     assert_eq!(
         done.meta[meta::HANDOFF_ACCEPTED],
         serde_json::json!(term.id)

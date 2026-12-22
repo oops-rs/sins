@@ -5,15 +5,16 @@
 
 use std::collections::BTreeMap;
 
-use crate::{Address, Event, EventId, Handoff, Kind, SenatorName, Seq, meta};
+use chrono::{DateTime, Utc};
+
+use crate::{Address, Event, Handoff, Kind, SenatorName, Seq, meta};
 
 pub(crate) struct Held {
     pub handoff: Handoff,
     /// The senator who asked, here or on the committee it came from.
     pub from: SenatorName,
     pub chair: SenatorName,
-    /// The chair's appointment it was last accepted under, and where.
-    pub accepted: Option<(EventId, Seq)>,
+    pub accepted: Option<(Seq, DateTime<Utc>)>,
 }
 
 #[derive(Default)]
@@ -38,9 +39,9 @@ impl Handoffs {
             && let Some(under) = event.meta.get(meta::HANDOFF_ACCEPTED)
             && let Some(held) = event.thread.and_then(|root| self.0.get_mut(&root))
             && event.from.as_senator() == Some(&held.chair)
-            && let Ok(under) = serde_json::from_value(under.clone())
+            && under == &serde_json::json!(held.handoff.term)
         {
-            held.accepted = Some((under, event.seq));
+            held.accepted.get_or_insert((event.seq, event.ts));
         }
     }
 

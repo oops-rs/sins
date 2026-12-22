@@ -203,8 +203,10 @@ nobody.
   events decode. Upgrade every client before switching appointed authority on.
   SINS does not see client versions, so the host has to turn older ones away.
   `Me::appointed_authority` says whether the switch is on.
-- To them a request handed to a chair is an ordinary one that waits for
-  approval.
+- To them a request a secretary handed over is an ordinary one that waits for
+  approval, and one from another committee is a discussion without a permit.
+- A standing mandate authorizes requests again on an earlier release, and here
+  while appointed authority is off. Dissolve it first if it should not.
 - They do not protect an appointed chair. Naming another chair there ends the
   appointment for good. Otherwise it is in force again after the upgrade, and so
   is a secretary's.

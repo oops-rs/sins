@@ -37,6 +37,8 @@ impl ServerHub {
 
     pub(crate) async fn save_joint(&self, joint: &JointCommittee) -> Result<(), HubError> {
         let value = serde_json::to_value(joint).map_err(|e| HubError::Other(Box::new(e)))?;
+        // A committee's writer relies on a mandate only while holding this.
+        let _gate = self.seats.personal_gate.write().await;
         self.store
             .put_registry(&format!("{PREFIX}{}", joint.mandate.name), Some(value))
             .await

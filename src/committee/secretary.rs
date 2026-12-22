@@ -10,21 +10,17 @@
 //! An appointment that has ended in a committee never resumes there, whatever
 //! is written later. Appointing the same secretary again takes a new ID.
 //!
-//! A secretary moves work through chairs. A request it sends to an appointed
-//! chair, or that one appointed chair sends to another under the same
-//! secretary, carries a [`Handoff`]. That is no authorization to execute: the
-//! receiving chair decides, and work starts only once it has accepted while
-//! the secretary was still in office.
+//! A secretary moves work through chairs, with a [`Handoff`](crate::Handoff).
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::Address;
 use crate::chair::AppointmentBasis;
 use crate::committee_seat::{CommitteeSeatAction, CommitteeSeatChange};
-use crate::event::{Event, NewEvent, meta};
-use crate::ids::{CommitteeId, EventId, Seq};
+use crate::event::{Event, meta};
+use crate::ids::{EventId, Seq};
 use crate::senator::SenatorName;
-use crate::{Address, Kind};
 
 /// `meta["secretary_appointment"]` on a `note` from `committee`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,81 +152,10 @@ pub(crate) fn current<'a>(
         .find(|a| a.ended.is_none() && &a.secretary == secretary)
 }
 
-/// `meta["handoff"]` on a request a chair may accept. Written by the server
-/// only, after it checked the secretary's appointment in this committee's log.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[non_exhaustive]
-pub struct Handoff {
-    /// Whose committee it is, or the secretary both committees share.
-    pub secretary: SenatorName,
-    /// That secretary's appointment in the committee this event is on.
-    pub appointment: EventId,
-    /// Where it was sent from, when that is another committee.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<HandoffSource>,
-    /// On the sending side of a request to another committee: the secretary's
-    /// appointment there. Delivery rests on this one and no later one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub receiving: Option<EventId>,
-}
-
-/// The sending side of a [`Handoff`], as its own committee recorded it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[non_exhaustive]
-pub struct HandoffSource {
-    pub committee: CommitteeId,
-    /// The secretary's appointment there when it was sent. This committee
-    /// cannot see whether it has ended since.
-    pub appointment: EventId,
-    pub sent: chrono::DateTime<chrono::Utc>,
-}
-
-impl Handoff {
-    pub const META_KEY: &'static str = meta::HANDOFF;
-
-    #[cfg(feature = "memory")]
-    pub(crate) fn new(
-        secretary: SenatorName,
-        appointment: EventId,
-        source: Option<HandoffSource>,
-    ) -> Self {
-        Self {
-            secretary,
-            appointment,
-            source,
-            receiving: None,
-        }
-    }
-
-    pub fn of(event: &Event) -> Option<Self> {
-        (event.kind == Kind::Request && event.thread.is_none()).then_some(())?;
-        serde_json::from_value(event.meta.get(Self::META_KEY)?.clone()).ok()
-    }
-
-    pub fn of_new(event: &NewEvent) -> Option<Self> {
-        (event.kind == Kind::Request && event.thread.is_none()).then_some(())?;
-        serde_json::from_value(event.meta.get(Self::META_KEY)?.clone()).ok()
-    }
-
-    pub fn value(&self) -> Value {
-        serde_json::to_value(self).unwrap_or(Value::Null)
-    }
-}
-
-#[cfg(feature = "memory")]
-impl HandoffSource {
-    pub(crate) fn new(root: &Event, appointment: EventId) -> Self {
-        Self {
-            committee: root.committee.clone(),
-            appointment,
-            sent: root.ts,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{CommitteeId, Kind, NewEvent};
 
     fn name(s: &str) -> SenatorName {
         s.parse().unwrap()

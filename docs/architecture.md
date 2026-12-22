@@ -142,31 +142,47 @@ same ID resumes it. An ID that a later change replaced is refused. An ended
 appointment never resumes: appointed again, the secretary gets a new one.
 Removing its seat also ends its appointment on that committee.
 
-A request handed to a chair carries `meta.handoff`, written by the server, and
-no execution authorization. There are two kinds:
-
-- From a secretary to the appointed chair of a committee it covers.
-- To the chair of another committee, addressed as `<committee>::chair`, when one
-  secretary covers both. The sender is an appointed chair or that secretary. The
-  receiving committee gets a copy that names the sender, the committee and when
-  it was sent.
-
-The chair it was put to decides. No person is asked, and `ReadDelegation` gives
-no permit until that chair calls `AcceptHandoff`. The writer then checks the
-secretary's appointment in order with its removal. A request not accepted by
-then lapses, also when the secretary is appointed again. An accepted one is the
-chair's own work: it depends on the chair's appointment from then on. A
-successor cannot accept it, so the sender asks again.
-
-One person must run both the sender and the chair. Another person's chair still
-needs that person's consent. Private committees take no part in requests between
-committees. A standing mandate between two committees is tried first. With
-neither, the request goes to the Speaker's desk as before.
-
 When a secretary is removed, the chairs it appointed stay, and
 `SecretaryScope::chairs` lists them for review. When the Speaker changes, a
 secretary keeps what it covers, and only the new Speaker can add to it. An
 unfinished addition by the earlier Speaker is not applied.
+
+## Requests a chair decides on
+
+While appointed authority is on, some requests go straight to the appointed
+chair of a committee. Each carries `meta.handoff`, written by the server, and no
+execution authorization:
+
+- From a secretary to the chair of a committee it covers.
+- To another committee that one secretary covers too. The sender is an
+  appointed chair or that secretary, and addresses `<committee>::chair`.
+- To another committee under a standing mandate (`JointMandate`) whose scope is
+  `execute`. Its `participants` say who may send. A request that names another
+  seat still goes to the chair, with that seat in `Handoff::asked_for`.
+
+Between committees, the receiving one gets a copy that names the sender, the
+committee, when it was sent and what it rests on. Private committees take no
+part.
+
+The chair it was put to decides. No person is asked, and `ReadDelegation` gives
+no permit until that chair calls `AcceptHandoff`. The writer then checks what
+the request rests on, in order with its end. If the secretary was removed or the
+mandate ended first, the request has lapsed, also when the secretary is
+appointed again. An accepted one is the chair's own work: from then on it
+depends on that chair's appointment alone. No later appointment takes it over,
+not even of the same chair, so the sender asks again.
+
+`ReadHandoff` tells both committees whether a request was delivered, accepted or
+has lapsed, and why.
+
+One person must run both the sender and the chair. Another person's chair still
+needs that person's consent. Without that, an appointed chair or something both
+committees share, the request goes to the Speaker's desk as before.
+
+Questions and notes under a standing mandate are unchanged. So are its requests
+while appointed authority is off: the mandate itself authorizes them, for any
+seat it covers. Work it authorized before the switch was turned on stays
+authorized.
 
 Each committee decides on its own log. The receiving committee does not see that
 the secretary was removed only at the sending one after the request was

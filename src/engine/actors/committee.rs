@@ -89,6 +89,11 @@ pub(crate) fn seat_command(
         .with_meta("seat_request", serde_json::json!(request))
 }
 
+pub(crate) struct HandoffState {
+    pub accepted: Option<chrono::DateTime<chrono::Utc>>,
+    pub lapsed: Option<crate::HandoffLapse>,
+}
+
 #[derive(Clone)]
 pub(crate) struct Appoint {
     /// The event's own id, so a retry finds what the first call wrote.
@@ -147,6 +152,11 @@ pub(crate) enum CommitteeMsg {
         root: Seq,
         chair: SenatorName,
         reply: RpcReplyPort<Result<Appended, LogError>>,
+    },
+    /// Where a request handed to a chair here stands. `None`: not one.
+    ReadHandoff {
+        root: Seq,
+        reply: RpcReplyPort<Result<Option<HandoffState>, LogError>>,
     },
     /// Register a live stream for `agent`. Replies with the proxy that owns it
     /// once every later commit is guaranteed to reach `sender`.
@@ -692,36 +702,124 @@ impl CommitteeState {
             })
     }
 
-    /// Why a handoff resting on this appointment cannot be sent, received or
-    /// accepted now, if it cannot. `crossing`: another committee takes part.
-    fn handoff_refusal(
+    /// Why `held` cannot be received or accepted now or, once accepted, worked
+    /// on. What it was sent under counts until then, and the chair's own term
+    /// throughout.
+    async fn handoff_lapse(
         &self,
-        roster: &crate::Roster,
-        handoff: &crate::Handoff,
-        crossing: bool,
-    ) -> Option<&'static str> {
-        let held = self.views.chair.secretaries().current(&handoff.secretary);
+        held: &crate::engine::handoffs::Held,
+    ) -> Result<Option<crate::HandoffLapse>, LogError> {
+        use crate::HandoffLapse as Lapse;
+        let roster = self.args.seats.snapshot();
+        let view = &self.views.chair;
+        let handoff = &held.handoff;
         if !self.args.seats.appointed_authority() {
-            Some("appointed authority is switched off in this Senate")
-        } else if held.is_none_or(|a| a.id != handoff.appointment)
-            || !self.owner_admitted(roster, &handoff.secretary)
-        {
-            Some("the secretary it rests on no longer covers this committee")
-        } else if self.views.archive.archived().is_some() {
-            Some("this committee is archived")
-        } else if crossing && self.views.visibility.is_private() {
-            Some("a private committee takes no part in requests between committees")
-        } else {
-            None
+            return Ok(Some(Lapse::SwitchedOff));
         }
+        if self.views.archive.archived().is_some() {
+            return Ok(Some(Lapse::Archived));
+        }
+        if view.appointment().is_none_or(|a| a.id != handoff.term) {
+            return Ok(Some(Lapse::ChairReplaced));
+        }
+        if !crate::engine::authority::receives(view, &roster, &held.from, &held.chair)
+            || !self.accepts_work(&held.chair)
+            || !self.owner_admitted(&roster, &held.chair)
+        {
+            return Ok(Some(Lapse::Ineligible));
+        }
+        if held.accepted.is_some() {
+            return Ok(None);
+        }
+        let source = handoff.source.as_ref().map(|s| &s.committee);
+        if source.is_some() && self.views.visibility.is_private() {
+            return Ok(Some(Lapse::Private));
+        }
+        Ok(match &handoff.basis {
+            crate::HandoffBasis::Secretary {
+                secretary,
+                appointment,
+                ..
+            } => (!self.secretary_holds(&roster, secretary, appointment))
+                .then_some(Lapse::SecretaryRemoved),
+            crate::HandoffBasis::Joint { name } => {
+                let covers = match source {
+                    Some(from) => self.mandate(name, from, &self.args.committee).await?,
+                    None => None,
+                };
+                covers.is_none().then_some(Lapse::JointEnded)
+            }
+        })
     }
 
-    /// Mark a request a chair may accept, resting on a secretary's
-    /// appointment in this log. A retry takes the mark of the stored request,
-    /// or none. A secretary's request that does not qualify is left as it is,
-    /// to be judged like any other; one between committees is refused.
+    fn secretary_holds(
+        &self,
+        roster: &crate::Roster,
+        secretary: &SenatorName,
+        appointment: &EventId,
+    ) -> bool {
+        let held = self.views.chair.secretaries().current(secretary);
+        held.is_some_and(|a| &a.id == appointment) && self.owner_admitted(roster, secretary)
+    }
+
+    /// The standing mandate `name`, if it covers a request between the two
+    /// committees now. Its end is stored under `personal_gate`, which the
+    /// caller holds. A name is never used again.
+    async fn mandate(
+        &self,
+        name: &CommitteeId,
+        from: &CommitteeId,
+        to: &CommitteeId,
+    ) -> Result<Option<crate::joint::JointCommittee>, LogError> {
+        Ok(
+            crate::engine::registry::joint(self.args.store.as_ref(), name)
+                .await?
+                .filter(|joint| joint.covers(from, to, &Kind::Request, chrono::Utc::now())),
+        )
+    }
+
+    /// Whether `from` may send a request marked `handoff` to `target`.
+    async fn may_hand_over(
+        &self,
+        handoff: &crate::Handoff,
+        from: &SenatorName,
+        target: &CommitteeId,
+    ) -> Result<bool, LogError> {
+        if !self.args.seats.appointed_authority()
+            || self.views.archive.archived().is_some()
+            || self.views.visibility.is_private()
+        {
+            return Ok(false);
+        }
+        let view = &self.views.chair;
+        Ok(match &handoff.basis {
+            crate::HandoffBasis::Secretary {
+                secretary,
+                sending: Some(sending),
+                ..
+            } => {
+                self.secretary_holds(&self.args.seats.snapshot(), secretary, sending)
+                    && (from == secretary || view.appointment().is_some_and(|a| &a.chair == from))
+            }
+            crate::HandoffBasis::Joint { name } => self
+                .mandate(name, &self.args.committee, target)
+                .await?
+                .is_some_and(|joint| {
+                    view.chair().is_some_and(|(chair, _)| chair == from)
+                        || joint.mandate.participants == crate::joint::JointParticipants::AllMembers
+                            && self.accepts_work(from)
+                }),
+            crate::HandoffBasis::Secretary { sending: None, .. } => false,
+        })
+    }
+
+    /// Mark a request a chair may accept, or check the mark of one between
+    /// committees. A retry takes the mark of the stored request, or none. A
+    /// secretary's request that does not qualify is left as it is, to be
+    /// judged like any other; one between committees is refused.
     async fn stamp_handoff(&self, event: &mut NewEvent) -> Result<(), LogError> {
-        use crate::engine::authority::{plain_request, receives};
+        use crate::engine::authority::plain_request;
+        use crate::engine::handoffs::Held;
         if !self.may_be_handoff(event) {
             return Ok(());
         }
@@ -735,71 +833,91 @@ impl CommitteeState {
             return Ok(());
         }
         let refused = |why: &str| Err(LogError::Invalid(why.into()));
-        let roster = self.args.seats.snapshot();
-        let view = &self.views.chair;
+        let marker = event.meta.get(crate::meta::CHAIR_DISCUSSION);
         if let Some(handoff) = crate::Handoff::of_new(event)
-            && event.meta.contains_key(crate::meta::CHAIR_DISCUSSION)
+            && let Some(marker) = marker
         {
-            if let Some(why) = self.handoff_refusal(&roster, &handoff, true) {
-                return refused(why);
-            }
-            let sound = match (&event.from, event.to.as_slice()) {
-                (Address::Senator(from), []) => {
-                    handoff.source.is_none()
-                        && handoff.receiving.is_some()
-                        && (from == &handoff.secretary
-                            || view.appointment().is_some_and(|a| &a.chair == from))
+            let behalf = event.on_behalf_of.as_ref().and_then(Address::as_senator);
+            return match (&event.from, event.to.as_slice(), behalf) {
+                (Address::Senator(from), [], None) if handoff.source.is_none() => {
+                    let pinned = marker
+                        .as_str()
+                        .and_then(|m| m.parse::<crate::Locator>().ok());
+                    match pinned.as_ref().and_then(crate::Locator::committee) {
+                        Some(target) if self.may_hand_over(&handoff, from, target).await? => Ok(()),
+                        _ => refused("this seat may not put a request to that committee's chair"),
+                    }
                 }
-                (Address::Committee, [Address::Senator(chair)]) => {
-                    handoff.source.is_some()
-                        && event
-                            .on_behalf_of
-                            .as_ref()
-                            .and_then(Address::as_senator)
-                            .is_some_and(|from| receives(view, &roster, from, chair))
+                (Address::Committee, [Address::Senator(chair)], Some(from))
+                    if handoff.source.is_some() =>
+                {
+                    let held = Held {
+                        handoff,
+                        from: from.clone(),
+                        chair: chair.clone(),
+                        accepted: None,
+                    };
+                    match self.handoff_lapse(&held).await? {
+                        Some(why) => refused(&format!("this request was not delivered: {why}")),
+                        None => Ok(()),
+                    }
                 }
-                _ => false,
-            };
-            return if sound {
-                Ok(())
-            } else {
-                refused("a request between committees goes from one appointed chair to another")
+                _ => refused("a request between committees is put to one appointed chair"),
             };
         }
         let Some((from, chair)) = plain_request(event) else {
-            return refused("a request between committees needs a secretary both share");
+            return refused("a request between committees is put to one appointed chair");
         };
-        let Some(held) = view.secretaries().current(from) else {
+        let view = &self.views.chair;
+        let (Some(secretary), Some(term)) = (view.secretaries().current(from), view.appointment())
+        else {
             return Ok(());
         };
-        let handoff = crate::Handoff::new(from.clone(), held.id.clone(), None);
-        if receives(view, &roster, from, chair)
-            && self.accepts_work(chair)
-            && self.handoff_refusal(&roster, &handoff, false).is_none()
-        {
-            event.meta.insert(key.into(), handoff.value());
+        let basis = crate::HandoffBasis::Secretary {
+            secretary: from.clone(),
+            appointment: secretary.id.clone(),
+            sending: None,
+        };
+        let held = Held {
+            handoff: crate::Handoff::new(basis, term.id.clone()),
+            from: from.clone(),
+            chair: chair.clone(),
+            accepted: None,
+        };
+        if self.handoff_lapse(&held).await?.is_none() {
+            event.meta.insert(key.into(), held.handoff.value());
         }
         Ok(())
     }
 
-    /// The appointment under which `held`'s chair may accept it or work on it.
-    fn handoff_term(
+    /// Where the request at `root` stands: when it was accepted, and why it
+    /// cannot go on, if it cannot.
+    async fn handoff_state(
         &self,
-        roster: &crate::Roster,
+        root: Seq,
         held: &crate::engine::handoffs::Held,
-    ) -> Option<&crate::Appointment> {
-        let view = &self.views.chair;
-        view.appointment().filter(|_| {
-            self.args.seats.appointed_authority()
-                && self.accepts_work(&held.chair)
-                && self.owner_admitted(roster, &held.chair)
-                && crate::engine::authority::receives(view, roster, &held.from, &held.chair)
+    ) -> Result<HandoffState, LogError> {
+        let lapsed = match self.handoff_lapse(held).await? {
+            None if self.closed_after(root, root).await? => Some(crate::HandoffLapse::Closed),
+            lapsed => lapsed,
+        };
+        Ok(HandoffState {
+            accepted: held.accepted.map(|(_, at)| at),
+            lapsed,
         })
     }
 
+    async fn read_handoff(&self, root: Seq) -> Result<Option<HandoffState>, LogError> {
+        let _gate = self.args.seats.personal_gate.read().await;
+        match self.views.handoffs.get(root) {
+            Some(held) => self.handoff_state(root, held).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
     /// The chair takes on a request handed to it. Decided here, in order with
-    /// the end of either appointment: once the secretary is removed, what was
-    /// not accepted lapses, and what was accepted is the chair's own work.
+    /// the end of either appointment or of the mandate: what was not accepted
+    /// by then lapses, and what was is the chair's own work.
     async fn accept_handoff(
         &mut self,
         root: Seq,
@@ -811,24 +929,16 @@ impl CommitteeState {
         let Some(held) = self.views.handoffs.get(root).filter(|h| h.chair == chair) else {
             return refused("it was not handed to this chair");
         };
-        let roster = self.args.seats.snapshot();
-        let Some(term) = self.handoff_term(&roster, held).map(|a| a.id.clone()) else {
-            return refused("only the chair it was put to accepts it, while appointed");
-        };
-        if let Some((_, seq)) = held.accepted.as_ref().filter(|(under, _)| under == &term)
-            && let Some(event) = self.args.store.get(&self.args.committee, *seq).await?
+        if let Some(why) = self.handoff_state(root, held).await?.lapsed {
+            return refused(&why.to_string());
+        }
+        if let Some((seq, _)) = held.accepted
+            && let Some(event) = self.args.store.get(&self.args.committee, seq).await?
         {
             return Ok(Appended {
                 event,
                 duplicate: true,
             });
-        }
-        let crossing = held.handoff.source.is_some();
-        if let Some(why) = self.handoff_refusal(&roster, &held.handoff, crossing) {
-            return refused(why);
-        }
-        if self.closed_after(root, root).await? {
-            return refused("its thread is closed");
         }
         let status = crate::StatusPayload::new(crate::StatusState::Processing);
         let event = NewEvent::new(
@@ -839,12 +949,15 @@ impl CommitteeState {
         )
         .in_thread(root)
         .with_meta(crate::meta::STATUS, serde_json::json!(status))
-        .with_meta(crate::meta::HANDOFF_ACCEPTED, serde_json::json!(term));
+        .with_meta(
+            crate::meta::HANDOFF_ACCEPTED,
+            serde_json::json!(held.handoff.term),
+        );
         self.commit(event).await
     }
 
     /// Whether the chair may start on a request it accepted. Its own term is
-    /// what counts from then on, not the secretary's.
+    /// what counts from then on.
     async fn handoff_permit(
         &self,
         event: &Event,
@@ -853,23 +966,19 @@ impl CommitteeState {
         let Some(held) = self.views.handoffs.get(event.seq) else {
             return Ok(None);
         };
-        if self.closed_after(event.seq, event.seq).await? {
+        if held.accepted.is_none()
+            || self.args.seats.snapshot().owner_of(&held.chair) != Some(owner)
+            || self.handoff_state(event.seq, held).await?.lapsed.is_some()
+        {
             return Ok(None);
         }
-        let roster = self.args.seats.snapshot();
-        let accepted = held.accepted.as_ref().map(|(under, _)| under);
-        Ok(self
-            .handoff_term(&roster, held)
-            .filter(|term| {
-                accepted == Some(&term.id) && roster.owner_of(&held.chair) == Some(owner)
-            })
-            .map(|_| crate::DelegationPermit {
-                event_id: event.id.clone(),
-                grant_id: held.handoff.appointment.clone(),
-                owner: owner.clone(),
-                seat: held.chair.clone(),
-                expires_at: None,
-            }))
+        Ok(Some(crate::DelegationPermit {
+            event_id: event.id.clone(),
+            grant_id: held.handoff.term.clone(),
+            owner: owner.clone(),
+            seat: held.chair.clone(),
+            expires_at: None,
+        }))
     }
 
     /// Record a secretary's appointment or its end. The Speaker confirmed the
@@ -2743,6 +2852,9 @@ impl Actor for CommitteeActor {
             } => {
                 let result = state.set_secretary(change, locale).await;
                 reply_change(reply, result)?;
+            }
+            CommitteeMsg::ReadHandoff { root, reply } => {
+                let _ = reply.send(state.read_handoff(root).await);
             }
             CommitteeMsg::AcceptHandoff { root, chair, reply } => {
                 let result = state.accept_handoff(root, chair).await;

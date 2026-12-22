@@ -248,6 +248,24 @@ pub struct AppointChair {
     pub expected: Option<crate::ChairState>,
 }
 
+/// Where a request handed to a chair ([`Handoff`](crate::Handoff)) stands. With
+/// neither `accepted` nor `lapsed` it waits for the chair.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct HandoffInfo {
+    pub handoff: crate::Handoff,
+    /// The chair it was put to.
+    pub chair: SenatorName,
+    /// `false`: recorded where it was sent, but the delivery was cut off.
+    /// Repeating the request finishes it or says why it cannot be.
+    pub delivered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted: Option<chrono::DateTime<chrono::Utc>>,
+    /// Why the chair can no longer accept it, or go on with it once accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lapsed: Option<crate::HandoffLapse>,
+}
+
 /// What an [`AppointChair`] came to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]

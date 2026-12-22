@@ -49,7 +49,8 @@ def expected(version: str | None, act: str) -> tuple[dict, dict]:
     """What the release sees, and what this checkout sees afterwards."""
     new = version is None
     there = {"kept": True, "authorized": new, "permit": new, "decodes view": new,
-             "permit accepted": new, "permit waiting": False}
+             "permit accepted": new, "permit waiting": False,
+             "permit crossing": False}
     if act == "use":
         # A retry must return the first receipt or be refused, never file twice.
         there |= {"retry": True if new else 409, "handed retry": True if new else 409, "new work stamped": new, "child": 403}
@@ -60,7 +61,8 @@ def expected(version: str | None, act: str) -> tuple[dict, dict]:
     ended = act == "rechair" and not new
     return there, {"kept": True, "authorized": True, "permit": not ended, "decodes view": True,
                    "permit accepted": not ended, "permit waiting": False, "secretary": True,
-                   "accept": 400 if ended else "ok"}
+                   "permit crossing": False, "accept": 400 if ended else "ok",
+                   "accept crossing": 400 if ended else "ok"}
 
 
 def check(name: str, act: str, seen: tuple[dict, dict], want: tuple[dict, dict]):
