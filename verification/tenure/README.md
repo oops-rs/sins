@@ -16,5 +16,7 @@ verification/tenure/downgrade.sh
 3. This checkout opens both again. The bound grant is usable inside its
    tenure and stays ended after the Chair returned.
 
-Pass a directory to keep the 0.4.0 checkout and the logs. `SINS_BASE` selects
-another commit and `SINS_JOBS` the build parallelism.
+Pass an existing directory to keep the 0.4.0 checkout and the logs. The script
+makes a new `tenure-lab.*` directory inside it, prints its path and leaves
+everything else there alone. `SINS_BASE` selects another commit and
+`SINS_JOBS` the build parallelism.
