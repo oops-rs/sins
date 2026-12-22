@@ -3,20 +3,28 @@
 #   1. This checkout writes two SQLite logs holding bound and default grants.
 #   2. SINS 0.4.0, from `git archive`, opens them with v040.rs.
 #   3. This checkout opens them again.
-# An optional argument names a directory to keep the 0.4.0 checkout and logs in.
+# An optional argument names an existing directory. The 0.4.0 checkout and the
+# logs are then kept in a new directory made inside it, and nothing that was
+# already there is touched. With no argument they go to a temporary directory,
+# which is removed at the end.
 set -euo pipefail
 base=${SINS_BASE:-a823f36cda5f03aa4a8cdc9c58c0ad8c4970c3d7}
 jobs=${SINS_JOBS:-2}
 root=$(git rev-parse --show-toplevel)
-if [ $# -gt 0 ]; then
-    work=$1
-    mkdir -p "$work"
+if [ $# -gt 1 ]; then
+    echo "usage: $0 [existing directory]" >&2
+    exit 2
+elif [ $# -eq 1 ]; then
+    if [ ! -d "$1" ]; then
+        echo "$1 is not an existing directory" >&2
+        exit 2
+    fi
+    work=$(mktemp -d "$(cd "$1" && pwd)/tenure-lab.XXXXXX")
+    echo "keeping the lab in $work"
 else
     work=$(mktemp -d)
     trap 'rm -rf "$work"' EXIT
 fi
-work=$(cd "$work" && pwd)
-rm -rf "$work/stores" "$work/v040"
 mkdir "$work/stores" "$work/v040"
 export SINS_TENURE_STORES="$work/stores"
 

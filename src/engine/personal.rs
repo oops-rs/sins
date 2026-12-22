@@ -91,6 +91,15 @@ async fn grants(
     store: &dyn LogStore,
     worker: &SenatorName,
 ) -> Result<Vec<SecretaryGrant>, LogError> {
+    grants_at(store, worker, Utc::now()).await
+}
+
+/// The session's grants that have not expired at `now`.
+async fn grants_at(
+    store: &dyn LogStore,
+    worker: &SenatorName,
+    now: chrono::DateTime<Utc>,
+) -> Result<Vec<SecretaryGrant>, LogError> {
     let Some(value) = store.registry_value(&key(worker)).await? else {
         return Ok(Vec::new());
     };
@@ -98,7 +107,6 @@ async fn grants(
     if list.iter().any(|g| g.secretary != *worker) {
         return Err(LogError::Corrupt("personal grant session mismatch".into()));
     }
-    let now = Utc::now();
     list.retain(|g| g.expires_at > now);
     Ok(list)
 }
@@ -156,9 +164,11 @@ pub(crate) async fn list(
     principal: &Name,
 ) -> Result<Vec<SecretaryGrant>, LogError> {
     let who = SenatorName::new(principal.clone()).map_err(|e| LogError::Invalid(e.to_string()))?;
+    // One instant for the whole answer, however long the reads take.
+    let now = Utc::now();
     let mut out = Vec::new();
     for worker in super::registry::team_members(store, &who).await? {
-        let held = grants(store, &worker).await?;
+        let held = grants_at(store, &worker, now).await?;
         out.extend(held.into_iter().filter(|g| &g.principal == principal));
     }
     Ok(out)

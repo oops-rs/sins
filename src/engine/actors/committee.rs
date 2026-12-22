@@ -489,7 +489,7 @@ impl CommitteeState {
             return Ok(false);
         };
         if let Some(tenure) = &tenure
-            && !self.in_tenure(tenure).await?
+            && !self.in_tenure(tenure, &self.args.store.epoch().await?)
         {
             return Ok(false);
         }
@@ -509,37 +509,48 @@ impl CommitteeState {
     /// since. Only an explicit appointment qualifies: every later change to
     /// it is a chair or seat event this writer commits itself, so the live
     /// fold and a replay agree. A fallback Chair also depends on the roster.
-    async fn in_tenure(&self, tenure: &personal::Tenure) -> Result<bool, LogError> {
-        Ok(self
-            .chair
+    /// `epoch` is the log's identity, which is fixed for its life.
+    fn in_tenure(&self, tenure: &personal::Tenure, epoch: &str) -> bool {
+        self.chair
             .chair()
             .is_some_and(|(_, source)| source == crate::ChairSource::Set)
             && self.chair.since() <= tenure.head
-            && tenure.epoch == self.args.store.epoch().await?)
+            && tenure.epoch == epoch
     }
 
     /// Issue a grant that ends with the current Chair's tenure. Chair changes
     /// pass through this writer, so none can fall between reading the tenure
     /// and storing it. A retry keeps the tenure of the first issue.
+    ///
+    /// A caller that has gone away by the time the gate is held, cancelled or
+    /// timed out while this message was queued, gets no grant, as a cancelled
+    /// `issue_grant` gets none. After that check the issue finishes under the
+    /// gate, so a caller that leaves later still has its grant stored.
     #[cfg(feature = "host")]
     async fn issue_personal(
         &self,
         grant: &crate::secretary_work::SecretaryGrant,
+        abandoned: impl Fn() -> bool,
     ) -> Result<(), LogError> {
         let _gate = self.args.seats.personal_gate.write().await;
         let refused = |reason: &str| Err(LogError::Invalid(reason.into()));
+        let epoch = self.args.store.epoch().await?;
+        if abandoned() {
+            return refused("the caller left before the personal grant was issued");
+        }
         if !personal::owned(&self.args.seats.snapshot(), grant) {
             return refused(personal::UNOWNED);
         }
         if self.chair.chair() != Some((&grant.chair, crate::ChairSource::Set)) {
             return refused(personal::UNAPPOINTED);
         }
+        let head = self.chair.head();
         let tenure = personal::Tenure {
-            epoch: self.args.store.epoch().await?,
-            head: self.chair.head(),
+            epoch: epoch.clone(),
+            head,
         };
         match personal::issue(self.args.store.as_ref(), grant, Some(tenure)).await? {
-            Some(held) if self.in_tenure(&held).await? => Ok(()),
+            Some(held) if self.in_tenure(&held, &epoch) => Ok(()),
             _ => refused(personal::ENDED),
         }
     }
@@ -2252,7 +2263,8 @@ impl Actor for CommitteeActor {
             }
             #[cfg(feature = "host")]
             CommitteeMsg::IssuePersonal(grant, reply) => {
-                reply_or_log(reply, state.issue_personal(&grant).await);
+                let result = state.issue_personal(&grant, || reply.is_closed()).await;
+                reply_or_log(reply, result);
             }
             CommitteeMsg::IsArchived(reply) => {
                 reply_or_log(reply, state.archive.archived());

@@ -20,8 +20,9 @@ fn local(ctx: &Context, person: &Person) -> Result<(), ApiFailure> {
     Ok(())
 }
 
-/// The checks every issue starts with. The Chair is read again where the
-/// grant is stored.
+/// The checks every issue starts with. The Chair read here is the only one
+/// for [`issue_grant`], as in 0.4.0, where every use of the grant checks the
+/// Chair again. [`issue_tenure_grant`] reads it once more in the writer.
 async fn offered(ctx: &Context, person: &Person, grant: &SecretaryGrant) -> Result<(), ApiFailure> {
     local(ctx, person)?;
     ops::require_committee(&grant.committee)?;
@@ -51,14 +52,8 @@ pub async fn issue_grant(
     let hub = ctx.hub.clone();
     let gate = hub.seats.personal_gate.clone().write_owned().await;
     person.check(ctx)?;
-    let roster = hub.roster_now();
-    if roster.owner_of(&grant.chair) != Some(&person.0)
-        || roster.owner_of(&grant.secretary) != Some(&person.0)
-        || roster.built_in() == Some(&grant.secretary)
-    {
-        return Err(ApiFailure::forbidden(
-            "personal grants require owned agents",
-        ));
+    if !personal::owned(&hub.roster_now(), &grant) {
+        return Err(ApiFailure::forbidden(personal::UNOWNED));
     }
     // A cancelled caller must not release the lock while SQLite is still writing.
     tokio::spawn(async move {
@@ -75,9 +70,15 @@ pub async fn issue_grant(
 /// Once the Chair changes, no slot of the grant can be used again, even if
 /// the same Chair returns. The Chair must hold an explicit appointment.
 ///
-/// The committee's writer stores the grant in order with every chair change.
+/// The committee's writer reads the Chair and stores the grant in order with
+/// every chair change, so the tenure is the one in office when the writer
+/// handles the issue, not when the person confirmed the terms.
 /// A retry with the same ID and terms keeps the tenure of the first issue and
 /// is refused once that tenure has ended. An ID stays the kind it was issued as.
+///
+/// A call that is cancelled or times out while it waits for the writer issues
+/// nothing. Once the writer has begun to store the grant it finishes, so a
+/// caller that leaves at that point must reconcile, as for [`issue_grant`].
 pub async fn issue_tenure_grant(
     ctx: &Context,
     person: &Person,
@@ -311,11 +312,18 @@ mod tests {
             assert_eq!(submit(old).await.unwrap_err().status(), 403);
         }
 
-        // A revocation or a default issue holds the gate. The writer stops at
-        // the gate inside the bound issue with the chair change behind it.
+        // Another call holds the gate. The writer stops at the gate inside
+        // the bound issue with the chair change behind it. The lock is fair:
+        // it gives out no new read once the writer waits for it.
+        let waiting = async || {
+            while hub.seats.personal_gate.try_read().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        };
         let held = grant();
-        let gate = hub.seats.personal_gate.clone().write_owned().await;
+        let gate = hub.seats.personal_gate.clone().read_owned().await;
         let (issued, change) = (issue(&held), seat(&worker));
+        waiting().await;
         drop(gate);
         issued.await??;
         change.await??;
@@ -324,6 +332,37 @@ mod tests {
         let fresh = grant();
         issue(&fresh).await??;
         submit(&fresh).await?;
+
+        // A caller that goes away while its issue waits gets no grant, whether
+        // it was dropped or its call to the writer timed out. `ask_writer`
+        // makes the same call with a longer timeout.
+        let (dropped, timed_out) = (grant(), grant());
+        let gate = hub.seats.personal_gate.clone().read_owned().await;
+        drop(issue(&dropped));
+        waiting().await;
+        let call = writer
+            .call(
+                |reply| CommitteeMsg::IssuePersonal(Box::new(timed_out.clone()), reply),
+                Some(std::time::Duration::from_millis(1)),
+            )
+            .await;
+        assert!(matches!(call, Ok(ractor::rpc::CallResult::Timeout)));
+        drop(gate);
+        // The same Chair again: no tenure ends, and both issues are behind.
+        seat(&lead).await??;
+        for lost in [&dropped, &timed_out] {
+            assert!(
+                personal::load(hub.store.as_ref(), &lost.id)
+                    .await?
+                    .is_none()
+            );
+            let unknown = revoke_grant(ctx, &person, &lost.id).await.unwrap_err();
+            assert_eq!(unknown.status(), 400);
+            assert_eq!(submit(lost).await.unwrap_err().status(), 403);
+            // The ID was never reserved, so it can still be issued.
+            issue(lost).await??;
+            submit(lost).await?;
+        }
         h.runtime.shutdown().await?;
         Ok(())
     }
