@@ -3,6 +3,8 @@
 ## Unreleased
 
 - `issue_tenure_grant` issues a personal Secretary grant that ends with the Chair's current tenure. After any change of Chair no slot of that grant can be used, even if the same Chair returns. It requires an explicitly appointed Chair. Grants from `issue_grant` keep their 0.4.0 meaning and storage. See the [downgrade limits](docs/compatibility.md#personal-secretary-authorization).
+- `list_grants` lets a trusted local host list the calling person's own current personal grants, including unused ones. It is a reading, not an authorization. Dispatch and the delegation permit still decide.
+- The generic registry write now rejects personal grant records. Only `issue_grant`, `issue_tenure_grant` and `revoke_grant` change them. This was not reachable from production callers in 0.4.0.
 - A chair change whose commit result is uncertain now rebuilds the committee writer from the log. Previously the writer could keep granting permits of the old tenure until it restarted.
 
 ## 0.4.0 (2026-12-19)

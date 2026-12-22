@@ -132,6 +132,24 @@ Retry an unknown issue with its original ID and terms only while the person's
 consent still stands. An ID reserved by an interrupted issue refuses the retry
 and needs a fresh ID. `revoke_grant` rejects an ID that never arrived.
 
+A grant from `issue_tenure_grant` stays listed after its tenure ends, though no
+slot can be used again. The listing does not say which call issued a grant.
+Record the kind in the host's own receipt.
+
+Hosts must handle four boundaries themselves:
+
+- A retry of an issue that stopped after reserving the ID always fails with
+  400, the same error as a revoked ID or changed terms. Use a fresh ID.
+- A dispatch that answers 403 or 503 may still have committed. Read the
+  committee history before deciding nothing was written.
+- Revocation writes no committee event. A host that watches only the event
+  log does not see it, and a permit read earlier still passes `allows`.
+  Take a host lock around "read permit, record start" and hold it for
+  writing while revoking, so no task starts after a revocation returns.
+- The built-in SQLite store uses WAL with `synchronous=NORMAL`. Power loss
+  can drop the latest commits, including a revocation that returned
+  success. Keep revocation intents and revoke again after an unclean restart.
+
 The personal gate orders grant changes against committee admission. There is
 no periodic grant sweep. Expired terms are filtered at use and pruned on
 later writes. Permanent ID reservations prevent reuse. The host enforces
