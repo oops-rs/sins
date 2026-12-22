@@ -252,22 +252,36 @@ rooms, needs no key, and has no HTTP route.
 | Room or caller | Result |
 | --- | --- |
 | Open room | A missing opening event is written first, then one invite per eligible online seat that has none |
-| Repeat, or nobody new online | Nothing is written |
+| No opening, invite or mark is owed | Nothing is written |
 | Adjourned, or its origin committee is private | Nothing is written, not even a missing opening event |
 | A seat's committee is private or refuses the invite | That seat is `not_sent`. The other seats are still invited |
 | The person has no part in the room | 403, or 404 for a keyed room, as when reading it |
 | Timeout or 5xx | Unknown. Repeat the call |
 
-It answers with the same `delivery` as a keyed creation. Apart from the opening
-event, only the invited seat changes, from `absent` to `pending`. A seat that
+The trusted host gets the same `delivery` as a keyed creation, even when
+acting for a participant other than the convener. Keep this report inside the
+host. A change from `awaiting_presence` to `not_sent` can suggest that another
+committee became private.
+
+Apart from the opening event and invite marks, only an invited seat changes
+from `absent` to `pending`. A seat that
 names no committee also becomes `pending` once its holder is online, but has no
 log to write an invite to and stays `not_sent`.
 
-To find the rooms to settle, call `list` for each person the host acts for and
-take the rooms that are not adjourned and have an `absent` seat. After an
-interrupted creation a seat can be `pending` without an invite, so after a
-restart or a failed creation settle every room that is not adjourned and has a
-seat that is not `seated`. A room that owes nothing costs only reads.
+Call `list` for each person the host acts for. Each list covers only rooms
+visible to that person. For complete recovery, settle every non-adjourned room
+after a restart or a failed creation. Even a fully seated room can lack its
+opening. A room that owes nothing costs only reads.
+
+For routine polling, look for `absent` seats and retry outstanding work.
+A `pending` seat may still need an invite after an interruption or refusal.
+A private origin can also delay a missing opening. If the host does not track
+these cases, periodically settle all non-adjourned rooms.
+
+Before sending to an online `absent` seat in a 0.4 room, the server checks
+the committee log for a matching invite. A 0.4 refresh could send one under
+a random event ID and stop before saving the seat. This check can read the
+entire committee history while holding the conference lock.
 
 In a room made by 0.4, a `pending` seat without a mark may already have been
 invited under an unknown event ID. It is reported as `not_sent` and never
