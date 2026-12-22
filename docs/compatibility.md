@@ -129,7 +129,7 @@ These are semantic categories. Bindings may map them to existing ApiError codes 
 
 | Stage | Status | Evidence |
 | --- | --- | --- |
-| S6.0, S6.1 | Done | `verification/compat`: published 0.1.0, 0.2.0, 0.3.0 and the candidate. See [Implementation matrix](#implementation-matrix). |
+| S6.0, S6.1 | Done | `verification/compat`: published 0.1.0, 0.2.0, 0.3.0, 0.4.0 and the candidate. See [Implementation matrix](#implementation-matrix). |
 | S6.2 | Done | `verification/exchange/tests/stdio.rs`: both directions over host-owned pipes. |
 | S6.3 | Done for the loopback binding | `verification/exchange/tests/loopback.rs`: two processes on 127.0.0.1 with separate homes, stores, local credentials and bearer tokens. In both directions the reply is lost after commit (exit 42), the receiver restarts on the same store with a rotated token and refuses the old one, and resolve recovers the ticket. 16 concurrent identical replays released by one barrier get the same ticket. After route revocation submit, resolve and read return only the bare `-32001` refusal. Each key has exactly one root, and a restart that serves duplicates appends no more events than an idle restart. |
 | S6.4 | Done with one independent host | `verification/peer`: a Python standard-library receiver written from these documents without SINS code. `verification/exchange/HOST.md` defines the host contract. Point `SINS_EXCHANGE_HOST_CMD` at the peer to run the loopback gate and all nine ablations against it, including the cross-kernel comparison. Its README lists the points where the documents allow more than one reading. |
@@ -159,8 +159,8 @@ On macOS, an independent consumer using the crates.io archive of `sins = "=0.1.0
 
 Run `python3 verification/compat/run.py` and the stdio tests described in
 `verification/exchange` from the source checkout. Each version uses an
-independent Cargo target. The local SDK matrix covers all sixteen combinations
-of writer and next reader across published 0.1.0, 0.2.0, 0.3.0 and
+independent Cargo target. The local SDK matrix covers all twenty-five combinations
+of writer and next reader across published 0.1.0, 0.2.0, 0.3.0, 0.4.0 and
 the candidate. The original writer reopens the log after the second
 process mutates it.
 
@@ -201,10 +201,13 @@ Default grants are stored as 0.4.0 stores them. 0.4.0 cannot read a bound
 reservation and never treats it as a default grant. Using that ID there
 fails: usually with a storage error (500), and with 403 where 0.4.0 refuses
 for another reason first, for example a child allocation after a Chair
-change or a dispatch after the session was dismissed. After a downgrade, dismiss the session
-to retire such grants or let them expire. A later upgrade finds them as they
-were left. `verification/tenure/downgrade.sh` runs 0.4.0 against logs written
-by this version.
+change or a dispatch after the session was dismissed. After a downgrade to
+0.4.0, dismiss the session to retire such grants or let them expire. A later
+upgrade finds them as they were left. Releases before 0.4.0 give no permit for
+any personal grant and do not retire one: a session dismissed and appointed
+again there finds its unexpired grants usable after the upgrade. Revoke every
+grant before such a downgrade. `verification/tenure` runs published releases
+against logs written by this version.
 
 The 0.4 SDK upgrade and enabling personal dispatch are separate steps.
 An older client can retain unknown metadata in a raw event while its typed
