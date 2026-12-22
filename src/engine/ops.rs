@@ -295,7 +295,7 @@ impl Context {
             }
         };
         if office.built_in.as_ref() == Some(&acted_by)
-            || !crate::engine::auth::office(&roster, &person.0, &acted_by)
+            || !crate::engine::authority::office(&roster, &person.0, &acted_by)
         {
             return Err(ApiFailure::forbidden(format!(
                 "{} may not act for the office of the Speaker {speaker} as {}: only the Speaker, or a secretary of the Speaker that {} runs",
@@ -399,7 +399,7 @@ impl Context {
                             "secretary_proxy authorized_by must match the Speaker's human principal",
                         ));
                     }
-                    crate::engine::auth::rely(crate::engine::auth::Grant::Proxy {
+                    crate::engine::auth::rely(crate::engine::authority::Grant::Proxy {
                         secretary: secretary.clone(),
                         authorized_by: auth.authorized_by.clone(),
                     });
@@ -417,7 +417,7 @@ impl Context {
                 .and_then(|s| s.parse::<SenatorName>().ok())
                 .filter(|secretary| {
                     office.works_desk(secretary)
-                        && crate::engine::auth::office(&roster, &person.0, secretary)
+                        && crate::engine::authority::office(&roster, &person.0, secretary)
                 });
             if !in_person || initiated.is_none() {
                 return Err(ApiFailure::forbidden(format!(

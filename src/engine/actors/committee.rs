@@ -41,14 +41,15 @@ use crate::api::{
     CommitteeArchiveInfo, CommitteeSeatInfo, CommitteeVisibilityInfo, ExternalBotSeatInfo,
     Heartbeat, SetCommitteeSeat,
 };
+use crate::engine::views::CommitteeViews;
 use crate::hub::SCAN_PAGE;
 use crate::storage::{LogError, LogStore};
 use crate::{
-    Address, AgentPresence, Appended, ArchiveFold, ChairPayload, CommitteeArchive, CommitteeId,
+    Address, AgentPresence, Appended, ChairPayload, CommitteeArchive, CommitteeId,
     CommitteeSeatAction, CommitteeSeatChange, CommitteeSeatPolicy, CommitteeSeatPolicyChange,
-    CommitteeSeats, CommitteeVisibility, Event, EventId, ExternalBotSeatChange,
-    ExternalBotSeatFold, HubError, Kind, Locale, Name, NewEvent, PresenceBoard, PresencePayload,
-    SeatPolicyFold, SenatorName, Seq, VisibilityFold, presence_event, reassign_event,
+    CommitteeVisibility, Event, EventId, ExternalBotSeatChange, ExternalBotSeatFold, HubError,
+    Kind, Locale, Name, NewEvent, PresenceBoard, PresencePayload, SenatorName, Seq, VisibilityFold,
+    presence_event, reassign_event,
 };
 use ractor::{Actor, ActorProcessingErr, ActorRef, MessagingErr, RpcReplyPort, SupervisionEvent};
 use tokio::sync::{broadcast, mpsc};
@@ -57,7 +58,6 @@ use tokio::task::JoinHandle;
 use super::lease::{LeaseTiming, Leases};
 use super::presence::{ConnId, Presence};
 use super::proxy::{AgentProxy, ProxyArgs, ProxyMsg};
-use crate::engine::chairs::ChairView;
 use crate::engine::hub::AppendReceipt;
 use crate::engine::personal;
 use crate::engine::seats::Seats;
@@ -263,19 +263,10 @@ pub(crate) struct CommitteeState {
     /// Streams of people who are only reading (carrying who opened each).
     watchers: Vec<(ConnId, Option<Name>, mpsc::Sender<Arc<Event>>)>,
     leases: Leases,
-    seats: CommitteeSeats,
+    /// What the log says about seats, chair, delegations and policy.
+    views: CommitteeViews,
     /// Restored from durable heartbeats and explicit seats, independent of leases.
     joined: BTreeSet<SenatorName>,
-    chair: ChairView,
-    delegations: crate::engine::delegation::Index,
-    /// Whether the committee is archived ([`CommitteeArchive`]).
-    archive: ArchiveFold,
-    /// Whether the committee is private and who may access it ([`CommitteeVisibility`]).
-    visibility: VisibilityFold,
-    /// Runtime seat admission & duplicate-duty policy override ([`CommitteeSeatPolicyChange`]).
-    seat_policy: SeatPolicyFold,
-    /// External bot seats ([`ExternalBotSeatChange`]).
-    bot_seats: ExternalBotSeatFold,
     ticker: Option<JoinHandle<()>>,
     /// Whether the log already shows an agent's seat (a `presence`, or an
     /// event written as an agent). The first agent's seat makes it the
@@ -321,7 +312,7 @@ fn service_route_current(
         && current_chair == Some(target)
         && event.from == Address::senior(service)
         && event.thread.is_none()
-        && !event.meta.contains_key(crate::meta::EXECUTION_AUTH)
+        && !crate::access::authority::is_stamped(&event.meta)
         && event
             .meta
             .get(crate::meta::ACTED_BY)
@@ -501,8 +492,8 @@ impl CommitteeState {
             && mandate.root.id == personal::root_id(&id, slot)
             && mandate.budget.limit <= g.max_children
             && mandate.budget.expires_at <= g.expires_at
-            && !self.seats.is_unseated(&actor)
-            && !self.seats.is_unseated(&g.chair))
+            && !self.views.seats.is_unseated(&actor)
+            && !self.views.seats.is_unseated(&g.chair))
     }
 
     /// Whether the Chair appointed at `tenure` has chaired without a break
@@ -511,10 +502,11 @@ impl CommitteeState {
     /// fold and a replay agree. A fallback Chair also depends on the roster.
     /// `epoch` is the log's identity, which is fixed for its life.
     fn in_tenure(&self, tenure: &personal::Tenure, epoch: &str) -> bool {
-        self.chair
+        self.views
+            .chair
             .chair()
             .is_some_and(|(_, source)| source == crate::ChairSource::Set)
-            && self.chair.since() <= tenure.head
+            && self.views.chair.since() <= tenure.head
             && tenure.epoch == epoch
     }
 
@@ -541,10 +533,10 @@ impl CommitteeState {
         if !personal::owned(&self.args.seats.snapshot(), grant) {
             return refused(personal::UNOWNED);
         }
-        if self.chair.chair() != Some((&grant.chair, crate::ChairSource::Set)) {
+        if self.views.chair.chair() != Some((&grant.chair, crate::ChairSource::Set)) {
             return refused(personal::UNAPPOINTED);
         }
-        let head = self.chair.head();
+        let head = self.views.chair.head();
         let tenure = personal::Tenure {
             epoch: epoch.clone(),
             head,
@@ -584,11 +576,11 @@ impl CommitteeState {
         {
             return Ok(None);
         }
-        if (!issuing && self.delegations.get(&mandate.grant.id).is_none())
+        if (!issuing && self.views.delegations.get(&mandate.grant.id).is_none())
             || !self.current_personal(&mandate).await?
-            || self.chair.since() > mandate.grant.seq
-            || self.archive.archived().is_some()
-            || !self.visibility.allows_person(&mandate.owner)
+            || self.views.chair.since() > mandate.grant.seq
+            || self.views.archive.archived().is_some()
+            || !self.views.visibility.allows_person(&mandate.owner)
         {
             return Ok(None);
         }
@@ -596,7 +588,7 @@ impl CommitteeState {
             event,
             &history,
             &self.args.seats.snapshot(),
-            self.chair.chair().map(|(seat, _)| seat),
+            self.views.chair.chair().map(|(seat, _)| seat),
             |seat| self.joined.contains(seat),
         ))
     }
@@ -638,14 +630,18 @@ impl CommitteeState {
         let parent: Seq = serde_json::from_value(parent.clone()).map_err(|_| lapsed())?;
         let history = self.args.store.thread(&self.args.committee, parent).await?;
         let mandate = crate::engine::delegation::Mandate::read(&history).ok_or_else(lapsed)?;
-        let assignments = self.delegations.get(&mandate.grant.id).ok_or_else(lapsed)?;
+        let assignments = self
+            .views
+            .delegations
+            .get(&mandate.grant.id)
+            .ok_or_else(lapsed)?;
         let worker = event
             .to
             .first()
             .and_then(Address::as_senator)
             .ok_or_else(lapsed)?;
         let joined = self.joined.contains(worker);
-        if self.seats.is_unseated(worker) {
+        if self.views.seats.is_unseated(worker) {
             return Err(lapsed());
         }
         let held = self
@@ -655,9 +651,9 @@ impl CommitteeState {
             .await?
             .is_some_and(|prior| prior.meta.contains_key(crate::meta::DELEGATION_PENDING));
         if worker == mandate.chair
-            || self.chair.since() > mandate.grant.seq
-            || self.archive.archived().is_some()
-            || !self.visibility.allows_person(&mandate.owner)
+            || self.views.chair.since() > mandate.grant.seq
+            || self.views.archive.archived().is_some()
+            || !self.views.visibility.allows_person(&mandate.owner)
             || !self.current_personal(&mandate).await?
         {
             return Err(lapsed());
@@ -672,7 +668,7 @@ impl CommitteeState {
         }
         let held = held
             || personal_worker
-            || crate::engine::delegation::privileged(&roster, &mandate.owner, worker);
+            || crate::engine::authority::privileged(&roster, &mandate.owner, worker);
         let usage = mandate.allocate(assignments, joined, held, event)?;
         let candidate;
         let check = if usage.slot.is_some() {
@@ -692,7 +688,7 @@ impl CommitteeState {
                 check,
                 &history,
                 &roster,
-                self.chair.chair().map(|(seat, _)| seat),
+                self.views.chair.chair().map(|(seat, _)| seat),
                 |seat| self.joined.contains(seat),
             )
             .ok_or_else(lapsed)?;
@@ -741,7 +737,10 @@ impl CommitteeState {
     /// A change of roster is outside the committee log. Persist its effect
     /// so re-adding the person cannot revive their old assignments.
     async fn recheck_owners(&mut self) -> Result<(), LogError> {
-        let changes = self.delegations.changed_owners(&self.args.seats.snapshot());
+        let changes = self
+            .views
+            .delegations
+            .changed_owners(&self.args.seats.snapshot());
         for (parent, id) in changes {
             let note = NewEvent::new(
                 self.args.committee.clone(),
@@ -767,7 +766,7 @@ impl CommitteeState {
         let revoking = event.meta.contains_key(meta::DELEGATION_REVOKED);
         if !revoking
             && !event.meta.contains_key(meta::EXECUTION_REFUSED)
-            && !event.meta.contains_key(meta::EXECUTION_AUTH)
+            && !crate::access::authority::is_stamped(&event.meta)
         {
             return Ok(());
         }
@@ -949,13 +948,9 @@ impl CommitteeState {
             // Every new event, and a duplicate beyond the high-water
             // mark: the retry of a commit whose result was lost.
             if !appended.duplicate || seq > self.fanned {
-                self.observe_seat(&appended.event);
-                self.chair.observe(&appended.event);
-                self.delegations.observe(&appended.event);
-                self.archive.observe(&appended.event);
-                self.visibility.observe(&appended.event);
-                self.seat_policy.observe(&appended.event);
-                self.bot_seats.observe(&appended.event);
+                if let Some(change) = self.views.observe(&appended.event) {
+                    self.seat_changed(&appended.event, &change);
+                }
                 if appended.duplicate {
                     tracing::info!(
                         committee = %self.args.committee,
@@ -1069,7 +1064,7 @@ impl CommitteeState {
             return Err(LogError::Invalid(APPEND_CONFLICT.into()));
         }
         // Replaying an old transition must not roll the fold back.
-        let archived = self.archive.archived().is_some();
+        let archived = self.views.archive.archived().is_some();
         if prior.is_some() || archived == change.archived {
             return Ok(CommitteeArchiveInfo {
                 committee,
@@ -1122,10 +1117,10 @@ impl CommitteeState {
     ) -> Result<CommitteeVisibilityInfo, LogError> {
         let committee = self.args.committee.clone();
         if public_only {
-            if self.visibility.is_private() {
+            if self.views.visibility.is_private() {
                 return Err(LogError::Invalid("committee visibility changed".into()));
             }
-            change.owner = self.visibility.owner().cloned();
+            change.owner = self.views.visibility.owner().cloned();
         }
         let mut normalized: BTreeSet<Name> = change.members.iter().cloned().collect();
         if change.private {
@@ -1149,13 +1144,13 @@ impl CommitteeState {
         {
             return Err(LogError::Invalid(APPEND_CONFLICT.into()));
         }
-        let current = self.visibility.info(committee.clone());
+        let current = self.views.visibility.info(committee.clone());
         if public_only
             || prior.is_some()
             || (current.private == change.private
                 && current.owner == change.owner
                 && current.members == change.members
-                && self.visibility.changed_at().is_some())
+                && self.views.visibility.changed_at().is_some())
         {
             return Ok(CommitteeVisibilityInfo {
                 seq: None,
@@ -1199,7 +1194,7 @@ impl CommitteeState {
         let appended = self
             .commit(change.event(committee.clone(), id, body))
             .await?;
-        let mut info = self.visibility.info(committee);
+        let mut info = self.views.visibility.info(committee);
         info.seq = Some(appended.event.seq);
         Ok(info)
     }
@@ -1211,7 +1206,7 @@ impl CommitteeState {
         locale: Locale,
     ) -> Result<(), LogError> {
         let committee = &self.args.committee;
-        if self.seats.is_unseated(&senator) {
+        if self.views.seats.is_unseated(&senator) {
             return Err(LogError::Invalid(format!(
                 "{senator} must explicitly join {committee} before chairing"
             )));
@@ -1219,7 +1214,11 @@ impl CommitteeState {
         let incoming = Address::senator(&senator);
         let mut event = NewEvent::new(committee.clone(), Kind::Note, Address::Committee, "")
             .with_meta(ChairPayload::META_KEY, ChairPayload { senator }.value());
-        let current = self.chair.chair().map(|(chair, _)| Address::senator(chair));
+        let current = self
+            .views
+            .chair
+            .chair()
+            .map(|(chair, _)| Address::senator(chair));
         let by = by.in_text();
         // Both chairs receive the same log event that changes the role.
         match current {
@@ -1253,13 +1252,9 @@ impl CommitteeState {
         self.commit(event).await.map(|_| ())
     }
 
-    fn observe_seat(&mut self, event: &Event) {
-        let Some(change) = CommitteeSeatChange::of(event) else {
-            return;
-        };
-        if !self.seats.apply(&change, event.seq) {
-            return;
-        }
+    /// Bring presence, leases and proxies in line with a seat change the
+    /// views have just taken in.
+    fn seat_changed(&mut self, event: &Event, change: &CommitteeSeatChange) {
         let unseated = change.action == CommitteeSeatAction::Unseat;
         self.args
             .presence
@@ -1284,10 +1279,10 @@ impl CommitteeState {
 
     async fn heartbeat(&mut self, heartbeat: Heartbeat) -> Result<bool, LogError> {
         let agent = &heartbeat.agent;
-        if self.seats.is_unseated(agent) {
+        if self.views.seats.is_unseated(agent) {
             return Ok(false);
         }
-        if self.archive.archived().is_some() && !heartbeat.left {
+        if self.views.archive.archived().is_some() && !heartbeat.left {
             return Err(LogError::Invalid(self.archived_refusal()));
         }
         if heartbeat.left {
@@ -1321,10 +1316,10 @@ impl CommitteeState {
 
     fn seat_policy_snapshot(&self) -> SeatPolicySnapshot {
         SeatPolicySnapshot {
-            override_policy: self.seat_policy.override_policy().cloned(),
-            updated_by: self.seat_policy.updated_by().cloned(),
-            seq: self.seat_policy.changed_at(),
-            initial_binder: self.seat_policy.initial_binder().cloned(),
+            override_policy: self.views.seat_policy.override_policy().cloned(),
+            updated_by: self.views.seat_policy.updated_by().cloned(),
+            seq: self.views.seat_policy.changed_at(),
+            initial_binder: self.views.seat_policy.initial_binder().cloned(),
         }
     }
 
@@ -1481,12 +1476,15 @@ impl CommitteeState {
         }
         match &mut change {
             ExternalBotSeatChange::Register(seat) => {
-                seat.generation = self.bot_seats.next_generation(&seat.platform, &seat.bot_id);
+                seat.generation = self
+                    .views
+                    .bot_seats
+                    .next_generation(&seat.platform, &seat.bot_id);
             }
             ExternalBotSeatChange::Unseat {
                 platform, bot_id, ..
             } => {
-                if self.bot_seats.get(platform, bot_id).is_none() {
+                if self.views.bot_seats.get(platform, bot_id).is_none() {
                     return Err(LogError::Invalid(format!(
                         "no external bot seat guest::{platform}/{bot_id} on {committee}"
                     )));
@@ -1554,7 +1552,7 @@ impl CommitteeState {
             }
             true
         } else {
-            if join && self.archive.archived().is_some() {
+            if join && self.views.archive.archived().is_some() {
                 return Err(LogError::Invalid(self.archived_refusal()));
             }
             let event = self.seat_event(&change, request.id, locale);
@@ -1563,7 +1561,7 @@ impl CommitteeState {
                 .await?;
             self.commit(event).await?.duplicate
         };
-        let Some((seq, action)) = self.seats.status(&change.senator) else {
+        let Some((seq, action)) = self.views.seats.status(&change.senator) else {
             return Err(LogError::Invalid("missing committee seat state".into()));
         };
         Ok((
@@ -1584,13 +1582,14 @@ impl CommitteeState {
         let mut event = change.event(committee.clone(), id);
         if change.action == CommitteeSeatAction::Unseat
             && self
+                .views
                 .chair
                 .chair()
                 .is_some_and(|(chair, _)| chair == &change.senator)
         {
             // Use the same fold as commit. Keep the notice with the seat
             // change so it also survives retries and writer restarts.
-            let mut next = self.chair.clone();
+            let mut next = self.views.chair.clone();
             next.observe(
                 &event
                     .clone()
@@ -1656,7 +1655,7 @@ impl CommitteeState {
     /// chair (see `crate::chair`). A failed write is tried again by
     /// the agent's next contact.
     async fn contact(&mut self, agent: &SenatorName) {
-        if self.seat_logged || self.seats.is_unseated(agent) {
+        if self.seat_logged || self.views.seats.is_unseated(agent) {
             return;
         }
         let payload =
@@ -1668,7 +1667,7 @@ impl CommitteeState {
 
     /// Commit whatever transition of `agent`'s lease is due.
     async fn check_lease(&mut self, agent: &SenatorName) {
-        if self.seats.is_unseated(agent) {
+        if self.views.seats.is_unseated(agent) {
             return;
         }
         let (activity, cursor) = self
@@ -1710,35 +1709,17 @@ impl CommitteeState {
     }
 }
 
-/// The presence, agent authors, chair and archive state recorded in the
-/// committee's log.
+/// The presence, agent authors and views recorded in the committee's log.
 async fn restore_views(
     store: &dyn LogStore,
     committee: &CommitteeId,
     seats: &Seats,
-) -> Result<
-    (
-        PresenceBoard,
-        BTreeSet<SenatorName>,
-        ChairView,
-        crate::engine::delegation::Index,
-        ArchiveFold,
-        VisibilityFold,
-        SeatPolicyFold,
-        ExternalBotSeatFold,
-    ),
-    LogError,
-> {
+) -> Result<(PresenceBoard, BTreeSet<SenatorName>, CommitteeViews), LogError> {
     let mut board = PresenceBoard::new();
     let mut authors = BTreeSet::new();
     let mut desk_actors = BTreeSet::new();
     let people = seats.snapshot().people();
-    let mut chair = ChairView::new(people.clone());
-    let mut delegations = crate::engine::delegation::Index::default();
-    let mut archive = ArchiveFold::default();
-    let mut visibility = VisibilityFold::default();
-    let mut seat_policy = SeatPolicyFold::default();
-    let mut bot_seats = ExternalBotSeatFold::default();
+    let mut views = CommitteeViews::new(people.clone());
     let mut after = Seq::ZERO;
     loop {
         let page = store.read(committee, after, SCAN_PAGE).await?;
@@ -1760,12 +1741,7 @@ async fn restore_views(
             {
                 desk_actors.insert(actor);
             }
-            chair.observe(event);
-            delegations.observe(event);
-            archive.observe(event);
-            visibility.observe(event);
-            seat_policy.observe(event);
-            bot_seats.observe(event);
+            views.observe(event);
         }
     }
     // An old office action may be the only evidence of the actor's name.
@@ -1775,16 +1751,7 @@ async fn restore_views(
             tracing::debug!("desk actor not seated again: {e}");
         }
     }
-    Ok((
-        board,
-        authors,
-        chair,
-        delegations,
-        archive,
-        visibility,
-        seat_policy,
-        bot_seats,
-    ))
+    Ok((board, authors, views))
 }
 
 /// A storage failure can mean the commit landed without its ACK. As
@@ -1814,9 +1781,9 @@ impl Actor for CommitteeActor {
     ) -> Result<CommitteeState, ActorProcessingErr> {
         let head = args.store.head(&args.committee).await?;
         let mut leases = Leases::new(args.leases);
-        let (board, authors, chair, delegations, archive, visibility, seat_policy, bot_seats) =
+        let (board, authors, views) =
             restore_views(args.store.as_ref(), &args.committee, &args.seats).await?;
-        let seats = board.seats().clone();
+        let seats = views.seats.clone();
         let active = board.agents();
         for agent in seats.unseated() {
             args.presence.set_unseated(&args.committee, agent, true);
@@ -1869,13 +1836,7 @@ impl Actor for CommitteeActor {
             proxies: HashMap::new(),
             watchers: Vec::new(),
             leases,
-            seats,
-            chair,
-            delegations,
-            archive,
-            visibility,
-            seat_policy,
-            bot_seats,
+            views,
             ticker: None,
             seat_logged,
         })
@@ -1933,7 +1894,7 @@ impl Actor for CommitteeActor {
                         Ok(head) if head != *expected => Err(LogError::Invalid(
                             "committee changed during decision validation".into(),
                         )),
-                        Ok(_) if state.archive.archived().is_some() => {
+                        Ok(_) if state.views.archive.archived().is_some() => {
                             Err(LogError::Invalid(state.archived_refusal()))
                         }
                         Ok(_) => Ok(()),
@@ -1945,7 +1906,7 @@ impl Actor for CommitteeActor {
                     }
                 }
                 if let Some(senator) = event.from.as_senator()
-                    && state.seats.is_unseated(senator)
+                    && state.views.seats.is_unseated(senator)
                 {
                     reply_or_log(
                         reply,
@@ -1959,7 +1920,7 @@ impl Actor for CommitteeActor {
                 // An archived committee takes no new threads; its open ones
                 // may still be answered and closed. The server's own events
                 // (presence, the unarchive) pass.
-                if state.archive.archived().is_some()
+                if state.views.archive.archived().is_some()
                     && event.thread.is_none()
                     && (event.from != crate::Address::Committee
                         // Relayed in from another Senate: not the server's own.
@@ -1973,7 +1934,7 @@ impl Actor for CommitteeActor {
                     && let Some(chair) = event.meta.get(crate::meta::CHAIR).and_then(|value| {
                         serde_json::from_value::<ChairPayload>(value.clone()).ok()
                     })
-                    && state.seats.is_unseated(&chair.senator)
+                    && state.views.seats.is_unseated(&chair.senator)
                 {
                     reply_or_log(
                         reply,
@@ -2066,7 +2027,7 @@ impl Actor for CommitteeActor {
                 // of their lapsed budget. No duplicate issues a new grant.
                 let budget = event.meta.contains_key(crate::meta::DELEGATION_BUDGET);
                 if usage.is_none()
-                    && (budget || event.meta.contains_key(crate::meta::EXECUTION_AUTH))
+                    && (budget || crate::access::authority::is_stamped(&event.meta))
                     && let Err(error) = state.check_delegation(&event).await
                 {
                     reply_or_log(reply, Err(error));
@@ -2104,21 +2065,21 @@ impl Actor for CommitteeActor {
                                     &link.chair == target
                                         && &link.worker != target
                                         && state.joined.contains(&link.worker)
-                                        && !state.seats.is_unseated(&link.worker)
+                                        && !state.views.seats.is_unseated(&link.worker)
                                         && roster.kind_of(&link.worker) == crate::SenatorKind::Agent
                                         && roster.owner_of(&link.worker) == Some(service)
-                                        && !crate::engine::delegation::privileged(
+                                        && !crate::engine::authority::privileged(
                                             &roster,
                                             service,
                                             &link.worker,
                                         )
                                 })
                                 && state.joined.contains(target)
-                                && !state.seats.is_unseated(target)
+                                && !state.views.seats.is_unseated(target)
                                 && service_route_current(
                                     &roster,
-                                    &state.visibility,
-                                    state.chair.chair().map(|(chair, _)| chair),
+                                    &state.views.visibility,
+                                    state.views.chair.chair().map(|(chair, _)| chair),
                                     service,
                                     target,
                                     &event,
@@ -2188,7 +2149,7 @@ impl Actor for CommitteeActor {
                 sender,
                 reply,
             } => {
-                if state.seats.is_unseated(&agent) {
+                if state.views.seats.is_unseated(&agent) {
                     reply_or_log(
                         reply,
                         Err(HubError::Rejected(format!(
@@ -2198,7 +2159,7 @@ impl Actor for CommitteeActor {
                     );
                     return Ok(());
                 }
-                if state.archive.archived().is_some() {
+                if state.views.archive.archived().is_some() {
                     reply_or_log(reply, Err(HubError::Rejected(state.archived_refusal())));
                     return Ok(());
                 }
@@ -2227,7 +2188,7 @@ impl Actor for CommitteeActor {
                 reply_or_log(reply, state.heartbeat(heartbeat).await);
             }
             CommitteeMsg::IsUnseated(senator, reply) => {
-                let unseated_at = match state.seats.status(&senator) {
+                let unseated_at = match state.views.seats.status(&senator) {
                     Some((seq, CommitteeSeatAction::Unseat)) => Some(seq),
                     _ => None,
                 };
@@ -2235,10 +2196,12 @@ impl Actor for CommitteeActor {
             }
             CommitteeMsg::RetiredSeats(reply) => {
                 let mut seats: Vec<_> = state
+                    .views
                     .seats
                     .unseated()
                     .filter_map(|senator| {
                         state
+                            .views
                             .seats
                             .status(senator)
                             .map(|(seq, _)| (senator.clone(), seq))
@@ -2267,7 +2230,7 @@ impl Actor for CommitteeActor {
                 reply_or_log(reply, result);
             }
             CommitteeMsg::IsArchived(reply) => {
-                reply_or_log(reply, state.archive.archived());
+                reply_or_log(reply, state.views.archive.archived());
             }
             CommitteeMsg::SetArchive {
                 change,
@@ -2279,7 +2242,7 @@ impl Actor for CommitteeActor {
                 reply_change(reply, result)?;
             }
             CommitteeMsg::Visibility(reply) => {
-                let info = state.visibility.info(state.args.committee.clone());
+                let info = state.views.visibility.info(state.args.committee.clone());
                 reply_or_log(reply, info);
             }
             CommitteeMsg::SetVisibility {
@@ -2305,7 +2268,7 @@ impl Actor for CommitteeActor {
                 reply_change(reply, result)?;
             }
             CommitteeMsg::ExternalBotSeats(reply) => {
-                reply_or_log(reply, state.bot_seats.clone());
+                reply_or_log(reply, state.views.bot_seats.clone());
             }
             CommitteeMsg::SetExternalBotSeat {
                 change,
@@ -2327,7 +2290,7 @@ impl Actor for CommitteeActor {
             }
             CommitteeMsg::Contact(agent, reply) => {
                 // An archived committee seats nobody.
-                if state.archive.archived().is_none() {
+                if state.views.archive.archived().is_none() {
                     state.contact(&agent).await;
                 }
                 reply_or_log(reply, ());
@@ -2352,7 +2315,9 @@ impl Actor for CommitteeActor {
                 by,
                 reply,
             } => {
-                if state.seats.is_unseated(&agent) || state.seats.is_unseated(&new_owner) {
+                if state.views.seats.is_unseated(&agent)
+                    || state.views.seats.is_unseated(&new_owner)
+                {
                     reply_or_log(reply, Err("reassignment needs two seated agents".into()));
                     return Ok(());
                 }

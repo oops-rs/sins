@@ -84,7 +84,7 @@ pub async fn put_chair(
     };
     let by = match params?.acted_by {
         Some(actor) => {
-            if !crate::engine::auth::office(&roster, &person.0, &actor)
+            if !crate::engine::authority::office(&roster, &person.0, &actor)
                 || roster
                     .office()
                     .is_some_and(|office| office.built_in.as_ref() == Some(&actor))
@@ -135,7 +135,7 @@ pub async fn put_secretaries(
     let office = || {
         acted_by.as_ref().is_some_and(|acted_by| {
             state.hub.built_in() != Some(acted_by)
-                && crate::engine::auth::office(&roster, &person.0, acted_by)
+                && crate::engine::authority::office(&roster, &person.0, acted_by)
         })
     };
     if !(itself || runs_it || office()) {

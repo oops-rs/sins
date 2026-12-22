@@ -10,23 +10,12 @@ use crate::{
 use serde_json::json;
 use std::collections::BTreeMap;
 
-use crate::engine::auth::Grant;
+use crate::engine::authority::Grant;
 
 pub(crate) const LAPSED: &str = "delegation missing, expired, revoked or out of scope";
 
-/// An assignment must not carry a second path to authorize work or
-/// speak for the office. Check the current roster on every handoff.
-pub(crate) fn privileged(roster: &Roster, owner: &Name, seat: &SenatorName) -> bool {
-    roster
-        .secretaries()
-        .values()
-        .any(|list| list.contains(seat))
-        || roster.is_active_execution_proxy(seat, chrono::Utc::now())
-        || roster.may_act_for_office(owner, seat)
-}
-
 pub(crate) fn eligible(root: &Event, roster: &Roster) -> bool {
-    !root.meta.contains_key(meta::EXECUTION_AUTH) && ordinary_request(root, roster)
+    !crate::access::authority::is_stamped(&root.meta) && ordinary_request(root, roster)
 }
 
 fn ordinary_request(root: &Event, roster: &Roster) -> bool {
@@ -94,7 +83,7 @@ impl<'a> Mandate<'a> {
     pub fn read(history: &'a [Event]) -> Option<Self> {
         let root = history.first()?;
         let chair = root.to.first()?.as_senator()?;
-        let (grant, owner, personal) = if root.meta.contains_key(meta::EXECUTION_AUTH) {
+        let (grant, owner, personal) = if crate::access::authority::is_stamped(&root.meta) {
             let auth = ExecutionAuthPayload::of(root)?;
             let ExecutionAuthMode::PersonalSecretary {
                 secretary,
@@ -397,7 +386,7 @@ impl Index {
                     && !a.children.iter().any(|c| c.worker == change.senator)
             });
         }
-        if !event.meta.contains_key(meta::EXECUTION_AUTH) {
+        if !crate::access::authority::is_stamped(&event.meta) {
             return;
         }
         if event.meta.contains_key(meta::DELEGATION_BUDGET) {

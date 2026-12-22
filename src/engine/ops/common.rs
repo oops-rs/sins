@@ -127,7 +127,7 @@ pub async fn set_alias(
     let office = || {
         request.acted_by.as_ref().is_some_and(|agent| {
             state.hub.built_in() != Some(agent)
-                && crate::engine::auth::office(&roster, &person.0, agent)
+                && crate::engine::authority::office(&roster, &person.0, agent)
         })
     };
     if let Err(error) = &runs_it

@@ -868,7 +868,7 @@ impl ServerHub {
         acted_by: Option<&SenatorName>,
     ) -> bool {
         let roster = self.seats.snapshot();
-        let office = |by: &SenatorName| crate::engine::auth::office(&roster, person, by);
+        let office = |by: &SenatorName| crate::engine::authority::office(&roster, person, by);
         roster.may_act_as(person, primary).is_ok()
             || acted_by.is_some_and(office)
             || SenatorName::try_from(person.clone()).is_ok_and(|me| office(&me))
@@ -2472,7 +2472,7 @@ impl ServerHub {
                 .into_iter()
                 .filter(|thread| {
                     !thread.answered
-                        && thread.execution_auth.is_none()
+                        && !thread.is_authorized()
                         && thread.escalation.is_none()
                         && thread.takeover.is_none()
                         && match (&thread.kind, thread.triage) {
@@ -2974,7 +2974,7 @@ impl AppendReceipt {
         let grant = self.command
             && (event.meta.contains_key(meta::EXECUTION_REFUSED)
                 || event.meta.contains_key(meta::DELEGATION_REVOKED)
-                || (event.thread.is_some() && event.meta.contains_key(meta::EXECUTION_AUTH))
+                || (event.thread.is_some() && crate::access::authority::is_stamped(&event.meta))
                 || matches!(
                     crate::ExecutionAuthPayload::of_new(&event).map(|a| a.mode),
                     Some(crate::ExecutionAuthMode::Delegated { .. })

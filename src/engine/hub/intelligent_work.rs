@@ -390,7 +390,7 @@ impl ServerHub {
         }
         let roster = self.roster_now();
         if as_person {
-            return Ok(crate::engine::auth::office(&roster, person, actor));
+            return Ok(crate::engine::authority::office(&roster, person, actor));
         }
         if let Some(grant) = self.load_intelligent_grant(actor).await? {
             let grant_matches = match kind {
@@ -421,7 +421,7 @@ impl ServerHub {
         }
         // Clearing a scoped grant restores only independently held office authority.
         // Personal team membership grants access to shared work, not intelligent tasks.
-        Ok(crate::engine::auth::office(&roster, person, actor))
+        Ok(crate::engine::authority::office(&roster, person, actor))
     }
 
     /// Enqueue or deduplicate an intelligent task requested by Senate.

@@ -196,7 +196,7 @@ pub fn needs_triage(event: &Event, people: &People) -> bool {
     matches!(event.kind, Kind::Question | Kind::Request)
         && event.thread.is_none()
         && event.from != Address::Speaker
-        && crate::ExecutionAuthPayload::of(event).is_none()
+        && !crate::access::authority::authorizes(event)
         // A standing order's run carries the person's approval that
         // enacted the order: it is not judged again.
         && crate::standing_order::OrderRunPayload::of(event).is_none()
@@ -555,11 +555,20 @@ impl ThreadSummary {
         self.state != StatusState::Archived && self.waits().is_none()
     }
 
+    /// Whether an execution authorization this version accepts is attached to
+    /// the thread. Prefer this to testing `execution_auth` for presence: a
+    /// mode from a later version must not count as authorization.
+    pub fn is_authorized(&self) -> bool {
+        self.execution_auth
+            .as_ref()
+            .is_some_and(crate::access::authority::accepts)
+    }
+
     /// Authorization is separate from reported progress. Completion uses the
     /// usual settled-thread check, including pending acceptance and reopen.
     pub fn forwarded_request_state(&self) -> Option<ForwardedRequestState> {
         let authorized_forward =
-            self.execution_auth.is_some() && matches!(self.kind, Kind::Request | Kind::Question);
+            self.is_authorized() && matches!(self.kind, Kind::Request | Kind::Question);
         if self.origin.is_none()
             || !((self.from == Address::Speaker && self.kind == Kind::Request)
                 || authorized_forward)
@@ -572,7 +581,7 @@ impl ThreadSummary {
         if self.state == StatusState::Archived {
             return None;
         }
-        Some(if self.execution_auth.is_some() {
+        Some(if self.is_authorized() {
             ForwardedRequestState::Authorized
         } else {
             ForwardedRequestState::AwaitingAuthorization
@@ -621,7 +630,9 @@ fn is_root_sponsored_by(
 ) -> bool {
     person_of(from).as_ref() == Some(person)
         || desk_person == Some(person)
-        || execution_auth.is_some_and(|auth| &auth.authorized_by == person)
+        || execution_auth.is_some_and(|auth| {
+            crate::access::authority::accepts(auth) && &auth.authorized_by == person
+        })
 }
 
 fn root_desk_person(event: &Event) -> Option<Name> {

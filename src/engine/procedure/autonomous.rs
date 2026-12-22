@@ -6,7 +6,7 @@ use super::{
     execution::{self, denied},
     ops,
 };
-use crate::engine::{auth, hub::AppendReceipt, service::ServiceExecutor};
+use crate::engine::{hub::AppendReceipt, service::ServiceExecutor};
 use crate::{Address, CommitteeId, EventId, Kind, NewEvent, SenatorName, Seq, meta};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -134,7 +134,7 @@ async fn owner<'a>(
     let service = crate::engine::service::named_service(&roster, &p.0).ok_or_else(denied)?;
     if caller.is_some_and(|room| room != &executor.policy.committee)
         || executor.workers().is_none()
-        || !auth::office(&roster, &p.0, service)
+        || !crate::engine::authority::office(&roster, &p.0, service)
     {
         return Err(denied());
     }

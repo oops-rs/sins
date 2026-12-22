@@ -388,7 +388,7 @@ fn require_current_proxy(state: &Context, auth: &ExecutionAuthPayload) -> Result
     let ExecutionAuthMode::SecretaryProxy { secretary } = &auth.mode else {
         return Ok(());
     };
-    if crate::engine::auth::proxy_matches(
+    if crate::engine::authority::proxy_matches(
         &state.hub.roster_now(),
         secretary,
         &auth.authorized_by,
@@ -396,7 +396,7 @@ fn require_current_proxy(state: &Context, auth: &ExecutionAuthPayload) -> Result
     ) {
         // Approving or refusing, the write stands on this proxy: the writer
         // checks it again after the bearer.
-        crate::engine::auth::rely(crate::engine::auth::Grant::Proxy {
+        crate::engine::auth::rely(crate::engine::authority::Grant::Proxy {
             secretary: secretary.clone(),
             authorized_by: auth.authorized_by.clone(),
         });
@@ -636,7 +636,7 @@ async fn decide_execution(
             "execution decisions require a request or forward to one named senator",
         ));
     }
-    if ExecutionAuthPayload::of(root).is_some() {
+    if crate::access::authority::authorizes(root) {
         return Err(ApiFailure::conflict(
             "the request already carries execution authorization",
         ));
@@ -721,7 +721,7 @@ async fn decide_execution(
             let chair = root.to[0]
                 .as_senator()
                 .ok_or_else(|| ApiFailure::bad_request("name a chair"))?;
-            crate::engine::auth::rely(crate::engine::auth::Grant::Delegation {
+            crate::engine::auth::rely(crate::engine::authority::Grant::Delegation {
                 chair: chair.clone(),
                 owner: auth.authorized_by.clone(),
                 worker: None,

@@ -265,7 +265,7 @@ impl ServiceExecutor {
                 if worker == &policy.chair
                     || roster.kind_of(worker) != SenatorKind::Agent
                     || roster.owner_of(worker) != Some(owner)
-                    || super::delegation::privileged(roster, owner, worker)
+                    || super::authority::privileged(roster, owner, worker)
                 {
                     return Err(ConfigError::Invalid(format!(
                         "delegation worker {worker} must be a separate unprivileged agent owned by {owner}"

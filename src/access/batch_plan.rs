@@ -656,7 +656,7 @@ pub fn is_agent_request_in_thread(event: &Event, people: &People) -> bool {
     event.kind == Kind::Request
         && event.thread.is_some()
         && people.is_agent_address(&event.from)
-        && crate::ExecutionAuthPayload::of(event).is_none()
+        && !crate::access::authority::authorizes(event)
 }
 
 #[cfg(test)]
