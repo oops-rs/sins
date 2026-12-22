@@ -1,8 +1,8 @@
 # S8.6.4 results
 
-2026-12-22. O = v0.4.0 (a823f36). The final candidate, AB, is 10479db. A (grant
-listing, 1ac5f60) and B (chair tenure, 27677fc) come from an earlier run, whose AB was
-afea730. `run.py` and `paired.py` produced the numbers.
+2026-12-22. O = v0.4.0 (a823f36). The final candidate, AB, is 2df6db9, version 0.4.1.
+A (grant listing, 1ac5f60) and B (chair tenure, 27677fc) come from an earlier run, whose
+AB was afea730. `run.py` and `paired.py` produced the numbers.
 
 ## Findings
 
@@ -15,12 +15,13 @@ afea730. `run.py` and `paired.py` produced the numbers.
 - Default paths make the same storage calls in every variant. No latency, CPU or
   memory difference from O was shown.
 - A tenure-bound grant adds one `epoch` call to each submit, delegate and permit. On
-  SQLite the final AB took about 9% more latency and 10% more CPU than with a default
-  personal grant.
+  SQLite the final AB showed a median of 8% more latency and 9% more CPU than with a
+  default personal grant. The latency interval of that run alone includes no change. The
+  three other comparisons, on B, afea730 and 10479db, gave 6-9% with intervals above zero.
 - 0.4.0 refuses a tenure-bound grant and leaves it intact. After the upgrade, a grant
   still in its tenure works and one whose Chair changed meanwhile does not.
 
-## Final run: O and AB at 10479db
+## Final run: O and AB at 2df6db9
 
 |Group|O|AB|
 |---|---|---|
@@ -43,18 +44,20 @@ per-operation p50s. O2 is the O binary again.
 
 |Comparison|Latency|CPU|
 |---|---|---|
-|O2 / O, default grant (noise)|1.015 [0.996-1.041]|1.016 [0.998-1.061]|
-|AB / O, default grant|1.009 [0.983-1.057]|1.007 [0.972-1.050]|
-|AB, tenure-bound / default|1.086 [1.064-1.116]|1.102 [1.061-1.117]|
+|O2 / O, default grant (noise)|0.992 [0.938-1.012]|0.997 [0.903-1.047]|
+|AB / O, default grant|0.995 [0.940-1.049]|1.000 [0.914-1.079]|
+|AB, tenure-bound / default|1.081 [0.980-1.127]|1.086 [1.005-1.146]|
 
-Load was 7.8-9.8. Other sessions were compiling: `rustc` was present before all 160
-processes. Storage calls per operation at 10479db equal those of the earlier AB in the
-last table, for every mode and store.
+Load was 8.0-12.1. No `rustc` or `clippy-driver` was running before any of the 160
+processes. A test program of another session was running right after the last one. Storage
+calls per operation equal those of afea730 in the last storage table, for every mode and
+store.
 
 ## Limits
 
-- The host was never quiet. Absolute latencies and p95 run high. Use the ratios. The
-  intervals do not exclude a change of about 5% on default paths.
+- The host was never idle. Absolute latencies and p95 run high. Use the ratios. The
+  final intervals do not exclude a latency change of about 6% or a CPU change of about 9%
+  on default paths.
 - The final run timed only the personal SQLite paths. Ordinary requests, the memory
   store and RSS were timed on the earlier AB. Later library changes touch only
   issuing, listing and how a tenure check reads the epoch.
@@ -269,3 +272,16 @@ Each round runs every variant once, in rotating order. Cells show the median rat
 |tenure|sqlite|delegate|B, AB|append 2, epoch 2, get 1, get_by_id 3, head 4, insert_registry 1, read 1, registry_value 3, thread 2|19|
 |tenure|sqlite|root_permit|B, AB|epoch 1, get 1, head 1, registry_value 3, thread 1|7|
 |tenure|sqlite|submit|B, AB|append 1, epoch 1, get_by_id 1, head 2, registry_value 4|9|
+
+## Appendix: superseded run at 10479db
+
+Not the release commit. The packaged `src/` is identical to 2df6db9, which adds an
+example, a changelog edit and the version. The behavior, chain and packaging results
+were the same. The paired run had the same design, at load 7.8-9.8, with `rustc` present
+before all 160 processes (median 2, at most 21).
+
+|Comparison|Latency|CPU|
+|---|---|---|
+|O2 / O, default grant (noise)|1.015 [0.996-1.041]|1.016 [0.998-1.061]|
+|AB / O, default grant|1.009 [0.983-1.057]|1.007 [0.972-1.050]|
+|AB, tenure-bound / default|1.086 [1.064-1.116]|1.102 [1.061-1.117]|
