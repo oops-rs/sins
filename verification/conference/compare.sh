@@ -20,6 +20,15 @@ git -C ../.. archive "$revision^{tree}" Cargo.toml Cargo.lock src examples | tar
 mkdir -p "$snapshot/verification/conference"
 cp -R Cargo.toml Cargo.lock src tests "$snapshot/verification/conference/"
 cd "$snapshot/verification/conference"
+# The lockfile pins one SDK version. Point its sins entry at this revision's.
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$snapshot/Cargo.toml" | head -n 1)
+python3 -I - "$version" <<'PY'
+import pathlib, re, sys
+lock = pathlib.Path("Cargo.lock")
+text, n = re.subn(r'(name = "sins"\nversion = )"[^"]*"', rf'\1"{sys.argv[1]}"', lock.read_text())
+assert n == 1, n
+lock.write_text(text)
+PY
 args=(--offline --locked -j 8 --target-dir "$here/target/$1-build" "${features[@]}")
 nice -n 10 cargo test "${args[@]}" -- --nocapture --test-threads=1
 nice -n 10 cargo clippy "${args[@]}" --all-targets -- -D warnings
