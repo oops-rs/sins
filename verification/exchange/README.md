@@ -33,3 +33,46 @@ binary reads the committed request as an ordinary task and appends a
 threaded note. The candidate verifies this reply, the stable Senate ID
 and the single task root after recovery. The older binary never handles
 a remote RPC itself. The pipe fixture has its own 64 KiB input cap.
+
+## Task exchange between two loopback processes
+
+`tests/loopback.rs` is the S6.3 gate and `tests/ablations.rs` covers the
+ablation table in the [compatibility plan](../../docs/compatibility.md). Both
+start hosts only through [the host contract](HOST.md) and speak raw JSON over
+`127.0.0.1`. The first command above runs them together with the stdio tests.
+To run them alone:
+
+```sh
+cargo test --locked --offline --manifest-path verification/exchange/Cargo.toml \
+  --test loopback --test ablations
+```
+
+The default is this crate's `loopback-host` binary. To test another
+implementation, name it as a JSON array with absolute paths:
+
+```sh
+SINS_EXCHANGE_HOST_CMD='["python3","-I","/abs/peer.py"]' \
+  cargo test --locked --offline --manifest-path verification/exchange/Cargo.toml \
+  --test loopback --test ablations
+```
+
+The cross-kernel ablation compares that host with the default one. Without the
+variable it checks only the default host and prints that the comparison was
+skipped (add `-- --nocapture` to see it).
+
+Each organization has its own directory, store, route file and tokens, and each
+process gets an empty home. The suite counts roots and events with `audit` after
+the serving process exits. A SINS restart records its chair again, so event
+counts are compared with a restart that does no work.
+
+Limits of this evidence:
+
+- No executor is installed. An extra callback would show only as an extra event.
+- The disclosure check looks for the default host's private names. It says
+  little about a host that uses other names.
+- The SINS host writes `--product-version` to stderr and nowhere else.
+- The SINS host announces its chair once and never refreshes its presence. Use
+  it for short runs only.
+- A reused request ID with a destination that is not exported may be refused as
+  unavailable or as a conflict. The wire contract does not order the two checks.
+  With the destination exported, only a conflict passes.
