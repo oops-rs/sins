@@ -141,7 +141,7 @@ nice -n 10 cargo test -j 6 --locked --manifest-path verification/personal/Cargo.
 |Source|s86_lifecycle|
 |---|---|
 |a823f36|14 passed, 1 failed. The failure is the SetChair defect|
-|Candidate afea730|15 passed, 0 failed, 0 ignored. 20 of 20 repeated runs passed|
+|Candidate afea730 with the updated test file (the afea730 tree itself has 13 tests)|15 passed, 0 failed, 0 ignored. 20 of 20 repeated runs passed|
 
 On the candidate, personal passes 5/5 and fmt and clippy are clean. verification/personal passed 3/3 on the review branch and was not repeated for this update.
 

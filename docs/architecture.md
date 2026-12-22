@@ -140,13 +140,18 @@ slot can be used again. The listing does not say which call issued a grant.
 Record the kind in the host's own receipt. The end of the tenure does not
 delete the terms. While they are unexpired, the Secretary session still
 cannot act as an ordinary delegated worker on other tasks, as with any
-personal grant it holds. Call `revoke_grant` to restore ordinary worker use.
-Dismissing the session or the grant's expiry has the same effect.
+personal grant it holds. The session can be an ordinary worker again only
+once it holds no unexpired personal grant, from either call, and meets the
+usual worker conditions. Revoke each remaining grant with `revoke_grant`,
+dismiss the session, or wait for expiry.
 
-A call to `issue_tenure_grant` that is cancelled or times out while it waits
-for the committee's writer issues nothing, and its ID stays unused. Once the
-writer has begun to store the grant it finishes, and `list_grants` waits for
-it. A caller that went away at that point finds the grant in the listing.
+The committee's writer checks whether the caller of `issue_tenure_grant` is
+still waiting after it takes the personal gate. If the call was cancelled or
+timed out by then, the writer writes nothing. A cancel or timeout after that
+check can still commit, even before the first write lands, and a failed
+second write can leave only the reservation. `list_grants` waits for the
+gate, so it shows the real result once the writer is done. An absent entry
+does not prove that the ID is unreserved.
 
 Hosts must handle these boundaries themselves:
 
@@ -156,9 +161,11 @@ Hosts must handle these boundaries themselves:
   ID, or the same ID already holding different terms that may still be
   live. A 403 can mean the Chair changed before the issue. Let in-flight
   calls finish, then compare `list_grants` with the receipt. Issue a fresh
-  ID only after the original is listed as gone or `revoke_grant` has
-  succeeded for it, so an unknown outcome never becomes two live grants.
-- A dispatch that answers 403 or 503 may still have committed. A 503 can be
+  ID only after `revoke_grant` has succeeded for the original or, with no
+  call in flight, reports it unknown. It succeeds for a bare reservation, which stays
+  inert. An
+  unknown outcome must never become two live grants.
+- A dispatch that answers 403, 500 or 503 may still have committed. A 503 can be
   a timeout while the original call is still queued. Let in-flight calls
   finish first, then read the committee history. After that the log decides.
 - Revocation writes no committee event. A host that watches only the event
