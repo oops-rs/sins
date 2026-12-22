@@ -19,9 +19,11 @@ for r in range(40):
     order = cells[:]; rng.shuffle(order)
     for n, m in order:
         load = os.getloadavg()[0]
+        ps = subprocess.run(["ps", "-Ao", "comm="], capture_output=True, text=True, check=True).stdout
+        busy = sum(os.path.basename(c.strip()) in ("rustc", "clippy-driver") for c in ps.splitlines())
         p = subprocess.run([exe[n], m, "sqlite", "300", "time"], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60, check=True)
         d = json.loads(p.stdout)
-        rows.append({"round": r, "variant": n, "mode": m, "load": load, "p50_sum": sum(statistics.median(x) for x in d["ns"].values())/1000, "cpu": (d["loop_user_us"]+d["loop_sys_us"])/300})
+        rows.append({"round": r, "variant": n, "mode": m, "load": load, "compilers": busy, "p50_sum": sum(statistics.median(x) for x in d["ns"].values())/1000, "cpu": (d["loop_user_us"]+d["loop_sys_us"])/300})
 json.dump(rows, open(out/"raw/paired.json","w"), indent=1)
 at = {(x["round"], x["variant"], x["mode"]): x for x in rows}
 def ratio(a, b, key):
@@ -32,3 +34,4 @@ pairs = [(c, cells[0]) for c in cells[1:] if c[1] == "personal"]
 pairs += [(c, (c[0], "personal")) for c in cells if c[1] == "tenure"]
 for a, b in pairs: print(*a, "/", *b, "| latency", ratio(a,b,"p50_sum"), "| cpu", ratio(a,b,"cpu"))
 print(f"{len(rows)} processes, {time.time()-start:.0f} s, load {min(x['load'] for x in rows):.1f}-{max(x['load'] for x in rows):.1f}")
+print(f"compilers seen before {sum(x['compilers'] > 0 for x in rows)} of {len(rows)} processes, at most {max(x['compilers'] for x in rows)}")
