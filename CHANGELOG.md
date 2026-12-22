@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.1 (candidate, not released)
 
 - `issue_tenure_grant` issues a personal Secretary grant that ends with the Chair's current tenure. After any change of Chair no slot of that grant can be used, even if the same Chair returns. It requires an explicitly appointed Chair. If the call is cancelled or times out before the committee's writer takes the personal gate, nothing is written. A cancel after that point can still commit. Grants from `issue_grant` keep their 0.4.0 meaning and storage. See the [downgrade limits](docs/compatibility.md#personal-secretary-authorization).
 - `list_grants` lets a trusted local host list the calling person's own current personal grants, including unused ones. It is a reading, not an authorization. Dispatch and the delegation permit still decide.
