@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- A registry lookup by prefix on SQLite reads only the entries that match. It used to read the whole registry, for example on each request between committees while appointed authority is on. Stored data is unchanged.
+- On SQLite, a person whose name is not ASCII now sees the work of their secretaries, and its reminders are delivered. The lookup confused letters with bytes and found nothing. Work stored earlier appears after the upgrade, with any reminder still pending.
+
 ## 0.6.0 (2026-12-23)
 
 - The Speaker can appoint a chair that may put its person's agents to work without an approval for each piece. The committee writer records the appointment with the work it allows, and refuses new starts once the appointment ends. This is off until a host turns it on with `Admin::set_appointed_authority`. Appoint with `engine::host::ops::roles::appoint_chair`. See [appointed chairs](docs/architecture.md#appointed-chairs) and the [upgrade and downgrade limits](docs/compatibility.md#appointed-chairs-and-secretaries).

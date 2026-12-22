@@ -466,17 +466,18 @@ impl LogStore for SqliteStore {
     async fn registry(&self, prefix: &str) -> Result<Vec<(String, serde_json::Value)>, LogError> {
         let prefix = prefix.to_string();
         self.run(move |conn| {
-            let mut stmt = conn.prepare_cached(
-                "SELECT key, value FROM registry WHERE substr(key, 1, ?2) = ?1 ORDER BY key",
-            )?;
-            let len = i64::try_from(prefix.len()).unwrap_or(i64::MAX);
-            let rows = stmt.query_map(params![prefix, len], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?;
+            // Keys use binary order, so matching ones are adjacent. The
+            // primary key finds the first, and reading stops after the last.
+            let mut stmt = conn
+                .prepare_cached("SELECT key, value FROM registry WHERE key >= ?1 ORDER BY key")?;
+            let mut rows = stmt.query([&prefix])?;
             let mut out = Vec::new();
-            for row in rows {
-                let (key, text) = row?;
-                let value = serde_json::from_str(&text)
+            while let Some(row) = rows.next()? {
+                let key: String = row.get(0)?;
+                if !key.starts_with(&prefix) {
+                    break;
+                }
+                let value = serde_json::from_str(&row.get::<_, String>(1)?)
                     .map_err(|e| LogError::Corrupt(format!("registry {key}: {e}")))?;
                 out.push((key, value));
             }
