@@ -57,7 +57,7 @@ fn lost_reply_rotation_replay_and_revocation_in_both_directions() {
         // The receiver commits, then dies before it writes one byte.
         let first = load(&sender.intent_path());
         let submit = json!({"jsonrpc":"2.0","id":"lost","method":"task.submit","params":first});
-        assert_eq!(peer.exchange(&submit), b"");
+        assert_eq!(peer.lost_reply(&submit), b"");
         assert_eq!(host.exit_code(), Some(42));
         let crashed = receiver.audit();
         assert_eq!(crashed.roots, 1);

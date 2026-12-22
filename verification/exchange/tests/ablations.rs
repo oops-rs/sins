@@ -149,7 +149,7 @@ fn without_a_durable_mapping_recovery_fails_and_is_never_claimed() {
     // A sender that opts in to the session profile loses the receipt.
     let task = intent(&offer, SESSION, "case-19");
     let submit = json!({"jsonrpc":"2.0","id":"lost","method":"task.submit","params":task});
-    assert_eq!(peer.exchange(&submit), b"");
+    assert_eq!(peer.lost_reply(&submit), b"");
     assert_eq!(host.exit_code(), Some(42));
 
     let host = org.start(&["--memory"]);

@@ -301,6 +301,29 @@ impl Peer {
         reply
     }
 
+    /// The bytes a host wrote before it exited without replying. A process
+    /// that exits with unread input may reset the connection instead of
+    /// closing it (Windows does), so a reset counts as the end of the reply.
+    pub fn lost_reply(&self, document: &Value) -> Vec<u8> {
+        let mut stream = TcpStream::connect_timeout(&self.address, HANG).unwrap();
+        stream.set_read_timeout(Some(HANG)).unwrap();
+        stream
+            .write_all(format!("{}\n{document}", self.token).as_bytes())
+            .unwrap();
+        stream.shutdown(Shutdown::Write).unwrap();
+        let mut reply = Vec::new();
+        match stream.read_to_end(&mut reply) {
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) => {}
+            Err(error) => panic!("reading the reply: {error}"),
+        }
+        reply
+    }
+
     /// One call with a fresh correlation ID. Checks the envelope and privacy.
     pub fn call(&self, method: &str, params: &Value) -> Value {
         static NEXT: AtomicU64 = AtomicU64::new(0);
