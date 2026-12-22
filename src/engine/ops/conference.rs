@@ -5,7 +5,7 @@ use crate::api::{DEFAULT_PAGE, EventsPage, MAX_PAGE, StreamQuery};
 use crate::conference::{
     AdjournConferenceRequest, ConferenceCreateKey, ConferenceDetail, ConferenceId, ConferenceList,
     ConferenceRsvpAction, ConferenceSummary, CreateConferenceRequest, KeyedConference,
-    PostConferenceEventRequest, PostConferenceEventResponse,
+    PostConferenceEventRequest, PostConferenceEventResponse, SeatDelivery,
 };
 use crate::{SenatorName, Seq};
 
@@ -95,8 +95,27 @@ pub async fn create_by_key(
         .convene_conference_by_key(&person.0, key, body)
         .await?)
 }
-/// Read-only. A late seat is invited by a keyed retry or the next write to
-/// the room, never by listing or reading it.
+/// Invite the seats of one room that came online after it was created. Works
+/// for keyed and unkeyed rooms, including those made by 0.4. A missing opening
+/// event is written first. Nothing else about the room changes, and a repeat
+/// writes nothing new.
+///
+/// Answers one entry per seat, in the order of the room's seats. While the
+/// room is adjourned or its origin committee is private, nothing is written
+/// and an invite that was never sent shows as `NotSent`.
+///
+/// `person` needs the same access as for [`get`]: 403 without it, or 404 if
+/// the room is keyed. After a timeout or a 5xx, repeat the call.
+pub async fn settle_invites(
+    state: Context,
+    person: Person,
+    id: ConferenceId,
+) -> Result<Vec<SeatDelivery>, ApiFailure> {
+    person.check(&state)?;
+    Ok(state.hub.settle_conference_invites(&person.0, &id).await?)
+}
+/// Read-only. A late seat is invited by [`settle_invites`], a keyed retry or
+/// the next write to the room, never by listing or reading it.
 pub async fn list(state: Context, person: Person) -> Result<ConferenceList, ApiFailure> {
     person.check(&state)?;
     Ok(state.hub.list_conferences(&person.0).await?)

@@ -216,8 +216,9 @@ of holder does not produce a second one. Eligibility is checked before the
 append, outside the receiving committee's writer, so a change racing with that
 one append can still see the invite written.
 
-While the origin committee is private, a keyed retry is refused and an RSVP,
-start or post sends no late invite. Invites already written stay.
+While the origin committee is private, a keyed retry is refused and
+`settle_invites`, an RSVP, a start or a post sends no late invite. Invites
+already written stay.
 
 The room ID is derived from the key and its scope. Someone who knows all four
 parts can compute it. It is an identifier and grants no access. To a person
@@ -230,13 +231,45 @@ committee can store an event under that invite's ID first. No invite is then
 written, and `delivery` shows the seat as `not_sent`. Put an unguessable part
 in the key so that the room and invite IDs cannot be computed.
 
-A keyed retry, an RSVP, a start or a post completes what a creation still
-owes. A start of a room already in session sends nothing. A sign-off writes a
-missing opening event but no invite. An adjournment writes a missing opening
-event and drops the unsent invites.
+A keyed retry, `settle_invites`, an RSVP, a start or a post completes what a
+creation still owes. A start of a room already in session sends nothing. A
+sign-off writes a missing opening event but no invite. An adjournment writes a
+missing opening event and drops the unsent invites.
 
 Creation saves the room, appends the opening event, appends one invite per
 eligible online seat in order, then saves what was written. To test an
 interruption, give the server builder a `LogStore` wrapper that fails a chosen
 write, as in [the conference tests](../tests/conference.rs). Fail with an error
 other than `LogError::Invalid`, which means the log refused the event.
+
+## Late seats
+
+Reading a conference sends nothing. To invite the seats that came online after
+a room was created, a host calls `engine::host::ops::conference::settle_invites`
+with an authenticated person and the room ID. It works for keyed and unkeyed
+rooms, needs no key, and has no HTTP route.
+
+| Room or caller | Result |
+| --- | --- |
+| Open room | A missing opening event is written first, then one invite per eligible online seat that has none |
+| Repeat, or nobody new online | Nothing is written |
+| Adjourned, or its origin committee is private | Nothing is written, not even a missing opening event |
+| A seat's committee is private or refuses the invite | That seat is `not_sent`. The other seats are still invited |
+| The person has no part in the room | 403, or 404 for a keyed room, as when reading it |
+| Timeout or 5xx | Unknown. Repeat the call |
+
+It answers with the same `delivery` as a keyed creation. Apart from the opening
+event, only the invited seat changes, from `absent` to `pending`. A seat that
+names no committee also becomes `pending` once its holder is online, but has no
+log to write an invite to and stays `not_sent`.
+
+To find the rooms to settle, call `list` for each person the host acts for and
+take the rooms that are not adjourned and have an `absent` seat. After an
+interrupted creation a seat can be `pending` without an invite, so after a
+restart or a failed creation settle every room that is not adjourned and has a
+seat that is not `seated`. A room that owes nothing costs only reads.
+
+In a room made by 0.4, a `pending` seat without a mark may already have been
+invited under an unknown event ID. It is reported as `not_sent` and never
+invited again. A marked seat is reported as `written`, although 0.4 set the
+mark before sending.

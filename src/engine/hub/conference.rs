@@ -15,7 +15,8 @@
 //!
 //! Events in 2 and 3 have IDs derived from the room and the seat, so repeating
 //! a step finds the stored event. A step is marked done only after its write.
-//! A keyed retry resumes at the first missing step. So do RSVP, start and post.
+//! A keyed retry resumes at the first missing step. So do RSVP, start and post,
+//! and `settle_conference_invites`, which does nothing else.
 //! A sign-off writes only a missing opening.
 //! Reads never write. Tests interrupt a step by wrapping the `LogStore` given
 //! to the server builder (see `tests/conference.rs`).
@@ -173,6 +174,18 @@ struct Invites {
     delivery: Vec<SeatDelivery>,
     changed: bool,
     failure: Option<ConferenceError>,
+}
+
+#[cfg(feature = "host")]
+impl Invites {
+    /// The per-seat report. A refusal by a seat's committee is final for now
+    /// and already shows as `not_sent`. Any other failure is the answer.
+    fn into_delivery(self) -> Result<Vec<SeatDelivery>, ConferenceError> {
+        match self.failure {
+            None | Some(ConferenceError::BadRequest(_)) => Ok(self.delivery),
+            Some(error) => Err(error),
+        }
+    }
 }
 
 impl ConferenceRecord {
@@ -356,6 +369,25 @@ impl ServerHub {
                 .await?
         {
             return Err(no_such_conference(id));
+        }
+        Ok(record)
+    }
+
+    /// Load a room for a person who takes part in it, by any seat or as its
+    /// convener.
+    async fn load_accessible_conference(
+        &self,
+        id: &ConferenceId,
+        person: &Name,
+    ) -> Result<ConferenceRecord, ConferenceError> {
+        let record = self.load_conference_for(id, person).await?;
+        if !self
+            .can_person_access_conference(&record, person, &self.roster_now())
+            .await?
+        {
+            return Err(ConferenceError::Forbidden(format!(
+                "{person} is not a participant in conference {id}"
+            )));
         }
         Ok(record)
     }
@@ -566,17 +598,17 @@ impl ServerHub {
     }
 
     /// Bring one seat's invite as far as it can go now. A refusal by the
-    /// seat's committee is a `BadRequest`.
+    /// seat's committee is a `BadRequest`. Unless `live`, only look it up.
     async fn settle_invite(
         &self,
         record: &mut ConferenceRecord,
         idx: usize,
+        live: bool,
         roster: &Roster,
         committees: &[CommitteeId],
     ) -> Result<InviteDelivery, ConferenceError> {
         let seat = record.seats[idx].clone();
         let seated = matches!(seat.status, SeatStatus::Seated { .. });
-        let live = record.state != ConferenceState::Adjourned;
         if !record.marks_written_invites && matches!(seat.status, SeatStatus::Pending) {
             return Ok(InviteDelivery::NotSent);
         }
@@ -639,10 +671,12 @@ impl ServerHub {
 
     /// Send the invites `record` still owes and mark them in it. The caller
     /// saves it when `changed`. With `report`, taken seats are looked up too.
+    /// Unless `live`, nothing is sent or marked.
     async fn settle_invites(
         &self,
         record: &mut ConferenceRecord,
         report: bool,
+        live: bool,
     ) -> Result<Invites, ConferenceError> {
         let mut invites = Invites {
             delivery: Vec::with_capacity(record.seats.len()),
@@ -662,7 +696,7 @@ impl ServerHub {
                     committees = Some(self.committees().await?);
                 }
                 let known = committees.as_deref().unwrap_or_default();
-                match self.settle_invite(record, idx, &roster, known).await {
+                match self.settle_invite(record, idx, live, &roster, known).await {
                     Ok(invite) => {
                         invites.changed |= record.invited_indices.contains(&idx)
                             || record.seats[idx].status != before;
@@ -702,16 +736,29 @@ impl ServerHub {
         Ok(true)
     }
 
+    /// Whether late invites may go out. While the origin is private a keyed
+    /// retry is refused, and its invites must not go out another way instead.
+    async fn may_invite_late(&self, record: &ConferenceRecord) -> Result<bool, ConferenceError> {
+        if record.state == ConferenceState::Adjourned {
+            return Ok(false);
+        }
+        Ok(match &record.origin {
+            Some(origin) => !self.is_committee_private(origin).await?,
+            None => true,
+        })
+    }
+
     /// Finish the writes after a saved creation. The room exists by now, so
     /// an error leaves the outcome open and the rest to a later attempt.
+    /// Unless `live`, write nothing and only report.
     async fn finish_creation(
         &self,
         record: &mut ConferenceRecord,
+        live: bool,
     ) -> Result<Invites, ConferenceError> {
         consequence(async {
-            let opened =
-                record.state != ConferenceState::Adjourned && self.settle_opening(record).await?;
-            let invites = self.settle_invites(record, true).await?;
+            let opened = live && self.settle_opening(record).await?;
+            let invites = self.settle_invites(record, true, live).await?;
             if opened || invites.changed {
                 self.save_conference(record).await?;
             }
@@ -725,14 +772,10 @@ impl ServerHub {
     /// misreports that change.
     async fn settle_late_invites(&self, record: &mut ConferenceRecord) {
         let settled = consequence(async {
-            // A keyed retry is refused while the origin is private. Its
-            // invites must not go out through another write instead.
-            if let Some(origin) = &record.origin
-                && self.is_committee_private(origin).await?
-            {
+            if !self.may_invite_late(record).await? {
                 return Ok(None);
             }
-            let invites = self.settle_invites(record, false).await?;
+            let invites = self.settle_invites(record, false, true).await?;
             if invites.changed {
                 self.save_conference(record).await?;
             }
@@ -921,7 +964,7 @@ impl ServerHub {
             .open_conference(ConferenceId::fresh(), params, None)
             .await?;
         // Without a delivery report, a refused invite can only be an error.
-        match self.finish_creation(&mut record).await?.failure {
+        match self.finish_creation(&mut record, true).await?.failure {
             Some(error) => Err(error),
             None => Ok(record.summary()),
         }
@@ -982,16 +1025,33 @@ impl ServerHub {
             }
             Err(error) => return Err(error),
         };
-        let invites = self.finish_creation(&mut record).await?;
-        match invites.failure {
-            // A refusal is final for now and shows as `not_sent`.
-            None | Some(ConferenceError::BadRequest(_)) => Ok(KeyedConference {
-                outcome,
-                summary: record.summary(),
-                delivery: invites.delivery,
-            }),
-            Some(error) => Err(error),
-        }
+        let live = record.state != ConferenceState::Adjourned;
+        let delivery = self
+            .finish_creation(&mut record, live)
+            .await?
+            .into_delivery()?;
+        Ok(KeyedConference {
+            outcome,
+            summary: record.summary(),
+            delivery,
+        })
+    }
+
+    /// Write what the room's creation still owes and nothing else.
+    pub(crate) async fn settle_conference_invites(
+        &self,
+        person: &Name,
+        id: &ConferenceId,
+    ) -> Result<Vec<SeatDelivery>, ConferenceError> {
+        let _guard = self.conference_gate.lock().await;
+        let mut record = self.load_accessible_conference(id, person).await?;
+        // Everything below is a consequence of the saved room, and there may
+        // be nothing to write, so this is where the bearer is rechecked.
+        admit(self).await?;
+        let live = self.may_invite_late(&record).await?;
+        self.finish_creation(&mut record, live)
+            .await?
+            .into_delivery()
     }
 
     pub(crate) async fn list_conferences(
@@ -1025,16 +1085,7 @@ impl ServerHub {
         id: &ConferenceId,
     ) -> Result<ConferenceDetail, ConferenceError> {
         let _guard = self.conference_gate.lock().await;
-        let roster = self.roster_now();
-        let record = self.load_conference_for(id, person).await?;
-        if !self
-            .can_person_access_conference(&record, person, &roster)
-            .await?
-        {
-            return Err(ConferenceError::Forbidden(format!(
-                "{person} is not a participant in conference {id}"
-            )));
-        }
+        let record = self.load_accessible_conference(id, person).await?;
         let events = self
             .read(
                 &record.id.as_committee_id(),

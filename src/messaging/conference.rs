@@ -473,7 +473,7 @@ pub enum KeyedOutcome {
     Replayed,
 }
 
-/// Where one seat's invite stands.
+/// Where one seat's invite stands after a keyed creation or a settle call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -482,7 +482,8 @@ pub enum InviteDelivery {
     /// the seat is already taken, names no committee to write to, is no
     /// longer eligible, its committee refused the invite, or the room closed.
     NotSent,
-    /// The invite is in the seat's committee log.
+    /// The invite is in the seat's committee log. For a room made by 0.4 it
+    /// may only mean that the old server marked the invite before sending it.
     Written,
     /// The seat has no holder online. Repeat the call once it has.
     AwaitingPresence,

@@ -732,6 +732,264 @@ async fn a_key_survives_a_sqlite_restart() -> Result<()> {
     Ok(())
 }
 
+async fn settle(
+    h: &Host,
+    who: &str,
+    id: &ConferenceId,
+) -> std::result::Result<Vec<InviteDelivery>, ApiFailure> {
+    let seats = conference::settle_invites(h.requests.clone(), person(h, who), id.clone()).await?;
+    Ok(seats.into_iter().map(|seat| seat.invite).collect())
+}
+
+/// The same room, made with or without a key.
+async fn make(h: &Host, keyed: bool, seats: &[&str]) -> Result<ConferenceId> {
+    Ok(if keyed {
+        create(h, "alice", "k", request(seats)).await?.summary.id
+    } else {
+        let body = Ok(request(seats));
+        conference::create(h.requests.clone(), person(h, "alice"), None, body)
+            .await?
+            .id
+    })
+}
+
+async fn appoint(h: &Host, committee: &str, agent: &str) -> Result<()> {
+    let put = PutChair {
+        committee: committee.parse()?,
+        senator: agent.parse()?,
+        acted_by: None,
+    };
+    invoke(&h.requests, &person(h, "alice"), None, put).await?;
+    Ok(())
+}
+
+/// Bob is reachable from the start. His agent `scout` comes online late.
+const LATE: [&str; 2] = ["ios::senator::bob", "web::senator::scout"];
+
+#[tokio::test]
+async fn settling_invites_a_late_seat_once_and_changes_nothing_else() -> Result<()> {
+    for keyed in [false, true] {
+        for started in [false, true] {
+            let case = format!("keyed: {keyed}, started: {started}");
+            let store = FaultStore::new();
+            let h = seeded(&store).await?;
+            let id = make(&h, keyed, &LATE).await?;
+            let room = || Ok(id.to_string());
+            if started {
+                conference::start(h.requests.clone(), person(&h, "alice"), room()).await?;
+            }
+            let writes = store.writes.load(SeqCst);
+            assert_eq!(settle(&h, "alice", &id).await?, [Written, AwaitingPresence]);
+            assert_eq!(store.writes.load(SeqCst), writes, "{case}: still offline");
+
+            let _online = connect(&h, "web", "scout").await?;
+            let before = conference::get(h.requests.clone(), person(&h, "alice"), room()).await?;
+            // Any participant may ask, not only the convener.
+            assert_eq!(settle(&h, "bob", &id).await?, [Written, Written], "{case}");
+            // One invite and one save of its mark.
+            assert_eq!(store.writes.load(SeqCst), writes + 2, "{case}");
+            let sent = store.invites("web").await;
+            assert_eq!(sent.len(), 1, "{case}");
+            assert_eq!(sent[0].to, ["senator::scout".parse::<Address>()?]);
+            assert_eq!(store.invites("ios").await.len(), 1, "{case}");
+
+            let mut expected = before.summary;
+            expected.seats[1].status = SeatStatus::Pending;
+            let after = conference::get(h.requests.clone(), person(&h, "alice"), room()).await?;
+            assert_eq!(after.summary, expected, "{case}");
+            assert_eq!(after.events, before.events, "{case}");
+
+            let settled = everything(&store).await;
+            assert_eq!(settle(&h, "alice", &id).await?, [Written, Written]);
+            assert_eq!(store.writes.load(SeqCst), writes + 2, "{case}: repeat");
+            assert_eq!(everything(&store).await, settled, "{case}: repeat");
+            h.runtime.shutdown().await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn settling_is_refused_to_a_stranger_like_get() -> Result<()> {
+    let store = FaultStore::new();
+    let h = seeded(&store).await?;
+    let missing = room_of("alice", "senator::lead", "home", "k");
+    let nowhere = settle(&h, "carol", &missing).await.unwrap_err();
+    assert_eq!(nowhere.status(), 404);
+    for (keyed, status) in [(true, 404), (false, 403)] {
+        let id = make(&h, keyed, &LATE).await?;
+        let _online = connect(&h, "web", "scout").await?;
+        let before = everything(&store).await;
+        let refused = settle(&h, "carol", &id).await.unwrap_err();
+        assert_eq!(refused.status(), status);
+        let who = person(&h, "carol");
+        let read = conference::get(h.requests.clone(), who, Ok(id.to_string())).await;
+        assert_eq!(format!("{refused:?}"), format!("{:?}", read.unwrap_err()));
+        if keyed {
+            assert_eq!(id, missing);
+            assert_eq!(format!("{refused:?}"), format!("{nowhere:?}"));
+        }
+        assert_eq!(everything(&store).await, before);
+    }
+    h.runtime.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn settling_an_adjourned_room_writes_nothing() -> Result<()> {
+    for keyed in [false, true] {
+        let store = FaultStore::new();
+        let h = seeded(&store).await?;
+        let id = make(&h, keyed, &LATE).await?;
+        adjourn(&h, &id).await?;
+        let _online = connect(&h, "web", "scout").await?;
+        let before = everything(&store).await;
+        assert_eq!(settle(&h, "alice", &id).await?, [Written, NotSent]);
+        assert_eq!(everything(&store).await, before);
+        h.runtime.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn settling_sends_nothing_from_or_to_a_private_committee() -> Result<()> {
+    for keyed in [false, true] {
+        for private in ["home", "web"] {
+            let case = format!("keyed: {keyed}, private: {private}");
+            let store = FaultStore::new();
+            let h = seeded(&store).await?;
+            let id = make(&h, keyed, &LATE).await?;
+            let _online = connect(&h, "web", "scout").await?;
+            hide(&h, private).await?;
+            let before = everything(&store).await;
+            // The invite already in the log is still reported.
+            let delivery = settle(&h, "alice", &id).await?;
+            assert_eq!(delivery, [Written, NotSent], "{case}");
+            assert_eq!(everything(&store).await, before, "{case}");
+            h.runtime.shutdown().await?;
+        }
+        // A private origin also holds back an opening that is still owed.
+        let store = FaultStore::new();
+        let h = seeded(&store).await?;
+        store.crash_after(1, false);
+        assert!(make(&h, keyed, &SEATS).await.is_err());
+        store.heal();
+        let id = ConferenceId::new(store.rooms().await[0].0.replace("conference:", ""))?;
+        hide(&h, "home").await?;
+        let before = everything(&store).await;
+        assert_eq!(settle(&h, "alice", &id).await?, [NotSent, NotSent]);
+        assert_eq!(everything(&store).await, before);
+        h.runtime.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn settling_invites_the_current_holder_of_an_office() -> Result<()> {
+    for keyed in [false, true] {
+        let store = FaultStore::new();
+        let h = seeded(&store).await?;
+        appoint(&h, "ios", "scout").await?;
+        let id = make(&h, keyed, &["ios::chair"]).await?;
+        assert_eq!(settle(&h, "alice", &id).await?, [AwaitingPresence]);
+        appoint(&h, "ios", "relief").await?;
+        // The former chair being online does not matter.
+        let _scout = connect(&h, "ios", "scout").await?;
+        assert_eq!(settle(&h, "alice", &id).await?, [AwaitingPresence]);
+        let _relief = connect(&h, "ios", "relief").await?;
+        assert_eq!(settle(&h, "alice", &id).await?, [Written]);
+        // A later change of chair sends no second invite.
+        appoint(&h, "ios", "scout").await?;
+        assert_eq!(settle(&h, "alice", &id).await?, [Written]);
+        let sent = store.invites("ios").await;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].to, ["senator::relief".parse::<Address>()?]);
+        h.runtime.shutdown().await?;
+    }
+    Ok(())
+}
+
+/// Cut creation right after its save, then cut the settling call at each of
+/// its own writes, before and after the commit. A repeat completes the room.
+#[tokio::test]
+async fn settling_completes_an_interrupted_creation() -> Result<()> {
+    // Opening, two invites, save.
+    const STEPS: i64 = 4;
+    for keyed in [false, true] {
+        for (step, lose_reply) in (0..STEPS).flat_map(|s| [(s, false), (s, true)]) {
+            let case = format!("keyed: {keyed}, step {step}, reply lost: {lose_reply}");
+            let store = FaultStore::new();
+            let h = seeded(&store).await?;
+            store.crash_after(1, false);
+            assert!(make(&h, keyed, &SEATS).await.is_err());
+            let id = ConferenceId::new(store.rooms().await[0].0.replace("conference:", ""))?;
+            assert!(store.log(id.as_str()).await.is_empty(), "{case}");
+
+            store.crash_after(step, lose_reply);
+            let error = settle(&h, "alice", &id).await.unwrap_err();
+            assert!(error.status() >= 500, "{case}: {error:?}");
+            store.heal();
+            h.runtime.shutdown().await?;
+
+            let h = launch(store.clone(), "memory:").await?;
+            assert_eq!(settle(&h, "alice", &id).await?, [Written, Written]);
+            let writes = store.writes.load(SeqCst);
+            assert_eq!(settle(&h, "alice", &id).await?, [Written, Written]);
+            assert_eq!(store.writes.load(SeqCst), writes, "{case}: settled");
+            let log = store.log(id.as_str()).await;
+            assert_eq!(log.len(), 1, "{case}");
+            assert!(log[0].body.starts_with("Conference convened"), "{case}");
+            for committee in ["ios", "web"] {
+                assert_eq!(store.invites(committee).await.len(), 1, "{case}");
+            }
+            h.runtime.shutdown().await?;
+        }
+    }
+    Ok(())
+}
+
+/// Seat 0 was invited by 0.4.0 and marked. Seat 1 was offline then. Seat 2 is
+/// pending without a mark, so 0.4.0 may have invited it.
+#[tokio::test]
+async fn settling_invites_the_late_seat_of_a_0_4_0_record() -> Result<()> {
+    let store = FaultStore::new();
+    let old = json!({
+        "id": "conf-legacy", "topic": "Old", "convener": "senator::lead",
+        "state": "convening", "floor": sins::FloorState::default(),
+        "created_at": "2026-01-01T00:00:00Z", "invited_indices": [0],
+        "seats": [
+            {"target": "ios::senator::bob", "committee": "ios", "status": {"state": "pending"}},
+            {"target": "web::senator::scout", "committee": "web", "status": {"state": "absent"}},
+            {"target": "home::senator::bob", "committee": "home", "status": {"state": "pending"}}
+        ]
+    });
+    let slot = "conference:conf-legacy";
+    store.inner.put_registry(slot, Some(old)).await?;
+    let h = seeded(&store).await?;
+    let id = ConferenceId::new("conf-legacy")?;
+    let writes = store.writes.load(SeqCst);
+    let delivery = settle(&h, "alice", &id).await?;
+    assert_eq!(delivery, [Written, AwaitingPresence, NotSent]);
+    assert_eq!(store.writes.load(SeqCst), writes);
+
+    let _online = connect(&h, "web", "scout").await?;
+    for _ in 0..2 {
+        let delivery = settle(&h, "alice", &id).await?;
+        assert_eq!(delivery, [Written, Written, NotSent]);
+        assert_eq!(store.writes.load(SeqCst), writes + 2);
+    }
+    assert_eq!(store.invites("web").await.len(), 1);
+    for committee in ["ios", "home"] {
+        assert!(store.invites(committee).await.is_empty(), "{committee}");
+    }
+    assert!(
+        store.log(id.as_str()).await.is_empty(),
+        "no opening is owed"
+    );
+    h.runtime.shutdown().await?;
+    Ok(())
+}
+
 // Review probes for S9.7.5. Each states the property it checks. The ignored
 // one fails and says why.
 
@@ -816,6 +1074,9 @@ async fn probe_a_stranger_cannot_tell_whether_a_key_is_in_use() -> Result<()> {
                 .await
                 .err(),
             conference::escalate(ctx.clone(), carol(), room(), body(json!({ "from": me })))
+                .await
+                .err(),
+            conference::settle_invites(ctx.clone(), carol(), id.clone())
                 .await
                 .err(),
         ];
