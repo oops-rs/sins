@@ -112,6 +112,9 @@ session on dispatch. Only the host's local person identity can call
    that grant can be used again, even if the same Chair returns. A restart
    within the tenure keeps the grant. A retry of the issue keeps the first
    tenure and is refused after it ends. Use a fresh ID for the next tenure.
+   The tenure is the one in office when the committee's writer handles the
+   issue, not when the person confirmed the terms. If the Chair left and
+   returned in between, the grant binds the new tenure.
 4. Read a fresh delegation permit for the root or child immediately before
    work and check it with `allows` against the stored event. A receipt or
    event alone cannot establish current authority. Revoke the personal ID
@@ -134,7 +137,16 @@ and needs a fresh ID. `revoke_grant` rejects an ID that never arrived.
 
 A grant from `issue_tenure_grant` stays listed after its tenure ends, though no
 slot can be used again. The listing does not say which call issued a grant.
-Record the kind in the host's own receipt.
+Record the kind in the host's own receipt. The end of the tenure does not
+delete the terms. While they are unexpired, the Secretary session still
+cannot act as an ordinary delegated worker on other tasks, as with any
+personal grant it holds. Call `revoke_grant` to restore ordinary worker use.
+Dismissing the session or the grant's expiry has the same effect.
+
+A call to `issue_tenure_grant` that is cancelled or times out while it waits
+for the committee's writer issues nothing, and its ID stays unused. Once the
+writer has begun to store the grant it finishes, and `list_grants` waits for
+it. A caller that went away at that point finds the grant in the listing.
 
 Hosts must handle four boundaries themselves:
 
