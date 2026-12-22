@@ -506,6 +506,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn registry_prefixes_match_exactly_in_key_order() -> Result<(), LogError> {
+        let keys = [
+            "a",
+            "a%:x",
+            "a:",
+            "a:1",
+            "a:10",
+            "a:2",
+            "a:\u{10ffff}",
+            "a;",
+            "b:李:1",
+            "b:李:2",
+            "b:李四:1",
+        ];
+        for &url in TEST_STORES {
+            let store = connect(url).await?;
+            for key in keys.iter().rev() {
+                assert!(store.insert_registry(key, serde_json::json!(key)).await?);
+            }
+            for prefix in ["", "a", "a:", "a:1", "a%", "A", "b:李", "b:李:", "c"] {
+                let found = store.registry(prefix).await?;
+                assert!(found.iter().all(|(key, value)| value == key));
+                let found: Vec<_> = found.iter().map(|(key, _)| key.as_str()).collect();
+                let expected: Vec<_> = keys
+                    .into_iter()
+                    .filter(|key| key.starts_with(prefix))
+                    .collect();
+                assert_eq!(found, expected, "{url} {prefix:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn registry_batches_are_atomic_and_replayable() -> Result<(), LogError> {
         let entry = |key: &str, value: u8| (format!("batch:{key}"), serde_json::json!(value));
         for &url in TEST_STORES {

@@ -183,3 +183,80 @@ async fn an_existing_reader_loses_access_when_a_committee_becomes_private()
     server.runtime.shutdown().await?;
     Ok(())
 }
+
+/// A name counts its letters and its bytes differently outside ASCII. SQLite
+/// once compared the two, and listed nothing for such a person.
+#[tokio::test]
+async fn a_name_outside_ascii_finds_its_own_secretary_work()
+-> Result<(), Box<dyn std::error::Error>> {
+    use host::ops::secretary_work::{put_session, reminders, work};
+    use sins::secretary_work::{
+        SecretaryWorkOp, SecretaryWorkReply, SecretaryWorkRequest, SecretaryWorkUpdate,
+        SetSecretarySession,
+    };
+    use sins::{EventId, SeatedAgent, SenatorName};
+
+    for url in ["memory:", "sqlite::memory:"] {
+        let name = Name::new("架构师")?;
+        let desk: SenatorName = "codex-desk".parse()?;
+        let roster = RosterConfig {
+            principals: vec![Principal::new(name.clone())],
+            agents: vec![SeatedAgent::new(desk.clone(), name.clone())],
+            ..Default::default()
+        };
+        let tokens = vec![sins::engine::TokenConfig::with_token(
+            name.clone(),
+            "test-only",
+        )];
+        let hosted: host::Hosted<(), ()> = host::launch(
+            Server::builder(
+                ServerConfig::new(roster, tokens),
+                sins::storage::connect(url).await?,
+            ),
+            Some(name.clone()),
+            BTreeSet::from([name.clone()]),
+            |_| Ok(()),
+            async { Ok(()) },
+        )
+        .await?;
+        let ctx = &hosted.requests;
+        let local = hosted.local.as_ref().ok_or("no local identity")?;
+        let person = || local.identify(ctx);
+        let ask = async |operation| {
+            let request = SecretaryWorkRequest {
+                actor: name.as_str().parse().unwrap(),
+                principal: None,
+                operation,
+            };
+            work(ctx.clone(), person().unwrap(), Ok(request)).await
+        };
+        let session = SetSecretarySession {
+            senator: desk.clone(),
+            appointed: true,
+        };
+        put_session(ctx.clone(), person()?, Ok(name.to_string()), Ok(session)).await?;
+        let item = EventId::new();
+        ask(SecretaryWorkOp::Create {
+            id: item.clone(),
+            title: "review".into(),
+            thread: None,
+        })
+        .await?;
+        ask(SecretaryWorkOp::Change {
+            item,
+            id: EventId::new(),
+            update: SecretaryWorkUpdate::Assign { to: desk.clone() },
+        })
+        .await?;
+        let SecretaryWorkReply::List { items, .. } =
+            ask(SecretaryWorkOp::List { after: None }).await?
+        else {
+            return Err("not a list".into());
+        };
+        assert_eq!(items.len(), 1, "{url}");
+        let due = reminders(ctx.clone(), person()?, Ok(vec![desk])).await?;
+        assert_eq!(due.len(), 1, "{url}");
+        hosted.runtime.shutdown().await?;
+    }
+    Ok(())
+}
