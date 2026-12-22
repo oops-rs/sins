@@ -298,7 +298,7 @@ Import `sins::procedure` or use the prelude. For example, given a client and a c
 | Identity | `Identify`, `WhoAmI`, `ReadDirectory`, `ReadFederationMemory`, `ReadPresence`, `SendHeartbeat`, `ListAliases`, `ListCommitteeAliases`, `AssignAlias`, `DeleteAlias`, `ResolveName` |
 | Memory | `ReadMemory`, `SearchEvents`, `ReadBrief`, `LatestCheckpoint`, `GetCursor`, `PutCursor` |
 | Seats | `GetSeat`, `SetSeat`, `GetSeatPolicy`, `SetSeatPolicy`, `ListBotSeats`, `SetBotSeat`, `SetArchive`, `GetVisibility`, `SetVisibility`, `ListSeatGrants` |
-| Tasks | `ReadThreads`, `PreviewDelegation`, `ReadDelegation`, `ReadBatchContext`, `TaskCommand` |
+| Tasks | `ReadThreads`, `PreviewDelegation`, `ReadDelegation`, `AcceptHandoff`, `ReadBatchContext`, `TaskCommand` |
 
 A public committee opens on its first accepted event. Use SetVisibility for a private committee. Membership, seat ownership and live participation are separate. Establish chair and worker participation with SendHeartbeat or an agent subscription. Setting a chair or posting a note alone does not establish both participants.
 

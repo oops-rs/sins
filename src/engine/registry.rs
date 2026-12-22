@@ -11,6 +11,7 @@
 //! | `secretary-team:<person>` | `["<coding-session>", ...]`, in order |
 //! | `personal-id:<id>` | permanent reservation pointing to a secretary session |
 //! | `personal-grants:<session>` | personal grants for this session |
+//! | `secretary-scope:<secretary>` | a [`ScopeRecord`]: the latest change of the committees it covers |
 //! | `child:<name>` | a [`ChildSenate`] |
 //! | `note:<key>` | `true`: a start note already said once |
 //! | `committee-aliases` | `{"<committee>": {"<alias>": "<agent>"}}` ([`CommitteeAliases`]) |
@@ -19,12 +20,12 @@
 //! Configuration seeds the roster; what was registered at runtime is
 //! loaded over it at start.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::alias::CommitteeAliases;
 use crate::api::{ChildSenate, ExecutionProxyGrant};
 use crate::storage::{LogError, LogStore};
-use crate::{Name, SenatorName};
+use crate::{CommitteeId, EventId, Name, SenatorName};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -78,6 +79,7 @@ pub(crate) const NOTE: &str = "note:";
 pub(crate) const APPEND_RECEIPT: &str = "append-receipt:";
 const INTELLIGENT_GRANT: &str = "intelligent-grant:";
 const APPOINTED_AUTHORITY: &str = "appointed-authority";
+const SECRETARY_SCOPE: &str = "secretary-scope:";
 
 /// These records are written through the server's checked operations. A
 /// component's generic Hub storage must not grant or revoke authority.
@@ -94,6 +96,7 @@ pub(crate) fn is_privileged(key: &str) -> bool {
         APPEND_RECEIPT,
         "sins:federation:",
         INTELLIGENT_GRANT,
+        SECRETARY_SCOPE,
         "order-intake-grant:",
         "personal-id:",
         "personal-grants:",
@@ -184,6 +187,54 @@ pub(crate) async fn put_appointed_authority(
 ) -> Result<(), LogError> {
     store
         .put_registry(APPOINTED_AUTHORITY, Some(Value::Bool(on)))
+        .await
+}
+
+/// The latest change of the committees one secretary covers, kept so that an
+/// interrupted one resumes. Who covers what is read from the logs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ScopeRecord {
+    pub id: EventId,
+    pub by: SenatorName,
+    pub committees: BTreeSet<CommitteeId>,
+    /// Every committee has recorded it. Nothing resumes it after that.
+    pub done: bool,
+    /// Changes before this one. A late retry of one must not undo this one.
+    #[serde(default)]
+    pub earlier: Vec<EventId>,
+}
+
+pub(crate) async fn scopes(
+    store: &dyn LogStore,
+) -> Result<Vec<(SenatorName, ScopeRecord)>, LogError> {
+    Ok(entries(store, SECRETARY_SCOPE)
+        .await?
+        .into_iter()
+        .filter_map(|(secretary, record)| Some((secretary, record?)))
+        .collect())
+}
+
+#[cfg(feature = "host")]
+pub(crate) async fn scope(
+    store: &dyn LogStore,
+    secretary: &SenatorName,
+) -> Result<Option<ScopeRecord>, LogError> {
+    store
+        .registry_value(&format!("{SECRETARY_SCOPE}{secretary}"))
+        .await?
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| LogError::Corrupt(format!("the scope of {secretary}: {e}")))
+}
+
+pub(crate) async fn put_scope(
+    store: &dyn LogStore,
+    secretary: &SenatorName,
+    record: &ScopeRecord,
+) -> Result<(), LogError> {
+    let value = serde_json::to_value(record).map_err(|e| LogError::Invalid(e.to_string()))?;
+    store
+        .put_registry(&format!("{SECRETARY_SCOPE}{secretary}"), Some(value))
         .await
 }
 

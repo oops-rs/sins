@@ -142,7 +142,9 @@ fn child_named(state: &Context, path: &SenatePath, locator: &Locator) -> Option<
 ///   service's) stays on its own committee addressed to the Speaker's
 ///   desk, which forwards it, refuses it, or leaves it for the Speaker.
 ///   An agent's question or ordinary note to the other committee's chair
-///   opens a discussion directly in the two committees.
+///   opens a discussion directly in the two committees. So does a request
+///   between two appointed chairs one secretary covers, which the receiving
+///   chair accepts or not.
 /// - In a child Senate registered here: addressed to that child's
 ///   Speaker's office for the committee, `<child>::<committee>::speaker`.
 /// - Elsewhere (above, or a Senate unknown here): an agent's goes to the
@@ -246,6 +248,16 @@ pub(crate) async fn append_routed(
                     set_intended(&mut event, &locator);
                     if let Some(receipt) =
                         super::joint::route(&state.hub, &event, &committee, &address).await?
+                    {
+                        return Ok(receipt);
+                    }
+                    if address == Address::Chair
+                        && let Some(receipt) =
+                            // Boxed: every append would carry its size otherwise.
+                            Box::pin(chair_discussion::request(
+                                &state.hub, roster, &event, &committee,
+                            ))
+                            .await?
                     {
                         return Ok(receipt);
                     }

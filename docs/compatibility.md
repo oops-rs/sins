@@ -188,23 +188,30 @@ credentials on restart, scope checks, request conflicts and single-root
 replay. There is no automatic network enrollment. The stdio test uses direct RPC routes. See [Federation](federation.md)
 for the separate opt-in treaty flow and its verification limits.
 
-### Appointed chairs
+### Appointed chairs and secretaries
 
 The execution mode `appointed` and the `by` and `basis` fields of a chair
-event are new after 0.5.0. No SQLite migration is needed. Chair events written
-by any earlier release still name the chair, but appoint nobody.
+event are new after 0.5.0, and so are `meta.secretary_appointment`,
+`meta.handoff` and `meta.handoff_accepted`. No SQLite migration is needed.
+Chair events written by any earlier release still name the chair, but appoint
+nobody.
 
 - Earlier releases open such a log, keep every event as written and give no
-  permit for work a chair assigned under its appointment.
-- Their typed task view (`ThreadsPage`) cannot decode that work. Raw events
-  decode. Upgrade every client before switching appointed authority on.
+  permit for work a chair assigned under its appointment or accepted from a
+  secretary.
+- Their typed task view (`ThreadsPage`) cannot decode work a chair assigned. Raw
+  events decode. Upgrade every client before switching appointed authority on.
   SINS does not see client versions, so the host has to turn older ones away.
   `Me::appointed_authority` says whether the switch is on.
+- To them a request handed to a chair is an ordinary one that waits for
+  approval.
 - They do not protect an appointed chair. Naming another chair there ends the
-  appointment for good. Otherwise it is in force again after the upgrade.
+  appointment for good. Otherwise it is in force again after the upgrade, and so
+  is a secretary's.
 - Before going back to an earlier release, switch appointed authority off and
   let work under it finish or stop. The earlier release does not know the
-  work was authorized.
+  work was authorized. Remove secretaries too if they should not be in office
+  after the next upgrade.
 
 This version keeps an execution mode or basis it does not know as written, and
 treats it as no authorization. `verification/appointment` runs each published

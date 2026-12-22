@@ -402,6 +402,7 @@ impl ServerBuilder {
             children: RwLock::new(loaded),
             aliases: tokio::sync::RwLock::new(aliases),
             joint_gate: tokio::sync::Mutex::new(()),
+            scope_gate: Arc::default(),
             #[cfg(feature = "host")]
             conference_gate: tokio::sync::Mutex::new(()),
             conference_changes: tokio::sync::watch::channel(()).0,
@@ -449,6 +450,7 @@ impl ServerBuilder {
             hub.migrate_global_aliases()
                 .await
                 .map_err(|e| ServerError::Aliases(e.to_string()))?;
+            hub.resume_secretary_scopes().await;
             hub.catch_up_deterministic_triage().await;
 
             let bound = bind.await?;

@@ -1,6 +1,8 @@
 use super::{ApiFailure, Context, Person, committee_id};
 #[cfg(feature = "host")]
-pub use crate::engine::hub::personal_api::appoint_chair;
+pub use crate::engine::hub::personal_api::{
+    appoint_chair, list_secretary_scopes, set_secretary_scope,
+};
 #[cfg(feature = "host")]
 use crate::{
     Name,

@@ -6,7 +6,10 @@
 //! pass a fresh one.
 
 use crate::engine::chairs::ChairView;
-use crate::{Address, Appointment, Kind, Name, NewEvent, Roster, SenatorKind, SenatorName, meta};
+use crate::{
+    Address, Appointment, AppointmentBasis, Kind, Name, NewEvent, Roster, SenatorKind, SenatorName,
+    meta,
+};
 
 /// An assignment must not carry a second path to authorize work or
 /// speak for the office. Check the current roster on every handoff.
@@ -36,8 +39,42 @@ pub(crate) fn assigns<'a>(
     (chair != worker
         && roster.kind_of(worker) == SenatorKind::Agent
         && roster.owner_of(worker) == Some(owner)
+        && view.secretaries().current(worker).is_none()
         && !privileged(roster, owner, worker))
     .then_some(appointment)
+}
+
+/// The authority `by` has to appoint `chair` on the committee `view` is of.
+/// A secretary moves work through chairs, so it does not appoint itself.
+pub(crate) fn appoints(
+    view: &ChairView,
+    roster: &Roster,
+    by: &Address,
+    chair: &SenatorName,
+) -> Option<AppointmentBasis> {
+    if let Some(basis) = speaker_basis(roster, by) {
+        return Some(basis);
+    }
+    let held = view.secretaries().current(by.as_senator()?)?;
+    (&held.secretary != chair).then(|| AppointmentBasis::Secretary {
+        secretary: held.secretary.clone(),
+        appointment: held.id.clone(),
+    })
+}
+
+/// Whether `chair` may be handed work by `from`: it holds an appointment, and
+/// one person runs both. Another person's agent still needs that person's
+/// consent, which a secretary cannot give.
+pub(crate) fn receives(
+    view: &ChairView,
+    roster: &Roster,
+    from: &SenatorName,
+    chair: &SenatorName,
+) -> bool {
+    from != chair
+        && view.appointment().is_some_and(|a| &a.chair == chair)
+        && roster.owner_of(from).is_some()
+        && roster.owner_of(from) == roster.owner_of(chair)
 }
 
 /// The author and worker of a plain request from one senator to another: the
@@ -57,6 +94,7 @@ pub(crate) fn plain_request(event: &NewEvent) -> Option<(&SenatorName, &SenatorN
         meta::BATCH_DISPATCH,
         meta::ACTION_DISPATCH,
         meta::ORDER_RUN,
+        meta::HANDOFF,
     ]
     .iter()
     .any(|key| event.meta.contains_key(*key));
@@ -73,6 +111,14 @@ pub(crate) fn plain_request(event: &NewEvent) -> Option<(&SenatorName, &SenatorN
 pub(crate) fn speaker(roster: &Roster, by: &Address) -> Option<SenatorName> {
     let by = by.as_senator()?;
     (roster.office()?.desk_owner() == Some(by)).then(|| by.clone())
+}
+
+/// The basis of what the Speaker appoints, saying whether its session decided.
+pub(crate) fn speaker_basis(roster: &Roster, by: &Address) -> Option<AppointmentBasis> {
+    speaker(roster, by).map(|speaker| AppointmentBasis::Speaker {
+        session: roster.is_agent(&speaker),
+        speaker,
+    })
 }
 
 /// A grant an authenticated operation was admitted on, besides the

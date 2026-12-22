@@ -532,6 +532,18 @@ fn reject_server_provenance(event: &NewEvent, as_speaker: bool) -> Result<(), Ap
             "joint provenance is issued by the server",
         ));
     }
+    if let Some(key) = [
+        meta::SECRETARY_APPOINTMENT,
+        meta::HANDOFF,
+        meta::HANDOFF_ACCEPTED,
+    ]
+    .iter()
+    .find(|key| event.meta.contains_key(**key))
+    {
+        return Err(ApiFailure::forbidden(format!(
+            "meta.{key} is written by the server when it checks a secretary's appointment"
+        )));
+    }
     if event.meta.contains_key(meta::CHAIR_DISCUSSION) {
         return Err(ApiFailure::forbidden(format!(
             "meta.{} is set by the server for cross-committee chair discussions",

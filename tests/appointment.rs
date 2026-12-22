@@ -8,7 +8,7 @@ use sins::{
     CommitteeSeatAction, DelegationPermit, Event, EventId, ExecutionAuthMode, ExecutionAuthPayload,
     Kind, Name, NewEvent, Principal, RosterConfig, SeatedAgent, SenatorName, Seq, StatusPayload,
     StatusState,
-    api::{ChairInfo, Heartbeat, SetCommitteeSeat, SetSecretaries},
+    api::{AppointChair, ChairInfo, Heartbeat, SetCommitteeSeat, SetSecretaries},
     engine::{
         ApiFailure, Server, ServerConfig, TokenConfig, assembly,
         host::{self, ops::roles::appoint_chair, procedure::invoke},
@@ -42,6 +42,16 @@ fn request(from: &str, to: &str) -> NewEvent {
         "build it",
     )
     .with_to(vec![Address::senator(&seat(to))])
+}
+
+fn appointing(chair: &str) -> AppointChair {
+    AppointChair {
+        id: EventId::new(),
+        committee: committee(),
+        senator: seat(chair),
+        acted_by: None,
+        expected: None,
+    }
 }
 
 impl Senate {
@@ -108,7 +118,7 @@ impl Senate {
         let from = Address::senator(&seat(agent));
         let note = NewEvent::new(committee(), Kind::Note, from, "ready");
         let ctx = &self.0.requests;
-        invoke(ctx, &self.remote(owner), None, AppendEvent(note)).await?;
+        Box::pin(invoke(ctx, &self.remote(owner), None, AppendEvent(note))).await?;
         let beat = Heartbeat {
             agent: seat(agent),
             dir: None,
@@ -120,7 +130,7 @@ impl Senate {
             hosted: None,
         };
         let beat = SendHeartbeat(committee(), beat);
-        invoke(ctx, &self.remote(owner), None, beat).await?;
+        Box::pin(invoke(ctx, &self.remote(owner), None, beat)).await?;
         Ok(())
     }
 
@@ -130,27 +140,34 @@ impl Senate {
             senator: seat(chair),
             acted_by: None,
         };
-        invoke(&self.0.requests, &self.remote(who), None, put).await
+        Box::pin(invoke(&self.0.requests, &self.remote(who), None, put)).await
     }
 
     async fn appoint(&self, chair: &str) -> Reply<ChairInfo> {
-        appoint_chair(&self.0.requests, &self.local(), &committee(), seat(chair)).await
+        let done = appoint_chair(&self.0.requests, &self.local(), appointing(chair)).await?;
+        Ok(done.chair)
     }
 
     async fn chair(&self) -> Result<ChairInfo> {
         let read = GetChair(committee());
-        Ok(invoke(&self.0.requests, &self.remote("alice"), None, read).await?)
+        Ok(Box::pin(invoke(&self.0.requests, &self.remote("alice"), None, read)).await?)
     }
 
     async fn send(&self, event: NewEvent) -> Reply<Event> {
         let append = AppendEvent(event);
-        let sent = invoke(&self.0.requests, &self.remote("alice"), None, append).await?;
+        let sent = Box::pin(invoke(
+            &self.0.requests,
+            &self.remote("alice"),
+            None,
+            append,
+        ))
+        .await?;
         Ok(sent.event)
     }
 
     async fn permit(&self, seq: Seq) -> Reply<Option<DelegationPermit>> {
         let read = ReadDelegation(committee(), seq);
-        invoke(&self.0.requests, &self.remote("alice"), None, read).await
+        Box::pin(invoke(&self.0.requests, &self.remote("alice"), None, read)).await
     }
 
     async fn unseat(&self, agent: &str) -> Result {
@@ -163,7 +180,13 @@ impl Senate {
             keep_alias: false,
         };
         let change = SetSeat(committee(), change);
-        invoke(&self.0.requests, &self.remote("alice"), None, change).await?;
+        Box::pin(invoke(
+            &self.0.requests,
+            &self.remote("alice"),
+            None,
+            change,
+        ))
+        .await?;
         Ok(())
     }
 }
@@ -218,7 +241,7 @@ async fn only_the_speaker_in_person_appoints_or_replaces() -> Result {
     for who in ["alice", "bob"] {
         let person = s.remote(who);
         assert!(
-            appoint_chair(ctx, &person, &committee(), seat("next"))
+            appoint_chair(ctx, &person, appointing("next"))
                 .await
                 .is_err()
         );
@@ -402,6 +425,7 @@ fn the_stored_shape_is_fixed() -> Result {
     payload.by = Some(seat("alice"));
     payload.basis = Some(AppointmentBasis::Speaker {
         speaker: seat("alice"),
+        session: false,
     });
     assert_eq!(
         payload.value(),

@@ -203,6 +203,9 @@ pub struct ChairInfo {
     /// Work stamped with an ended one was authorized when it was assigned.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub appointments: Vec<crate::Appointment>,
+    /// Every secretary the Speaker appointed for this committee, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secretaries: Vec<crate::SecretaryAppointment>,
 }
 
 impl ChairInfo {
@@ -210,6 +213,94 @@ impl ChairInfo {
     pub fn appointment(&self) -> Option<&crate::Appointment> {
         self.appointments.last().filter(|a| a.ended.is_none())
     }
+
+    /// What to show whoever decides on a chair, and to send back as
+    /// [`AppointChair::expected`].
+    pub fn state(&self) -> crate::ChairState {
+        crate::ChairState {
+            chair: self.chair.clone(),
+            latest: self.appointments.last().cloned(),
+        }
+    }
+
+    /// The appointment `secretary` holds on this committee now.
+    pub fn secretary(&self, secretary: &SenatorName) -> Option<&crate::SecretaryAppointment> {
+        crate::secretary::current(&self.secretaries, secretary)
+    }
+}
+
+/// Appoint `senator` chair of `committee`, with authority to assign its work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppointChair {
+    /// Reuse it to retry. A retry returns what the first call did and never
+    /// appoints again, even after that appointment has ended.
+    pub id: crate::EventId,
+    pub committee: CommitteeId,
+    pub senator: SenatorName,
+    /// The agent session that decided: a secretary of the committee, or a
+    /// Speaker that is an agent. The host vouches for it. `None`: the calling
+    /// person decided, as the Speaker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acted_by: Option<SenatorName>,
+    /// The state the decision was made on ([`ChairInfo::state`]). The call is
+    /// refused when the committee's log says otherwise by then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected: Option<crate::ChairState>,
+}
+
+/// What an [`AppointChair`] came to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct AppointedChair {
+    /// The appointment the call made, or the one it found in force and kept.
+    /// On a retry it may have ended since.
+    pub appointment: crate::Appointment,
+    /// The committee's chair now.
+    pub chair: ChairInfo,
+}
+
+/// The whole set of committees `secretary` is to cover, as the Speaker
+/// confirmed it. An empty set dismisses it.
+///
+/// Reuse `id` to retry. Committees that gain it record `id` as its
+/// appointment there; one it already covers keeps the appointment it has.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetSecretaryScope {
+    pub id: crate::EventId,
+    pub secretary: SenatorName,
+    pub committees: Vec<CommitteeId>,
+    /// The Speaker's own session, when the Speaker is an agent. The host
+    /// vouches for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acted_by: Option<SenatorName>,
+}
+
+/// Which committees a secretary covers, read from their logs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SecretaryScope {
+    pub secretary: SenatorName,
+    /// The latest change asked for.
+    pub change: crate::EventId,
+    pub committees: Vec<(CommitteeId, crate::SecretaryAppointment)>,
+    /// Committees that have not recorded that change yet. Until one that
+    /// loses the secretary leaves this list, it still acts there.
+    pub pending: Vec<PendingScope>,
+    /// Chairs it appointed on committees it no longer covers. They stay in
+    /// office until the Speaker or another secretary replaces them.
+    pub chairs: Vec<(CommitteeId, crate::Appointment)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct PendingScope {
+    pub committee: CommitteeId,
+    /// Whether the secretary is to be removed there, rather than added.
+    pub removal: bool,
+    /// Why the last attempt failed, when there was one since the server
+    /// started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// `PUT .../chair`: make `senator` the committee's chair. Allowed for a

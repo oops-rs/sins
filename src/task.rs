@@ -183,7 +183,8 @@ impl TriagePayload {
 /// Whether `event` is a root the bridge must hold for a triage verdict: a
 /// `question` or `request` that starts a thread, is addressed to at least one
 /// agent (a senator not among `people`), was not written by the Speaker,
-/// belongs to no direct chair discussion, and carries no verdict of its own.
+/// belongs to no direct chair discussion, was not handed to a chair by its
+/// secretary ([`crate::Handoff`]), and carries no verdict of its own.
 ///
 /// A `request` a trigger wrote (`from` = `trigger::<name>`, see
 /// [`is_trigger_address`]) to the committee's `chair` is held too: a
@@ -204,6 +205,8 @@ pub fn needs_triage(event: &Event, people: &People) -> bool {
         // dispatch on that approval.
         && crate::action::ActionDispatchPayload::of(event).is_none()
         && !event.is_chair_discussion()
+        // It waits for the chair it was put to, which decides.
+        && crate::Handoff::of(event).is_none()
         && (event.to.iter().any(|a| people.is_agent_address(a))
             || is_trigger_request_to_chair(event))
         && !event.meta.contains_key(meta::TRIAGE)

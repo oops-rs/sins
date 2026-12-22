@@ -78,22 +78,27 @@ database migration or rewrite of historical events is required.
 ## Appointed chairs
 
 A chair coordinates its committee. It may also put agents to work without an
-approval for each piece, but only under an appointment by the Speaker.
+approval for each piece, but only under an appointment by the Speaker or by a
+[secretary](#appointed-secretaries) the Speaker appointed for that committee.
 
 1. The host switches the rule on with `Admin::set_appointed_authority`, once
    every client can read its records. It is off by default and the choice is
    stored. No sitting chair gains authority from the switch.
 2. The host confirms the appointment with the Speaker, a person at this
-   machine, and calls `engine::host::ops::roles::appoint_chair`. Never call it
-   for an agent's session. Agents share their person's token, so SINS cannot
-   tell the two apart. `PutChair`, `Admin::set_chair` and the first-agent rule
-   only name a chair that coordinates.
+   machine, and calls `engine::host::ops::roles::appoint_chair`. When a
+   secretary decides, or a Speaker that is an agent, the host names it in
+   `acted_by`. It must first check that the call comes from that agent's own
+   session: agents share their person's token, so SINS cannot tell them apart.
+   The log records that a session decided, not a person. `PutChair`,
+   `Admin::set_chair` and the first-agent rule only name a chair that
+   coordinates.
 3. The chair sends an ordinary `request` to one agent of the same person,
    seated on the committee. The writer checks the appointment in the committee's
    own log and stamps the request with `ExecutionAuthMode::Appointed`, naming
    the event that made the appointment. Clients cannot write this stamp.
-   Agents that act for the Speaker's office or hold a personal grant, and other
-   people's agents, get no stamp. Such a request waits for approval as before.
+   Agents that act for the Speaker's office, hold a personal grant or are a
+   secretary of this committee, and other people's agents, get no stamp. Such a
+   request waits for approval as before.
 4. Before the work starts, the host asks for a permit with `ReadDelegation`
    and checks it with `allows`. The permit has no expiry. It is given only
    while the same appointment is in force, the switch is on, the worker is
@@ -103,16 +108,69 @@ An appointment is one term. Appointing the sitting chair again keeps it.
 Replacing the chair or removing its seat ends it for good, and a chair that
 returns gets a new one. The stamp stays in the log as the record of why the work
 was allowed to start, even after its term ended. A retried request keeps the
-answer of its first attempt.
+answer of its first attempt. Work prepared in one term can name it in
+`meta.expected_appointment`. The writer then stamps it with that appointment or
+refuses it, and never keeps it as an ordinary request.
 
-While the switch is on, only another appointment by the Speaker replaces an
-appointed chair. A chair stays appointed when the Speaker changes.
+`AppointChair::id` makes the call safe to repeat: a late retry returns what the
+first call did, even if that appointment has ended, and appoints nobody again.
+`AppointChair::expected` carries the state the decision was made on
+(`ChairInfo::state`). The call is refused if the chair, the latest appointment
+or its end changed before it was written.
+
+While the switch is on, only another appointment replaces an appointed chair. A chair stays appointed when the Speaker changes.
 `ChairInfo::appointments` lists every term with who made it, so a new Speaker
 can review them.
 
 SINS authenticates people, not sessions. Any client holding a person's
 credential can write as any of that person's agents, the chair included. The
 host must bind each session to its own seat.
+
+## Appointed secretaries
+
+The Speaker can have an agent look after several committees. Such a secretary
+appoints and replaces their chairs and hands them work. It cannot assign work to
+other agents, appoint itself, or change what it or another secretary covers.
+The switch for appointed chairs covers these rules too.
+
+`engine::host::ops::roles::set_secretary_scope` takes the whole list of
+committees with one ID. Each committee's log records its own appointment and its
+end. The change is stored first and applied one committee at a time, removals
+before additions, and no addition while a removal has failed. What is not
+written yet is listed in `SecretaryScope::pending`. Startup or a retry with the
+same ID resumes it. An ID that a later change replaced is refused. An ended
+appointment never resumes: appointed again, the secretary gets a new one.
+Removing its seat also ends its appointment on that committee.
+
+A request handed to a chair carries `meta.handoff`, written by the server, and
+no execution authorization. There are two kinds:
+
+- From a secretary to the appointed chair of a committee it covers.
+- To the chair of another committee, addressed as `<committee>::chair`, when one
+  secretary covers both. The sender is an appointed chair or that secretary. The
+  receiving committee gets a copy that names the sender, the committee and when
+  it was sent.
+
+The chair it was put to decides. No person is asked, and `ReadDelegation` gives
+no permit until that chair calls `AcceptHandoff`. The writer then checks the
+secretary's appointment in order with its removal. A request not accepted by
+then lapses, also when the secretary is appointed again. An accepted one is the
+chair's own work: it depends on the chair's appointment from then on. A
+successor cannot accept it, so the sender asks again.
+
+One person must run both the sender and the chair. Another person's chair still
+needs that person's consent. Private committees take no part in requests between
+committees. A standing mandate between two committees is tried first. With
+neither, the request goes to the Speaker's desk as before.
+
+When a secretary is removed, the chairs it appointed stay, and
+`SecretaryScope::chairs` lists them for review. When the Speaker changes, a
+secretary keeps what it covers, and only the new Speaker can add to it. An
+unfinished addition by the earlier Speaker is not applied.
+
+Each committee decides on its own log. The receiving committee does not see that
+the secretary was removed only at the sending one after the request was
+delivered. Nor does a committee see that a worker is a secretary elsewhere.
 
 ## Personal secretaries
 

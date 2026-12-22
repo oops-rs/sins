@@ -3,7 +3,8 @@ use super::{AppendEvent, ops};
 use crate::api::{AppendResponse, ThreadOperation, ThreadsPage, ThreadsQuery};
 use crate::delegation::AuthorizationPreview;
 use crate::{
-    Address, BatchContext, BatchContextQuery, CommitteeId, DelegationPermit, EventId, Seq,
+    Address, BatchContext, BatchContextQuery, CommitteeId, DelegationPermit, EventId, SenatorName,
+    Seq,
 };
 
 /// Read the task board visible to the caller.
@@ -34,6 +35,21 @@ procedure!(ReadDelegation => Option<DelegationPermit>, |input, ctx, p, caller|
         Ok(input.0.to_string()),
         Ok(ops::common::DelegationQuery { seq: input.1 }),
     )
+);
+
+/// Take on, as `chair`, the request a secretary or another committee's chair
+/// handed to it at `root` ([`Handoff`](crate::Handoff)). Refused once that
+/// secretary no longer covers the committee. Accepting twice is safe and
+/// returns the first acceptance.
+///
+/// [`ReadDelegation`] gives a permit for the request only after this.
+pub struct AcceptHandoff {
+    pub committee: CommitteeId,
+    pub root: Seq,
+    pub chair: SenatorName,
+}
+procedure!(AcceptHandoff => AppendResponse, |input, ctx, p, caller|
+    ops::common::accept_handoff(ctx, p, caller, input.committee, input.root, input.chair)
 );
 
 /// Read both histories and current roster needed for a dispatch check.

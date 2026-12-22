@@ -1,4 +1,5 @@
-//! Opens a log that holds a chair's appointment and the work it assigned.
+//! Opens a log that holds a chair's appointment, the work it assigned, a
+//! secretary's appointment and the requests it handed over.
 //! Built by `run.py` against published releases (feature `old`) and this
 //! checkout. `<probe> <act> <directory>` prints one JSON object of what it saw.
 use serde_json::{Value, json};
@@ -23,7 +24,7 @@ async fn open(dir: &Path) -> Result<(host::Hosted<(), ()>, Arc<sins::Admin>)> {
     let owner = Name::new("alice")?;
     let roster = RosterConfig {
         principals: vec![Principal::new(owner.clone())],
-        agents: ["lead", "worker"]
+        agents: ["lead", "worker", "clerk"]
             .map(|s| SeatedAgent::new(s.parse().unwrap(), owner.clone()))
             .into(),
         speaker: Some("senator::alice".parse()?),
@@ -49,6 +50,20 @@ fn seen<T>(result: std::result::Result<T, ApiFailure>, value: impl FnOnce(T) -> 
     result.map_or_else(|e| json!(e.status()), value)
 }
 
+#[cfg(not(feature = "old"))]
+async fn accept(
+    ctx: &host::ops::Context,
+    owner: &host::ops::Person,
+    root: &Event,
+) -> std::result::Result<(), ApiFailure> {
+    let accept = sins::engine::procedure::AcceptHandoff {
+        committee: root.committee.clone(),
+        root: root.seq,
+        chair: "lead".parse().unwrap(),
+    };
+    invoke(ctx, owner, None, accept).await.map(|_| ())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
@@ -60,10 +75,11 @@ async fn main() -> Result<()> {
     let committee = CommitteeId::new("ios")?;
     let lead: SenatorName = "lead".parse()?;
     let worker: SenatorName = "worker".parse()?;
+    let clerk: SenatorName = "clerk".parse()?;
     let mut out = serde_json::Map::new();
 
-    // Both agents take their seats again after each restart.
-    for agent in [&lead, &worker] {
+    // The agents take their seats again after each restart.
+    for agent in [&lead, &worker, &clerk] {
         if act == "seed" {
             let from = Address::senator(agent);
             let note = NewEvent::new(committee.clone(), Kind::Note, from, "ready");
@@ -80,14 +96,42 @@ async fn main() -> Result<()> {
         "build it",
     );
     request.to = vec![Address::senator(&worker)];
+    let mut handed = request.clone();
+    handed.id = EventId::new();
+    handed.from = Address::senator(&clerk);
+    handed.to = vec![Address::senator(&lead)];
 
     #[cfg(not(feature = "old"))]
     if act == "seed" {
         _admin.set_appointed_authority(true).await?;
-        host::ops::roles::appoint_chair(ctx, &owner, &committee, lead.clone()).await?;
+        let chair = sins::api::AppointChair {
+            id: EventId::new(),
+            committee: committee.clone(),
+            senator: lead.clone(),
+            acted_by: None,
+            expected: None,
+        };
+        host::ops::roles::appoint_chair(ctx, &owner, chair).await?;
         let work = invoke(ctx, &owner, None, AppendEvent(request.clone())).await?;
+        let scope = sins::api::SetSecretaryScope {
+            id: EventId::new(),
+            secretary: clerk.clone(),
+            committees: vec![committee.clone()],
+            acted_by: None,
+        };
+        let scope = host::ops::roles::set_secretary_scope(ctx, &owner, scope).await?;
+        assert!(scope.pending.is_empty());
+        let accepted = invoke(ctx, &owner, None, AppendEvent(handed.clone())).await?;
+        accept(ctx, &owner, &accepted.event).await?;
+        handed.id = EventId::new();
+        let waiting = invoke(ctx, &owner, None, AppendEvent(handed.clone())).await?;
+        let both = [accepted.event, waiting.event];
+        fs::write(dir.join("handed.json"), serde_json::to_vec(&both)?)?;
         let page = ReadThreads(committee.clone(), ThreadsQuery::default());
         let page = invoke(ctx, &owner, None, page).await?;
+        let all = ReadEvents(committee.clone(), Default::default());
+        let all = invoke(ctx, &owner, None, all).await?.events;
+        fs::write(dir.join("events.json"), serde_json::to_vec(&all)?)?;
         fs::write(dir.join("threads.json"), serde_json::to_vec(&page)?)?;
         fs::write(dir.join("work.json"), serde_json::to_vec(&work.event)?)?;
     }
@@ -98,8 +142,14 @@ async fn main() -> Result<()> {
     let page = ReadEvents(committee.clone(), Default::default());
     let page = invoke(ctx, &owner, None, page).await?;
     assert!(!page.has_more);
-    let stored = page.events.iter().find(|e| e.id == work.id).unwrap();
-    out.insert("kept".into(), json!(serde_json::to_value(stored)? == raw));
+    let written: Vec<Value> = serde_json::from_slice(&fs::read(dir.join("events.json"))?)?;
+    let kept = page
+        .events
+        .iter()
+        .zip(&written)
+        .all(|(e, w)| json!(e) == *w);
+    let kept = kept && page.events.len() >= written.len();
+    out.insert("kept".into(), json!(kept));
     out.insert("events".into(), json!(page.events.len()));
     let threads = ReadThreads(committee.clone(), ThreadsQuery::default());
     let threads = invoke(ctx, &owner, None, threads).await?;
@@ -107,6 +157,32 @@ async fn main() -> Result<()> {
     out.insert("authorized".into(), json!(task.execution_auth.is_some()));
     let permit = invoke(ctx, &owner, None, ReadDelegation(committee.clone(), seq)).await;
     out.insert("permit".into(), seen(permit, |p| json!(p.is_some())));
+    let handoffs: [Event; 2] = serde_json::from_slice(&fs::read(dir.join("handed.json"))?)?;
+    for (event, name) in handoffs.iter().zip(["accepted", "waiting"]) {
+        let read = ReadDelegation(committee.clone(), event.seq);
+        let permit = invoke(ctx, &owner, None, read).await;
+        out.insert(
+            format!("permit {name}"),
+            seen(permit, |p| json!(p.is_some())),
+        );
+    }
+    // Only the last reader of a copy accepts: the driver compares permits.
+    #[cfg(not(feature = "old"))]
+    if act == "accept" {
+        let secretary = invoke(
+            ctx,
+            &owner,
+            None,
+            sins::engine::procedure::GetChair(committee.clone()),
+        )
+        .await?;
+        out.insert(
+            "secretary".into(),
+            json!(secretary.secretary(&clerk).is_some()),
+        );
+        let done = accept(ctx, &owner, &handoffs[1]).await;
+        out.insert("accept".into(), seen(done, |()| json!("ok")));
+    }
     let view = fs::read(dir.join("threads.json"))?;
     let view = serde_json::from_slice::<ThreadsPage>(&view).is_ok();
     out.insert("decodes view".into(), json!(view));
@@ -117,6 +193,10 @@ async fn main() -> Result<()> {
         let again = invoke(ctx, &owner, None, AppendEvent(request.clone())).await;
         let same = |r: sins::api::AppendResponse| json!(r.duplicate && r.event == work);
         out.insert("retry".into(), seen(again, same));
+        handed.id = handoffs[1].id.clone();
+        let again = invoke(ctx, &owner, None, AppendEvent(handed)).await;
+        let same = |r: sins::api::AppendResponse| json!(r.duplicate && r.event == handoffs[1]);
+        out.insert("handed retry".into(), seen(again, same));
         request.id = EventId::new();
         let fresh = invoke(ctx, &owner, None, AppendEvent(request)).await?.event;
         out.insert(

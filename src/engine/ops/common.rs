@@ -238,6 +238,26 @@ pub async fn delegation_preview(
         budget,
     })
 }
+pub(in crate::engine) async fn accept_handoff(
+    state: &Context,
+    person: &Person,
+    caller: Option<&crate::CommitteeId>,
+    committee: crate::CommitteeId,
+    root: crate::Seq,
+    chair: crate::SenatorName,
+) -> Result<crate::api::AppendResponse, ApiFailure> {
+    person.check(state)?;
+    super::require_committee(&committee)?;
+    state
+        .require_committee_access(person, &committee, caller)
+        .await?;
+    state.act_as(person, &chair).await?;
+    let accepted = state.hub.accept_handoff(&committee, root, chair).await?;
+    Ok(crate::api::AppendResponse {
+        event: accepted.event,
+        duplicate: accepted.duplicate,
+    })
+}
 pub async fn delegation(
     state: Context,
     person: Person,

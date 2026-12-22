@@ -21,8 +21,8 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    Address, Appointment, Awaiting, ChairFold, ChairSource, DocketItem, Event, Kind, People,
-    PickPayload, SenatorName, Seq,
+    Address, Appointment, Awaiting, ChairFold, ChairSource, ChairState, DocketItem, Event, Kind,
+    People, PickPayload, SecretaryFold, SenatorName, Seq,
 };
 
 /// Whether `event` is a root that waits on the chair.
@@ -36,6 +36,7 @@ fn awaits_chair(event: &Event) -> bool {
 #[derive(Debug, Clone)]
 pub(crate) struct ChairView {
     fold: ChairFold,
+    secretaries: SecretaryFold,
     since: Seq,
     people: People,
 }
@@ -44,6 +45,7 @@ impl ChairView {
     pub(crate) fn new(people: People) -> Self {
         Self {
             fold: ChairFold::new(),
+            secretaries: SecretaryFold::default(),
             since: Seq::ZERO,
             people,
         }
@@ -59,6 +61,7 @@ impl ChairView {
         }
         let prior = self.chair().map(|(seat, _)| seat.clone());
         self.fold.observe(event);
+        self.secretaries.observe(event);
         if let Some(agent) = self.people.as_agent(&event.from) {
             self.fold.observe_agent(agent, event.seq);
         }
@@ -80,6 +83,19 @@ impl ChairView {
     /// Every appointment on this committee, oldest first.
     pub(crate) fn appointments(&self) -> &[Appointment] {
         self.fold.appointments()
+    }
+
+    /// What a decision about the chair is made on.
+    pub(crate) fn state(&self) -> ChairState {
+        ChairState {
+            chair: self.chair().map(|(chair, _)| chair.clone()),
+            latest: self.appointments().last().cloned(),
+        }
+    }
+
+    /// Who may appoint this committee's chair besides the Speaker.
+    pub(crate) fn secretaries(&self) -> &SecretaryFold {
+        &self.secretaries
     }
 
     /// The chair and how it was found; `None` for a committee with no

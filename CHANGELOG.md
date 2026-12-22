@@ -2,7 +2,11 @@
 
 ## Unreleased (0.6.0)
 
-- The Speaker can appoint a chair that may put its person's agents to work without an approval for each piece. The committee writer records the appointment with the work it allows, and refuses new starts once the appointment ends. This is off until a host turns it on with `Admin::set_appointed_authority`. Appoint with `engine::host::ops::roles::appoint_chair`. See [appointed chairs](docs/architecture.md#appointed-chairs) and the [upgrade and downgrade limits](docs/compatibility.md#appointed-chairs).
+- The Speaker can appoint a chair that may put its person's agents to work without an approval for each piece. The committee writer records the appointment with the work it allows, and refuses new starts once the appointment ends. This is off until a host turns it on with `Admin::set_appointed_authority`. Appoint with `engine::host::ops::roles::appoint_chair`. See [appointed chairs](docs/architecture.md#appointed-chairs) and the [upgrade and downgrade limits](docs/compatibility.md#appointed-chairs-and-secretaries).
+- `AppointChair` carries an ID that makes a retry safe and, if wanted, the state the decision was made on. A late retry never appoints again. Work can name the appointment it was prepared under in `meta.expected_appointment`, and is refused under any other.
+- A Speaker that is an agent can appoint in its own session, which the host vouches for. The log says that a session decided.
+- The Speaker can appoint secretaries for named committees with `engine::host::ops::roles::set_secretary_scope`. A secretary appoints their chairs and hands them requests. A chair may start on one once it accepts it with `AcceptHandoff`. See [appointed secretaries](docs/architecture.md#appointed-secretaries).
+- Chairs of committees that share a secretary can send each other requests without the Speaker's desk. The receiving chair decides.
 - While it is on, `PutChair`, `join_as_chair` and `Admin::set_chair` cannot replace an appointed chair. They never give a chair authority.
 - An execution mode this version does not know no longer fails to decode. It is kept as written and authorizes nothing.
 
@@ -11,7 +15,7 @@
 - `DelegationPermit::expires_at` is now `Option<DateTime<Utc>>`. It is `None` for work under an appointment, which lasts until the appointment ends.
 - `ExecutionAuthMode` gains `Appointed` and `Unknown`. `ThreadSummary::execution_auth` can hold an unknown mode, so ask `ThreadSummary::is_authorized` instead of testing whether it is present.
 - `ExecutionAuthMode`, `ThreadSummary`, `DelegationPermit`, `ChairInfo` and `ChairPayload` are non-exhaustive. Build a `ChairPayload` with `ChairPayload::new`.
-- `ChairInfo` gains `appointments` and `Me` gains `appointed_authority`.
+- `ChairInfo` gains `appointments` and `secretaries`, and `Me` gains `appointed_authority`.
 
 ## 0.5.0 (2026-12-22)
 

@@ -3,8 +3,8 @@
 //! same id even after a timeout, a server restart, or a change of chair.
 
 use crate::{
-    Address, Appended, CommitteeId, Event, EventId, Kind, Locator, NewEvent, Origin, Roster, Seq,
-    meta,
+    Address, Appended, CommitteeId, Event, EventId, Handoff, HandoffSource, Kind, Locator,
+    NewEvent, Origin, Roster, Seq, meta,
 };
 use serde_json::Value;
 
@@ -12,8 +12,11 @@ use super::ApiFailure;
 use crate::engine::hub::ServerHub;
 
 pub(crate) fn can_start(roster: &Roster, event: &NewEvent) -> bool {
+    matches!(event.kind, Kind::Question | Kind::Note) && opens(roster, event)
+}
+
+fn opens(roster: &Roster, event: &NewEvent) -> bool {
     event.thread.is_none()
-        && matches!(event.kind, Kind::Question | Kind::Note)
         && event.on_behalf_of.is_none()
         && discussion_meta_only(event, meta::INTENDED)
         && event.meta.contains_key(meta::INTENDED)
@@ -36,6 +39,67 @@ pub(crate) async fn start(
         .ok_or_else(id_conflict)?;
     append_copy(hub, &receipt.event, &target, recorded.address(), None).await?;
     Ok(receipt)
+}
+
+/// Put a request to the chair of another committee, when one secretary covers
+/// both. `None` when none does: it goes to the desk like any other. The
+/// receiving chair decides whether to accept it.
+///
+/// Both writers check the secretary against their own log. The one here is
+/// only looked up to choose which to name.
+pub(crate) async fn request(
+    hub: &ServerHub,
+    roster: &Roster,
+    event: &NewEvent,
+    target: &CommitteeId,
+) -> Result<Option<Appended>, ApiFailure> {
+    let Some(from) = event.from.as_senator() else {
+        return Ok(None);
+    };
+    if event.kind != Kind::Request || !opens(roster, event) {
+        return Ok(None);
+    }
+    // A retry finishes what the first attempt recorded, and nothing else.
+    let sent = hub.joint_event(&event.committee, &event.id).await?;
+    let (handoff, pinned) = if let Some(root) = sent {
+        let Some(handoff) = Handoff::of(&root) else {
+            return Ok(None);
+        };
+        (handoff, pinned_chair(&root).ok_or_else(id_conflict)?)
+    } else {
+        if !hub.appointed_authority() {
+            return Ok(None);
+        }
+        let (here, there) = (hub.chair(&event.committee).await?, hub.chair(target).await?);
+        let Some(chair) = there.appointment().map(|a| a.chair.clone()) else {
+            return Ok(None);
+        };
+        let by_chair = here.appointment().is_some_and(|a| &a.chair == from);
+        let shared = here.secretaries.iter().find_map(|a| {
+            (a.ended.is_none() && (by_chair || &a.secretary == from))
+                .then(|| Some((a, there.secretary(&a.secretary)?)))?
+        });
+        let Some((ours, theirs)) = shared.filter(|_| {
+            &chair != from
+                && roster.owner_of(from).is_some()
+                && roster.owner_of(from) == roster.owner_of(&chair)
+        }) else {
+            return Ok(None);
+        };
+        let mut handoff = Handoff::new(ours.secretary.clone(), ours.id.clone(), None);
+        handoff.receiving = Some(theirs.id.clone());
+        (
+            handoff,
+            Locator::at(hub.senate_path(), target.clone(), Address::Senator(chair)),
+        )
+    };
+    if pinned.committee() != Some(target) {
+        return Err(id_conflict());
+    }
+    let event = event.clone().with_meta(meta::HANDOFF, handoff.value());
+    let receipt = append_receipt(hub, event, pinned.to_string().into()).await?;
+    append_copy(hub, &receipt.event, target, pinned.address(), None).await?;
+    Ok(Some(receipt))
 }
 
 fn pinned_chair(root: &Event) -> Option<Locator> {
@@ -226,6 +290,29 @@ async fn append_copy(
     .with_meta(meta::CHAIR_DISCUSSION, Value::Bool(true))
     .with_meta(meta::ORIGIN, origin.value());
     copy.thread = thread;
+    if let Some(sent) = Handoff::of(source) {
+        // Both appointments are the ones it was sent under, so a delivery
+        // finished late never rests on a newer one. The receiving writer
+        // checks its own. A copy already delivered stays as it is.
+        let delivered = hub.joint_event(committee, &copy.id).await?.is_some();
+        let here = hub.chair(&source.committee).await?;
+        if !delivered
+            && here
+                .secretary(&sent.secretary)
+                .is_none_or(|a| a.id != sent.appointment)
+        {
+            return Err(ApiFailure::conflict(format!(
+                "{} no longer covers {}, so this request was not delivered",
+                sent.secretary, source.committee
+            )));
+        }
+        let there = sent.receiving.ok_or_else(id_conflict)?;
+        let origin = HandoffSource::new(source, sent.appointment);
+        copy = copy.with_meta(
+            meta::HANDOFF,
+            Handoff::new(sent.secretary, there, Some(origin)).value(),
+        );
+    }
     // Only discussion content crosses. In particular a client's metadata
     // never becomes a control field on an event written by the committee.
     copy.refs.clone_from(&source.refs);

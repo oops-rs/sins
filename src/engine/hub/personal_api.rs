@@ -1,5 +1,6 @@
 //! Trusted local host operations for person-appointed sessions.
-use super::{CommitteeMsg, log_error};
+use super::{Appoint, CommitteeMsg, log_error};
+use crate::api::{AppointChair, AppointedChair};
 use crate::engine::{
     ops::{self, ApiFailure, Context, Person},
     personal,
@@ -20,27 +21,134 @@ fn local(ctx: &Context, person: &Person) -> Result<(), ApiFailure> {
     Ok(())
 }
 
-/// Appoint `senator` chair of `committee` with authority to assign its work
-/// to the agents of the same person, without an approval for each piece. Only
-/// the Speaker, a person here, may. The host calls this after confirming it
-/// with them, never for an agent's session: agents share their person's token,
-/// so SINS cannot tell the two apart. [`PutChair`](crate::procedure::PutChair)
-/// names a chair without this authority.
+/// Appoint a chair with authority to assign its committee's work to the agents
+/// of the same person, without an approval for each piece.
 ///
-/// Appointing the sitting chair again is safe and keeps its appointment.
+/// The Speaker may, and so may a secretary the Speaker appointed for that
+/// committee ([`set_secretary_scope`]), though not itself. `person` is at this
+/// machine and is either the Speaker or whoever runs the agent named in
+/// [`acted_by`](AppointChair::acted_by).
+///
+/// The host calls this after confirming it with the Speaker, or after
+/// checking that the call comes from that agent's own session. Never let one
+/// session act for another: all agents of a person share their token, so SINS
+/// cannot tell them apart. [`PutChair`](crate::procedure::PutChair) names a
+/// chair without this authority.
+///
+/// Appointing the sitting chair again keeps its appointment.
 pub async fn appoint_chair(
     ctx: &Context,
     person: &Person,
-    committee: &crate::CommitteeId,
-    senator: SenatorName,
-) -> Result<crate::api::ChairInfo, ApiFailure> {
-    person.check(ctx)?;
-    local(ctx, person)?;
+    change: AppointChair,
+) -> Result<AppointedChair, ApiFailure> {
+    let by = decided_by(ctx, person, change.acted_by.as_ref()).await?;
+    let committee = &change.committee;
     ops::require_committee(committee)?;
     ctx.require_committee_access(person, committee, None)
         .await?;
-    let by = Address::senior(&person.0);
-    Ok(ctx.hub.appoint_chair(committee, senator, by).await?)
+    let appoint = Appoint {
+        id: change.id,
+        expected: change.expected,
+    };
+    Ok(ctx
+        .hub
+        .appoint_chair(committee, change.senator, Address::senator(&by), appoint)
+        .await?)
+}
+
+/// Who decides: `person`, or the session of theirs the host vouches for.
+async fn decided_by(
+    ctx: &Context,
+    person: &Person,
+    session: Option<&SenatorName>,
+) -> Result<SenatorName, ApiFailure> {
+    person.check(ctx)?;
+    local(ctx, person)?;
+    let roster = ctx.hub.roster_now();
+    let Some(session) = session else {
+        let principal = roster.principal(&person.0);
+        return principal
+            .map(|p| p.path())
+            .ok_or_else(|| ApiFailure::forbidden("a person of this Senate is required"));
+    };
+    let session = ctx.hub.primary_name(session, None).await?;
+    if !roster.is_agent(&session) || roster.owner_of(&session) != Some(&person.0) {
+        return Err(ApiFailure::forbidden(format!(
+            "{session} is not an agent {} runs",
+            person.0
+        )));
+    }
+    Ok(session)
+}
+
+/// Make `change.committees` everything `change.secretary` covers. Only the
+/// Speaker may: a person here, once the host has confirmed the whole list with
+/// them, or a Speaker that is an agent, in its own session.
+///
+/// Each committee records its part in its own log, removals first. A
+/// committee that has not yet is listed in [`SecretaryScope::pending`], and a
+/// removal has taken effect only once its committee has left that list. Retry
+/// with the same ID to resume; the server also resumes when it starts. Once a
+/// later change is stored, an earlier ID is refused.
+///
+/// Removing a secretary keeps the chairs it appointed and lists them.
+///
+/// [`SecretaryScope::pending`]: crate::api::SecretaryScope::pending
+pub async fn set_secretary_scope(
+    ctx: &Context,
+    person: &Person,
+    change: crate::api::SetSecretaryScope,
+) -> Result<crate::api::SecretaryScope, ApiFailure> {
+    let by = speaker_here(ctx, person, change.acted_by.as_ref()).await?;
+    let secretary = ctx.hub.primary_name(&change.secretary, None).await?;
+    if !change.committees.is_empty()
+        && (!ctx.hub.roster_now().is_agent(&secretary) || ctx.hub.built_in() == Some(&secretary))
+    {
+        return Err(ApiFailure::bad_request(format!(
+            "{secretary} is not an agent seated in this Senate"
+        )));
+    }
+    for committee in &change.committees {
+        ops::require_committee(committee)?;
+        ctx.require_committee_access(person, committee, None)
+            .await?;
+        if !ctx.hub.committee_exists(committee).await? {
+            return Err(ApiFailure::not_found(format!(
+                "unknown committee {committee}"
+            )));
+        }
+    }
+    let record = crate::engine::registry::ScopeRecord {
+        id: change.id,
+        by,
+        committees: change.committees.into_iter().collect(),
+        done: false,
+        earlier: Vec::new(),
+    };
+    Ok(ctx.hub.set_secretary_scope(secretary, record).await?)
+}
+
+/// Every secretary the Speaker appointed and what it covers now. An
+/// appointment whose `by` is not the present Speaker was made by an earlier
+/// one: it stands until this Speaker changes it, or confirms it with
+/// [`set_secretary_scope`].
+pub async fn list_secretary_scopes(
+    ctx: &Context,
+    person: &Person,
+    acted_by: Option<&SenatorName>,
+) -> Result<Vec<crate::api::SecretaryScope>, ApiFailure> {
+    speaker_here(ctx, person, acted_by).await?;
+    Ok(ctx.hub.secretary_scopes().await?)
+}
+
+async fn speaker_here(
+    ctx: &Context,
+    person: &Person,
+    acted_by: Option<&SenatorName>,
+) -> Result<SenatorName, ApiFailure> {
+    let by = decided_by(ctx, person, acted_by).await?;
+    crate::engine::authority::speaker(&ctx.hub.roster_now(), &Address::senator(&by))
+        .ok_or_else(|| ApiFailure::forbidden("only the Speaker decides what a secretary covers"))
 }
 
 /// The checks every issue starts with. The Chair read here is the only one
@@ -228,10 +336,10 @@ pub async fn dispatch(
 mod tests {
     use super::*;
     use crate::engine::{Server, ServerConfig, TokenConfig, host, registry};
-    use crate::{Name, Principal, RosterConfig, SeatedAgent};
+    use crate::{Name, Principal, RosterConfig, SeatedAgent, Seq};
     use tokio::sync::oneshot::{self, Receiver};
 
-    type Reply = Receiver<Result<(), LogError>>;
+    type Reply<T = ()> = Receiver<Result<T, LogError>>;
 
     /// Messages reach the writer in the order they are sent here, before any
     /// is handled: the order of a bound issue and a chair change is exact.
@@ -284,14 +392,14 @@ mod tests {
             max_children: 0,
         };
         let writer = hub.writer(&committee).await?;
-        let seat = |senator: &SenatorName| -> Reply {
+        let seat = |senator: &SenatorName| -> Reply<Seq> {
             let (reply, done) = oneshot::channel();
             let (senator, by) = (senator.clone(), Address::Committee);
             let (locale, reply) = (hub.locale, reply.into());
             let message = CommitteeMsg::SetChair {
                 senator,
                 by,
-                appoint: false,
+                appoint: None,
                 locale,
                 reply,
             };

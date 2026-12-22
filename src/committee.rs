@@ -7,3 +7,4 @@ pub mod duty;
 pub mod external_bot_seat;
 pub mod managed;
 pub mod roster;
+pub mod secretary;

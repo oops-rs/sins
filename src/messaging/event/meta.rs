@@ -144,6 +144,21 @@ pub const CHAIR_DISCUSSION: &str = "chair_discussion";
 /// `note` from `committee`, written by the server: the committee's
 /// chair, set explicitly ([`ChairPayload`](crate::chair::ChairPayload)).
 pub const CHAIR: &str = "chair";
+/// On a `request` a chair assigns: the id of the appointment it was prepared
+/// under. The server stores it as an assignment under that appointment or
+/// refuses it, and never keeps it as an ordinary request.
+pub const EXPECTED_APPOINTMENT: &str = "expected_appointment";
+/// `note` from `committee`, written by the server: a secretary's appointment
+/// to this committee, or its end
+/// ([`SecretaryPayload`](crate::secretary::SecretaryPayload)).
+pub const SECRETARY_APPOINTMENT: &str = "secretary_appointment";
+/// On a `request` a secretary or another committee's chair put to this
+/// committee's chair ([`Handoff`](crate::secretary::Handoff)). Written by
+/// the server only.
+pub const HANDOFF: &str = "handoff";
+/// On the `status` by which a chair accepted a [`HANDOFF`]: the id of the
+/// chair's own appointment. Written by the server only.
+pub const HANDOFF_ACCEPTED: &str = "handoff_accepted";
 /// On an event `from: speaker`: the senator who acted for the Speaker's
 /// office (the Speaker itself, or which secretary), as a name.
 pub const ACTED_BY: &str = "acted_by";

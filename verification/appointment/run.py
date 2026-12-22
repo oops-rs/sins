@@ -1,5 +1,5 @@
-"""What published releases do with a log that holds an appointed chair and the
-work it assigned, and what this checkout makes of it afterwards (Python 3.11+,
+"""What published releases do with a log that holds an appointed chair, the work
+it assigned and the requests its secretary handed it, and what this checkout makes of it afterwards (Python 3.11+,
 offline)."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -48,16 +48,19 @@ def probe(binary: Path, act: str, case: Path) -> dict:
 def expected(version: str | None, act: str) -> tuple[dict, dict]:
     """What the release sees, and what this checkout sees afterwards."""
     new = version is None
-    there = {"kept": True, "authorized": new, "permit": new, "decodes view": new}
+    there = {"kept": True, "authorized": new, "permit": new, "decodes view": new,
+             "permit accepted": new, "permit waiting": False}
     if act == "use":
         # A retry must return the first receipt or be refused, never file twice.
-        there |= {"retry": True if new else 409, "new work stamped": new, "child": 403}
+        there |= {"retry": True if new else 409, "handed retry": True if new else 409, "new work stamped": new, "child": 403}
     if act == "rechair":
         # Only this version protects an appointed chair. A release that does not
         # know of appointments ends the term by naming someone else.
         there |= {"name worker": 400 if new else "ok", "name lead": "ok"}
     ended = act == "rechair" and not new
-    return there, {"kept": True, "authorized": True, "permit": not ended, "decodes view": True}
+    return there, {"kept": True, "authorized": True, "permit": not ended, "decodes view": True,
+                   "permit accepted": not ended, "permit waiting": False, "secretary": True,
+                   "accept": 400 if ended else "ok"}
 
 
 def check(name: str, act: str, seen: tuple[dict, dict], want: tuple[dict, dict]):
@@ -84,7 +87,7 @@ def main(out: Path):
         for act in ("read", "use", "rechair"):
             case = out / f"{name}-{act}"
             shutil.copytree(seed, case)
-            seen = probe(binary, act, case), probe(binaries[None], "read", case)
+            seen = probe(binary, act, case), probe(binaries[None], "accept", case)
             observed[case.name] = {"there": seen[0], "after": seen[1]}
             (out / "observed.json").write_text(json.dumps(observed, indent=1) + "\n")
             try:

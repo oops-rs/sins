@@ -23,6 +23,7 @@ mod chairs;
 mod config;
 mod delegation;
 pub mod embedded;
+mod handoffs;
 #[cfg(feature = "host")]
 pub mod host;
 mod hub;

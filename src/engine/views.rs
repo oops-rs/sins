@@ -6,6 +6,7 @@
 
 use crate::engine::chairs::ChairView;
 use crate::engine::delegation::Index;
+use crate::engine::handoffs::Handoffs;
 use crate::roster::People;
 use crate::{
     ArchiveFold, CommitteeSeatChange, CommitteeSeats, Event, ExternalBotSeatFold, SeatPolicyFold,
@@ -16,6 +17,7 @@ pub(crate) struct CommitteeViews {
     pub seats: CommitteeSeats,
     pub chair: ChairView,
     pub delegations: Index,
+    pub handoffs: Handoffs,
     /// Whether the committee is archived ([`crate::CommitteeArchive`]).
     pub archive: ArchiveFold,
     /// Whether the committee is private and who may access it
@@ -34,6 +36,7 @@ impl CommitteeViews {
             seats: CommitteeSeats::default(),
             chair: ChairView::new(people),
             delegations: Index::default(),
+            handoffs: Handoffs::default(),
             archive: ArchiveFold::default(),
             visibility: VisibilityFold::default(),
             seat_policy: SeatPolicyFold::default(),
@@ -48,6 +51,7 @@ impl CommitteeViews {
             CommitteeSeatChange::of(event).filter(|change| self.seats.apply(change, event.seq));
         self.chair.observe(event);
         self.delegations.observe(event);
+        self.handoffs.observe(event);
         self.archive.observe(event);
         self.visibility.observe(event);
         self.seat_policy.observe(event);

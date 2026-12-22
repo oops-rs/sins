@@ -48,7 +48,7 @@ use ractor::rpc::CallResult;
 use ractor::{ActorRef, MessagingErr};
 use tokio::sync::{broadcast, mpsc};
 
-use crate::engine::actors::committee::CommitteeMsg;
+use crate::engine::actors::committee::{Appoint, CommitteeMsg};
 use crate::engine::actors::presence::{ConnId, Presence};
 use crate::engine::actors::proxy::ProxyMsg;
 use crate::engine::actors::supervisor::{Registry, SupervisorMsg};
@@ -68,6 +68,7 @@ pub mod orders;
 #[cfg(feature = "host")]
 pub(crate) mod personal_api;
 pub(crate) mod secretary;
+mod secretary_scope;
 #[cfg(feature = "host")]
 mod secretary_work;
 pub(super) mod server;
@@ -134,6 +135,8 @@ pub struct ServerHub {
     children: RwLock<BTreeMap<Name, ChildSenate>>,
     aliases: tokio::sync::RwLock<CommitteeAliases>,
     pub(crate) joint_gate: tokio::sync::Mutex<()>,
+    /// Serializes changes of which committees a secretary covers.
+    scope_gate: Arc<tokio::sync::Mutex<()>>,
     #[cfg(feature = "host")]
     conference_gate: tokio::sync::Mutex<()>,
     conference_changes: tokio::sync::watch::Sender<()>,
@@ -959,6 +962,7 @@ impl ServerHub {
             chair: found.map(|(s, _)| s.clone()),
             source: found.map(|(_, how)| how),
             appointments: cached.fold.appointments().to_vec(),
+            secretaries: cached.fold.secretaries().appointments().to_vec(),
         })
     }
 
@@ -979,6 +983,22 @@ impl ServerHub {
         Ok(())
     }
 
+    /// The committee's chair accepts a request handed to it.
+    pub(crate) async fn accept_handoff(
+        &self,
+        committee: &CommitteeId,
+        root: Seq,
+        chair: SenatorName,
+    ) -> Result<Appended, HubError> {
+        self.ask_writer(committee, |reply| CommitteeMsg::AcceptHandoff {
+            root,
+            chair: chair.clone(),
+            reply,
+        })
+        .await?
+        .map_err(log_error)
+    }
+
     /// Make `senator` the committee's chair. The writer records and addresses
     /// the handover in one note carrying [`meta::CHAIR`]. The caller has
     /// checked who may set the chair.
@@ -997,7 +1017,8 @@ impl ServerHub {
         senator: SenatorName,
         by: Address,
     ) -> Result<ChairInfo, HubError> {
-        self.write_chair(committee, senator, by, false).await
+        self.write_chair(committee, senator, by, None).await?;
+        self.chair(committee).await
     }
 
     #[cfg(feature = "host")]
@@ -1006,8 +1027,20 @@ impl ServerHub {
         committee: &CommitteeId,
         senator: SenatorName,
         by: Address,
-    ) -> Result<ChairInfo, HubError> {
-        self.write_chair(committee, senator, by, true).await
+        appoint: Appoint,
+    ) -> Result<crate::api::AppointedChair, HubError> {
+        let seq = self
+            .write_chair(committee, senator, by, Some(appoint))
+            .await?;
+        let chair = self.chair(committee).await?;
+        // The one in force right after that event, made by it or kept.
+        let appointment = chair
+            .appointments
+            .iter()
+            .find(|a| a.since <= seq && a.ended.is_none_or(|end| end > seq))
+            .cloned()
+            .ok_or_else(|| HubError::Unavailable("the appointment is not readable yet".into()))?;
+        Ok(crate::api::AppointedChair { appointment, chair })
     }
 
     async fn write_chair(
@@ -1015,8 +1048,8 @@ impl ServerHub {
         committee: &CommitteeId,
         senator: SenatorName,
         by: Address,
-        appoint: bool,
-    ) -> Result<ChairInfo, HubError> {
+        appoint: Option<Appoint>,
+    ) -> Result<Seq, HubError> {
         let senator = self.primary_name(&senator, Some(committee)).await?;
         if !self.seats.snapshot().knows(&senator) {
             return Err(HubError::Rejected(format!(
@@ -1027,13 +1060,12 @@ impl ServerHub {
         self.ask_writer(committee, |reply| CommitteeMsg::SetChair {
             senator: senator.clone(),
             by: by.clone(),
-            appoint,
+            appoint: appoint.clone(),
             locale: self.locale,
             reply,
         })
         .await?
-        .map_err(log_error)?;
-        self.chair(committee).await
+        .map_err(log_error)
     }
 
     /// This Senate's name.

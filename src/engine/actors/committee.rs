@@ -89,6 +89,25 @@ pub(crate) fn seat_command(
         .with_meta("seat_request", serde_json::json!(request))
 }
 
+#[derive(Clone)]
+pub(crate) struct Appoint {
+    /// The event's own id, so a retry finds what the first call wrote.
+    pub id: EventId,
+    pub expected: Option<crate::ChairState>,
+}
+
+#[derive(Clone)]
+pub(crate) enum SecretaryChange {
+    Appoint {
+        id: EventId,
+        secretary: SenatorName,
+        by: SenatorName,
+    },
+    End {
+        secretary: SenatorName,
+    },
+}
+
 pub(crate) enum CommitteeMsg {
     /// Check a bearer before handling a queued mutation. The original RPC
     /// ports have different reply types, some without an error variant.
@@ -112,9 +131,22 @@ pub(crate) enum CommitteeMsg {
         senator: SenatorName,
         by: Address,
         /// Appoint it with authority to assign work, not just name it.
-        appoint: bool,
+        appoint: Option<Appoint>,
+        locale: Locale,
+        reply: RpcReplyPort<Result<Seq, LogError>>,
+    },
+    /// Record that a secretary the Speaker chose covers this committee, or no
+    /// longer does. Nothing is written when the log already says so.
+    SetSecretary {
+        change: SecretaryChange,
         locale: Locale,
         reply: RpcReplyPort<Result<(), LogError>>,
+    },
+    /// The chair accepts the request handed to it at `root`.
+    AcceptHandoff {
+        root: Seq,
+        chair: SenatorName,
+        reply: RpcReplyPort<Result<Appended, LogError>>,
     },
     /// Register a live stream for `agent`. Replies with the proxy that owns it
     /// once every later commit is guaranteed to reach `sender`.
@@ -555,15 +587,23 @@ impl CommitteeState {
     /// neither gain authority nor lose what it had.
     async fn stamp_assignment(&self, event: &mut NewEvent) -> Result<(), LogError> {
         use crate::engine::authority::{assigns, plain_request};
-        if !self.may_be_assignment(event) {
+        let expected = event.meta.get(crate::meta::EXPECTED_APPOINTMENT).cloned();
+        if expected.is_none() && !self.may_be_assignment(event) {
             return Ok(());
         }
         let view = &self.views.chair;
+        let lapsed = || {
+            LogError::Invalid(
+                "the appointment this work was prepared under does not cover it now".into(),
+            )
+        };
         let Some((chair, worker)) = plain_request(event) else {
-            return Ok(());
+            return expected.map_or(Ok(()), |_| Err(lapsed()));
         };
         let store = self.args.store.as_ref();
-        let stamp = if let Some(stored) = store.get_by_id(&event.committee, &event.id).await? {
+        let stored = store.get_by_id(&event.committee, &event.id).await?;
+        let first = stored.is_none();
+        let stamp = if let Some(stored) = stored {
             crate::ExecutionAuthPayload::of(&stored)
                 .filter(|auth| matches!(auth.mode, crate::ExecutionAuthMode::Appointed { .. }))
         } else if !self.args.seats.appointed_authority()
@@ -585,6 +625,17 @@ impl CommitteeState {
                     },
                 })
         };
+        if first && let Some(expected) = expected {
+            let named = stamp.as_ref().and_then(|stamp| match &stamp.mode {
+                crate::ExecutionAuthMode::Appointed { appointment, .. } => {
+                    Some(serde_json::json!(appointment))
+                }
+                _ => None,
+            });
+            if named != Some(expected) {
+                return Err(lapsed());
+            }
+        }
         if let Some(stamp) = stamp {
             event
                 .meta
@@ -614,6 +665,305 @@ impl CommitteeState {
             .is_some_and(|owner| self.views.visibility.allows_person(owner))
     }
 
+    /// Whether the thread was archived, refused or taken over after `seq`.
+    async fn closed_after(&self, root: Seq, seq: Seq) -> Result<bool, LogError> {
+        let thread = self.args.store.thread(&self.args.committee, root).await?;
+        Ok(thread.iter().filter(|later| later.seq > seq).any(|later| {
+            later.meta.contains_key(crate::meta::EXECUTION_REFUSED)
+                || crate::StatusPayload::of(later).is_some_and(|s| {
+                    s.state == crate::StatusState::Archived || s.takeover.is_some()
+                })
+        }))
+    }
+
+    /// Whether `event` may carry a [`crate::Handoff`]: the server's copy of a
+    /// request between committees, or a secretary's own to somebody here.
+    fn may_be_handoff(&self, event: &NewEvent) -> bool {
+        if event.meta.contains_key(crate::meta::HANDOFF) {
+            return true;
+        }
+        if event.kind != Kind::Request || event.thread.is_some() {
+            return false;
+        }
+        event.meta.contains_key(crate::meta::CHAIR_DISCUSSION)
+            || crate::engine::authority::plain_request(event).is_some_and(|(from, _)| {
+                let terms = self.views.chair.secretaries().appointments();
+                terms.iter().any(|a| &a.secretary == from)
+            })
+    }
+
+    /// Why a handoff resting on this appointment cannot be sent, received or
+    /// accepted now, if it cannot. `crossing`: another committee takes part.
+    fn handoff_refusal(
+        &self,
+        roster: &crate::Roster,
+        handoff: &crate::Handoff,
+        crossing: bool,
+    ) -> Option<&'static str> {
+        let held = self.views.chair.secretaries().current(&handoff.secretary);
+        if !self.args.seats.appointed_authority() {
+            Some("appointed authority is switched off in this Senate")
+        } else if held.is_none_or(|a| a.id != handoff.appointment)
+            || !self.owner_admitted(roster, &handoff.secretary)
+        {
+            Some("the secretary it rests on no longer covers this committee")
+        } else if self.views.archive.archived().is_some() {
+            Some("this committee is archived")
+        } else if crossing && self.views.visibility.is_private() {
+            Some("a private committee takes no part in requests between committees")
+        } else {
+            None
+        }
+    }
+
+    /// Mark a request a chair may accept, resting on a secretary's
+    /// appointment in this log. A retry takes the mark of the stored request,
+    /// or none. A secretary's request that does not qualify is left as it is,
+    /// to be judged like any other; one between committees is refused.
+    async fn stamp_handoff(&self, event: &mut NewEvent) -> Result<(), LogError> {
+        use crate::engine::authority::{plain_request, receives};
+        if !self.may_be_handoff(event) {
+            return Ok(());
+        }
+        let store = self.args.store.as_ref();
+        let key = crate::meta::HANDOFF;
+        if let Some(stored) = store.get_by_id(&event.committee, &event.id).await? {
+            event.meta.remove(key);
+            if let Some(mark) = stored.meta.get(key) {
+                event.meta.insert(key.into(), mark.clone());
+            }
+            return Ok(());
+        }
+        let refused = |why: &str| Err(LogError::Invalid(why.into()));
+        let roster = self.args.seats.snapshot();
+        let view = &self.views.chair;
+        if let Some(handoff) = crate::Handoff::of_new(event)
+            && event.meta.contains_key(crate::meta::CHAIR_DISCUSSION)
+        {
+            if let Some(why) = self.handoff_refusal(&roster, &handoff, true) {
+                return refused(why);
+            }
+            let sound = match (&event.from, event.to.as_slice()) {
+                (Address::Senator(from), []) => {
+                    handoff.source.is_none()
+                        && handoff.receiving.is_some()
+                        && (from == &handoff.secretary
+                            || view.appointment().is_some_and(|a| &a.chair == from))
+                }
+                (Address::Committee, [Address::Senator(chair)]) => {
+                    handoff.source.is_some()
+                        && event
+                            .on_behalf_of
+                            .as_ref()
+                            .and_then(Address::as_senator)
+                            .is_some_and(|from| receives(view, &roster, from, chair))
+                }
+                _ => false,
+            };
+            return if sound {
+                Ok(())
+            } else {
+                refused("a request between committees goes from one appointed chair to another")
+            };
+        }
+        let Some((from, chair)) = plain_request(event) else {
+            return refused("a request between committees needs a secretary both share");
+        };
+        let Some(held) = view.secretaries().current(from) else {
+            return Ok(());
+        };
+        let handoff = crate::Handoff::new(from.clone(), held.id.clone(), None);
+        if receives(view, &roster, from, chair)
+            && self.accepts_work(chair)
+            && self.handoff_refusal(&roster, &handoff, false).is_none()
+        {
+            event.meta.insert(key.into(), handoff.value());
+        }
+        Ok(())
+    }
+
+    /// The appointment under which `held`'s chair may accept it or work on it.
+    fn handoff_term(
+        &self,
+        roster: &crate::Roster,
+        held: &crate::engine::handoffs::Held,
+    ) -> Option<&crate::Appointment> {
+        let view = &self.views.chair;
+        view.appointment().filter(|_| {
+            self.args.seats.appointed_authority()
+                && self.accepts_work(&held.chair)
+                && self.owner_admitted(roster, &held.chair)
+                && crate::engine::authority::receives(view, roster, &held.from, &held.chair)
+        })
+    }
+
+    /// The chair takes on a request handed to it. Decided here, in order with
+    /// the end of either appointment: once the secretary is removed, what was
+    /// not accepted lapses, and what was accepted is the chair's own work.
+    async fn accept_handoff(
+        &mut self,
+        root: Seq,
+        chair: SenatorName,
+    ) -> Result<Appended, LogError> {
+        let gate = self.args.seats.personal_gate.clone();
+        let _gate = gate.read().await;
+        let refused = |why: &str| Err(LogError::Invalid(format!("request #{root}: {why}")));
+        let Some(held) = self.views.handoffs.get(root).filter(|h| h.chair == chair) else {
+            return refused("it was not handed to this chair");
+        };
+        let roster = self.args.seats.snapshot();
+        let Some(term) = self.handoff_term(&roster, held).map(|a| a.id.clone()) else {
+            return refused("only the chair it was put to accepts it, while appointed");
+        };
+        if let Some((_, seq)) = held.accepted.as_ref().filter(|(under, _)| under == &term)
+            && let Some(event) = self.args.store.get(&self.args.committee, *seq).await?
+        {
+            return Ok(Appended {
+                event,
+                duplicate: true,
+            });
+        }
+        let crossing = held.handoff.source.is_some();
+        if let Some(why) = self.handoff_refusal(&roster, &held.handoff, crossing) {
+            return refused(why);
+        }
+        if self.closed_after(root, root).await? {
+            return refused("its thread is closed");
+        }
+        let status = crate::StatusPayload::new(crate::StatusState::Processing);
+        let event = NewEvent::new(
+            self.args.committee.clone(),
+            Kind::Status,
+            Address::senator(&chair),
+            "",
+        )
+        .in_thread(root)
+        .with_meta(crate::meta::STATUS, serde_json::json!(status))
+        .with_meta(crate::meta::HANDOFF_ACCEPTED, serde_json::json!(term));
+        self.commit(event).await
+    }
+
+    /// Whether the chair may start on a request it accepted. Its own term is
+    /// what counts from then on, not the secretary's.
+    async fn handoff_permit(
+        &self,
+        event: &Event,
+        owner: &Name,
+    ) -> Result<Option<crate::DelegationPermit>, LogError> {
+        let Some(held) = self.views.handoffs.get(event.seq) else {
+            return Ok(None);
+        };
+        if self.closed_after(event.seq, event.seq).await? {
+            return Ok(None);
+        }
+        let roster = self.args.seats.snapshot();
+        let accepted = held.accepted.as_ref().map(|(under, _)| under);
+        Ok(self
+            .handoff_term(&roster, held)
+            .filter(|term| {
+                accepted == Some(&term.id) && roster.owner_of(&held.chair) == Some(owner)
+            })
+            .map(|_| crate::DelegationPermit {
+                event_id: event.id.clone(),
+                grant_id: held.handoff.appointment.clone(),
+                owner: owner.clone(),
+                seat: held.chair.clone(),
+                expires_at: None,
+            }))
+    }
+
+    /// Record a secretary's appointment or its end. The Speaker confirmed the
+    /// change once for every committee it names; what it says about this one
+    /// is settled when this returns `Ok`, whether or not it wrote anything.
+    async fn set_secretary(
+        &mut self,
+        change: SecretaryChange,
+        locale: Locale,
+    ) -> Result<(), LogError> {
+        let gate = self.args.seats.personal_gate.clone();
+        let _gate = gate.read().await;
+        let committee = self.args.committee.clone();
+        let refused = |why: String| Err(LogError::Invalid(why));
+        let held = self.views.chair.secretaries();
+        let (secretary, payload, body) = match change {
+            // Ending one is always possible: it only takes authority away.
+            SecretaryChange::End { secretary } => {
+                let Some(now) = held.current(&secretary) else {
+                    return Ok(());
+                };
+                let payload = crate::SecretaryPayload {
+                    id: now.id.clone(),
+                    secretary: secretary.clone(),
+                    action: crate::SecretaryAction::End,
+                    basis: None,
+                };
+                let who = Address::senator(&secretary).in_text();
+                let body = locale.pick(
+                    format!("{who} 不再是委员会 `{committee}` 的秘书。"),
+                    format!("{who} is no longer secretary of the committee `{committee}`."),
+                );
+                (secretary, payload, body)
+            }
+            SecretaryChange::Appoint { id, secretary, by } => {
+                if !self.args.seats.appointed_authority() {
+                    return refused("appointed authority is switched off in this Senate".into());
+                }
+                let roster = self.args.seats.snapshot();
+                let by = Address::senator(&by);
+                let Some(basis) = crate::engine::authority::speaker_basis(&roster, &by) else {
+                    return refused("only the Speaker appoints a secretary".into());
+                };
+                if let Some(known) = held.appointments().iter().find(|a| a.id == id) {
+                    if known.secretary != secretary {
+                        return refused(format!("{id} already names another appointment"));
+                    }
+                    if known.ended.is_some() {
+                        return Ok(());
+                    }
+                }
+                // One already in office keeps its appointment, so what rests on
+                // it stands. Another Speaker confirming it is worth recording.
+                let id = match held.current(&secretary) {
+                    Some(now) if Some(&now.by) == by.as_senator() => return Ok(()),
+                    Some(now) => now.id.clone(),
+                    None => id,
+                };
+                if roster.kind_of(&secretary) != crate::SenatorKind::Agent
+                    || !self.owner_admitted(&roster, &secretary)
+                {
+                    return refused(format!(
+                        "{secretary} is no agent of a person who may read {committee}"
+                    ));
+                }
+                if self.views.seats.is_unseated(&secretary) {
+                    return refused(format!(
+                        "{secretary} was removed from {committee} and must join it again first"
+                    ));
+                }
+                if self.views.archive.archived().is_some() {
+                    return refused(self.archived_refusal());
+                }
+                let who = Address::senator(&secretary).in_text();
+                let by = by.in_text();
+                let body = locale.pick(
+                    format!("{by} 任命 {who} 为委员会 `{committee}` 的秘书，可任命主席并交办工作。"),
+                    format!("{by} appointed {who} secretary of the committee `{committee}`. It may appoint the chair and hand it work."),
+                );
+                let payload = crate::SecretaryPayload {
+                    id,
+                    secretary: secretary.clone(),
+                    action: crate::SecretaryAction::Appoint,
+                    basis: Some(basis),
+                };
+                (secretary, payload, body)
+            }
+        };
+        let event = NewEvent::new(committee, Kind::Note, Address::Committee, body)
+            .to(Address::senator(&secretary))
+            .with_meta(crate::SecretaryPayload::META_KEY, payload.value());
+        self.commit(event).await.map(|_| ())
+    }
+
     /// Whether work assigned under an appointment may still start. The same
     /// rule as when it was stamped, and the same appointment.
     async fn assignment_permit(
@@ -627,19 +977,9 @@ impl CommitteeState {
             return Ok(None);
         };
         let store = self.args.store.as_ref();
-        let root = event.thread.unwrap_or(event.seq);
-        let closed = store
-            .thread(&self.args.committee, root)
+        if self
+            .closed_after(event.thread.unwrap_or(event.seq), event.seq)
             .await?
-            .iter()
-            .filter(|later| later.seq > event.seq)
-            .any(|later| {
-                later.meta.contains_key(crate::meta::EXECUTION_REFUSED)
-                    || crate::StatusPayload::of(later).is_some_and(|s| {
-                        s.state == crate::StatusState::Archived || s.takeover.is_some()
-                    })
-            });
-        if closed
             || event.from != Address::senator(chair)
             || !self.args.seats.appointed_authority()
             || !self.accepts_work(worker)
@@ -719,6 +1059,10 @@ impl CommitteeState {
         let Some(event) = self.args.store.get(&self.args.committee, seq).await? else {
             return Ok(None);
         };
+        if event.meta.contains_key(crate::meta::HANDOFF) {
+            let _gate = self.args.seats.personal_gate.read().await;
+            return self.handoff_permit(&event, owner).await;
+        }
         let Some(auth) = crate::ExecutionAuthPayload::of(&event) else {
             return Ok(None);
         };
@@ -1327,34 +1671,68 @@ impl CommitteeState {
         &mut self,
         senator: SenatorName,
         by: Address,
-        appoint: bool,
+        appoint: Option<Appoint>,
         locale: Locale,
-    ) -> Result<(), LogError> {
+    ) -> Result<Seq, LogError> {
         // An appointment relies on the switch. Naming a chair must not wait
         // for a personal grant that is being issued.
         let gate = self.args.seats.personal_gate.clone();
-        let _gate = if appoint {
+        let _gate = if appoint.is_some() {
             Some(gate.read().await)
         } else {
             None
         };
         let committee = &self.args.committee;
+        if let Some(Appoint { id, expected }) = &appoint {
+            if let Some(stored) = self.args.store.get_by_id(committee, id).await? {
+                let same = ChairPayload::of(&stored).is_some_and(|chair| {
+                    chair.senator == senator
+                        && chair.basis.is_some()
+                        && chair.by.as_ref() == by.as_senator()
+                });
+                return if same {
+                    Ok(stored.seq)
+                } else {
+                    Err(LogError::Invalid(format!(
+                        "{id} was used for something else"
+                    )))
+                };
+            }
+            if expected
+                .as_ref()
+                .is_some_and(|expected| expected != &self.views.chair.state())
+            {
+                return Err(LogError::Invalid(format!(
+                    "the chair of {committee} changed after this was decided"
+                )));
+            }
+        }
         if self.views.seats.is_unseated(&senator) {
             return Err(LogError::Invalid(format!(
                 "{senator} must explicitly join {committee} before chairing"
             )));
         }
         let roster = self.args.seats.snapshot();
-        let basis = if appoint {
+        let basis = if appoint.is_some() {
             if !self.args.seats.appointed_authority() {
                 return Err(LogError::Invalid(
                     "appointed authority is switched off in this Senate".into(),
                 ));
             }
-            let speaker = crate::engine::authority::speaker(&roster, &by).ok_or_else(|| {
-                LogError::Invalid("only the Speaker appoints a chair with authority".into())
-            })?;
-            Some(crate::AppointmentBasis::Speaker { speaker })
+            let view = &self.views.chair;
+            let basis = crate::engine::authority::appoints(view, &roster, &by, &senator)
+                .filter(|basis| match basis {
+                    crate::AppointmentBasis::Secretary { secretary, .. } => {
+                        self.owner_admitted(&roster, secretary)
+                    }
+                    _ => true,
+                })
+                .ok_or_else(|| {
+                    LogError::Invalid(format!(
+                        "only the Speaker or a secretary of {committee} appoints its chair with authority, and a secretary not itself"
+                    ))
+                })?;
+            Some(basis)
         } else {
             None
         };
@@ -1367,6 +1745,9 @@ impl CommitteeState {
         payload.basis = basis;
         let mut event = NewEvent::new(committee.clone(), Kind::Note, Address::Committee, "")
             .with_meta(ChairPayload::META_KEY, payload.value());
+        if let Some(appoint) = appoint {
+            event.id = appoint.id;
+        }
         let current = self
             .views
             .chair
@@ -1414,18 +1795,18 @@ impl CommitteeState {
             }
             Some(_) => {}
         }
-        self.commit(event).await.map(|_| ())
+        self.commit(event).await.map(|done| done.event.seq)
     }
 
-    /// Only the Speaker replaces a chair that may authorize work. Anyone else
+    /// Only an appointment replaces a chair that may authorize work. Anyone else
     /// could otherwise end its term, and with it the work not yet started.
-    fn check_successor(&self, next: &SenatorName, by_speaker: bool) -> Result<(), LogError> {
+    fn check_successor(&self, next: &SenatorName, appointed: bool) -> Result<(), LogError> {
         match self.views.chair.appointment() {
             Some(now)
-                if self.args.seats.appointed_authority() && !by_speaker && &now.chair != next =>
+                if self.args.seats.appointed_authority() && !appointed && &now.chair != next =>
             {
                 Err(LogError::Invalid(format!(
-                    "{} chairs {} by appointment: only the Speaker replaces it",
+                    "{} chairs {} by appointment: only the Speaker or its secretary replaces it",
                     now.chair, self.args.committee
                 )))
             }
@@ -2133,6 +2514,13 @@ impl Actor for CommitteeActor {
                         return Ok(());
                     }
                 }
+                if event.meta.contains_key(crate::meta::SECRETARY_APPOINTMENT)
+                    || event.meta.contains_key(crate::meta::HANDOFF_ACCEPTED)
+                {
+                    let why = "the server records this only when it checks the appointment";
+                    reply_or_log(reply, Err(LogError::Invalid(why.into())));
+                    return Ok(());
+                }
                 // A bot-sourced answer is only ever the Speaker's record of
                 // a reply to a call it made to that bot.
                 if event.kind == Kind::Answer
@@ -2185,7 +2573,9 @@ impl Actor for CommitteeActor {
                 // Serialize dismissal and revocation through durable admission.
                 let _personal = if event.meta.contains_key(crate::meta::DELEGATION_PENDING)
                     || event.meta.contains_key(crate::meta::DELEGATION_BUDGET)
+                    || event.meta.contains_key(crate::meta::EXPECTED_APPOINTMENT)
                     || state.may_be_assignment(&event)
+                    || state.may_be_handoff(&event)
                 {
                     Some(state.args.seats.personal_gate.clone().read_owned().await)
                 } else {
@@ -2228,6 +2618,10 @@ impl Actor for CommitteeActor {
                 // After every check of what the caller supplied: only this
                 // writer stamps an assignment.
                 if let Err(error) = state.stamp_assignment(&mut event).await {
+                    reply_or_log(reply, Err(error));
+                    return Ok(());
+                }
+                if let Err(error) = state.stamp_handoff(&mut event).await {
                     reply_or_log(reply, Err(error));
                     return Ok(());
                 }
@@ -2340,6 +2734,18 @@ impl Actor for CommitteeActor {
                 reply,
             } => {
                 let result = state.set_chair(senator, by, appoint, locale).await;
+                reply_change(reply, result)?;
+            }
+            CommitteeMsg::SetSecretary {
+                change,
+                locale,
+                reply,
+            } => {
+                let result = state.set_secretary(change, locale).await;
+                reply_change(reply, result)?;
+            }
+            CommitteeMsg::AcceptHandoff { root, chair, reply } => {
+                let result = state.accept_handoff(root, chair).await;
                 reply_change(reply, result)?;
             }
             CommitteeMsg::Attach {

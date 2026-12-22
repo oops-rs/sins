@@ -61,7 +61,19 @@ pub struct ChairPayload {
 #[non_exhaustive]
 pub enum AppointmentBasis {
     /// Appointed by this Senate's Speaker.
-    Speaker { speaker: SenatorName },
+    Speaker {
+        speaker: SenatorName,
+        /// The Speaker is an agent, and its session decided. Absent: a person
+        /// did, as the host confirmed.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        session: bool,
+    },
+    /// Appointed by a secretary of this committee, under the appointment it
+    /// held then ([`SecretaryAppointment`](crate::SecretaryAppointment)).
+    Secretary {
+        secretary: SenatorName,
+        appointment: EventId,
+    },
     /// A basis this version does not know, kept as written. It confers
     /// nothing.
     #[serde(untagged)]
@@ -77,10 +89,22 @@ pub struct Appointment {
     pub chair: SenatorName,
     /// Who appointed it.
     pub by: SenatorName,
+    pub basis: AppointmentBasis,
     pub since: Seq,
     /// The event that ended it. An ended appointment never resumes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<Seq>,
+}
+
+/// What a chair change is decided on: who chairs, and the latest appointment
+/// with its end, if it ended. Two readings are equal only when no appointment
+/// began or ended between them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChairState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chair: Option<SenatorName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest: Option<Appointment>,
 }
 
 impl ChairPayload {
@@ -97,7 +121,8 @@ impl ChairPayload {
 
     fn appointer(&self) -> Option<&SenatorName> {
         match self.basis.as_ref()? {
-            AppointmentBasis::Speaker { speaker } => Some(speaker),
+            AppointmentBasis::Speaker { speaker, .. } => Some(speaker),
+            AppointmentBasis::Secretary { secretary, .. } => Some(secretary),
             AppointmentBasis::Unknown(_) => None,
         }
     }
@@ -175,11 +200,14 @@ impl ChairFold {
                 // work under way keeps its basis.
                 if self.appointment().is_none_or(|a| a.chair != chair.senator) {
                     self.end_appointment(event.seq);
-                    if let Some(by) = chair.appointer().cloned() {
+                    if let Some(by) = chair.appointer().cloned()
+                        && let Some(basis) = chair.basis.clone()
+                    {
                         self.appointments.push(Appointment {
                             id: event.id.clone(),
                             chair: chair.senator.clone(),
                             by,
+                            basis,
                             since: event.seq,
                             ended: None,
                         });
@@ -340,6 +368,7 @@ mod tests {
             by: Some(name("wendell")),
             basis: Some(AppointmentBasis::Speaker {
                 speaker: name("wendell"),
+                session: false,
             }),
             ..ChairPayload::new(name(who))
         };
