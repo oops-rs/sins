@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (0.6.0)
+## 0.6.0 (2026-12-23)
 
 - The Speaker can appoint a chair that may put its person's agents to work without an approval for each piece. The committee writer records the appointment with the work it allows, and refuses new starts once the appointment ends. This is off until a host turns it on with `Admin::set_appointed_authority`. Appoint with `engine::host::ops::roles::appoint_chair`. See [appointed chairs](docs/architecture.md#appointed-chairs) and the [upgrade and downgrade limits](docs/compatibility.md#appointed-chairs-and-secretaries).
 - `AppointChair` carries an ID that makes a retry safe and, if wanted, the state the decision was made on. A late retry never appoints again. Work can name the appointment it was prepared under in `meta.expected_appointment`, and is refused under any other.
@@ -27,6 +27,14 @@
 - `ExecutionAuthMode` gains `Appointed` and `Unknown`. `ThreadSummary::execution_auth` can hold an unknown mode, so ask `ThreadSummary::is_authorized` instead of testing whether it is present.
 - `ExecutionAuthMode`, `ThreadSummary`, `DelegationPermit`, `ChairInfo` and `ChairPayload` are non-exhaustive. Build a `ChairPayload` with `ChairPayload::new`.
 - `ChairInfo` gains `appointments` and `secretaries`, and `Me` gains `appointed_authority`.
+
+### Upgrading to 0.6.0
+
+1. Replace calls to the removed functions. A person approves with `ThreadOperation::Authorize`, or the Speaker appoints a chair or secretary once appointed authority is on. See [what appointments replace](docs/architecture.md#what-appointments-replace).
+2. Handle an `expires_at` of `None` in `DelegationPermit`, add a wildcard arm when matching `ExecutionAuthMode`, build a `ChairPayload` with `ChairPayload::new`, and test authorization with `ThreadSummary::is_authorized`.
+3. No SQLite migration is needed. Authorizations issued by earlier versions keep their terms until they end, but an unused slot of a personal grant can no longer be used.
+4. Appointed authority is off after the upgrade, and no sitting chair gains authority. Upgrade every client before turning it on. SINS does not see client versions, so the host has to turn older ones away.
+5. Rolling back: until appointed authority has been turned on, the log can go back to 0.5.0, where older authorizations still in force work again. Once it has been on, turn it off and let work under it finish or stop first. See [compatibility limits](docs/compatibility.md#appointed-chairs-and-secretaries).
 
 ## 0.5.0 (2026-12-22)
 
