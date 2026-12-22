@@ -1,5 +1,24 @@
 //! Server-side persistence, ACLs, write-back, and anti-loop floor enforcement
 //! for cross-committee multi-party conferences.
+//!
+//! # Creation is resumable
+//!
+//! Creating a room takes several writes. Each may be the last one before a
+//! crash or a lost reply, so they always happen in this order, and what is
+//! still owed is in the record:
+//!
+//! 1. `put_registry("conference:<id>")` admits the room. The record holds the
+//!    opening event and no invite marks.
+//! 2. `append` of the opening event to the room's own log.
+//! 3. One `append` per eligible online seat to that seat's committee.
+//! 4. `put_registry` again, clearing the opening and marking the invites.
+//!
+//! Events in 2 and 3 have IDs derived from the room and the seat, so repeating
+//! a step finds the stored event. A step is marked done only after its write.
+//! A keyed retry resumes at the first missing step. So do RSVP, start and post.
+//! A sign-off writes only a missing opening.
+//! Reads never write. Tests interrupt a step by wrapping the `LogStore` given
+//! to the server builder (see `tests/conference.rs`).
 
 #[cfg(feature = "host")]
 mod review;
@@ -7,18 +26,18 @@ mod review;
 use std::collections::BTreeSet;
 
 use crate::conference::{
-    ConferenceId, ConferenceReport, ConferenceState, ConferenceSubscription, FloorState,
-    InvitedSeat, LinkedThread, SeatStatus,
+    ConferenceCreateKey, ConferenceId, ConferenceReport, ConferenceState, ConferenceSubscription,
+    FloorState, InvitedSeat, LinkedThread, SeatStatus,
 };
-use crate::{Address, CommitteeId, HubError, Name, NewEvent, Roster, SenatorName};
+use crate::{Address, CommitteeId, HubError, Locator, Name, NewEvent, Roster, SenatorName};
 #[cfg(feature = "host")]
 use crate::{
-    Kind, Locator,
+    Kind,
     conference::{
         AdjournConferenceRequest, ConferenceDetail, ConferenceInvitePayload, ConferenceList,
         ConferenceReportPayload, ConferenceRsvpAction, ConferenceSummary, CreateConferenceRequest,
-        MAX_TOPIC_CHARS, PUSH_TARGETS, PostConferenceEventRequest, PostConferenceEventResponse,
-        Stance,
+        InviteDelivery, KeyedConference, KeyedOutcome, MAX_TOPIC_CHARS, PUSH_TARGETS,
+        PostConferenceEventRequest, PostConferenceEventResponse, SeatDelivery, Stance,
     },
     engine::{
         auth::{admit, consequence},
@@ -86,6 +105,74 @@ struct ConferenceRecord {
     publications: Vec<NewEvent>,
     #[serde(default)]
     decision_record: Option<crate::conference::DecisionReference>,
+    /// The room's first event, until it is known to be in the log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    opening: Option<NewEvent>,
+    /// `invited_indices` holds only written invites. Older servers marked
+    /// them before sending, under random event IDs, so an unmarked `Pending`
+    /// seat of theirs must not be invited again.
+    #[serde(default)]
+    marks_written_invites: bool,
+    /// What a keyed creation asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    creation: Option<KeyedCreation>,
+}
+
+/// A creation request as the convener meant it, before any default is derived.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ConferenceParams {
+    convener: Address,
+    topic: String,
+    seats: Vec<Locator>,
+    origin: Option<CommitteeId>,
+    linked_threads: Vec<LinkedThread>,
+    profile: Option<String>,
+    sla_secs: Option<u64>,
+    deadline: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct KeyedCreation {
+    person: Name,
+    key: ConferenceCreateKey,
+    params: ConferenceParams,
+}
+
+#[cfg(feature = "host")]
+impl KeyedCreation {
+    /// The key's scope names the room, so the room's record is also the
+    /// key's only reservation: both exist or neither does.
+    fn conference_id(&self) -> Result<ConferenceId, ConferenceError> {
+        let ulid = crate::derived_event_id(&[
+            "conference-key:v1",
+            self.person.as_str(),
+            &self.params.convener.to_string(),
+            self.params.origin.as_ref().map_or("", |c| c.as_str()),
+            self.key.as_str(),
+        ]);
+        ConferenceId::new(format!(
+            "{}{}",
+            crate::conference::CONFERENCE_PREFIX,
+            ulid.to_string().to_ascii_lowercase()
+        ))
+        .map_err(|e| HubError::Other(Box::new(e)).into())
+    }
+}
+
+/// Whether a seat can be invited now.
+#[cfg(feature = "host")]
+enum SeatPresence {
+    Online(Address),
+    Offline,
+    Ineligible,
+}
+
+/// What became of the invites a room still owed.
+#[cfg(feature = "host")]
+struct Invites {
+    delivery: Vec<SeatDelivery>,
+    changed: bool,
+    failure: Option<ConferenceError>,
 }
 
 impl ConferenceRecord {
@@ -139,6 +226,33 @@ impl ConferenceRecord {
             report: self.report.clone(),
         }
     }
+}
+
+#[cfg(feature = "host")]
+fn invite_id(conference: &ConferenceId, target: &Locator) -> crate::EventId {
+    crate::derived_event_id(&[
+        "conference-invite",
+        conference.as_str(),
+        &target.to_string(),
+    ])
+}
+
+#[cfg(feature = "host")]
+fn state_note(record: &ConferenceRecord, body: impl Into<String>, to: Vec<Address>) -> NewEvent {
+    NewEvent::new(
+        record.id.as_committee_id(),
+        Kind::Note,
+        Address::Speaker,
+        body,
+    )
+    .with_to(to)
+    .with_meta(meta::CONFERENCE_ID, json!(record.id))
+    .with_meta(meta::CONFERENCE_STATE, json!(record.state))
+}
+
+#[cfg(feature = "host")]
+fn no_such_conference(id: &ConferenceId) -> ConferenceError {
+    ConferenceError::NotFound(format!("no such conference {id}"))
 }
 
 #[cfg(feature = "host")]
@@ -222,11 +336,28 @@ impl ServerHub {
             .await
             .map_err(log_error)?
         else {
-            return Err(ConferenceError::NotFound(format!(
-                "no such conference {id}"
-            )));
+            return Err(no_such_conference(id));
         };
         deserialize_record(val).map_err(Into::into)
+    }
+
+    /// Load the room a call by `person` names. A keyed room's ID can be
+    /// computed from its key, so to a person with no part in the room it
+    /// must look exactly like a missing one. Unkeyed rooms answer as before.
+    async fn load_conference_for(
+        &self,
+        id: &ConferenceId,
+        person: &Name,
+    ) -> Result<ConferenceRecord, ConferenceError> {
+        let record = self.load_conference(id).await?;
+        if record.creation.is_some()
+            && !self
+                .can_person_access_conference(&record, person, &self.roster_now())
+                .await?
+        {
+            return Err(no_such_conference(id));
+        }
+        Ok(record)
     }
 
     async fn save_conference(&self, record: &ConferenceRecord) -> Result<(), ConferenceError> {
@@ -255,110 +386,78 @@ impl ServerHub {
         locator: &Locator,
         convener: &Address,
         roster: &Roster,
-    ) -> Result<(InvitedSeat, Option<Address>), ConferenceError> {
+        committees: &[CommitteeId],
+    ) -> Result<InvitedSeat, ConferenceError> {
         match locator.address() {
-            Address::Chair => {
-                let Some(committee) = locator.committee().cloned() else {
-                    return Err(ConferenceError::BadRequest(format!(
-                        "chair seat must name a committee: {locator}"
-                    )));
-                };
-                if !self
-                    .store
-                    .committees()
-                    .await
-                    .map_err(log_error)?
-                    .contains(&committee)
-                {
-                    return Ok((
-                        InvitedSeat {
-                            target: locator.clone(),
-                            signoffs: vec![],
-                            committee: Some(committee),
-                            status: SeatStatus::Absent,
-                        },
-                        None,
-                    ));
-                }
-                let info = self.chair(&committee).await?;
-                let Some(chair_senator) = info.chair else {
-                    return Ok((
-                        InvitedSeat {
-                            target: locator.clone(),
-                            signoffs: vec![],
-                            committee: Some(committee),
-                            status: SeatStatus::Absent,
-                        },
-                        None,
-                    ));
-                };
-                let chair_addr = Address::Senator(chair_senator.clone());
-                let online = roster.is_person(&chair_senator)
-                    || self.presence.is_connected(&committee, &chair_senator);
-                let status = if online {
-                    SeatStatus::Pending
-                } else {
-                    SeatStatus::Absent
-                };
-                Ok((
-                    InvitedSeat {
-                        target: locator.clone(),
-                        signoffs: vec![],
-                        committee: Some(committee),
-                        status,
-                    },
-                    online.then_some(chair_addr),
-                ))
+            Address::Chair if locator.committee().is_none() => {
+                return Err(ConferenceError::BadRequest(format!(
+                    "chair seat must name a committee: {locator}"
+                )));
             }
-            Address::Senator(senator) => {
-                if !roster.knows(senator) {
-                    return Err(ConferenceError::BadRequest(format!(
-                        "{locator} is not a known senator in this Senate"
-                    )));
-                }
-                let committee = locator.committee().cloned();
-                let addr = Address::Senator(senator.clone());
-                if &addr == convener {
-                    return Ok((
-                        InvitedSeat {
-                            target: locator.clone(),
-                            signoffs: vec![],
-                            committee,
-                            status: SeatStatus::Seated {
-                                participant: addr,
-                                delegated_by: None,
-                                ephemeral: false,
-                            },
-                        },
-                        None,
-                    ));
-                }
-                let online = if roster.is_person(senator) {
-                    true
-                } else if let Some(ref c) = committee {
-                    self.presence.is_connected(c, senator)
-                } else {
-                    self.agent_connected_anywhere(senator).await?
-                };
-                let status = if online {
-                    SeatStatus::Pending
-                } else {
-                    SeatStatus::Absent
-                };
-                Ok((
-                    InvitedSeat {
-                        target: locator.clone(),
-                        signoffs: vec![],
-                        committee,
-                        status,
-                    },
-                    online.then_some(addr),
-                ))
+            Address::Senator(senator) if !roster.knows(senator) => {
+                return Err(ConferenceError::BadRequest(format!(
+                    "{locator} is not a known senator in this Senate"
+                )));
             }
-            _ => Err(ConferenceError::BadRequest(format!(
-                "conference seats must name <committee>::chair or senator::<name>: {locator}"
-            ))),
+            Address::Chair | Address::Senator(_) => {}
+            _ => {
+                return Err(ConferenceError::BadRequest(format!(
+                    "conference seats must name <committee>::chair or senator::<name>: {locator}"
+                )));
+            }
         }
+        let mut seat = InvitedSeat {
+            target: locator.clone(),
+            signoffs: vec![],
+            committee: locator.committee().cloned(),
+            status: SeatStatus::Absent,
+        };
+        if locator.address() == convener {
+            seat.status = SeatStatus::Seated {
+                participant: convener.clone(),
+                delegated_by: None,
+                ephemeral: false,
+            };
+        } else if let SeatPresence::Online(_) =
+            self.seat_presence(&seat, roster, committees).await?
+        {
+            seat.status = SeatStatus::Pending;
+        }
+        Ok(seat)
+    }
+
+    /// Who would receive the seat's invite now. An office is always resolved
+    /// to its current holder.
+    async fn seat_presence(
+        &self,
+        seat: &InvitedSeat,
+        roster: &Roster,
+        committees: &[CommitteeId],
+    ) -> Result<SeatPresence, ConferenceError> {
+        let holder = match (seat.target.address(), &seat.committee) {
+            (Address::Chair, Some(committee)) => {
+                // The committee, or its chair, may still materialize.
+                if !committees.contains(committee) {
+                    return Ok(SeatPresence::Offline);
+                }
+                match self.chair(committee).await?.chair {
+                    Some(chair) => chair,
+                    None => return Ok(SeatPresence::Offline),
+                }
+            }
+            (Address::Senator(senator), _) if roster.knows(senator) => senator.clone(),
+            _ => return Ok(SeatPresence::Ineligible),
+        };
+        let online = roster.is_person(&holder)
+            || match &seat.committee {
+                Some(committee) => self.presence.is_connected(committee, &holder),
+                None => self.agent_connected_anywhere(&holder).await?,
+            };
+        Ok(if online {
+            SeatPresence::Online(Address::Senator(holder))
+        } else {
+            SeatPresence::Offline
+        })
     }
 
     async fn resolve_seat_holder(
@@ -436,13 +535,13 @@ impl ServerHub {
         Ok(false)
     }
 
-    async fn send_committee_invite(
+    fn invite_event(
         &self,
         committee: &CommitteeId,
-        recipient: &Address,
+        recipient: Address,
         record: &ConferenceRecord,
         target: &Locator,
-    ) -> Result<(), ConferenceError> {
+    ) -> Result<NewEvent, ConferenceError> {
         let payload = ConferenceInvitePayload {
             profile: record.profile.clone(),
             conference_id: record.id.clone(),
@@ -457,130 +556,218 @@ impl ServerHub {
             "Conference invited: {} ({}) — senate://conference/{}",
             record.topic, target, record.id
         );
-        let event = NewEvent::new(committee.clone(), Kind::Note, Address::Speaker, body)
-            .with_to(vec![recipient.clone()])
-            .with_meta(meta::CONFERENCE_ID, json!(record.id))
-            .with_meta(meta::CONFERENCE_INVITE, invite_json);
-        self.commit(event).await?;
-        Ok(())
+        Ok(
+            NewEvent::new(committee.clone(), Kind::Note, Address::Speaker, body)
+                .with_id(invite_id(&record.id, target))
+                .with_to(vec![recipient])
+                .with_meta(meta::CONFERENCE_ID, json!(record.id))
+                .with_meta(meta::CONFERENCE_INVITE, invite_json),
+        )
     }
 
-    async fn refresh_absent_seats(
+    /// Bring one seat's invite as far as it can go now. A refusal by the
+    /// seat's committee is a `BadRequest`.
+    async fn settle_invite(
         &self,
         record: &mut ConferenceRecord,
-    ) -> Result<bool, ConferenceError> {
-        if record.state != ConferenceState::Convening {
-            return Ok(false);
+        idx: usize,
+        roster: &Roster,
+        committees: &[CommitteeId],
+    ) -> Result<InviteDelivery, ConferenceError> {
+        let seat = record.seats[idx].clone();
+        let seated = matches!(seat.status, SeatStatus::Seated { .. });
+        let live = record.state != ConferenceState::Adjourned;
+        if !record.marks_written_invites && matches!(seat.status, SeatStatus::Pending) {
+            return Ok(InviteDelivery::NotSent);
         }
-        let roster = self.roster_now();
-        let mut changed = false;
-        let mut pending_invites: Vec<(usize, CommitteeId, Address, Locator)> = Vec::new();
-        for idx in 0..record.seats.len() {
-            if !matches!(record.seats[idx].status, SeatStatus::Absent) {
-                continue;
-            }
-            let target = record.seats[idx].target.clone();
-            let seat_committee = record.seats[idx].committee.clone();
-            let (refreshed, notify_target) = match target.address() {
-                Address::Chair => {
-                    let Some(ref committee) = seat_committee else {
-                        continue;
-                    };
-                    if !self
-                        .store
-                        .committees()
-                        .await
-                        .map_err(log_error)?
-                        .contains(committee)
-                    {
-                        continue;
-                    }
-                    let Some(chair_senator) = self.chair(committee).await?.chair else {
-                        continue;
-                    };
-                    let online = roster.is_person(&chair_senator)
-                        || self.presence.is_connected(committee, &chair_senator);
-                    (online, online.then_some(Address::Senator(chair_senator)))
-                }
-                Address::Senator(senator) => {
-                    if !roster.knows(senator) {
-                        continue;
-                    }
-                    let online = if roster.is_person(senator) {
-                        true
-                    } else if let Some(ref c) = seat_committee {
-                        self.presence.is_connected(c, senator)
-                    } else {
-                        self.agent_connected_anywhere(senator).await?
-                    };
-                    (online, online.then_some(Address::Senator(senator.clone())))
-                }
-                _ => (false, None),
-            };
-            if refreshed {
-                record.seats[idx].status = SeatStatus::Pending;
-                changed = true;
-                if !record.invited_indices.contains(&idx)
-                    && let (Some(committee), Some(recipient)) = (seat_committee, notify_target)
+        if let Some(committee) = &seat.committee {
+            // The log decides. A crash can lose the mark of a written invite,
+            // and the seat may have gone offline or changed hands since.
+            let id = invite_id(&record.id, &seat.target);
+            let stored = self
+                .store
+                .get_by_id(committee, &id)
+                .await
+                .map_err(log_error)?;
+            if let Some(event) = stored {
+                // Clients choose their own event IDs, so check whose it is.
+                if event.from != Address::Speaker
+                    || event.meta.get(meta::CONFERENCE_ID) != Some(&json!(record.id))
                 {
-                    pending_invites.push((idx, committee, recipient, target));
+                    return Err(ConferenceError::BadRequest(format!(
+                        "event id {id} in {committee} is not this conference's invite"
+                    )));
                 }
+                if live {
+                    self.mark_invited(record, idx);
+                }
+                return Ok(InviteDelivery::Written);
             }
         }
-        let mut invites = pending_invites.into_iter();
-        if let Some((idx, committee, recipient, target)) = invites.next() {
-            // The first invite goes through the guarded writer. Finish the
-            // refresh without rechecking its caller between durable effects.
-            self.send_committee_invite(&committee, &recipient, record, &target)
-                .await?;
-            record.invited_indices.insert(idx);
-            consequence(async {
-                for (idx, committee, recipient, target) in invites {
-                    self.send_committee_invite(&committee, &recipient, record, &target)
-                        .await?;
-                    record.invited_indices.insert(idx);
-                }
-                self.save_conference(record).await
-            })
-            .await?;
-        } else if changed {
-            self.save_conference(record).await?;
+        if !live || seated {
+            return Ok(InviteDelivery::NotSent);
         }
-        Ok(changed)
+        if let Some(committee) = &seat.committee
+            && self.is_committee_private(committee).await?
+        {
+            return Ok(InviteDelivery::NotSent);
+        }
+        let recipient = match self.seat_presence(&seat, roster, committees).await? {
+            SeatPresence::Online(recipient) => recipient,
+            SeatPresence::Offline if seat.committee.is_some() => {
+                return Ok(InviteDelivery::AwaitingPresence);
+            }
+            _ => return Ok(InviteDelivery::NotSent),
+        };
+        let Some(committee) = &seat.committee else {
+            // Nowhere to write. The holder still sees the room in its list.
+            record.seats[idx].status = SeatStatus::Pending;
+            return Ok(InviteDelivery::NotSent);
+        };
+        let event = self.invite_event(committee, recipient, record, &seat.target)?;
+        self.commit(event).await?;
+        self.mark_invited(record, idx);
+        Ok(InviteDelivery::Written)
+    }
+
+    fn mark_invited(&self, record: &mut ConferenceRecord, idx: usize) {
+        record.invited_indices.insert(idx);
+        if matches!(record.seats[idx].status, SeatStatus::Absent) {
+            record.seats[idx].status = SeatStatus::Pending;
+        }
+    }
+
+    /// Send the invites `record` still owes and mark them in it. The caller
+    /// saves it when `changed`. With `report`, taken seats are looked up too.
+    async fn settle_invites(
+        &self,
+        record: &mut ConferenceRecord,
+        report: bool,
+    ) -> Result<Invites, ConferenceError> {
+        let mut invites = Invites {
+            delivery: Vec::with_capacity(record.seats.len()),
+            changed: false,
+            failure: None,
+        };
+        let roster = self.roster_now();
+        let mut committees = None;
+        for idx in 0..record.seats.len() {
+            let before = record.seats[idx].status.clone();
+            let invite = if record.invited_indices.contains(&idx) {
+                InviteDelivery::Written
+            } else if !report && matches!(before, SeatStatus::Seated { .. }) {
+                InviteDelivery::NotSent
+            } else {
+                if committees.is_none() {
+                    committees = Some(self.committees().await?);
+                }
+                let known = committees.as_deref().unwrap_or_default();
+                match self.settle_invite(record, idx, &roster, known).await {
+                    Ok(invite) => {
+                        invites.changed |= record.invited_indices.contains(&idx)
+                            || record.seats[idx].status != before;
+                        invite
+                    }
+                    // One committee's refusal does not hold up the others.
+                    Err(ConferenceError::BadRequest(reason)) => {
+                        tracing::warn!(conference = %record.id, seat = %record.seats[idx].target, "invite refused: {reason}");
+                        invites
+                            .failure
+                            .get_or_insert(ConferenceError::BadRequest(reason));
+                        InviteDelivery::NotSent
+                    }
+                    Err(error) => {
+                        invites.failure = Some(error);
+                        break;
+                    }
+                }
+            };
+            invites.delivery.push(SeatDelivery {
+                target: record.seats[idx].target.clone(),
+                invite,
+            });
+        }
+        Ok(invites)
+    }
+
+    /// Write the room's first event if it may be missing. Every path that
+    /// adds to a room's log calls this first, so the opening stays first.
+    async fn settle_opening(&self, record: &mut ConferenceRecord) -> Result<bool, HubError> {
+        let Some(opening) = record.opening.clone() else {
+            return Ok(false);
+        };
+        self.commit(opening).await?;
+        record.opening = None;
+        self.conference_changes.send_replace(());
+        Ok(true)
+    }
+
+    /// Finish the writes after a saved creation. The room exists by now, so
+    /// an error leaves the outcome open and the rest to a later attempt.
+    async fn finish_creation(
+        &self,
+        record: &mut ConferenceRecord,
+    ) -> Result<Invites, ConferenceError> {
+        consequence(async {
+            let opened =
+                record.state != ConferenceState::Adjourned && self.settle_opening(record).await?;
+            let invites = self.settle_invites(record, true).await?;
+            if opened || invites.changed {
+                self.save_conference(record).await?;
+            }
+            Ok(invites)
+        })
+        .await
+    }
+
+    /// Invite late seats after another committed change to the room. A
+    /// failure stays unmarked for the next attempt and never undoes or
+    /// misreports that change.
+    async fn settle_late_invites(&self, record: &mut ConferenceRecord) {
+        let settled = consequence(async {
+            // A keyed retry is refused while the origin is private. Its
+            // invites must not go out through another write instead.
+            if let Some(origin) = &record.origin
+                && self.is_committee_private(origin).await?
+            {
+                return Ok(None);
+            }
+            let invites = self.settle_invites(record, false).await?;
+            if invites.changed {
+                self.save_conference(record).await?;
+            }
+            Ok::<_, ConferenceError>(invites.failure)
+        })
+        .await;
+        if let Ok(Some(ConferenceError::Hub(error))) | Err(ConferenceError::Hub(error)) = settled {
+            tracing::warn!(conference = %record.id, "late invites remain unsent: {error}");
+        }
     }
 
     async fn commit_conference_state_note(
         &self,
-        record: &ConferenceRecord,
+        record: &mut ConferenceRecord,
         body: impl Into<String>,
         to: Vec<Address>,
-        extra_meta: Option<(&str, serde_json::Value)>,
     ) -> Result<(), ConferenceError> {
-        let state_val =
-            serde_json::to_value(record.state).map_err(|e| HubError::Other(Box::new(e)))?;
-        let mut event = NewEvent::new(
-            record.id.as_committee_id(),
-            Kind::Note,
-            Address::Speaker,
-            body,
-        )
-        .with_to(to)
-        .with_meta(meta::CONFERENCE_ID, json!(record.id))
-        .with_meta(meta::CONFERENCE_STATE, state_val);
-        if let Some((k, v)) = extra_meta {
-            event = event.with_meta(k, v);
-        }
         // State notes always describe a transition already in the registry.
-        consequence(self.commit(event)).await?;
-        Ok(())
+        consequence(async {
+            if self.settle_opening(record).await? {
+                self.save_conference(record).await?;
+            }
+            self.commit(state_note(record, body, to)).await?;
+            Ok(())
+        })
+        .await
     }
 
-    pub(crate) async fn convene_conference(
+    /// Check a creation request and resolve who is convening. Nothing here
+    /// depends on time or on who is online, so a retry gets the same value.
+    async fn conference_params(
         &self,
         person: &Name,
         request: CreateConferenceRequest,
-    ) -> Result<ConferenceSummary, ConferenceError> {
-        let _guard = self.conference_gate.lock().await;
+    ) -> Result<ConferenceParams, ConferenceError> {
         let topic = request.topic.trim().to_owned();
         if topic.is_empty() {
             return Err(ConferenceError::BadRequest(
@@ -597,13 +784,12 @@ impl ServerHub {
                 "conference must invite at least one seat".into(),
             ));
         }
-
         let convener = match request.from {
-            Some(Address::Senator(ref senator)) => {
-                self.act_as(person, senator)
+            Some(Address::Senator(senator)) => {
+                self.act_as(person, &senator)
                     .await
                     .map_err(|e| ConferenceError::Forbidden(e.to_string()))?;
-                Address::Senator(senator.clone())
+                Address::Senator(senator)
             }
             Some(other) => {
                 return Err(ConferenceError::BadRequest(format!(
@@ -615,26 +801,41 @@ impl ServerHub {
                     .map_err(|e| ConferenceError::BadRequest(e.to_string()))?,
             ),
         };
+        let mut seen = BTreeSet::new();
+        Ok(ConferenceParams {
+            convener,
+            topic,
+            seats: request
+                .seats
+                .into_iter()
+                .map(|seat| seat.target)
+                .filter(|target| seen.insert(target.clone()))
+                .collect(),
+            origin: request.review.origin,
+            linked_threads: request.linked_threads,
+            profile: request.profile.filter(|profile| !profile.trim().is_empty()),
+            sla_secs: request.review.sla_secs,
+            deadline: request.review.deadline,
+        })
+    }
 
+    /// Derive the room's defaults once and save it. This is the admission
+    /// point: a room that is saved exists, whatever happens next.
+    async fn open_conference(
+        &self,
+        id: ConferenceId,
+        params: ConferenceParams,
+        creation: Option<KeyedCreation>,
+    ) -> Result<ConferenceRecord, ConferenceError> {
         let roster = self.roster_now();
-        let id = ConferenceId::fresh();
-        let mut seats = Vec::with_capacity(request.seats.len());
-        let mut pending_invites: Vec<(usize, CommitteeId, Address, Locator)> = Vec::new();
-        let mut seen_targets = BTreeSet::new();
-
-        for input in request.seats {
-            let key = input.target.to_string();
-            if !seen_targets.insert(key) {
-                continue;
-            }
-            let (seat, notify_recipient) = self
-                .resolve_seat_initial(&input.target, &convener, &roster)
+        let committees = self.committees().await?;
+        let mut seats = Vec::with_capacity(params.seats.len());
+        for target in &params.seats {
+            let seat = self
+                .resolve_seat_initial(target, &params.convener, &roster, &committees)
                 .await?;
             if let Some(committee) = &seat.committee
-                && self
-                    .is_committee_private(committee)
-                    .await
-                    .map_err(ConferenceError::Hub)?
+                && self.is_committee_private(committee).await?
             {
                 return Err(ConferenceError::Forbidden(
                     self.locale
@@ -645,81 +846,152 @@ impl ServerHub {
                         .to_string(),
                 ));
             }
-            let idx = seats.len();
-            if matches!(seat.status, SeatStatus::Pending)
-                && let (Some(committee), Some(recipient)) =
-                    (seat.committee.clone(), notify_recipient)
-            {
-                pending_invites.push((idx, committee, recipient, seat.target.clone()));
-            }
             seats.push(seat);
         }
-
         let all_seated = seats
             .iter()
             .all(|s| matches!(s.status, SeatStatus::Seated { .. }));
-        let initial_state = if all_seated {
-            ConferenceState::InSession
-        } else {
-            ConferenceState::Convening
-        };
-
         let created_at = Utc::now();
-        let deadline = request
-            .review
+        let review = crate::conference::ConferenceReview {
+            origin: params.origin,
+            sla_secs: params.sla_secs,
+            deadline: params.deadline,
+        };
+        let deadline = review
             .due_at(created_at)
             .map_err(|e| ConferenceError::BadRequest(e.into()))?;
-        if let Some(origin) = &request.review.origin
-            && !self.committees().await?.contains(origin)
+        if let Some(origin) = &review.origin
+            && !committees.contains(origin)
         {
             return Err(ConferenceError::BadRequest(format!(
                 "unknown convening committee {origin}"
             )));
         }
         let mut record = ConferenceRecord {
-            profile: request.profile.filter(|profile| !profile.trim().is_empty()),
+            profile: params.profile,
             deadline,
-            origin: request.review.origin,
+            origin: review.origin,
             publications: vec![],
             decision_record: None,
-            id: id.clone(),
-            topic: topic.clone(),
-            convener: convener.clone(),
-            state: initial_state,
+            id,
+            topic: params.topic,
+            convener: params.convener,
+            state: if all_seated {
+                ConferenceState::InSession
+            } else {
+                ConferenceState::Convening
+            },
             seats,
-            linked_threads: request.linked_threads,
+            linked_threads: params.linked_threads,
             floor: FloorState::default(),
             created_at,
             adjourned_at: None,
             report: None,
-            invited_indices: pending_invites.iter().map(|(i, ..)| *i).collect(),
+            invited_indices: BTreeSet::new(),
+            opening: None,
+            marks_written_invites: true,
+            creation,
         };
-
+        let (topic, id) = (&record.topic, &record.id);
+        let opening = if all_seated {
+            state_note(
+                &record,
+                format!("Conference in session: {topic} — senate://conference/{id}"),
+                record.push_participants(),
+            )
+        } else {
+            state_note(&record, format!("Conference convened: {topic}"), vec![])
+        };
+        record.opening = Some(opening.with_id(crate::derived_event_id(&[
+            "conference-opening",
+            record.id.as_str(),
+        ])));
         self.save_conference(&record).await?;
-        let state_msg = if initial_state == ConferenceState::InSession {
-            format!("Conference in session: {topic} — senate://conference/{id}")
-        } else {
-            format!("Conference convened: {topic}")
-        };
-        let targets = if initial_state == ConferenceState::InSession {
-            record.push_participants()
-        } else {
-            vec![]
-        };
-        self.commit_conference_state_note(&record, state_msg, targets, None)
-            .await?;
-        self.conference_changes.send_replace(());
+        Ok(record)
+    }
 
-        consequence(async {
-            for (_, committee, recipient, target) in pending_invites {
-                self.send_committee_invite(&committee, &recipient, &record, &target)
-                    .await?;
+    pub(crate) async fn convene_conference(
+        &self,
+        person: &Name,
+        request: CreateConferenceRequest,
+    ) -> Result<ConferenceSummary, ConferenceError> {
+        let _guard = self.conference_gate.lock().await;
+        let params = self.conference_params(person, request).await?;
+        let mut record = self
+            .open_conference(ConferenceId::fresh(), params, None)
+            .await?;
+        // Without a delivery report, a refused invite can only be an error.
+        match self.finish_creation(&mut record).await?.failure {
+            Some(error) => Err(error),
+            None => Ok(record.summary()),
+        }
+    }
+
+    /// Create the one conference `key` stands for, or find it and finish
+    /// what its creation still owes.
+    pub(crate) async fn convene_conference_by_key(
+        &self,
+        person: &Name,
+        key: ConferenceCreateKey,
+        request: CreateConferenceRequest,
+    ) -> Result<KeyedConference, ConferenceError> {
+        let _guard = self.conference_gate.lock().await;
+        // A retry has to prove the convening session again, like any caller.
+        let params = self.conference_params(person, request).await?;
+        if let Some(origin) = &params.origin
+            && self.is_committee_private(origin).await?
+        {
+            return Err(ConferenceError::Forbidden(
+                self.locale
+                    .pick(
+                        "私密委员会不能发起跨委员会会议。",
+                        "Private committees cannot convene conferences.",
+                    )
+                    .to_string(),
+            ));
+        }
+        let creation = KeyedCreation {
+            person: person.clone(),
+            key,
+            params,
+        };
+        let id = creation.conference_id()?;
+        let (mut record, outcome) = match self.load_conference(&id).await {
+            Ok(record) => {
+                // A replay may have nothing left to write, so no writer
+                // would recheck the bearer.
+                admit(self).await?;
+                // An older server drops `creation` when it rewrites a record.
+                // Its room can no longer be matched, so refuse to guess.
+                if record.creation.as_ref() != Some(&creation) {
+                    return Err(ConferenceError::Conflict(
+                        self.locale
+                            .pick(
+                                "该会议键已绑定其他参数",
+                                "this conference key is already bound to different parameters",
+                            )
+                            .to_string(),
+                    ));
+                }
+                (record, KeyedOutcome::Replayed)
             }
-            // Keep record fresh if committees just materialized.
-            self.refresh_absent_seats(&mut record).await
-        })
-        .await?;
-        Ok(record.summary())
+            Err(ConferenceError::NotFound(_)) => {
+                let params = creation.params.clone();
+                let record = self.open_conference(id, params, Some(creation)).await?;
+                (record, KeyedOutcome::Created)
+            }
+            Err(error) => return Err(error),
+        };
+        let invites = self.finish_creation(&mut record).await?;
+        match invites.failure {
+            // A refusal is final for now and shows as `not_sent`.
+            None | Some(ConferenceError::BadRequest(_)) => Ok(KeyedConference {
+                outcome,
+                summary: record.summary(),
+                delivery: invites.delivery,
+            }),
+            Some(error) => Err(error),
+        }
     }
 
     pub(crate) async fn list_conferences(
@@ -735,8 +1007,7 @@ impl ServerHub {
             .map_err(log_error)?;
         let mut conferences = Vec::new();
         for (_, value) in entries {
-            let mut record = deserialize_record(value)?;
-            let _ = self.refresh_absent_seats(&mut record).await?;
+            let record = deserialize_record(value)?;
             if self
                 .can_person_access_conference(&record, person, &roster)
                 .await?
@@ -755,8 +1026,7 @@ impl ServerHub {
     ) -> Result<ConferenceDetail, ConferenceError> {
         let _guard = self.conference_gate.lock().await;
         let roster = self.roster_now();
-        let mut record = self.load_conference(id).await?;
-        let _ = self.refresh_absent_seats(&mut record).await?;
+        let record = self.load_conference_for(id, person).await?;
         if !self
             .can_person_access_conference(&record, person, &roster)
             .await?
@@ -825,7 +1095,7 @@ impl ServerHub {
         senator: Option<&SenatorName>,
     ) -> Result<(), ConferenceError> {
         let _guard = self.conference_gate.lock().await;
-        let record = self.load_conference(id).await?;
+        let record = self.load_conference_for(id, person).await?;
         let roster = self.roster_now();
         let allowed = match senator {
             Some(senator) => {
@@ -851,8 +1121,7 @@ impl ServerHub {
         action: ConferenceRsvpAction,
     ) -> Result<ConferenceSummary, ConferenceError> {
         let _guard = self.conference_gate.lock().await;
-        let mut record = self.load_conference(id).await?;
-        let _ = self.refresh_absent_seats(&mut record).await?;
+        let mut record = self.load_conference_for(id, person).await?;
         let roster = self.roster_now();
 
         let requested_target = match &action {
@@ -1020,7 +1289,7 @@ impl ServerHub {
         if changed {
             self.conference_changes.send_replace(());
         }
-        self.commit_conference_state_note(&record, note_body, seat_update, None)
+        self.commit_conference_state_note(&mut record, note_body, seat_update)
             .await?;
 
         if transitioned {
@@ -1029,10 +1298,11 @@ impl ServerHub {
                 "Conference in session (quorum reached): {} — senate://conference/{}",
                 record.topic, record.id
             );
-            self.commit_conference_state_note(&record, session_msg, seated_targets, None)
+            self.commit_conference_state_note(&mut record, session_msg, seated_targets)
                 .await?;
         }
 
+        self.settle_late_invites(&mut record).await;
         consequence(self.maybe_auto_adjourn(&mut record, &roster)).await
     }
 
@@ -1042,7 +1312,7 @@ impl ServerHub {
         id: &ConferenceId,
     ) -> Result<ConferenceSummary, ConferenceError> {
         let _guard = self.conference_gate.lock().await;
-        let mut record = self.load_conference(id).await?;
+        let mut record = self.load_conference_for(id, person).await?;
         let roster = self.roster_now();
         if !person_controls_address(&roster, person, &record.convener) {
             return Err(ConferenceError::Forbidden(format!(
@@ -1065,16 +1335,13 @@ impl ServerHub {
         self.save_conference(&record).await?;
 
         let seated_targets = record.push_participants();
-        self.commit_conference_state_note(
-            &record,
-            format!(
-                "Conference started by convener (bypassing absent/pending seats): {} — senate://conference/{}",
-                record.topic, record.id
-            ),
-            seated_targets,
-            None,
-        )
-        .await?;
+        let note = format!(
+            "Conference started by convener (bypassing absent/pending seats): {} — senate://conference/{}",
+            record.topic, record.id
+        );
+        self.commit_conference_state_note(&mut record, note, seated_targets)
+            .await?;
+        self.settle_late_invites(&mut record).await;
         consequence(self.maybe_auto_adjourn(&mut record, &roster)).await
     }
 
@@ -1085,7 +1352,7 @@ impl ServerHub {
         request: PostConferenceEventRequest,
     ) -> Result<PostConferenceEventResponse, ConferenceError> {
         let _guard = self.conference_gate.lock().await;
-        let mut record = self.load_conference(id).await?;
+        let mut record = self.load_conference_for(id, person).await?;
         match record.state {
             ConferenceState::Adjourned => {
                 return Err(ConferenceError::Conflict(format!(
@@ -1172,9 +1439,11 @@ impl ServerHub {
             .insert(PUSH_TARGETS.into(), json!(push_targets));
         check_may_change_state(&new_event).map_err(ConferenceError::BadRequest)?;
 
+        self.settle_opening(&mut record).await?;
         let appended = self.commit(new_event).await?;
         // The guarded message append already admitted this floor update.
         consequence(self.save_conference(&record)).await?;
+        self.settle_late_invites(&mut record).await;
 
         Ok(PostConferenceEventResponse {
             event: appended.event,
@@ -1191,7 +1460,7 @@ impl ServerHub {
         mut request: AdjournConferenceRequest,
     ) -> Result<ConferenceSummary, ConferenceError> {
         let _guard = self.conference_gate.lock().await;
-        let mut record = self.load_conference(id).await?;
+        let mut record = self.load_conference_for(id, person).await?;
         let roster = self.roster_now();
         if !self
             .can_person_access_conference(&record, person, &roster)
@@ -1233,6 +1502,9 @@ impl ServerHub {
         request: AdjournConferenceRequest,
         roster: &Roster,
     ) -> Result<ConferenceSummary, ConferenceError> {
+        // Closing ends the creation: an opening still owed goes out first
+        // with the publications, and unsent invites are dropped.
+        record.publications.extend(record.opening.take());
         if let Some(event) = record.decision_record(
             actor,
             &request.decision,

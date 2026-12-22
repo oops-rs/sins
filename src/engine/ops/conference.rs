@@ -3,9 +3,9 @@ use super::{ApiFailure, Context, Person};
 
 use crate::api::{DEFAULT_PAGE, EventsPage, MAX_PAGE, StreamQuery};
 use crate::conference::{
-    AdjournConferenceRequest, ConferenceDetail, ConferenceId, ConferenceList, ConferenceRsvpAction,
-    ConferenceSummary, CreateConferenceRequest, PostConferenceEventRequest,
-    PostConferenceEventResponse,
+    AdjournConferenceRequest, ConferenceCreateKey, ConferenceDetail, ConferenceId, ConferenceList,
+    ConferenceRsvpAction, ConferenceSummary, CreateConferenceRequest, KeyedConference,
+    PostConferenceEventRequest, PostConferenceEventResponse,
 };
 use crate::{SenatorName, Seq};
 
@@ -37,14 +37,11 @@ pub struct RoomEventsQuery {
     senator: SenatorName,
 }
 
-pub async fn create(
-    state: Context,
-    person: Person,
-    caller: Option<crate::CommitteeId>,
-    body: Result<CreateConferenceRequest, ApiFailure>,
-) -> Result<ConferenceSummary, ApiFailure> {
-    person.check(&state)?;
-    if let Some(src) = &caller
+async fn refuse_private_caller(
+    state: &Context,
+    caller: Option<&crate::CommitteeId>,
+) -> Result<(), ApiFailure> {
+    if let Some(src) = caller
         && state.hub.is_committee_private(src).await?
     {
         return Err(ApiFailure::forbidden(state.hub.locale().pick(
@@ -52,9 +49,54 @@ pub async fn create(
             "Private committees cannot convene conferences.",
         )));
     }
+    Ok(())
+}
+
+pub async fn create(
+    state: Context,
+    person: Person,
+    caller: Option<crate::CommitteeId>,
+    body: Result<CreateConferenceRequest, ApiFailure>,
+) -> Result<ConferenceSummary, ApiFailure> {
+    person.check(&state)?;
+    refuse_private_caller(&state, caller.as_ref()).await?;
     let summary = state.hub.convene_conference(&person.0, body?).await?;
     Ok(summary)
 }
+
+/// Create the one conference `key` stands for. Safe to repeat after a
+/// timeout, a lost reply, a 5xx or a restart: a repeat with the same key and
+/// parameters answers `Replayed` with the same room and completes the opening
+/// event and invites that are still missing.
+///
+/// The key is scoped to `person`, the convening session (`body.from`) and
+/// `body.origin`. Parameters are compared as sent, after trimming the topic
+/// and dropping repeated seats. A relative SLA is compared in seconds and its
+/// deadline stays as first derived.
+///
+/// Refusals: 400 for an invalid request, 401 or 403 when the person may not
+/// act as the session or a committee is private, and 409 when the key is bound
+/// to other parameters. A 409 says nothing about the existing room.
+///
+/// `caller` is the committee the request came from, when the host knows it.
+/// A private one is refused. `None` skips that check and leaves only the
+/// check of `body.origin`.
+pub async fn create_by_key(
+    state: Context,
+    person: Person,
+    caller: Option<crate::CommitteeId>,
+    key: ConferenceCreateKey,
+    body: CreateConferenceRequest,
+) -> Result<KeyedConference, ApiFailure> {
+    person.check(&state)?;
+    refuse_private_caller(&state, caller.as_ref()).await?;
+    Ok(state
+        .hub
+        .convene_conference_by_key(&person.0, key, body)
+        .await?)
+}
+/// Read-only. A late seat is invited by a keyed retry or the next write to
+/// the room, never by listing or reading it.
 pub async fn list(state: Context, person: Person) -> Result<ConferenceList, ApiFailure> {
     person.check(&state)?;
     Ok(state.hub.list_conferences(&person.0).await?)

@@ -181,3 +181,62 @@ The personal gate orders grant changes against committee admission. There is
 no periodic grant sweep. Expired terms are filtered at use and pruned on
 later writes. Permanent ID reservations prevent reuse. The host enforces
 access to actual tools, releases, deployments and other external effects.
+
+## Keyed conferences
+
+`engine::host::ops::conference::create_by_key` creates the one conference a
+`ConferenceCreateKey` stands for. Choose the key once per intended conference
+and store it before the first call. It is 1 to 128 bytes of `[A-Za-z0-9._:~-]`,
+starts with a letter or digit, and is scoped to the person, the convening
+session (`from`) and the origin committee. Versions without this function
+cannot be mistaken for ones that honor a key.
+
+| Call | Result |
+| --- | --- |
+| First use of the key | `Created` |
+| Same key and parameters, including concurrent calls and after a restart | `Replayed` with the same room. A missing opening event and unsent invites are written |
+| Same, room adjourned | `Replayed`. Nothing is written |
+| Same key, other parameters | 409, without the room ID or its content |
+| The person may not act as the session, or a calling or origin committee is private | 403, on every call |
+| Invalid request | 400 |
+| Timeout or 5xx | Unknown. Repeat with the same key only |
+
+Parameters are the trimmed topic, seats in order without repeats, linked
+threads, profile, and the SLA or deadline as sent. A deadline derived from an
+SLA is fixed by the first call.
+
+`delivery` lists each seat in order. `written` means the invite is in the
+seat's committee log. `awaiting_presence` means nobody holding the seat is
+online, so repeat the call later. `not_sent` means there is no invite and an
+immediate repeat would not add one: the seat is taken, names no committee, is no longer
+eligible, its committee refused, or the room is closed.
+
+An invite goes to the holder of the seat when it is written. A later change
+of holder does not produce a second one. Eligibility is checked before the
+append, outside the receiving committee's writer, so a change racing with that
+one append can still see the invite written.
+
+While the origin committee is private, a keyed retry is refused and an RSVP,
+start or post sends no late invite. Invites already written stay.
+
+The room ID is derived from the key and its scope. Someone who knows all four
+parts can compute it. It is an identifier and grants no access. To a person
+with no part in the room, every call that names it answers 404, exactly as
+for a room that does not exist. An unkeyed room has a random ID and still
+answers 403.
+
+Known limit: someone who knows the four parts and can write to a seat's
+committee can store an event under that invite's ID first. No invite is then
+written, and `delivery` shows the seat as `not_sent`. Put an unguessable part
+in the key so that the room and invite IDs cannot be computed.
+
+A keyed retry, an RSVP, a start or a post completes what a creation still
+owes. A start of a room already in session sends nothing. A sign-off writes a
+missing opening event but no invite. An adjournment writes a missing opening
+event and drops the unsent invites.
+
+Creation saves the room, appends the opening event, appends one invite per
+eligible online seat in order, then saves what was written. To test an
+interruption, give the server builder a `LogStore` wrapper that fails a chosen
+write, as in [the conference tests](../tests/conference.rs). Fail with an error
+other than `LogError::Invalid`, which means the log refused the event.

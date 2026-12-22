@@ -142,14 +142,15 @@ pub use committee_seat::{
     SeatNamingContext, SeatPolicyFold, VisibilityFold,
 };
 pub use conference::{
-    AdjournConferenceRequest, CONFERENCE_PREFIX, ConferenceActionItem, ConferenceDetail,
-    ConferenceId, ConferenceInvitePayload, ConferenceList, ConferenceReport,
+    AdjournConferenceRequest, CONFERENCE_PREFIX, ConferenceActionItem, ConferenceCreateKey,
+    ConferenceDetail, ConferenceId, ConferenceInvitePayload, ConferenceList, ConferenceReport,
     ConferenceReportPayload, ConferenceRsvpAction, ConferenceSeatInput, ConferenceState,
-    ConferenceSummary, CreateConferenceRequest, FloorState, InvitedSeat, LinkedThread,
-    MAX_REPORT_ACTION_ITEMS, MAX_REPORT_DECISIONS, MAX_TOPIC_CHARS, PostConferenceEventRequest,
-    PostConferenceEventResponse, SeatStatus, conference_adjourn_path, conference_events_path,
-    conference_path, conference_rsvp_path, conference_start_path, conference_stream_path,
-    conferences_path, is_conference_stream,
+    ConferenceSummary, CreateConferenceRequest, FloorState, InviteDelivery, InvitedSeat,
+    KeyedConference, KeyedOutcome, LinkedThread, MAX_CREATE_KEY_LEN, MAX_REPORT_ACTION_ITEMS,
+    MAX_REPORT_DECISIONS, MAX_TOPIC_CHARS, PostConferenceEventRequest, PostConferenceEventResponse,
+    SeatDelivery, SeatStatus, conference_adjourn_path, conference_events_path, conference_path,
+    conference_rsvp_path, conference_start_path, conference_stream_path, conferences_path,
+    is_conference_stream,
 };
 pub use continuity::{
     AgentPresence, CheckpointFiles, CheckpointPayload, CheckpointRecord, CheckpointTrigger,

@@ -166,7 +166,7 @@ impl ServerHub {
         request: SignoffRequest,
     ) -> Result<ConferenceSummary, ConferenceError> {
         let _guard = self.conference_gate.lock().await;
-        let mut record = self.load_conference(id).await?;
+        let mut record = self.load_conference_for(id, person).await?;
         let actor = self.review_actor(person, request.from).await?;
         let roster = self.roster_now();
         let mut matched = None;
@@ -265,6 +265,9 @@ impl ServerHub {
             .with_meta(meta::CONFERENCE_ID, json!(record.id))
             .with_meta(meta::CONFERENCE_STATE, json!(record.state));
         consequence(async {
+            if self.settle_opening(&mut record).await? {
+                self.save_conference(&record).await?;
+            }
             self.commit(event).await?;
             self.maybe_auto_adjourn(&mut record, &roster).await
         })
@@ -324,7 +327,7 @@ impl ServerHub {
         from: Option<Address>,
     ) -> Result<ConferenceSummary, ConferenceError> {
         let _guard = self.conference_gate.lock().await;
-        let record = self.load_conference(id).await?;
+        let record = self.load_conference_for(id, person).await?;
         let actor = self.review_actor(person, from).await?;
         if actor != record.convener {
             return Err(ConferenceError::Forbidden(

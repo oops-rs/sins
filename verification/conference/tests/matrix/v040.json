@@ -1,0 +1,118 @@
+{
+  "events": [
+    {
+      "body": "Conference invited: Synthetic review (alpha::chair) — senate://conference/conf-01mae09s3m84qkhrz2w5qhpthh",
+      "committee": "alpha",
+      "from": "speaker",
+      "id": "01MAE09S3MZMWHFNRWTVEBY5Q5",
+      "kind": "note",
+      "meta": {
+        "conference_id": "conf-01mae09s3m84qkhrz2w5qhpthh",
+        "conference_invite": {
+          "conference_id": "conf-01mae09s3m84qkhrz2w5qhpthh",
+          "convener": "senator::desk",
+          "linked_threads": [
+            {
+              "committee": "alpha",
+              "root": 1
+            }
+          ],
+          "profile": "brief",
+          "target": "alpha::chair",
+          "topic": "Synthetic review"
+        }
+      },
+      "seq": 2,
+      "to": [
+        "senator::bob"
+      ],
+      "ts": "2026-12-22T04:31:36.053002Z"
+    },
+    {
+      "body": "Conference invited: Synthetic review (beta::chair) — senate://conference/conf-01mae09s3m84qkhrz2w5qhpthh",
+      "committee": "beta",
+      "from": "speaker",
+      "id": "01MAE09S3N0KWFW3ESJG6WSA5A",
+      "kind": "note",
+      "meta": {
+        "conference_id": "conf-01mae09s3m84qkhrz2w5qhpthh",
+        "conference_invite": {
+          "conference_id": "conf-01mae09s3m84qkhrz2w5qhpthh",
+          "convener": "senator::desk",
+          "linked_threads": [
+            {
+              "committee": "alpha",
+              "root": 1
+            }
+          ],
+          "profile": "brief",
+          "target": "beta::chair",
+          "topic": "Synthetic review"
+        }
+      },
+      "seq": 2,
+      "to": [
+        "senator::carol"
+      ],
+      "ts": "2026-12-22T04:31:36.053029Z"
+    },
+    {
+      "body": "Conference convened: Synthetic review",
+      "committee": "conf-01mae09s3m84qkhrz2w5qhpthh",
+      "from": "speaker",
+      "id": "01MAE09S3M6VA2PVMT2M5TS18J",
+      "kind": "note",
+      "meta": {
+        "conference_id": "conf-01mae09s3m84qkhrz2w5qhpthh",
+        "conference_state": "convening"
+      },
+      "seq": 1,
+      "ts": "2026-12-22T04:31:36.052960Z"
+    }
+  ],
+  "room": {
+    "adjourned_at": null,
+    "convener": "senator::desk",
+    "created_at": "2026-12-22T04:31:36.052834Z",
+    "deadline": "2026-12-22T05:31:36.052834Z",
+    "decision_record": null,
+    "floor": {
+      "addressed": [],
+      "agent_hops_remaining": 1,
+      "round": 0,
+      "spoken": []
+    },
+    "id": "conf-01mae09s3m84qkhrz2w5qhpthh",
+    "invited_indices": [
+      0,
+      1
+    ],
+    "linked_threads": [
+      {
+        "committee": "alpha",
+        "root": 1
+      }
+    ],
+    "origin": "alpha",
+    "profile": "brief",
+    "report": null,
+    "seats": [
+      {
+        "committee": "alpha",
+        "status": {
+          "state": "pending"
+        },
+        "target": "alpha::chair"
+      },
+      {
+        "committee": "beta",
+        "status": {
+          "state": "pending"
+        },
+        "target": "beta::chair"
+      }
+    ],
+    "state": "convening",
+    "topic": "Synthetic review"
+  }
+}

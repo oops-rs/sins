@@ -414,6 +414,95 @@ pub struct CreateConferenceRequest {
     pub from: Option<Address>,
 }
 
+/// Longest [`ConferenceCreateKey`], in bytes.
+pub const MAX_CREATE_KEY_LEN: usize = 128;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "a conference key must be 1-{MAX_CREATE_KEY_LEN} bytes of [A-Za-z0-9._:~-], starting with a letter or digit"
+)]
+pub struct CreateKeyError;
+
+/// The caller's name for one intended conference. Pick it once and send it
+/// unchanged on every retry. It is opaque here, case-sensitive, and scoped to
+/// the person, the convening session and the origin committee.
+///
+/// Every key is also a safe URL path segment.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct ConferenceCreateKey(String);
+
+impl ConferenceCreateKey {
+    pub fn new(value: impl Into<String>) -> Result<Self, CreateKeyError> {
+        let value = value.into();
+        let valid = value.len() <= MAX_CREATE_KEY_LEN
+            && value.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._:~-".contains(&b));
+        valid.then_some(Self(value)).ok_or(CreateKeyError)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for ConferenceCreateKey {
+    type Err = CreateKeyError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::new(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for ConferenceCreateKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::new(String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Whether a keyed creation made the room or found it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum KeyedOutcome {
+    Created,
+    /// The room was already saved under this key, possibly by an attempt
+    /// that failed before it could answer.
+    Replayed,
+}
+
+/// Where one seat's invite stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum InviteDelivery {
+    /// No invite is recorded and repeating the call now would not write one:
+    /// the seat is already taken, names no committee to write to, is no
+    /// longer eligible, its committee refused the invite, or the room closed.
+    NotSent,
+    /// The invite is in the seat's committee log.
+    Written,
+    /// The seat has no holder online. Repeat the call once it has.
+    AwaitingPresence,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeatDelivery {
+    pub target: Locator,
+    pub invite: InviteDelivery,
+}
+
+/// Answer to a keyed creation. `delivery` follows the order of
+/// `summary.seats`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyedConference {
+    pub outcome: KeyedOutcome,
+    pub summary: ConferenceSummary,
+    pub delivery: Vec<SeatDelivery>,
+}
+
 /// `POST /v1/conferences/{id}/rsvp` request payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -617,6 +706,21 @@ mod tests {
         assert!(!is_conference_stream(&regular));
         assert!(ConferenceId::new("refund-v2").is_err());
         assert!(ConferenceId::new("conf-").is_err());
+    }
+
+    #[test]
+    fn create_keys_are_bounded_path_segments() {
+        let longest = "k".repeat(MAX_CREATE_KEY_LEN);
+        for good in ["a", "9", "S9.7:review~2-x", &longest] {
+            assert_eq!(ConferenceCreateKey::new(good).unwrap().as_str(), good);
+        }
+        let too_long = "k".repeat(MAX_CREATE_KEY_LEN + 1);
+        for bad in [
+            "", ".", "..", "-a", "a/b", "a b", "a%2f", "键", "a\0", &too_long,
+        ] {
+            assert!(ConferenceCreateKey::new(bad).is_err(), "{bad:?}");
+            assert!(serde_json::from_value::<ConferenceCreateKey>(bad.into()).is_err());
+        }
     }
 
     #[test]
