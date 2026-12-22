@@ -20,6 +20,29 @@ fn local(ctx: &Context, person: &Person) -> Result<(), ApiFailure> {
     Ok(())
 }
 
+/// Appoint `senator` chair of `committee` with authority to assign its work
+/// to the agents of the same person, without an approval for each piece. Only
+/// the Speaker, a person here, may. The host calls this after confirming it
+/// with them, never for an agent's session: agents share their person's token,
+/// so SINS cannot tell the two apart. [`PutChair`](crate::procedure::PutChair)
+/// names a chair without this authority.
+///
+/// Appointing the sitting chair again is safe and keeps its appointment.
+pub async fn appoint_chair(
+    ctx: &Context,
+    person: &Person,
+    committee: &crate::CommitteeId,
+    senator: SenatorName,
+) -> Result<crate::api::ChairInfo, ApiFailure> {
+    person.check(ctx)?;
+    local(ctx, person)?;
+    ops::require_committee(committee)?;
+    ctx.require_committee_access(person, committee, None)
+        .await?;
+    let by = Address::senior(&person.0);
+    Ok(ctx.hub.appoint_chair(committee, senator, by).await?)
+}
+
 /// The checks every issue starts with. The Chair read here is the only one
 /// for [`issue_grant`], as in 0.4.0, where every use of the grant checks the
 /// Chair again. [`issue_tenure_grant`] reads it once more in the writer.
@@ -268,6 +291,7 @@ mod tests {
             let message = CommitteeMsg::SetChair {
                 senator,
                 by,
+                appoint: false,
                 locale,
                 reply,
             };

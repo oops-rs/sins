@@ -224,6 +224,9 @@ impl Proof {
                     return roster.owner_of(worker) == Some(&self.person)
                         && !crate::engine::authority::privileged(roster, &self.person, worker);
                 }
+                ExecutionAuthMode::Appointed { chair, .. } => {
+                    return roster.owner_of(chair) == Some(&self.person);
+                }
                 ExecutionAuthMode::SecretaryProxy { secretary } => {
                     return crate::engine::authority::proxy_matches(
                         roster,

@@ -75,6 +75,45 @@ Older readers ignore the new field and still need the original localized
 reason. Keep both representations during mixed-version operation. No
 database migration or rewrite of historical events is required.
 
+## Appointed chairs
+
+A chair coordinates its committee. It may also put agents to work without an
+approval for each piece, but only under an appointment by the Speaker.
+
+1. The host switches the rule on with `Admin::set_appointed_authority`, once
+   every client can read its records. It is off by default and the choice is
+   stored. No sitting chair gains authority from the switch.
+2. The host confirms the appointment with the Speaker, a person at this
+   machine, and calls `engine::host::ops::roles::appoint_chair`. Never call it
+   for an agent's session. Agents share their person's token, so SINS cannot
+   tell the two apart. `PutChair`, `Admin::set_chair` and the first-agent rule
+   only name a chair that coordinates.
+3. The chair sends an ordinary `request` to one agent of the same person,
+   seated on the committee. The writer checks the appointment in the committee's
+   own log and stamps the request with `ExecutionAuthMode::Appointed`, naming
+   the event that made the appointment. Clients cannot write this stamp.
+   Agents that act for the Speaker's office or hold a personal grant, and other
+   people's agents, get no stamp. Such a request waits for approval as before.
+4. Before the work starts, the host asks for a permit with `ReadDelegation`
+   and checks it with `allows`. The permit has no expiry. It is given only
+   while the same appointment is in force, the switch is on, the worker is
+   still eligible and the task is open.
+
+An appointment is one term. Appointing the sitting chair again keeps it.
+Replacing the chair or removing its seat ends it for good, and a chair that
+returns gets a new one. The stamp stays in the log as the record of why the work
+was allowed to start, even after its term ended. A retried request keeps the
+answer of its first attempt.
+
+While the switch is on, only another appointment by the Speaker replaces an
+appointed chair. A chair stays appointed when the Speaker changes.
+`ChairInfo::appointments` lists every term with who made it, so a new Speaker
+can review them.
+
+SINS authenticates people, not sessions. Any client holding a person's
+credential can write as any of that person's agents, the chair included. The
+host must bind each session to its own seat.
+
 ## Personal secretaries
 
 A team appointment gives a registered session access to the team's shared work.

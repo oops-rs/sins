@@ -261,6 +261,7 @@ pub struct TaskOwner {
 
 /// One task thread as [`TaskBoard`] sees it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ThreadSummary {
     /// The root's seq, which is the thread's id.
     pub root: Seq,
@@ -320,7 +321,9 @@ pub struct ThreadSummary {
     /// Person who authorized/approved the root on the Speaker's desk (`meta::DESK_PERSON`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desk_person: Option<Name>,
-    /// Execution authorization attached to the root (`meta::EXECUTION_AUTH`).
+    /// Execution authorization attached to the root (`meta::EXECUTION_AUTH`),
+    /// even one this version does not accept. Being present is not enough to
+    /// proceed: ask [`ThreadSummary::is_authorized`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_auth: Option<crate::ExecutionAuthPayload>,
     /// Cross-committee origin carried on a forwarded root (`meta::ORIGIN`).
@@ -472,8 +475,12 @@ impl ThreadSummary {
         if let Some(owner) = &self.next_owner {
             return owner.clone();
         }
-        if let Some(auth) = &self.execution_auth {
-            return Address::senior(&auth.authorized_by);
+        if let Some(approver) = self
+            .execution_auth
+            .as_ref()
+            .and_then(crate::access::authority::approver)
+        {
+            return Address::senior(approver);
         }
         if let Some(person) = &self.desk_person {
             return Address::senior(person);
@@ -630,9 +637,7 @@ fn is_root_sponsored_by(
 ) -> bool {
     person_of(from).as_ref() == Some(person)
         || desk_person == Some(person)
-        || execution_auth.is_some_and(|auth| {
-            crate::access::authority::accepts(auth) && &auth.authorized_by == person
-        })
+        || execution_auth.and_then(crate::access::authority::approver) == Some(person)
 }
 
 fn root_desk_person(event: &Event) -> Option<Name> {

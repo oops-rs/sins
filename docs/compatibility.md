@@ -130,7 +130,7 @@ These are semantic categories. Bindings may map them to existing ApiError codes 
 
 | Stage | Status | Evidence |
 | --- | --- | --- |
-| S6.0, S6.1 | Done | `verification/compat`: published 0.1.0, 0.2.0, 0.3.0, 0.4.0 and the candidate. See [Implementation matrix](#implementation-matrix). |
+| S6.0, S6.1 | Done | `verification/compat`: published 0.1.0, 0.2.0, 0.3.0, 0.4.0, 0.5.0 and the candidate. See [Implementation matrix](#implementation-matrix). |
 | S6.2 | Done | `verification/exchange/tests/stdio.rs`: both directions over host-owned pipes. |
 | S6.3 | Done for the loopback binding | `verification/exchange/tests/loopback.rs`: two processes on 127.0.0.1 with separate homes, stores, local credentials and bearer tokens. In both directions the reply is lost after commit (exit 42), the receiver restarts on the same store with a rotated token and refuses the old one, and resolve recovers the ticket. 16 concurrent identical replays released by one barrier get the same ticket. After route revocation submit, resolve and read return only the bare `-32001` refusal. Each key has exactly one root, and a restart that serves duplicates appends no more events than an idle restart. |
 | S6.4 | Done with one independent host | `verification/peer`: a Python standard-library receiver written from these documents without SINS code. `verification/exchange/HOST.md` defines the host contract. Point `SINS_EXCHANGE_HOST_CMD` at the peer to run the loopback gate and all nine ablations against it, including the cross-kernel comparison. Its README lists the points where the documents allow more than one reading. |
@@ -162,8 +162,8 @@ On macOS, an independent consumer using the crates.io archive of `sins = "=0.1.0
 
 Run `python3 verification/compat/run.py` and the stdio tests described in
 `verification/exchange` from the source checkout. Each version uses an
-independent Cargo target. The local SDK matrix covers all twenty-five combinations
-of writer and next reader across published 0.1.0, 0.2.0, 0.3.0, 0.4.0 and
+independent Cargo target. The local SDK matrix covers all thirty-six combinations
+of writer and next reader across published 0.1.0, 0.2.0, 0.3.0, 0.4.0, 0.5.0 and
 the candidate. The original writer reopens the log after the second
 process mutates it.
 
@@ -187,6 +187,28 @@ exercises abrupt exit before a reply, a reply written via the older SDK, new
 credentials on restart, scope checks, request conflicts and single-root
 replay. There is no automatic network enrollment. The stdio test uses direct RPC routes. See [Federation](federation.md)
 for the separate opt-in treaty flow and its verification limits.
+
+### Appointed chairs
+
+The execution mode `appointed` and the `by` and `basis` fields of a chair
+event are new after 0.5.0. No SQLite migration is needed. Chair events written
+by any earlier release still name the chair, but appoint nobody.
+
+- Earlier releases open such a log, keep every event as written and give no
+  permit for work a chair assigned under its appointment.
+- Their typed task view (`ThreadsPage`) cannot decode that work. Raw events
+  decode. Upgrade every client before switching appointed authority on.
+  SINS does not see client versions, so the host has to turn older ones away.
+  `Me::appointed_authority` says whether the switch is on.
+- They do not protect an appointed chair. Naming another chair there ends the
+  appointment for good. Otherwise it is in force again after the upgrade.
+- Before going back to an earlier release, switch appointed authority off and
+  let work under it finish or stop. The earlier release does not know the
+  work was authorized.
+
+This version keeps an execution mode or basis it does not know as written, and
+treats it as no authorization. `verification/appointment` runs each published
+release against a log written by this version.
 
 ### Personal Secretary authorization
 

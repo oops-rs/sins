@@ -46,7 +46,7 @@ def probe(binary: Path, act: str, store: Path) -> dict:
 
 def expected(version: str | None, store: str, act: str) -> tuple[dict, dict]:
     """What the release answers, and what this checkout answers afterwards."""
-    personal = version in (None, "0.4.0")  # Earlier releases have no personal grants.
+    personal = version in (None, "0.4.0", "0.5.0")  # Earlier releases have no personal grants.
     live = store == "same"
     bound = 500 if version == "0.4.0" else live and personal
     there = {"permit root": bound, "permit child": bound, "permit plain_root": live and personal}

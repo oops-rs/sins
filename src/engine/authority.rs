@@ -5,7 +5,8 @@
 //! check takes the roster to judge against, so a caller that awaited must
 //! pass a fresh one.
 
-use crate::{Name, Roster, SenatorName};
+use crate::engine::chairs::ChairView;
+use crate::{Address, Appointment, Kind, Name, NewEvent, Roster, SenatorKind, SenatorName, meta};
 
 /// An assignment must not carry a second path to authorize work or
 /// speak for the office. Check the current roster on every handoff.
@@ -16,6 +17,62 @@ pub(crate) fn privileged(roster: &Roster, owner: &Name, seat: &SenatorName) -> b
         .any(|list| list.contains(seat))
         || roster.is_active_execution_proxy(seat, chrono::Utc::now())
         || roster.may_act_for_office(owner, seat)
+}
+
+/// The appointment under which `chair` may put `worker` to work now, or `None`.
+/// This is the whole rule; the committee's writer supplies what its log says.
+///
+/// Both must belong to one person: somebody else's agent still needs that
+/// person's consent. A worker that also acts for the Speaker's office is
+/// refused, so an assignment cannot reach the office's powers.
+pub(crate) fn assigns<'a>(
+    view: &'a ChairView,
+    roster: &Roster,
+    chair: &SenatorName,
+    worker: &SenatorName,
+) -> Option<&'a Appointment> {
+    let appointment = view.appointment().filter(|a| &a.chair == chair)?;
+    let owner = roster.owner_of(chair)?;
+    (chair != worker
+        && roster.kind_of(worker) == SenatorKind::Agent
+        && roster.owner_of(worker) == Some(owner)
+        && !privileged(roster, owner, worker))
+    .then_some(appointment)
+}
+
+/// The author and worker of a plain request from one senator to another: the
+/// only shape a chair's assignment takes, as a new thread or inside one.
+/// Anything that carries another provenance is judged by that instead.
+pub(crate) fn plain_request(event: &NewEvent) -> Option<(&SenatorName, &SenatorName)> {
+    let [to] = event.to.as_slice() else {
+        return None;
+    };
+    let carries_other = [
+        meta::EXECUTION_AUTH,
+        meta::DELEGATION,
+        meta::DELEGATION_PENDING,
+        meta::ORIGIN,
+        meta::INTENDED,
+        meta::CHAIR_DISCUSSION,
+        meta::BATCH_DISPATCH,
+        meta::ACTION_DISPATCH,
+        meta::ORDER_RUN,
+    ]
+    .iter()
+    .any(|key| event.meta.contains_key(*key));
+    (event.kind == Kind::Request
+        && event.on_behalf_of.is_none()
+        && event.source.is_none()
+        && !event.body.trim().is_empty()
+        && !carries_other)
+        .then_some(())?;
+    Some((event.from.as_senator()?, to.as_senator()?))
+}
+
+/// The appointer, when `by` is this Senate's Speaker.
+pub(crate) fn speaker(roster: &Roster, by: &Address) -> Option<SenatorName> {
+    let by = by.as_senator()?;
+    (roster.office()?.desk_owner() == Some(by)).then(|| by.clone())
 }
 
 /// A grant an authenticated operation was admitted on, besides the

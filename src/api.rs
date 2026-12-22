@@ -192,12 +192,24 @@ use crate::task::ThreadSummary;
 /// `GET` / `PUT .../chair`: a committee's chair and how it was found
 /// ([`crate::chair`]). `chair` is `None` for a committee with no event yet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ChairInfo {
     pub committee: CommitteeId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chair: Option<SenatorName>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<ChairSource>,
+    /// Every term in which a chair here could authorize work, oldest first.
+    /// Work stamped with an ended one was authorized when it was assigned.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub appointments: Vec<crate::Appointment>,
+}
+
+impl ChairInfo {
+    /// The appointment in force: `None` when the chair only coordinates.
+    pub fn appointment(&self) -> Option<&crate::Appointment> {
+        self.appointments.last().filter(|a| a.ended.is_none())
+    }
 }
 
 /// `PUT .../chair`: make `senator` the committee's chair. Allowed for a
@@ -802,6 +814,11 @@ pub struct Me {
     /// none.
     #[serde(default, skip_serializing_if = "crate::SeatDutyPolicy::is_off")]
     pub seat_duty_policy: crate::SeatDutyPolicy,
+    /// Whether chairs may authorize work under an appointment here. While it
+    /// is on, task views can carry an authorization that clients older than
+    /// 0.6 cannot decode, so a host should turn such clients away.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub appointed_authority: bool,
 }
 
 impl Me {

@@ -305,7 +305,7 @@ impl<'a> Mandate<'a> {
                 grant_id: self.grant.id.clone(),
                 owner: self.owner.clone(),
                 seat: worker.unwrap_or_else(|| self.chair.clone()),
-                expires_at: self.budget.expires_at,
+                expires_at: Some(self.budget.expires_at),
             })
     }
 }

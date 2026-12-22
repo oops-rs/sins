@@ -21,8 +21,8 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    Address, Awaiting, ChairFold, ChairSource, DocketItem, Event, Kind, People, PickPayload,
-    SenatorName, Seq,
+    Address, Appointment, Awaiting, ChairFold, ChairSource, DocketItem, Event, Kind, People,
+    PickPayload, SenatorName, Seq,
 };
 
 /// Whether `event` is a root that waits on the chair.
@@ -70,6 +70,16 @@ impl ChairView {
     /// Prevent reappointment from reviving grants of a previous term.
     pub(crate) fn since(&self) -> Seq {
         self.since
+    }
+
+    /// The appointment in force, if the chair may authorize work.
+    pub(crate) fn appointment(&self) -> Option<&Appointment> {
+        self.fold.appointment()
+    }
+
+    /// Every appointment on this committee, oldest first.
+    pub(crate) fn appointments(&self) -> &[Appointment] {
+        self.fold.appointments()
     }
 
     /// The chair and how it was found; `None` for a committee with no
@@ -189,13 +199,8 @@ mod tests {
 
         fn appoint(&mut self, chair: &str) {
             self.add(
-                NewEvent::new(committee(), Kind::Note, Address::Committee, "chair set").with_meta(
-                    meta::CHAIR,
-                    ChairPayload {
-                        senator: agent(chair),
-                    }
-                    .value(),
-                ),
+                NewEvent::new(committee(), Kind::Note, Address::Committee, "chair set")
+                    .with_meta(meta::CHAIR, ChairPayload::new(agent(chair)).value()),
             );
         }
 

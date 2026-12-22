@@ -24,6 +24,9 @@ pub(crate) struct Seats {
     roster: RwLock<Roster>,
     /// Serialize personal grants and team changes against writer admission.
     pub(crate) personal_gate: std::sync::Arc<tokio::sync::RwLock<()>>,
+    /// Whether chairs may authorize work under an appointment. Changed only
+    /// under `personal_gate`, which writers hold while they rely on it.
+    appointed_authority: std::sync::atomic::AtomicBool,
     /// The Speaker's office of `roster` as it is now.
     office: watch::Sender<Option<Office>>,
 }
@@ -34,7 +37,18 @@ impl Seats {
             office: watch::Sender::new(roster.office()),
             roster: RwLock::new(roster),
             personal_gate: Default::default(),
+            appointed_authority: Default::default(),
         }
+    }
+
+    pub(crate) fn appointed_authority(&self) -> bool {
+        self.appointed_authority
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn set_appointed_authority(&self, on: bool) {
+        self.appointed_authority
+            .store(on, std::sync::atomic::Ordering::Release);
     }
 
     /// The Speaker's office, and every later change of it.

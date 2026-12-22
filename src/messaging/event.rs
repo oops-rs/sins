@@ -474,6 +474,7 @@ pub struct ExecutionAuthPayload {
 /// How execution authorization was issued.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ExecutionAuthMode {
     /// Confirmed directly by the human principal via signed App / Touch ID.
     Direct,
@@ -495,6 +496,18 @@ pub enum ExecutionAuthMode {
     Joint { name: CommitteeId },
     /// Issued by a Secretary holding an active execution proxy grant from the Speaker.
     SecretaryProxy { secretary: crate::SenatorName },
+    /// Work the committee's chair assigned on its own authority. Nobody
+    /// approved it one by one: `authorized_by` names who appointed the chair.
+    /// `appointment` is the [`Appointment`](crate::Appointment) in force when
+    /// the server wrote it, so the record stays true after the term ends.
+    Appointed {
+        chair: crate::SenatorName,
+        appointment: EventId,
+    },
+    /// A mode this version does not know, kept as written. It authorizes
+    /// nothing.
+    #[serde(untagged)]
+    Unknown(Value),
 }
 
 impl ExecutionAuthPayload {
@@ -503,14 +516,20 @@ impl ExecutionAuthPayload {
         serde_json::to_value(self).unwrap_or(Value::Null)
     }
 
-    /// Decode from a stored event, when valid.
+    /// Decode from a stored event, when this version accepts it as an
+    /// authorization. `None` for an [unknown mode](ExecutionAuthMode::Unknown).
     pub fn of(event: &Event) -> Option<Self> {
-        serde_json::from_value(event.meta.get(meta::EXECUTION_AUTH)?.clone()).ok()
+        Self::decode(&event.meta).filter(crate::access::authority::accepts)
     }
 
-    /// Decode from a pending event, when valid.
+    /// Decode from a pending event, on the same terms as [`Self::of`].
     pub fn of_new(event: &NewEvent) -> Option<Self> {
-        serde_json::from_value(event.meta.get(meta::EXECUTION_AUTH)?.clone()).ok()
+        Self::decode(&event.meta).filter(crate::access::authority::accepts)
+    }
+
+    /// Decode whatever the stamp says, for showing or passing on.
+    pub(crate) fn decode(event_meta: &Map<String, Value>) -> Option<Self> {
+        serde_json::from_value(event_meta.get(meta::EXECUTION_AUTH)?.clone()).ok()
     }
 
     /// A follow-up grant authorizes the root named by [`Self::target_event_id`].
@@ -531,7 +550,9 @@ impl ExecutionAuthPayload {
                             ExecutionAuthMode::SecretaryProxy { secretary } => from == secretary,
                             ExecutionAuthMode::Joint { .. }
                             | ExecutionAuthMode::PersonalSecretary { .. }
-                            | ExecutionAuthMode::Delegated { .. } => false,
+                            | ExecutionAuthMode::Delegated { .. }
+                            | ExecutionAuthMode::Appointed { .. }
+                            | ExecutionAuthMode::Unknown(_) => false,
                         }))
         })
     }
@@ -553,6 +574,8 @@ impl ExecutionAuthPayload {
             ExecutionAuthMode::PersonalSecretary { .. } => "personal_secretary",
             ExecutionAuthMode::Joint { .. } => "joint",
             ExecutionAuthMode::SecretaryProxy { .. } => "secretary_proxy",
+            ExecutionAuthMode::Appointed { .. } => "appointed",
+            ExecutionAuthMode::Unknown(_) => "unknown",
         }
     }
 
@@ -580,6 +603,17 @@ impl ExecutionAuthPayload {
                     format!("dispatched by personal secretary {sec} under {who}'s grant"),
                 )
             }
+            ExecutionAuthMode::Appointed { chair, .. } => {
+                let chair = Address::senator(chair).in_text();
+                locale.pick(
+                    format!("主席 {chair} 依 {who} 的任命派工"),
+                    format!("assigned by chair {chair}, appointed by {who}"),
+                )
+            }
+            ExecutionAuthMode::Unknown(_) => locale.pick(
+                "授权方式未知，不予认可".to_string(),
+                "unknown kind of authorization, not accepted".to_string(),
+            ),
             ExecutionAuthMode::SecretaryProxy { secretary } => {
                 let sec = Address::senator(secretary).in_text();
                 match locale {

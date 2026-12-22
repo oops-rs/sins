@@ -204,7 +204,7 @@ impl TaskBoard {
                 escalation: None,
                 directed: Vec::new(),
                 desk_person: root_desk_person(event),
-                execution_auth: crate::ExecutionAuthPayload::of(event),
+                execution_auth: crate::ExecutionAuthPayload::decode(&event.meta),
                 origin: crate::Origin::of(event),
                 answer_seq: None,
                 answer_line: None,

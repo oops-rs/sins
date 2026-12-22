@@ -77,26 +77,29 @@ pub(crate) const CHILD: &str = "child:";
 pub(crate) const NOTE: &str = "note:";
 pub(crate) const APPEND_RECEIPT: &str = "append-receipt:";
 const INTELLIGENT_GRANT: &str = "intelligent-grant:";
+const APPOINTED_AUTHORITY: &str = "appointed-authority";
 
 /// These records are written through the server's checked operations. A
 /// component's generic Hub storage must not grant or revoke authority.
 pub(crate) fn is_privileged(key: &str) -> bool {
-    matches!(key, ORGANIZATION | COMMITTEE_ALIASES | GLOBAL_ALIASES)
-        || [
-            SEAT,
-            SECRETARIES,
-            EXECUTION_PROXIES,
-            SECRETARY_TEAM,
-            CHILD,
-            APPEND_RECEIPT,
-            "sins:federation:",
-            INTELLIGENT_GRANT,
-            "order-intake-grant:",
-            "personal-id:",
-            "personal-grants:",
-        ]
-        .iter()
-        .any(|prefix| key.starts_with(prefix))
+    matches!(
+        key,
+        ORGANIZATION | COMMITTEE_ALIASES | GLOBAL_ALIASES | APPOINTED_AUTHORITY
+    ) || [
+        SEAT,
+        SECRETARIES,
+        EXECUTION_PROXIES,
+        SECRETARY_TEAM,
+        CHILD,
+        APPEND_RECEIPT,
+        "sins:federation:",
+        INTELLIGENT_GRANT,
+        "order-intake-grant:",
+        "personal-id:",
+        "personal-grants:",
+    ]
+    .iter()
+    .any(|prefix| key.starts_with(prefix))
 }
 
 /// `seat:<agent>`.
@@ -161,6 +164,27 @@ pub(crate) async fn put_seat(
         return Ok(());
     }
     Err(LogError::Invalid(format!("seat {agent} already reserved")))
+}
+
+/// Whether chairs may authorize work under an appointment. Off unless the host
+/// switched it on; a value that cannot be read is an error, never "on".
+pub(crate) async fn appointed_authority(store: &dyn LogStore) -> Result<bool, LogError> {
+    match store.registry_value(APPOINTED_AUTHORITY).await? {
+        None => Ok(false),
+        Some(Value::Bool(on)) => Ok(on),
+        Some(_) => Err(LogError::Corrupt(
+            "the appointed authority setting is not a boolean".into(),
+        )),
+    }
+}
+
+pub(crate) async fn put_appointed_authority(
+    store: &dyn LogStore,
+    on: bool,
+) -> Result<(), LogError> {
+    store
+        .put_registry(APPOINTED_AUTHORITY, Some(Value::Bool(on)))
+        .await
 }
 
 pub(crate) async fn secretaries(

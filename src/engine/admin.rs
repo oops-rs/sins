@@ -53,6 +53,25 @@ impl Admin {
             .set_principals(principals)
             .await
     }
+    /// Let chairs the Speaker appoints authorize work on their committees
+    /// without an approval for each piece, or stop them.
+    ///
+    /// Switch it on only once every client of this Senate is 0.6 or later:
+    /// older ones cannot decode a task view that holds such work. It is off
+    /// until then, and the choice is stored. Switching it on gives no sitting
+    /// chair authority; the Speaker appoints each one to do that.
+    /// Switching it off ends every permit under an appointment and keeps the
+    /// history. Stop that work before going back to an older version.
+    pub async fn set_appointed_authority(&self, on: bool) -> Result<(), HubError> {
+        self.govern()?;
+        self.live
+            .as_ref()
+            .ok_or_else(|| HubError::Unavailable("no running kernel".into()))?
+            .set_appointed_authority(on)
+            .await
+    }
+    /// Set the chair as the host. This is no appointment: the chair
+    /// coordinates, and it cannot replace one the Speaker appointed.
     pub async fn set_chair(
         &self,
         committee: &CommitteeId,

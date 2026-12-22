@@ -14,6 +14,13 @@
 //! 3. else the senator who wrote the committee's first event (the principal
 //!    who created it).
 //!
+//! Being chair coordinates; it does not by itself authorize work. A chair may
+//! authorize work on its committee only under an [`Appointment`]: a chair
+//! event that records on whose authority it was made ([`AppointmentBasis`]).
+//! The server writes one only while the Senate has appointed authority
+//! switched on. A chair found by rule 2 or 3, or set by an event without a
+//! basis (every event before 0.6), has no appointment.
+//!
 //! `chair` is a link, like `speaker`: written as an address it reaches the
 //! committee's chair. The chair picks the agent for `senator::*` when the
 //! sender cannot, covers for an absent member from that member's own notes,
@@ -30,17 +37,70 @@ use crate::address::Address;
 use crate::committee_seat::{CommitteeSeatAction, CommitteeSeatChange, CommitteeSeats};
 use crate::continuity::PresencePayload;
 use crate::event::{Event, Kind, meta};
-use crate::ids::Seq;
+use crate::ids::{EventId, Seq};
 use crate::senator::SenatorName;
 
 /// `meta["chair"]`: the committee's chair, set explicitly.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ChairPayload {
     pub senator: SenatorName,
+    /// Who set the chair. Absent when the host did, and before 0.6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<SenatorName>,
+    /// The authority `by` held at that moment. Absent: the chair coordinates
+    /// but may not authorize work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis: Option<AppointmentBasis>,
+}
+
+/// The authority a chair was appointed on, checked when it was recorded. It
+/// stays good if the appointer later loses that authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum AppointmentBasis {
+    /// Appointed by this Senate's Speaker.
+    Speaker { speaker: SenatorName },
+    /// A basis this version does not know, kept as written. It confers
+    /// nothing.
+    #[serde(untagged)]
+    Unknown(Value),
+}
+
+/// One term of a chair that may authorize work, named by the event that
+/// began it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Appointment {
+    pub id: EventId,
+    pub chair: SenatorName,
+    /// Who appointed it.
+    pub by: SenatorName,
+    pub since: Seq,
+    /// The event that ended it. An ended appointment never resumes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<Seq>,
 }
 
 impl ChairPayload {
     pub const META_KEY: &'static str = meta::CHAIR;
+
+    /// `senator` as chair, with no appointment.
+    pub fn new(senator: SenatorName) -> Self {
+        Self {
+            senator,
+            by: None,
+            basis: None,
+        }
+    }
+
+    fn appointer(&self) -> Option<&SenatorName> {
+        match self.basis.as_ref()? {
+            AppointmentBasis::Speaker { speaker } => Some(speaker),
+            AppointmentBasis::Unknown(_) => None,
+        }
+    }
 
     pub fn of(event: &Event) -> Option<Self> {
         if event.from != Address::Committee {
@@ -74,6 +134,8 @@ pub struct ChairFold {
     agents: BTreeMap<SenatorName, Seq>,
     creator: Option<SenatorName>,
     seats: CommitteeSeats,
+    /// Oldest first; at most the last is in force.
+    appointments: Vec<Appointment>,
 }
 
 impl ChairFold {
@@ -102,12 +164,27 @@ impl ChairFold {
                     self.agents.remove(&change.senator);
                     if self.set.as_ref() == Some(&change.senator) {
                         self.set = None;
+                        self.end_appointment(event.seq);
                     }
                 }
                 CommitteeSeatAction::Join => self.observe_agent(&change.senator, event.seq),
             }
         } else if let Some(chair) = ChairPayload::of(event) {
             if !self.seats.is_unseated(&chair.senator) {
+                // Setting the sitting chair again keeps its appointment, so
+                // work under way keeps its basis.
+                if self.appointment().is_none_or(|a| a.chair != chair.senator) {
+                    self.end_appointment(event.seq);
+                    if let Some(by) = chair.appointer().cloned() {
+                        self.appointments.push(Appointment {
+                            id: event.id.clone(),
+                            chair: chair.senator.clone(),
+                            by,
+                            since: event.seq,
+                            ended: None,
+                        });
+                    }
+                }
                 self.set = Some(chair.senator);
             }
         } else if event.from == Address::Committee
@@ -123,6 +200,22 @@ impl ChairFold {
         if !self.seats.is_unseated(agent) {
             self.agents.entry(agent.clone()).or_insert(seq);
         }
+    }
+
+    fn end_appointment(&mut self, at: Seq) {
+        if let Some(last) = self.appointments.last_mut() {
+            last.ended.get_or_insert(at);
+        }
+    }
+
+    /// The appointment in force, if the chair may authorize work.
+    pub fn appointment(&self) -> Option<&Appointment> {
+        self.appointments.last().filter(|a| a.ended.is_none())
+    }
+
+    /// Every appointment on this committee, oldest first.
+    pub fn appointments(&self) -> &[Appointment] {
+        &self.appointments
     }
 
     /// The committee's chair, and how it was found; `None` for a committee
@@ -228,7 +321,7 @@ mod tests {
     fn a_chair_set_explicitly_wins_and_only_the_server_sets_one() {
         let set = |who: &str, from: Address| {
             NewEvent::new(c(), Kind::Note, from, "")
-                .with_meta(meta::CHAIR, ChairPayload { senator: name(who) }.value())
+                .with_meta(meta::CHAIR, ChairPayload::new(name(who)).value())
         };
         let events = log(vec![
             presence("claude"),
@@ -240,5 +333,72 @@ mod tests {
             ChairFold::of(&events).chair(),
             Some((&name("codex"), ChairSource::Set))
         );
+    }
+
+    fn appointed(who: &str) -> NewEvent {
+        let payload = ChairPayload {
+            by: Some(name("wendell")),
+            basis: Some(AppointmentBasis::Speaker {
+                speaker: name("wendell"),
+            }),
+            ..ChairPayload::new(name(who))
+        };
+        NewEvent::new(c(), Kind::Note, Address::Committee, "")
+            .with_meta(meta::CHAIR, payload.value())
+    }
+
+    #[test]
+    fn only_a_recorded_basis_appoints_and_each_term_ends_for_good() {
+        let plain = |who: &str| {
+            NewEvent::new(c(), Kind::Note, Address::Committee, "")
+                .with_meta(meta::CHAIR, ChairPayload::new(name(who)).value())
+        };
+        // First agent and a chair set without a basis: neither is appointed.
+        let events = log(vec![presence("a"), plain("a")]);
+        assert_eq!(ChairFold::of(&events).appointment(), None);
+
+        let events = log(vec![
+            presence("a"),
+            plain("a"),
+            appointed("a"), // 3: begins, though the chair's name is unchanged
+            appointed("a"), // 4: repeated, keeps 3
+            plain("a"),     // 5: set again without a basis, keeps 3
+            appointed("b"), // 6: replaces
+            appointed("a"), // 7: a new term, not the old one
+            plain("b"),     // 8: ends it, and b is not appointed
+        ]);
+        let at = |n: usize| ChairFold::of(&events[..n]);
+        for n in 3..=5 {
+            let fold = at(n);
+            let now = fold.appointment().expect("a is appointed");
+            assert_eq!((&now.id, now.since), (&events[2].id, Seq(3)));
+        }
+        assert_eq!(at(6).appointment().map(|a| &a.id), Some(&events[5].id));
+        assert_eq!(at(7).appointment().map(|a| &a.id), Some(&events[6].id));
+        let last = at(8);
+        assert_eq!(last.appointment(), None);
+        assert_eq!(last.chair(), Some((&name("b"), ChairSource::Set)));
+        assert_eq!(
+            last.appointments()
+                .iter()
+                .map(|a| (a.since.0, a.ended.map(|s| s.0)))
+                .collect::<Vec<_>>(),
+            [(3, Some(6)), (6, Some(7)), (7, Some(8))]
+        );
+    }
+
+    #[test]
+    fn an_unknown_basis_is_kept_as_written_and_appoints_nobody() {
+        let raw = serde_json::json!({
+            "senator": "a", "basis": {"kind": "from_later", "detail": [1, 2]}
+        });
+        let event = NewEvent::new(c(), Kind::Note, Address::Committee, "")
+            .with_meta(meta::CHAIR, raw.clone());
+        let events = log(vec![event]);
+        let payload = ChairPayload::of(&events[0]).expect("still a chair");
+        assert_eq!(payload.value(), raw);
+        let fold = ChairFold::of(&events);
+        assert_eq!(fold.chair(), Some((&name("a"), ChairSource::Set)));
+        assert_eq!(fold.appointment(), None);
     }
 }

@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased (0.6.0)
+
+- The Speaker can appoint a chair that may put its person's agents to work without an approval for each piece. The committee writer records the appointment with the work it allows, and refuses new starts once the appointment ends. This is off until a host turns it on with `Admin::set_appointed_authority`. Appoint with `engine::host::ops::roles::appoint_chair`. See [appointed chairs](docs/architecture.md#appointed-chairs) and the [upgrade and downgrade limits](docs/compatibility.md#appointed-chairs).
+- While it is on, `PutChair`, `join_as_chair` and `Admin::set_chair` cannot replace an appointed chair. They never give a chair authority.
+- An execution mode this version does not know no longer fails to decode. It is kept as written and authorizes nothing.
+
+### Breaking changes
+
+- `DelegationPermit::expires_at` is now `Option<DateTime<Utc>>`. It is `None` for work under an appointment, which lasts until the appointment ends.
+- `ExecutionAuthMode` gains `Appointed` and `Unknown`. `ThreadSummary::execution_auth` can hold an unknown mode, so ask `ThreadSummary::is_authorized` instead of testing whether it is present.
+- `ExecutionAuthMode`, `ThreadSummary`, `DelegationPermit`, `ChairInfo` and `ChairPayload` are non-exhaustive. Build a `ChairPayload` with `ChairPayload::new`.
+- `ChairInfo` gains `appointments` and `Me` gains `appointed_authority`.
+
 ## 0.5.0 (2026-12-22)
 
 - A trusted host can create a conference under a caller-chosen key with `engine::host::ops::conference::create_by_key`. Repeat the call with the same key after a timeout, a lost reply or a restart to get the same room and complete its missing opening event and invites. See [keyed conferences](docs/architecture.md#keyed-conferences). `KeyedOutcome` and `InviteDelivery` are non-exhaustive, so match them with a wildcard arm.

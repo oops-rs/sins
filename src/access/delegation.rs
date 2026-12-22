@@ -53,12 +53,16 @@ pub struct DelegationUsage {
 /// The current result of a server-side delivery check. Never persisted by
 /// receivers. Revoking delegation leaves the direct parent approval intact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct DelegationPermit {
     pub event_id: EventId,
+    /// The grant, or the chair's [`Appointment`](crate::Appointment).
     pub grant_id: EventId,
     pub owner: Name,
     pub seat: SenatorName,
-    pub expires_at: DateTime<Utc>,
+    /// Absent for work under an appointment, which lasts until it ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 /// A request a senator addressed only to itself: how a chair whose task
@@ -69,11 +73,13 @@ pub fn is_self_request(kind: &Kind, from: &Address, to: &[Address]) -> bool {
     *kind == Kind::Request && from.as_senator().is_some() && to.contains(from)
 }
 
-/// ID of the committee event that supplies the budget. For personal
-/// requests this is the root itself, distinct from the registry grant.
+/// ID of the committee event a permit rests on: the one that supplies the
+/// budget, or the chair's appointment. For personal requests this is the root
+/// itself, distinct from the registry grant.
 pub fn grant_id(event: &Event) -> Option<EventId> {
     match ExecutionAuthPayload::of(event)?.mode {
         ExecutionAuthMode::Delegated { grant_id, .. } => Some(grant_id),
+        ExecutionAuthMode::Appointed { appointment, .. } => Some(appointment),
         ExecutionAuthMode::PersonalSecretary { secretary, .. }
             if event.kind == Kind::Request
                 && event.thread.is_none()
@@ -99,6 +105,6 @@ impl DelegationPermit {
             && &self.owner == owner
             && &self.seat == seat
             && event.to == [Address::senator(seat)]
-            && now < self.expires_at
+            && self.expires_at.is_none_or(|end| now < end)
     }
 }

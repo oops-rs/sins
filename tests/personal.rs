@@ -363,7 +363,7 @@ async fn public_permit_checks_the_exact_root_and_clamps_both_limits() -> Result<
     .unwrap();
     assert!(permit.allows(&root, &g.chair, &g.principal, Utc::now()));
     assert!(!permit.allows(&root, &g.secretary, &g.principal, Utc::now()));
-    assert!(!permit.allows(&root, &g.chair, &g.principal, permit.expires_at));
+    assert!(!permit.allows(&root, &g.chair, &g.principal, permit.expires_at.unwrap()));
     let budget: sins::DelegationBudget =
         serde_json::from_value(root.meta[sins::meta::DELEGATION_BUDGET].clone())?;
     assert_eq!(budget.limit, sins::delegation::DEFAULT_LIMIT);
@@ -371,7 +371,7 @@ async fn public_permit_checks_the_exact_root_and_clamps_both_limits() -> Result<
         budget.expires_at
             <= root.ts + TimeDelta::seconds(sins::delegation::DEFAULT_TTL_SECS.into())
     );
-    assert_eq!(budget.expires_at, permit.expires_at);
+    assert_eq!(Some(budget.expires_at), permit.expires_at);
     let mut copied = NewEvent::new(
         g.committee.clone(),
         Kind::Request,

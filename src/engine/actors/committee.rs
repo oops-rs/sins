@@ -111,6 +111,8 @@ pub(crate) enum CommitteeMsg {
     SetChair {
         senator: SenatorName,
         by: Address,
+        /// Appoint it with authority to assign work, not just name it.
+        appoint: bool,
         locale: Locale,
         reply: RpcReplyPort<Result<(), LogError>>,
     },
@@ -547,6 +549,122 @@ impl CommitteeState {
         }
     }
 
+    /// Stamp a chair's assignment with the appointment it is made under. A
+    /// request that does not qualify is left as it is, to be judged like any
+    /// other. A retry takes the stamp of the stored request, or none: it can
+    /// neither gain authority nor lose what it had.
+    async fn stamp_assignment(&self, event: &mut NewEvent) -> Result<(), LogError> {
+        use crate::engine::authority::{assigns, plain_request};
+        if !self.may_be_assignment(event) {
+            return Ok(());
+        }
+        let view = &self.views.chair;
+        let Some((chair, worker)) = plain_request(event) else {
+            return Ok(());
+        };
+        let store = self.args.store.as_ref();
+        let stamp = if let Some(stored) = store.get_by_id(&event.committee, &event.id).await? {
+            crate::ExecutionAuthPayload::of(&stored)
+                .filter(|auth| matches!(auth.mode, crate::ExecutionAuthMode::Appointed { .. }))
+        } else if !self.args.seats.appointed_authority()
+            || !self.accepts_work(worker)
+            || personal::privileged(store, worker).await?
+        {
+            None
+        } else {
+            let roster = self.args.seats.snapshot();
+            assigns(view, &roster, chair, worker)
+                .filter(|_| self.owner_admitted(&roster, chair))
+                .map(|appointment| crate::ExecutionAuthPayload {
+                    authorized_by: appointment.by.name().clone(),
+                    note: None,
+                    target_event_id: None,
+                    mode: crate::ExecutionAuthMode::Appointed {
+                        chair: appointment.chair.clone(),
+                        appointment: appointment.id.clone(),
+                    },
+                })
+        };
+        if let Some(stamp) = stamp {
+            event
+                .meta
+                .insert(crate::meta::EXECUTION_AUTH.into(), stamp.value());
+        }
+        Ok(())
+    }
+
+    /// Whether [`Self::stamp_assignment`] would look further than this event.
+    fn may_be_assignment(&self, event: &NewEvent) -> bool {
+        crate::engine::authority::plain_request(event).is_some_and(|(chair, _)| {
+            let terms = self.views.chair.appointments();
+            terms.iter().any(|a| &a.chair == chair)
+        })
+    }
+
+    /// Whether `worker` holds a seat here and the committee takes work.
+    fn accepts_work(&self, worker: &SenatorName) -> bool {
+        self.joined.contains(worker)
+            && !self.views.seats.is_unseated(worker)
+            && self.views.archive.archived().is_none()
+    }
+
+    fn owner_admitted(&self, roster: &crate::Roster, senator: &SenatorName) -> bool {
+        roster
+            .owner_of(senator)
+            .is_some_and(|owner| self.views.visibility.allows_person(owner))
+    }
+
+    /// Whether work assigned under an appointment may still start. The same
+    /// rule as when it was stamped, and the same appointment.
+    async fn assignment_permit(
+        &self,
+        event: &Event,
+        chair: &SenatorName,
+        appointment: &EventId,
+        owner: &Name,
+    ) -> Result<Option<crate::DelegationPermit>, LogError> {
+        let [crate::Address::Senator(worker)] = event.to.as_slice() else {
+            return Ok(None);
+        };
+        let store = self.args.store.as_ref();
+        let root = event.thread.unwrap_or(event.seq);
+        let closed = store
+            .thread(&self.args.committee, root)
+            .await?
+            .iter()
+            .filter(|later| later.seq > event.seq)
+            .any(|later| {
+                later.meta.contains_key(crate::meta::EXECUTION_REFUSED)
+                    || crate::StatusPayload::of(later).is_some_and(|s| {
+                        s.state == crate::StatusState::Archived || s.takeover.is_some()
+                    })
+            });
+        if closed
+            || event.from != Address::senator(chair)
+            || !self.args.seats.appointed_authority()
+            || !self.accepts_work(worker)
+            || personal::privileged(store, worker).await?
+        {
+            return Ok(None);
+        }
+        let roster = self.args.seats.snapshot();
+        Ok(
+            crate::engine::authority::assigns(&self.views.chair, &roster, chair, worker)
+                .filter(|now| {
+                    &now.id == appointment
+                        && roster.owner_of(worker) == Some(owner)
+                        && self.owner_admitted(&roster, chair)
+                })
+                .map(|now| crate::DelegationPermit {
+                    event_id: event.id.clone(),
+                    grant_id: now.id.clone(),
+                    owner: owner.clone(),
+                    seat: worker.clone(),
+                    expires_at: None,
+                }),
+        )
+    }
+
     async fn delegation_permit(
         &self,
         event: &Event,
@@ -604,6 +722,12 @@ impl CommitteeState {
         let Some(auth) = crate::ExecutionAuthPayload::of(&event) else {
             return Ok(None);
         };
+        if let crate::ExecutionAuthMode::Appointed { chair, appointment } = &auth.mode {
+            let _gate = self.args.seats.personal_gate.read().await;
+            return self
+                .assignment_permit(&event, chair, appointment, owner)
+                .await;
+        }
         let Some(parent) = crate::engine::delegation::parent(
             &auth,
             event.thread,
@@ -1203,17 +1327,46 @@ impl CommitteeState {
         &mut self,
         senator: SenatorName,
         by: Address,
+        appoint: bool,
         locale: Locale,
     ) -> Result<(), LogError> {
+        // An appointment relies on the switch. Naming a chair must not wait
+        // for a personal grant that is being issued.
+        let gate = self.args.seats.personal_gate.clone();
+        let _gate = if appoint {
+            Some(gate.read().await)
+        } else {
+            None
+        };
         let committee = &self.args.committee;
         if self.views.seats.is_unseated(&senator) {
             return Err(LogError::Invalid(format!(
                 "{senator} must explicitly join {committee} before chairing"
             )));
         }
+        let roster = self.args.seats.snapshot();
+        let basis = if appoint {
+            if !self.args.seats.appointed_authority() {
+                return Err(LogError::Invalid(
+                    "appointed authority is switched off in this Senate".into(),
+                ));
+            }
+            let speaker = crate::engine::authority::speaker(&roster, &by).ok_or_else(|| {
+                LogError::Invalid("only the Speaker appoints a chair with authority".into())
+            })?;
+            Some(crate::AppointmentBasis::Speaker { speaker })
+        } else {
+            None
+        };
+        self.check_successor(&senator, basis.is_some())?;
+        // The sitting chair gains authority: say so, though nobody moves.
+        let confirmed = basis.is_some() && self.views.chair.appointment().is_none();
         let incoming = Address::senator(&senator);
+        let mut payload = ChairPayload::new(senator);
+        payload.by = by.as_senator().cloned();
+        payload.basis = basis;
         let mut event = NewEvent::new(committee.clone(), Kind::Note, Address::Committee, "")
-            .with_meta(ChairPayload::META_KEY, ChairPayload { senator }.value());
+            .with_meta(ChairPayload::META_KEY, payload.value());
         let current = self
             .views
             .chair
@@ -1247,9 +1400,37 @@ impl CommitteeState {
                 };
                 event.to = vec![incoming];
             }
+            Some(_) if confirmed => {
+                let chair = incoming.in_text();
+                event.body = match locale {
+                    Locale::Zh => format!(
+                        "{by} 确认 {chair} 为委员会 `{committee}` 的主席（chair），可在本委员会内自行派工。"
+                    ),
+                    Locale::En => format!(
+                        "{by} confirmed {chair} as chair of the committee `{committee}`, with authority to assign its work."
+                    ),
+                };
+                event.to = vec![incoming];
+            }
             Some(_) => {}
         }
         self.commit(event).await.map(|_| ())
+    }
+
+    /// Only the Speaker replaces a chair that may authorize work. Anyone else
+    /// could otherwise end its term, and with it the work not yet started.
+    fn check_successor(&self, next: &SenatorName, by_speaker: bool) -> Result<(), LogError> {
+        match self.views.chair.appointment() {
+            Some(now)
+                if self.args.seats.appointed_authority() && !by_speaker && &now.chair != next =>
+            {
+                Err(LogError::Invalid(format!(
+                    "{} chairs {} by appointment: only the Speaker replaces it",
+                    now.chair, self.args.committee
+                )))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Bring presence, leases and proxies in line with a seat change the
@@ -1934,16 +2115,23 @@ impl Actor for CommitteeActor {
                     && let Some(chair) = event.meta.get(crate::meta::CHAIR).and_then(|value| {
                         serde_json::from_value::<ChairPayload>(value.clone()).ok()
                     })
-                    && state.views.seats.is_unseated(&chair.senator)
                 {
-                    reply_or_log(
-                        reply,
+                    let refused = if state.views.seats.is_unseated(&chair.senator) {
                         Err(LogError::Invalid(format!(
                             "{} must explicitly join {} before chairing",
                             chair.senator, state.args.committee
-                        ))),
-                    );
-                    return Ok(());
+                        )))
+                    } else if chair.basis.is_some() {
+                        Err(LogError::Invalid(
+                            "an appointment is recorded only when the chair is set".into(),
+                        ))
+                    } else {
+                        state.check_successor(&chair.senator, false)
+                    };
+                    if let Err(error) = refused {
+                        reply_or_log(reply, Err(error));
+                        return Ok(());
+                    }
                 }
                 // A bot-sourced answer is only ever the Speaker's record of
                 // a reply to a call it made to that bot.
@@ -1997,6 +2185,7 @@ impl Actor for CommitteeActor {
                 // Serialize dismissal and revocation through durable admission.
                 let _personal = if event.meta.contains_key(crate::meta::DELEGATION_PENDING)
                     || event.meta.contains_key(crate::meta::DELEGATION_BUDGET)
+                    || state.may_be_assignment(&event)
                 {
                     Some(state.args.seats.personal_gate.clone().read_owned().await)
                 } else {
@@ -2014,7 +2203,10 @@ impl Actor for CommitteeActor {
                 if usage.is_none()
                     && matches!(
                         crate::ExecutionAuthPayload::of_new(&event).map(|a| a.mode),
-                        Some(crate::ExecutionAuthMode::Delegated { .. })
+                        Some(
+                            crate::ExecutionAuthMode::Delegated { .. }
+                                | crate::ExecutionAuthMode::Appointed { .. }
+                        )
                     )
                 {
                     reply_or_log(
@@ -2030,6 +2222,12 @@ impl Actor for CommitteeActor {
                     && (budget || crate::access::authority::is_stamped(&event.meta))
                     && let Err(error) = state.check_delegation(&event).await
                 {
+                    reply_or_log(reply, Err(error));
+                    return Ok(());
+                }
+                // After every check of what the caller supplied: only this
+                // writer stamps an assignment.
+                if let Err(error) = state.stamp_assignment(&mut event).await {
                     reply_or_log(reply, Err(error));
                     return Ok(());
                 }
@@ -2137,10 +2335,11 @@ impl Actor for CommitteeActor {
             CommitteeMsg::SetChair {
                 senator,
                 by,
+                appoint,
                 locale,
                 reply,
             } => {
-                let result = state.set_chair(senator, by, locale).await;
+                let result = state.set_chair(senator, by, appoint, locale).await;
                 reply_change(reply, result)?;
             }
             CommitteeMsg::Attach {

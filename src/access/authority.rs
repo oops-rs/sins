@@ -8,7 +8,7 @@
 //!   count only a stamp this version decodes and accepts. Use them to let
 //!   work proceed.
 
-use crate::{Event, ExecutionAuthMode, ExecutionAuthPayload};
+use crate::{Event, ExecutionAuthMode, ExecutionAuthPayload, Name};
 
 /// Whether `auth` is a mode this version accepts as authorization. The match
 /// has no wildcard, so a new mode cannot count as authorized by default.
@@ -18,14 +18,29 @@ pub(crate) fn accepts(auth: &ExecutionAuthPayload) -> bool {
         | ExecutionAuthMode::PersonalSecretary { .. }
         | ExecutionAuthMode::Delegated { .. }
         | ExecutionAuthMode::Joint { .. }
-        | ExecutionAuthMode::SecretaryProxy { .. } => true,
+        | ExecutionAuthMode::SecretaryProxy { .. }
+        | ExecutionAuthMode::Appointed { .. } => true,
+        ExecutionAuthMode::Unknown(_) => false,
+    }
+}
+
+/// The person who approved this piece of work, whose task it therefore is.
+/// Nobody approved work a chair assigned under its own appointment.
+pub(crate) fn approver(auth: &ExecutionAuthPayload) -> Option<&Name> {
+    match auth.mode {
+        ExecutionAuthMode::Direct
+        | ExecutionAuthMode::PersonalSecretary { .. }
+        | ExecutionAuthMode::Delegated { .. }
+        | ExecutionAuthMode::Joint { .. }
+        | ExecutionAuthMode::SecretaryProxy { .. } => Some(&auth.authorized_by),
+        ExecutionAuthMode::Appointed { .. } | ExecutionAuthMode::Unknown(_) => None,
     }
 }
 
 /// Whether `event` carries a stamp that authorizes it. The server checked the
 /// stamp when it was written; this does not say its grant is still current.
 pub(crate) fn authorizes(event: &Event) -> bool {
-    ExecutionAuthPayload::of(event).is_some_and(|auth| accepts(&auth))
+    ExecutionAuthPayload::of(event).is_some()
 }
 
 /// Whether `event_meta` carries a stamp, even one that cannot be decoded.
@@ -60,6 +75,10 @@ mod tests {
 
         let future = stamped(json!({"authorized_by": "alice", "mode": {"kind": "from_later"}}))?;
         assert!(!authorizes(&future));
+        // Passing it on keeps what the later version wrote.
+        let kept = ExecutionAuthPayload::decode(&future.meta).ok_or("not decoded")?;
+        assert_eq!(Some(&kept.value()), future.meta.get(meta::EXECUTION_AUTH));
+        assert_eq!(approver(&kept), None);
         #[cfg(feature = "memory")]
         assert!(is_stamped(&known.meta) && is_stamped(&future.meta));
         Ok(())

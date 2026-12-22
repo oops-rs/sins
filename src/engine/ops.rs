@@ -349,6 +349,12 @@ impl Context {
                         "delegated execution authorizations are issued by the server",
                     ));
                 }
+                crate::ExecutionAuthMode::Appointed { .. }
+                | crate::ExecutionAuthMode::Unknown(_) => {
+                    return Err(ApiFailure::forbidden(
+                        "this kind of execution authorization is issued by the server",
+                    ));
+                }
                 crate::ExecutionAuthMode::Joint { .. } => {
                     return Err(ApiFailure::forbidden(
                         "joint execution authorizations are issued by the server",
@@ -552,6 +558,7 @@ pub async fn me(
         epoch: state.hub.epoch().await?,
         version: Some(state.product_version.to_owned()),
         seat_duty_policy: state.hub.seat_duty_policy(),
+        appointed_authority: state.hub.appointed_authority(),
     })
 }
 

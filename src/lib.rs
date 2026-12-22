@@ -135,7 +135,7 @@ pub use batch_plan::{
     is_dispatch,
 };
 pub use brief::{Brief, BriefBuilder};
-pub use chair::{ChairFold, ChairPayload, ChairSource};
+pub use chair::{Appointment, AppointmentBasis, ChairFold, ChairPayload, ChairSource};
 pub use committee_seat::{
     ArchiveFold, CommitteeArchive, CommitteeSeatAction, CommitteeSeatChange, CommitteeSeatPolicy,
     CommitteeSeatPolicyChange, CommitteeSeats, CommitteeVisibility, CommitteeVisibilityState,

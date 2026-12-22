@@ -37,7 +37,7 @@ use crate::api::{
 use crate::hub::SCAN_PAGE;
 use crate::storage::{CursorOwner, LogError, LogStore};
 use crate::{
-    Address, AgentPresence, Appended, Awaiting, Brief, BriefBuilder, ChairSource, CheckpointFacts,
+    Address, AgentPresence, Appended, Awaiting, Brief, BriefBuilder, CheckpointFacts,
     CheckpointRecord, Checkpoints, CommitteeId, CommitteeSeatChange, DocketItem, DocketPage,
     DutyFold, Event, EventId, HubError, Kind, Locale, Locator, MemoryHit, MirrorRef, Name,
     NewEvent, Office, Origin, Principal, Roster, RosterError, SeatFacts, SeatGrantFold, SenatePath,
@@ -958,7 +958,25 @@ impl ServerHub {
             committee: committee.clone(),
             chair: found.map(|(s, _)| s.clone()),
             source: found.map(|(_, how)| how),
+            appointments: cached.fold.appointments().to_vec(),
         })
+    }
+
+    pub fn appointed_authority(&self) -> bool {
+        self.seats.appointed_authority()
+    }
+
+    /// Switch appointed authority on or off for the whole Senate. Off takes
+    /// effect before it is stored and on only after, so a failure either way
+    /// leaves it off in this process.
+    pub async fn set_appointed_authority(&self, on: bool) -> Result<(), HubError> {
+        let _gate = self.seats.personal_gate.write().await;
+        self.seats.set_appointed_authority(false);
+        registry::put_appointed_authority(self.store.as_ref(), on)
+            .await
+            .map_err(log_error)?;
+        self.seats.set_appointed_authority(on);
+        Ok(())
     }
 
     /// Make `senator` the committee's chair. The writer records and addresses
@@ -979,6 +997,26 @@ impl ServerHub {
         senator: SenatorName,
         by: Address,
     ) -> Result<ChairInfo, HubError> {
+        self.write_chair(committee, senator, by, false).await
+    }
+
+    #[cfg(feature = "host")]
+    pub(crate) async fn appoint_chair(
+        &self,
+        committee: &CommitteeId,
+        senator: SenatorName,
+        by: Address,
+    ) -> Result<ChairInfo, HubError> {
+        self.write_chair(committee, senator, by, true).await
+    }
+
+    async fn write_chair(
+        &self,
+        committee: &CommitteeId,
+        senator: SenatorName,
+        by: Address,
+        appoint: bool,
+    ) -> Result<ChairInfo, HubError> {
         let senator = self.primary_name(&senator, Some(committee)).await?;
         if !self.seats.snapshot().knows(&senator) {
             return Err(HubError::Rejected(format!(
@@ -989,16 +1027,13 @@ impl ServerHub {
         self.ask_writer(committee, |reply| CommitteeMsg::SetChair {
             senator: senator.clone(),
             by: by.clone(),
+            appoint,
             locale: self.locale,
             reply,
         })
         .await?
         .map_err(log_error)?;
-        Ok(ChairInfo {
-            committee: committee.clone(),
-            chair: Some(senator),
-            source: Some(ChairSource::Set),
-        })
+        self.chair(committee).await
     }
 
     /// This Senate's name.
@@ -2974,7 +3009,12 @@ impl AppendReceipt {
         let grant = self.command
             && (event.meta.contains_key(meta::EXECUTION_REFUSED)
                 || event.meta.contains_key(meta::DELEGATION_REVOKED)
-                || (event.thread.is_some() && crate::access::authority::is_stamped(&event.meta))
+                || (event.thread.is_some()
+                    && crate::access::authority::is_stamped(&event.meta)
+                    && !matches!(
+                        crate::ExecutionAuthPayload::of_new(&event).map(|a| a.mode),
+                        Some(crate::ExecutionAuthMode::Appointed { .. })
+                    ))
                 || matches!(
                     crate::ExecutionAuthPayload::of_new(&event).map(|a| a.mode),
                     Some(crate::ExecutionAuthMode::Delegated { .. })
