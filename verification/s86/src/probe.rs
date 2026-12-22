@@ -26,6 +26,7 @@ pub struct Probe {
     lease: Mutex<Option<EngineLease>>,
     calls: Mutex<BTreeMap<&'static str, u64>>,
     delay: AtomicBool,
+    delay_put: AtomicBool,
     pub reached: Notify,
     hold: AtomicBool,
     lose: AtomicBool,
@@ -42,6 +43,7 @@ impl Probe {
             lease: Mutex::new(lease),
             calls: Mutex::default(),
             delay: AtomicBool::new(false),
+            delay_put: AtomicBool::new(false),
             reached: Notify::new(),
             hold: AtomicBool::new(false),
             lose: AtomicBool::new(false),
@@ -71,7 +73,12 @@ impl Probe {
         self.lose.store(true, Ordering::SeqCst);
     }
 
-    pub fn release_append(&self) {
+    /// Pause the next `put_registry` before it writes anything.
+    pub fn delay_next_put(&self) {
+        self.delay_put.store(true, Ordering::SeqCst);
+    }
+
+    pub fn release(&self) {
         self.release.add_permits(1);
     }
 
@@ -92,8 +99,8 @@ impl Probe {
         *self.calls.lock().unwrap().entry(method).or_default() += 1;
     }
 
-    async fn before_append(&self) {
-        if self.delay.swap(false, Ordering::SeqCst) {
+    async fn pause(&self, armed: &AtomicBool) {
+        if armed.swap(false, Ordering::SeqCst) {
             self.reached.notify_one();
             self.release.acquire().await.unwrap().forget();
         }
@@ -134,7 +141,7 @@ impl LogStore for Probe {
     }
     async fn append(&self, event: NewEvent) -> Result<Appended> {
         self.hit("append");
-        self.before_append().await;
+        self.pause(&self.delay).await;
         let done = self.inner.append(event).await;
         self.after_append().await?;
         done
@@ -145,7 +152,7 @@ impl LogStore for Probe {
         bindings: &[(String, Value)],
     ) -> Result<Option<Appended>> {
         self.hit("append_bound");
-        self.before_append().await;
+        self.pause(&self.delay).await;
         let done = self.inner.append_bound(event, bindings).await;
         self.after_append().await?;
         done
@@ -262,6 +269,7 @@ impl LogStore for Probe {
     }
     async fn put_registry(&self, key: &str, value: Option<Value>) -> Result<()> {
         self.hit("put_registry");
+        self.pause(&self.delay_put).await;
         self.registry_write()?;
         self.inner.put_registry(key, value).await
     }

@@ -57,6 +57,8 @@ on_both_stores! {
     a_lost_chair_reply_still_ends_the_tenure
     an_issue_behind_a_chair_change_is_refused
     only_an_appointed_chair_and_the_local_person_qualify
+    an_issue_abandoned_before_its_write_never_happens
+    an_issue_abandoned_during_its_write_completes
 }
 
 async fn stop((app, probe): (App, Arc<Probe>)) -> Result<()> {
@@ -219,7 +221,7 @@ async fn an_issue_behind_a_chair_change_is_refused(log: Log) -> Result<()> {
                 Result::Ok(())
             } => r?,
         }
-        probe.release_append();
+        probe.release();
         tokio::join!(change, issue)
     };
     changed?;
@@ -256,5 +258,73 @@ async fn only_an_appointed_chair_and_the_local_person_qualify(log: Log) -> Resul
     // An ID never changes between the two kinds.
     assert!(app.issue(&bound).await.is_err());
     assert!(bind(app, &default).await.is_err());
+    stop(run).await
+}
+
+#[cfg(feature = "query")]
+async fn listed(app: &App, g: &SecretaryGrant) -> Result<bool> {
+    use sins::engine::host::ops::secretary_work::list_grants;
+    Ok(list_grants(app.ctx(), &app.local()).await?.contains(g))
+}
+
+/// A default issue paused in its write holds the grant lock. The writer stops
+/// at that lock inside the first bound issue, with the second one behind it.
+/// Both callers then go away. No timeout is involved.
+async fn an_issue_abandoned_before_its_write_never_happens(log: Log) -> Result<()> {
+    let run = log.open().await?;
+    let (app, probe) = &run;
+    let [(_, root), _] = pair(app).await?;
+    let (blocker, first, second) = (grant("ios"), grant("ios"), grant("ios"));
+    probe.delay_next_put();
+    {
+        let mut blocking = std::pin::pin!(app.issue(&blocker));
+        tokio::select! {
+            r = &mut blocking => panic!("the write was held: {r:?}"),
+            () = probe.reached.notified() => {}
+        }
+        // Dropping too early would pass without testing anything, so this
+        // check counts only where a kernel without the fix fails it.
+        for g in [&first, &second] {
+            let gone = tokio::time::timeout(std::time::Duration::from_millis(200), bind(app, g));
+            assert!(gone.await.is_err(), "the writer did not wait");
+        }
+        probe.release();
+        blocking.await?;
+    }
+    // A read through the writer runs after everything queued before it.
+    assert!(app.live(&root).await?);
+    for g in [&first, &second] {
+        #[cfg(feature = "query")]
+        assert!(!listed(app, g).await?);
+        assert!(app.dispatch(g, 0, "work").await.is_err());
+    }
+    // No ID was reserved: each can still be issued, even as the other kind.
+    bind(app, &first).await?;
+    app.issue(&second).await?;
+    for g in [&first, &second] {
+        assert!(app.live(&app.dispatch(g, 0, "work").await?).await?);
+    }
+    stop(run).await
+}
+
+async fn an_issue_abandoned_during_its_write_completes(log: Log) -> Result<()> {
+    let run = log.open().await?;
+    let (app, probe) = &run;
+    let [(_, root), _] = pair(app).await?;
+    let g = grant("ios");
+    probe.delay_next_put();
+    {
+        let mut issue = std::pin::pin!(bind(app, &g));
+        tokio::select! {
+            r = &mut issue => panic!("the write was held: {r:?}"),
+            () = probe.reached.notified() => {}
+        }
+    }
+    probe.release();
+    assert!(app.live(&root).await?);
+    #[cfg(feature = "query")]
+    assert!(listed(app, &g).await?);
+    bind(app, &g).await?;
+    assert!(app.live(&app.dispatch(&g, 0, "work").await?).await?);
     stop(run).await
 }

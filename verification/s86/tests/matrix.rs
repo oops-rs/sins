@@ -267,7 +267,7 @@ async fn a_lost_dispatch_receipt_recovers_the_same_root(log: Log) -> Result<()> 
         r = app.dispatch(&g, 0, "work") => panic!("the reply was held: {r:?}"),
         () = probe.committed.notified() => {}
     }
-    probe.release_append();
+    probe.release();
     let root = app.dispatch(&g, 0, "work").await?;
     assert_eq!(status(app.dispatch(&g, 0, "other").await), 409);
     app.stop().await?;
@@ -332,7 +332,7 @@ async fn revocation_waits_for_an_admitted_dispatch(log: Log) -> Result<()> {
                 Result::Ok(())
             } => r?,
         }
-        probe.release_append();
+        probe.release();
         let (root, revoked) = tokio::join!(sent, revoked);
         revoked?;
         root?

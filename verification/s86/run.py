@@ -30,7 +30,7 @@ VARIANTS = {
 FEATURES = {"query": ("src/engine/hub/personal_api.rs", "pub async fn list_grants("),
             "tenure": ("src/engine/hub/personal_api.rs", "pub async fn issue_tenure_grant(")}
 # Tests per feature, and the benchmark modes that need one.
-FEATURE_TESTS = {"query": 2, "tenure": 12}
+FEATURE_TESTS = {"query": 2, "tenure": 16}
 MODES = {"ordinary": None, "personal": None, "tenure": "tenure", "list": "query"}
 # Variants that must rebuild the writer after an uncertain chair change.
 # The others must fail that test, which shows that the test can detect it.
@@ -387,11 +387,17 @@ def main():
     parser.add_argument("--out", type=Path, required=True, help="directory for exports, builds and results")
     parser.add_argument("--repo", type=Path, default=HERE.parents[1])
     parser.add_argument("--variants", nargs="+", choices=VARIANTS, default=list(VARIANTS))
+    parser.add_argument("--ref", nargs="+", default=[], metavar="NAME=COMMIT", help="pin a variant to one commit")
     parser.add_argument("--samples", type=int, default=300)
     parser.add_argument("--runs", type=int, default=12)
     parser.add_argument("--steps", nargs="+", required=True,
                         choices=["prepare", "test", "replay", "package", "bench", "report"])
     args = parser.parse_args()
+    for pin in args.ref:
+        name, _, commit = pin.partition("=")
+        if name not in VARIANTS or name == "O" or not commit:
+            parser.error(f"--ref takes A, B or AB and a commit, not {pin}")
+        VARIANTS[name] = commit
     out = args.out.resolve()
     if out.is_relative_to(args.repo.resolve()):
         parser.error("--out must be outside the checkout")

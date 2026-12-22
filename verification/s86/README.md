@@ -11,10 +11,12 @@ python3 -I verification/s86/paired.py DIR
 ```
 
 `paired.py` repeats only the personal SQLite cells, over more rounds, to separate
-small differences from noise. `DIR` must be outside the checkout. The runner exports each variant with
+small differences from noise.
+
+`DIR` must be outside the checkout. The runner exports each variant with
 `git archive`, packages it, copies this crate into the unpacked archive and
 builds there with a separate target directory. It reads branches and never
-changes them. A variant whose library equals O is recorded as "no change yet"
+changes them. `--variants O AB --ref AB=COMMIT` limits a run to one pinned candidate. A variant whose library equals O is recorded as "no change yet"
 and not measured. Dependencies must already be in the Cargo cache.
 
 |Path|Purpose|

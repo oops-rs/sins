@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 out = Path(sys.argv[1]); v = json.load(open(out/"raw/variants.json"))
 cells = [("O","personal"),("O2","personal"),("B","personal"),("AB","personal"),("B","tenure"),("AB","tenure")]
+cells = [c for c in cells if c[0].replace("2", "") in v]
 exe = {n: v[n.replace("2","")]["exe"]["bench"] for n,_ in cells}
 rng = random.Random(86); rows = []; start = time.time()
 for r in range(40):
@@ -27,6 +28,7 @@ def ratio(a, b, key):
     q = [at[(r,*a)][key]/at[(r,*b)][key] for r in range(40)]
     boot = sorted(statistics.median(rng.choices(q, k=40)) for _ in range(4000))
     return f"{statistics.median(q):.3f} (95% bootstrap {boot[100]:.3f}-{boot[3899]:.3f})"
-pairs = [(c, cells[0]) for c in cells[1:4]] + [(("B","tenure"),("B","personal")),(("AB","tenure"),("AB","personal"))]
+pairs = [(c, cells[0]) for c in cells[1:] if c[1] == "personal"]
+pairs += [(c, (c[0], "personal")) for c in cells if c[1] == "tenure"]
 for a, b in pairs: print(*a, "/", *b, "| latency", ratio(a,b,"p50_sum"), "| cpu", ratio(a,b,"cpu"))
 print(f"{len(rows)} processes, {time.time()-start:.0f} s, load {min(x['load'] for x in rows):.1f}-{max(x['load'] for x in rows):.1f}")
