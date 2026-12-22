@@ -7,9 +7,11 @@ candidate). All identities are synthetic and all stores are temporary.
 ```sh
 python3 -I verification/s86/run.py --out DIR --steps prepare test replay package
 python3 -I verification/s86/run.py --out DIR --steps bench report
+python3 -I verification/s86/paired.py DIR
 ```
 
-`DIR` must be outside the checkout. The runner exports each variant with
+`paired.py` repeats only the personal SQLite cells, over more rounds, to separate
+small differences from noise. `DIR` must be outside the checkout. The runner exports each variant with
 `git archive`, packages it, copies this crate into the unpacked archive and
 builds there with a separate target directory. It reads branches and never
 changes them. A variant whose library equals O is recorded as "no change yet"
