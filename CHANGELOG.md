@@ -7,6 +7,15 @@
 - The generic registry write now rejects personal grant records. Only `issue_grant`, `issue_tenure_grant`, `revoke_grant` and dismissing the Secretary session change them. This was not reachable from production callers in 0.4.0.
 - A chair change whose commit result is uncertain now rebuilds the committee writer from the log. Previously the writer could keep granting permits of the old tenure until it restarted.
 
+### Verification and documentation
+
+These change no library code.
+
+- `verification/exchange` adds a loopback host, the shared host contract (`HOST.md`), the S6.3 recovery gate and one test for each compatibility ablation. Set `SINS_EXCHANGE_HOST_CMD` to run them against another host.
+- `verification/peer` adds an independent Python receiver built from the documents, for S6.4.
+- `docs/rpc.md` now says how a request through an unexported destination is refused: SINS answers `-32001`, and another receiver may answer `-32002`.
+- CI's legacy loop runs `cargo test` on `verification/exchange`, so the new suites run once per published version.
+
 ## 0.4.0 (2026-12-19)
 
 - A trusted local host can issue and revoke a personal Secretary grant and dispatch a bounded Chair request. A grant binds one appointed session to a specific committee and Chair. The existing child budget, expiry and live delivery checks still apply.

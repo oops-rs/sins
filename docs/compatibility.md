@@ -112,7 +112,7 @@ These are semantic categories. Bindings may map them to existing ApiError codes 
 
 **Data matrix.** Use copies of synthetic SQLite databases produced by each version and portable event fixtures. Test old write → new read → new write → restart, fresh creation, interrupted migration, a newer schema presented to an older reader, and backup rollback. Compare normalized public decisions and receipt identity. Preserve unknown data on supported round trips. For unknown authority-bearing fields, deny the affected operation or require a new profile. Do not silently discard a condition. A downgrade is supported only when explicitly tested. Do not assume the presence of a compatible SQLite header makes every registry namespace readable.
 
-**Ablations.** Each row changes one factor relative to the successful two-host scenario. These are required experiments, not completed interoperability results.
+**Ablations.** Each row changes one factor relative to the successful two-host scenario. `verification/exchange/tests/ablations.rs` runs one test per row. See [S6 results](#s6-results) for what they establish.
 
 | Change | Expected observation |
 | --- | --- |
@@ -124,6 +124,25 @@ These are semantic categories. Bindings may map them to existing ApiError codes 
 | Withdraw access between submission and read | No newly disclosed task data |
 | Reuse a request ID with a changed destination or body | Conflict and unchanged root count |
 | Stop the remote process | No impact on unrelated local work |
+
+### S6 results
+
+| Stage | Status | Evidence |
+| --- | --- | --- |
+| S6.0, S6.1 | Done | `verification/compat`: published 0.1.0, 0.2.0, 0.3.0 and the candidate. See [Implementation matrix](#implementation-matrix). |
+| S6.2 | Done | `verification/exchange/tests/stdio.rs`: both directions over host-owned pipes. |
+| S6.3 | Done for the loopback binding | `verification/exchange/tests/loopback.rs`: two processes on 127.0.0.1 with separate homes, stores, local credentials and bearer tokens. In both directions the reply is lost after commit (exit 42), the receiver restarts on the same store with a rotated token and refuses the old one, and resolve recovers the ticket. 16 concurrent identical replays released by one barrier get the same ticket. After route revocation submit, resolve and read return only the bare `-32001` refusal. Each key has exactly one root, and a restart that serves duplicates appends no more events than an idle restart. |
+| S6.4 | Done with one independent host | `verification/peer`: a Python standard-library receiver written from these documents without SINS code. `verification/exchange/HOST.md` defines the host contract. Point `SINS_EXCHANGE_HOST_CMD` at the peer to run the loopback gate and all nine ablations against it, including the cross-kernel comparison. Its README lists the points where the documents allow more than one reading. |
+
+Each of the nine ablation rows passes on the SINS host and on the independent peer. Broken copies of the peer, each with one defect added, each failed at least one test.
+
+Limits:
+
+- "No extra callback from a duplicate" is inferred from event counts. No executor is installed, so no callback is observed directly.
+- The product-version row is weak. Neither host lets the string reach negotiation, so the row only shows that the offer is unchanged.
+- The private-name check searches for the SINS host's internal names. It says little about another host's private data.
+- Covered failure modes are process exit (code 42), SIGKILL and stdin EOF. Power loss, SIGTERM, Linux, Windows and the minimum Rust toolchain were not tested for these suites.
+- The loopback host never refreshes its chair's presence. It is a test fixture for short runs, not a service.
 
 ### Pre-S6 baseline
 
