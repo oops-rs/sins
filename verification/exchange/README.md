@@ -6,12 +6,12 @@ From the SINS root, run the following with the dependency cache populated.
 cargo test --locked --offline --manifest-path verification/exchange/Cargo.toml
 ```
 
-To also test the frozen 0.1.0, 0.2.0, 0.3.0, 0.4.0 and 0.5.0 Me responses, run the compatibility lab first in a fresh temporary directory.
+To also test the frozen Me responses of every published version, run the compatibility lab first in a fresh temporary directory.
 
 ```sh
 scratch=$(mktemp -d)
 python3 verification/compat/run.py --output "$scratch/compat"
-for version in 0.1.0 0.2.0 0.3.0 0.4.0 0.5.0; do
+for version in 0.1.0 0.2.0 0.3.0 0.4.0 0.5.0 0.6.0 0.6.1; do
   suffix=""
   if [ "$version" != 0.1.0 ]; then suffix="-$version"; fi
   SINS_LEGACY_HOST="$scratch/compat/published$suffix/target/debug/probe" \

@@ -17,7 +17,14 @@ RELEASES = {
     "published-0.3.0": ("0.3.0", "f3b8a55aaf7cd627e23dab149dd66d9ef112a1ab632217927bab12d3a6b373de"),
     "published-0.4.0": ("0.4.0", "5fa1fe87a3fa692bdda542d03032971de2ce6d144dbcba51f68a36914ac4c340"),
     "published-0.5.0": ("0.5.0", "fd906deb1ed686a3a756c5770cddf776ec2bb5748f162b9cfc43f6bee0b061de"),
+    "published-0.6.0": ("0.6.0", "9c0beb612f13e7f90d1231a25e3514e2469a937d1074256e32fa21478298edf8"),
+    "published-0.6.1": ("0.6.1", "98cc7594a416b4ef0f6a89a2f3b4b825925dd7b56290b3a9cc9902b9c6387891"),
 }
+
+
+def since(version: str | None, first: str) -> bool:
+    """Whether this is release `first` or later. `None` is the checkout."""
+    return version is None or [int(n) for n in version.split(".")] >= [int(n) for n in first.split(".")]
 
 
 def candidate_version() -> str:
