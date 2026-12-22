@@ -13,11 +13,12 @@ use crate::api::ScopeState;
 use crate::api::{ChairInfo, PendingScope, SecretaryScope};
 use crate::engine::actors::committee::{CommitteeMsg, SecretaryChange};
 use crate::engine::registry::{self, ScopeRecord};
-use crate::{AppointmentBasis, CommitteeId, HubError, SenatorName};
+use crate::{AppointmentBasis, CommitteeId, HubError, SecretaryAppointment, SenatorName};
 
 /// The committees whose logs do not say what `record` asks for yet, and
 /// whether it asks to remove the secretary there. An ended appointment is
-/// final, so an addition that has ended since is settled.
+/// final, so an addition that has ended since is settled, whether this change
+/// made the appointment or kept it.
 fn outstanding<'a>(
     secretary: &SenatorName,
     record: &'a ScopeRecord,
@@ -34,10 +35,30 @@ fn outstanding<'a>(
         seen.get(*c)
             .is_none_or(|info| match info.secretary(secretary) {
                 Some(held) => held.by != record.by,
-                None => !info.secretaries.iter().any(|a| a.id == record.id),
+                None => {
+                    !record.kept.as_ref().is_some_and(|k| k.contains(*c))
+                        && !info.secretaries.iter().any(|a| a.id == record.id)
+                }
             })
     });
     gone.chain(missing.map(|c| (c, false))).collect()
+}
+
+/// The appointments `secretary` holds now.
+fn in_force<'a>(
+    secretary: &'a SenatorName,
+    seen: &'a BTreeMap<CommitteeId, ChairInfo>,
+) -> impl Iterator<Item = (&'a CommitteeId, &'a SecretaryAppointment)> {
+    seen.iter()
+        .filter_map(move |(c, info)| Some((c, info.secretary(secretary)?)))
+}
+
+/// Why `record` cannot appoint a secretary who is not in office: it does not
+/// say whether it kept an appointment that has ended since.
+fn undecided(record: &ScopeRecord) -> Option<String> {
+    record.kept.is_none().then(|| {
+        "stored by an earlier version, which did not say what it kept: decide it again with a new change".into()
+    })
 }
 
 impl ServerHub {
@@ -68,6 +89,10 @@ impl ServerHub {
                 .into_iter()
                 .filter(|(_, removal)| *removal == removing)
             {
+                let held = seen.get(committee).and_then(|i| i.secretary(secretary));
+                if !removing && held.is_none() && undecided(record).is_some() {
+                    continue;
+                }
                 let change = if removing {
                     SecretaryChange::End {
                         secretary: secretary.clone(),
@@ -77,6 +102,7 @@ impl ServerHub {
                 } else {
                     SecretaryChange::Appoint {
                         id: record.id.clone(),
+                        confirms: held.map(|a| a.id.clone()),
                         secretary: secretary.clone(),
                         by: record.by.clone(),
                         unverified: record.unverified,
@@ -140,16 +166,18 @@ fn scope(
     SecretaryScope {
         secretary: secretary.clone(),
         change: record.id.clone(),
-        committees: seen
-            .iter()
-            .filter_map(|(c, info)| Some((c.clone(), info.secretary(secretary)?.clone())))
+        committees: in_force(secretary, seen)
+            .map(|(c, held)| (c.clone(), held.clone()))
             .collect(),
         pending: pending
             .into_iter()
             .map(|(committee, removal)| PendingScope {
                 committee: committee.clone(),
                 removal,
-                reason: failed.remove(committee),
+                reason: failed.remove(committee).or_else(|| {
+                    let held = seen.get(committee)?.secretary(secretary);
+                    (!removal && held.is_none()).then(|| undecided(record))?
+                }),
             })
             .collect(),
         chairs: seen
@@ -209,11 +237,14 @@ impl ServerHub {
             Some(prior) if prior.earlier.contains(&record.id) => {
                 return stale();
             }
-            Some(prior) => {
-                record.earlier = prior.earlier;
-                record.earlier.push(prior.id);
+            prior => {
+                let kept = in_force(&secretary, &seen).map(|(c, _)| c.clone());
+                record.kept = Some(kept.collect());
+                if let Some(prior) = prior {
+                    record.earlier = prior.earlier;
+                    record.earlier.push(prior.id);
+                }
             }
-            None => {}
         }
         // Refused before it is stored: otherwise switching the rule on later
         // would complete it. Removals are always possible.

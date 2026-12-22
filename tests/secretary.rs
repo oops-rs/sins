@@ -49,10 +49,20 @@ struct Faulty {
     inner: Arc<dyn LogStore>,
     failing: Mutex<BTreeSet<CommitteeId>>,
     lose_reply: AtomicBool,
-    /// Stop after the next read of one mandate, until told to go on.
-    hold: AtomicBool,
+    /// Stop at the next one of these, until told to go on.
+    hold: Mutex<Option<At>>,
     held: Notify,
     go_on: Notify,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum At {
+    /// After reading one mandate.
+    Mandate,
+    /// Before storing which committees a secretary covers.
+    Scope,
+    /// Before writing a secretary's appointment to a log.
+    Appointment,
 }
 
 impl Faulty {
@@ -65,6 +75,14 @@ impl Faulty {
             held: Default::default(),
             go_on: Default::default(),
         })
+    }
+
+    async fn pause(&self, at: At) {
+        let hit = self.hold.lock().unwrap().take_if(|hold| *hold == at);
+        if hit.is_some() {
+            self.held.notify_one();
+            self.go_on.notified().await;
+        }
     }
 
     fn fail(&self, committees: &[&str]) {
@@ -81,6 +99,9 @@ impl LogStore for Faulty {
         self.inner.close().await
     }
     async fn append(&self, event: NewEvent) -> Stored<Appended> {
+        if event.meta.contains_key(meta::SECRETARY_APPOINTMENT) {
+            self.pause(At::Appointment).await;
+        }
         let hit = (event.meta.contains_key(meta::SECRETARY_APPOINTMENT)
             || event.meta.contains_key(meta::ORIGIN))
             && self.failing.lock().unwrap().contains(&event.committee);
@@ -164,9 +185,8 @@ impl LogStore for Faulty {
     }
     async fn registry_value(&self, key: &str) -> Stored<Option<serde_json::Value>> {
         let found = self.inner.registry_value(key).await;
-        if key.starts_with("joint:") && self.hold.swap(false, Relaxed) {
-            self.held.notify_one();
-            self.go_on.notified().await;
+        if key.starts_with("joint:") {
+            self.pause(At::Mandate).await;
         }
         found
     }
@@ -180,6 +200,9 @@ impl LogStore for Faulty {
         self.inner.bind_registry(entries).await
     }
     async fn put_registry(&self, key: &str, value: Option<serde_json::Value>) -> Stored<()> {
+        if key.starts_with("secretary-scope:") {
+            self.pause(At::Scope).await;
+        }
         self.inner.put_registry(key, value).await
     }
 }
@@ -970,6 +993,135 @@ async fn an_interrupted_change_resumes_without_reviving_what_ended() -> Result {
     Ok(())
 }
 
+/// Unseat and seat again, which ends the appointment `clerk` holds there.
+async fn reseat(s: &Senate, committee: &str) -> Result {
+    for action in [CommitteeSeatAction::Unseat, CommitteeSeatAction::Join] {
+        s.seat_change(committee, "clerk", action).await?;
+    }
+    Ok(())
+}
+
+/// `clerk` covers ios. A change by `speaker` to ios and web is left pending on
+/// web, and then the appointment on ios, which the change kept, ends.
+async fn kept_and_ended(store: &Arc<Faulty>, speaker: &str) -> Result<(Senate, EventId)> {
+    let s = Senate::ready(store.clone()).await?;
+    s.cover(&["ios"]).await?;
+    s.stop().await?;
+    let s = Senate::open(store.clone(), speaker).await?;
+    // Another Speaker confirms ios, which is held up like the rest.
+    let failing: &[&str] = if speaker == "alice" {
+        &["web"]
+    } else {
+        &["ios", "web"]
+    };
+    store.fail(failing);
+    let change = EventId::new();
+    let scope = s.set(&change, "clerk", &["ios", "web"]).await?;
+    let waiting: Vec<_> = failing.iter().map(|c| (*c, false)).collect();
+    assert_eq!((covered(&scope), pending(&scope)), (vec!["ios"], waiting));
+    reseat(&s, "ios").await?;
+    store.fail(&[]);
+    Ok((s, change))
+}
+
+#[tokio::test]
+async fn startup_does_not_revive_an_appointment_the_change_kept() -> Result {
+    for speaker in ["alice", "bob"] {
+        let store = Faulty::over(memory());
+        let (s, change) = kept_and_ended(&store, speaker).await?;
+        s.stop().await?;
+        let s = Senate::open(store, speaker).await?;
+        let scope = list_secretary_scopes(&s.0.requests, &s.local(), None)
+            .await?
+            .remove(0);
+        assert_eq!((covered(&scope), pending(&scope)), (vec!["web"], vec![]));
+        assert_eq!(s.info("web").await?.secretaries[0].id, change);
+        assert_eq!(s.info("ios").await?.secretaries.len(), 1);
+        s.stop().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_retry_does_not_revive_an_appointment_the_change_kept() -> Result {
+    for speaker in ["alice", "bob"] {
+        let store = Faulty::over(memory());
+        let (s, change) = kept_and_ended(&store, speaker).await?;
+        for _ in 0..2 {
+            let scope = s.set(&change, "clerk", &["ios", "web"]).await?;
+            assert_eq!((covered(&scope), pending(&scope)), (vec!["web"], vec![]));
+        }
+        // A new decision appoints it there again.
+        let scope = s.cover(&["ios", "web"]).await?;
+        assert_eq!(covered(&scope), ["ios", "web"]);
+        s.stop().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_appointment_that_ends_while_the_change_is_made_stays_ended() -> Result {
+    // Once before the change is stored, and once after web was found in
+    // office, while Bob's confirmation is being written on ios.
+    for (at, speaker) in [(At::Scope, "alice"), (At::Appointment, "bob")] {
+        let store = Faulty::over(memory());
+        let s = Senate::ready(store.clone()).await?;
+        s.cover(&["ios", "web"]).await?;
+        s.stop().await?;
+        let s = Senate::open(store.clone(), speaker).await?;
+        *store.hold.lock().unwrap() = Some(at);
+        let change = EventId::new();
+        let meanwhile = async {
+            store.held.notified().await;
+            let done = reseat(&s, "web").await;
+            store.go_on.notify_one();
+            done
+        };
+        let (scope, ended) =
+            tokio::join!(s.set(&change, "clerk", &["ios", "web", "ops"]), meanwhile);
+        ended?;
+        let scope = scope?;
+        assert_eq!(
+            (covered(&scope), pending(&scope)),
+            (vec!["ios", "ops"], vec![])
+        );
+        assert_eq!(s.info("web").await?.secretaries.len(), 1);
+        s.stop().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_change_stored_without_what_it_kept_appoints_nobody() -> Result {
+    let key = "secretary-scope:clerk";
+    let store = Faulty::over(memory());
+    let (s, change) = kept_and_ended(&store, "alice").await?;
+    s.stop().await?;
+    let mut old = store.registry_value(key).await?.unwrap();
+    old.as_object_mut().unwrap().remove("kept");
+    store.put_registry(key, Some(old)).await?;
+
+    let s = Senate::open(store, "alice").await?;
+    let listed = list_secretary_scopes(&s.0.requests, &s.local(), None)
+        .await?
+        .remove(0);
+    let again = s.set(&change, "clerk", &["ios", "web"]).await?;
+    for scope in [listed, again] {
+        let waiting = vec![("ios", false), ("web", false)];
+        assert_eq!((covered(&scope), pending(&scope)), (vec![], waiting));
+        let why = scope.pending[0].reason.as_deref();
+        assert!(why.is_some_and(|why| why.contains("new change")), "{why:?}");
+    }
+    // Deciding again settles it.
+    let scope = s.cover(&["ios", "web"]).await?;
+    assert_eq!(
+        (covered(&scope), pending(&scope)),
+        (vec!["ios", "web"], vec![])
+    );
+    s.stop().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_restart_and_a_new_speaker_keep_the_scope_and_only_the_new_one_adds() -> Result {
     let dir = tempfile::tempdir()?;
@@ -1562,7 +1714,7 @@ async fn a_mandate_does_not_end_while_an_acceptance_rests_on_it() -> Result {
     mandate(&s, "apps", serde_json::json!({})).await?;
     let sent = s.send(across("ios", "ios-lead", "web")).await?;
     let copy = s.delivered("web", &sent).await?.expect("delivered");
-    store.hold.store(true, Relaxed);
+    *store.hold.lock().unwrap() = Some(At::Mandate);
     let end = async {
         store.held.notified().await;
         let mut end = std::pin::pin!(dissolve(&s, "apps"));

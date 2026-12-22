@@ -148,8 +148,10 @@ end. The change is stored first and applied one committee at a time, removals
 before additions, and no addition while a removal has failed. What is not
 written yet is listed in `SecretaryScope::pending`. Startup or a retry with the
 same ID resumes it. An ID that a later change replaced is refused. An ended
-appointment never resumes: appointed again, the secretary gets a new one.
-Removing its seat also ends its appointment on that committee.
+appointment never resumes: appointed again, the secretary gets a new one. This
+also holds for an appointment that a pending change kept: if it ends before the
+change is complete, neither startup nor a retry makes it again. Removing its
+seat also ends its appointment on that committee.
 
 Send `SecretaryScope::state` back in `expected`, as shown to the Speaker, or its
 default for one never appointed. If a change arrives first after that state is

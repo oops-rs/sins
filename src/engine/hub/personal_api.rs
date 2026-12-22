@@ -135,6 +135,7 @@ pub async fn set_secretary_scope(
         committees: change.committees.into_iter().collect(),
         unverified: change.unverified,
         done: false,
+        kept: None,
         earlier: Vec::new(),
     };
     let done = ctx

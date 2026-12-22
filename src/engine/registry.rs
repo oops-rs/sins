@@ -202,6 +202,11 @@ pub(crate) struct ScopeRecord {
     pub unverified: bool,
     /// Every committee has recorded it. Nothing resumes it after that.
     pub done: bool,
+    /// Where the secretary was in office when the change was first made. The
+    /// change keeps those appointments; one that ends afterwards is not made
+    /// again. `None` in a record that does not say: it appoints nobody.
+    #[serde(default)]
+    pub kept: Option<BTreeSet<CommitteeId>>,
     /// Changes before this one. A late retry of one must not undo this one.
     #[serde(default)]
     pub earlier: Vec<EventId>,

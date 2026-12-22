@@ -119,6 +119,9 @@ pub(crate) struct Appoint {
 pub(crate) enum SecretaryChange {
     Appoint {
         id: EventId,
+        /// The appointment it found in office and confirms. Once that has
+        /// ended, there is nothing to write.
+        confirms: Option<EventId>,
         secretary: SenatorName,
         by: SenatorName,
         unverified: bool,
@@ -997,6 +1000,7 @@ impl CommitteeState {
             }
             SecretaryChange::Appoint {
                 id,
+                confirms,
                 secretary,
                 by,
                 unverified,
@@ -1023,6 +1027,7 @@ impl CommitteeState {
                 let id = match held.current(&secretary) {
                     Some(now) if Some(&now.by) == by.as_senator() => return Ok(()),
                     Some(now) => now.id.clone(),
+                    None if confirms.is_some() => return Ok(()),
                     None => id,
                 };
                 if roster.kind_of(&secretary) != crate::SenatorKind::Agent
