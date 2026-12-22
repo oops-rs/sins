@@ -1515,3 +1515,283 @@ async fn the_stored_shape_is_fixed() -> Result {
     );
     Ok(())
 }
+
+#[cfg(feature = "fixture")]
+mod tasks {
+    //! The committee's automatic tasks, which its appointed secretary may do.
+    use sins::{
+        TriageVerdict,
+        engine::host::{NewIntelligentTask, ops::secretary_work::work},
+        secretary_work::{
+            IntelligentTaskGrant, IntelligentTaskItem, IntelligentTaskKind as Task,
+            IntelligentTaskState, IntelligentTaskSubmission as Submission, SecretaryWorkOp,
+            SecretaryWorkReply, SecretaryWorkRequest,
+        },
+    };
+
+    use super::*;
+
+    const KINDS: [Task; 6] = [
+        Task::RouteSelection,
+        Task::MemoryDigest,
+        Task::BriefTop,
+        Task::AgreementCheck,
+        Task::SemanticTriage,
+        Task::OfflineCover,
+    ];
+
+    fn offices_own(kind: Task) -> bool {
+        matches!(kind, Task::SemanticTriage | Task::OfflineCover)
+    }
+
+    impl Senate {
+        /// A task as Senate would queue it, about a question put to nobody.
+        async fn task(&self, committee: &str, kind: Task) -> Result<IntelligentTaskItem> {
+            let from = Address::senator(&seat("worker"));
+            let ask = NewEvent::new(at(committee), Kind::Question, from, "which one?");
+            let root = self.send(ask.to(Address::Committee)).await?.seq;
+            let spec = NewIntelligentTask {
+                id: EventId::new(),
+                dedup_key: None,
+                supersede_prefix: None,
+                kind,
+                committee: at(committee),
+                thread: Some(root),
+                input_revision: Seq::ZERO,
+                from_seq: root,
+                through_seq: root,
+                input_refs: vec![root],
+                payload: serde_json::Value::Null,
+            };
+            Ok(self.1.enqueue_intelligent_task(spec).await?.0)
+        }
+
+        async fn work(&self, actor: &str, operation: SecretaryWorkOp) -> Reply<SecretaryWorkReply> {
+            let request = SecretaryWorkRequest {
+                actor: seat(actor),
+                principal: None,
+                operation,
+            };
+            let ctx = self.0.requests.clone();
+            Box::pin(work(ctx, self.remote("alice"), Ok(request))).await
+        }
+
+        async fn claim(
+            &self,
+            actor: &str,
+            task: &IntelligentTaskItem,
+            id: &EventId,
+        ) -> Reply<IntelligentTaskItem> {
+            let claim = SecretaryWorkOp::ClaimIntelligentTask {
+                task: task.id.clone(),
+                id: id.clone(),
+                lease_secs: None,
+            };
+            Ok(saved(self.work(actor, claim).await?))
+        }
+
+        async fn submit(
+            &self,
+            actor: &str,
+            claimed: &IntelligentTaskItem,
+        ) -> Reply<IntelligentTaskItem> {
+            let submit = SecretaryWorkOp::SubmitIntelligentTask {
+                task: claimed.id.clone(),
+                id: EventId::new(),
+                attempt: claimed.attempts,
+                submission: result(claimed),
+            };
+            Ok(saved(self.work(actor, submit).await?))
+        }
+
+        async fn listed(&self, actor: &str, committee: Option<&str>) -> Reply<Vec<EventId>> {
+            let list = SecretaryWorkOp::ListIntelligentTasks {
+                committee: committee.map(at),
+                kind: None,
+                include_closed: false,
+            };
+            match self.work(actor, list).await? {
+                SecretaryWorkReply::IntelligentTasks { tasks } => {
+                    Ok(tasks.into_iter().map(|t| t.id).collect())
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+
+        async fn task_grant(&self, worker: &str, grant: Option<IntelligentTaskGrant>) -> Reply<()> {
+            let worker = seat(worker);
+            let set = SecretaryWorkOp::SetIntelligentGrant { worker, grant };
+            self.work("alice", set).await.map(drop)
+        }
+    }
+
+    fn saved(reply: SecretaryWorkReply) -> IntelligentTaskItem {
+        match reply {
+            SecretaryWorkReply::IntelligentTaskSaved { task, .. } => task,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn result(task: &IntelligentTaskItem) -> Submission {
+        match task.kind {
+            Task::RouteSelection => Submission::RouteSelection {
+                targets: vec![seat("worker")],
+                reason: "it knows".into(),
+            },
+            Task::MemoryDigest => Submission::MemoryDigest {
+                points: vec![],
+                memory: vec![],
+            },
+            Task::BriefTop => Submission::BriefTop {
+                text: "one line".into(),
+            },
+            Task::AgreementCheck => Submission::AgreementCheck {
+                summary: Some("agreed".into()),
+                refs: task.input_refs.clone(),
+            },
+            Task::SemanticTriage => Submission::SemanticTriage {
+                verdict: TriageVerdict::Agent,
+                reason: "plain".into(),
+            },
+            Task::OfflineCover => Submission::OfflineCover {
+                answer: Some("later".into()),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn a_secretary_does_four_kinds_of_task_and_only_where_it_is_appointed() -> Result {
+        let s = Senate::staffed(memory()).await?;
+        for kind in KINDS {
+            let here = s.task("ios", kind).await?;
+            let elsewhere = s.task("ops", kind).await?;
+            let claimed = s.claim("clerk", &here, &EventId::new()).await;
+            assert_eq!(claimed.is_ok(), !offices_own(kind), "{kind:?}");
+            let denied = s.claim("clerk", &elsewhere, &EventId::new()).await;
+            assert_eq!(denied.unwrap_err().status(), 403, "{kind:?} on ops");
+            // An appointment as chair, or none, does not do.
+            for other in ["ios-lead", "worker"] {
+                let denied = s.claim(other, &here, &EventId::new()).await;
+                assert_eq!(denied.unwrap_err().status(), 403, "{kind:?} by {other}");
+            }
+            if let Ok(claimed) = claimed {
+                let done = s.submit("clerk", &claimed).await?;
+                assert_eq!(done.state, IntelligentTaskState::Completed, "{kind:?}");
+                assert_eq!(done.completed_by, Some(seat("clerk")));
+            }
+        }
+        let shown = [
+            s.task("ios", Task::RouteSelection).await?,
+            s.task("web", Task::BriefTop).await?,
+        ];
+        let hidden = [
+            s.task("ios", Task::SemanticTriage).await?,
+            s.task("ops", Task::RouteSelection).await?,
+        ];
+        let listed = s.listed("clerk", None).await?;
+        assert!(shown.iter().all(|t| listed.contains(&t.id)));
+        assert!(!hidden.iter().any(|t| listed.contains(&t.id)));
+        assert_eq!(
+            s.listed("clerk", Some("ops")).await.unwrap_err().status(),
+            403
+        );
+        // The Speaker's office keeps what it had.
+        let triage = s.task("ops", Task::SemanticTriage).await?;
+        s.claim("alice", &triage, &EventId::new()).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_appointment_opens_no_task_while_the_switch_is_off() -> Result {
+        let s = Senate::staffed(memory()).await?;
+        let task = s.task("ios", Task::RouteSelection).await?;
+        let claimed = s.claim("clerk", &task, &EventId::new()).await?;
+        s.1.set_appointed_authority(false).await?;
+        assert_eq!(s.submit("clerk", &claimed).await.unwrap_err().status(), 403);
+        let other = s.task("ios", Task::RouteSelection).await?;
+        let denied = s.claim("clerk", &other, &EventId::new()).await;
+        assert_eq!(denied.unwrap_err().status(), 403);
+        assert!(s.listed("clerk", None).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_claim_ends_with_the_appointment_it_was_made_under() -> Result {
+        let s = Senate::staffed(memory()).await?;
+        let task = s.task("ios", Task::RouteSelection).await?;
+        let op = EventId::new();
+        let old = s.claim("clerk", &task, &op).await?;
+        // Out of ios, still on web.
+        s.cover(&["web"]).await?;
+        assert_eq!(s.submit("clerk", &old).await.unwrap_err().status(), 403);
+        let web = s.task("web", Task::RouteSelection).await?;
+        s.claim("clerk", &web, &EventId::new()).await?;
+
+        // Appointed again: neither the old claim nor its retry comes back.
+        s.cover(&["ios", "web"]).await?;
+        assert_eq!(s.submit("clerk", &old).await.unwrap_err().status(), 409);
+        assert_eq!(
+            s.claim("clerk", &task, &op).await.unwrap_err().status(),
+            409
+        );
+        let fail = SecretaryWorkOp::FailIntelligentTask {
+            task: task.id.clone(),
+            id: EventId::new(),
+            attempt: old.attempts,
+            error: "late".into(),
+        };
+        assert_eq!(s.work("clerk", fail).await.unwrap_err().status(), 409);
+
+        // A new claim is another attempt, and the old one stays dead.
+        let new = s.claim("clerk", &task, &EventId::new()).await?;
+        assert_eq!(new.attempts, old.attempts + 1);
+        assert_eq!(s.submit("clerk", &old).await.unwrap_err().status(), 409);
+        s.submit("clerk", &new).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn work_that_rests_on_a_task_grant_does_not_depend_on_the_appointment() -> Result {
+        let s = Senate::ready(memory()).await?;
+        s.1.set_appointed_authority(false).await?;
+        let grant = IntelligentTaskGrant {
+            kinds: [Task::RouteSelection].into(),
+            committees: Some([at("ios")].into()),
+        };
+        s.task_grant("clerk", Some(grant)).await?;
+        s.1.set_appointed_authority(true).await?;
+        let task = s.task("ios", Task::RouteSelection).await?;
+        let claimed = s.claim("clerk", &task, &EventId::new()).await?;
+        // The appointment adds to the grant, and its end takes nothing from it.
+        s.cover(&["ios"]).await?;
+        let digest = s.task("ios", Task::MemoryDigest).await?;
+        s.claim("clerk", &digest, &EventId::new()).await?;
+        s.cover(&[]).await?;
+        s.submit("clerk", &claimed).await?;
+
+        let task = s.task("ios", Task::RouteSelection).await?;
+        let claimed = s.claim("clerk", &task, &EventId::new()).await?;
+        s.task_grant("clerk", None).await?;
+        assert_eq!(s.submit("clerk", &claimed).await.unwrap_err().status(), 403);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_result_and_the_end_of_the_appointment_are_decided_in_one_order() -> Result {
+        let s = Senate::staffed(memory()).await?;
+        let s = &s;
+        let submit = || async {
+            let task = s.task("ios", Task::RouteSelection).await.ok()?;
+            let claimed = s.claim("clerk", &task, &EventId::new()).await.ok()?;
+            s.submit("clerk", &claimed).await.ok()?.result_seq
+        };
+        race!(s, submit(), |done: Option<Seq>| async move {
+            let last = s.info("ios").await?.secretaries.last().unwrap().ended;
+            if let Some(result) = done {
+                assert!(result < last.expect("ended"), "stored after the removal");
+            }
+            Result::Ok(done.is_some())
+        });
+        Ok(())
+    }
+}

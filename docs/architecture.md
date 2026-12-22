@@ -188,6 +188,19 @@ Each committee decides on its own log. The receiving committee does not see that
 the secretary was removed only at the sending one after the request was
 delivered. Nor does a committee see that a worker is a secretary elsewhere.
 
+## Tasks a secretary may do
+
+While appointed authority is on, an appointed secretary may list, claim and
+submit `RouteSelection`, `MemoryDigest`, `BriefTop` and `AgreementCheck` tasks of
+the committees it is appointed for. `SemanticTriage` and `OfflineCover` stay with
+the Speaker's office. An intelligent task grant or an office role still counts
+as before, and is looked at first.
+
+The appointment is checked when a task is claimed and again when its result is
+stored, in order with its end. A claim belongs to the appointment it was made
+under. If the secretary is removed and appointed again, that claim and its
+retries are refused with 409, and it claims the task again as a new attempt.
+
 ## What appointments replace
 
 While appointed authority is on, no older authorization is issued or widened.
@@ -201,7 +214,7 @@ A refused call gets 403 and says why. While it is off, all of this works as in
 | Child budget on a person's approval | The approval counts, without a budget | `appoint_chair` |
 | Approval or forward by an execution proxy | Refused, also in `meta.execution_auth` | A secretary's appointment |
 | Execution proxy rights (`SetSecretaries`) | Can be repeated, shortened or removed | A secretary's appointment |
-| Intelligent task grant (`SetIntelligentGrant`) | Can be repeated, narrowed or removed | |
+| Intelligent task grant (`SetIntelligentGrant`) | Can be repeated, narrowed or removed | A secretary's appointment, for four kinds of task |
 
 What was issued before the switch keeps its own rules. A personal request or a
 budget lasts until it expires or is revoked, and its chair can still delegate

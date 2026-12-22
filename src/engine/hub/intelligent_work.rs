@@ -59,6 +59,10 @@ struct IntelligentTaskRecord {
     dedup_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_claim_op: Option<(crate::SenatorName, EventId)>,
+    /// The secretary's appointment the last claim was made under. A later
+    /// appointment never takes that claim over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claimed_under: Option<EventId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_submit_op: Option<(crate::SenatorName, EventId)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -89,6 +93,36 @@ impl IntelligentTaskRecord {
     }
 }
 
+/// What lets an actor work on a task.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TaskBasis {
+    /// The Speaker's office, or an intelligent task grant.
+    Standing,
+    /// A secretary's appointment for the task's committee.
+    Appointed(EventId),
+}
+
+impl TaskBasis {
+    fn appointment(&self) -> Option<&EventId> {
+        match self {
+            Self::Standing => None,
+            Self::Appointed(id) => Some(id),
+        }
+    }
+}
+
+/// What a secretary may do for a committee it is appointed for. Triage and
+/// cover for the Speaker stay with the Speaker's office.
+fn secretary_may(kind: IntelligentTaskKind) -> bool {
+    match kind {
+        IntelligentTaskKind::RouteSelection
+        | IntelligentTaskKind::MemoryDigest
+        | IntelligentTaskKind::BriefTop
+        | IntelligentTaskKind::AgreementCheck => true,
+        IntelligentTaskKind::SemanticTriage | IntelligentTaskKind::OfflineCover => false,
+    }
+}
+
 fn task_key(id: &EventId) -> String {
     format!("{TASK_PREFIX}{id}")
 }
@@ -99,6 +133,12 @@ fn grant_key(worker: &crate::SenatorName) -> String {
 
 fn read_task_record(value: serde_json::Value) -> Result<IntelligentTaskRecord, HubError> {
     serde_json::from_value(value).map_err(|e| HubError::Other(Box::new(e)))
+}
+
+fn basis_ended() -> SecretaryWorkError {
+    SecretaryWorkError::Conflict(
+        "the authority this task was claimed under has ended: claim it again".into(),
+    )
 }
 
 fn missing_task(id: &EventId) -> HubError {
@@ -396,6 +436,44 @@ impl ServerHub {
         committee: &CommitteeId,
         kind: Option<IntelligentTaskKind>,
     ) -> Result<bool, SecretaryWorkError> {
+        let basis = self.task_basis(person, actor, committee, kind).await?;
+        Ok(basis.is_some())
+    }
+
+    /// What authorizes the actor now. An appointment is asked last, so holding
+    /// one never disturbs work that rests on something else.
+    async fn task_basis(
+        &self,
+        person: &Name,
+        actor: &crate::SenatorName,
+        committee: &CommitteeId,
+        kind: Option<IntelligentTaskKind>,
+    ) -> Result<Option<TaskBasis>, SecretaryWorkError> {
+        if self
+            .standing_for_task(person, actor, committee, kind)
+            .await?
+        {
+            return Ok(Some(TaskBasis::Standing));
+        }
+        if !self.appointed_authority()
+            || !kind.is_none_or(secretary_may)
+            || !self.can_access_committee(person, committee, None).await?
+        {
+            return Ok(None);
+        }
+        let info = self.chair(committee).await?;
+        Ok(info
+            .secretary(actor)
+            .map(|held| TaskBasis::Appointed(held.id.clone())))
+    }
+
+    async fn standing_for_task(
+        &self,
+        person: &Name,
+        actor: &crate::SenatorName,
+        committee: &CommitteeId,
+        kind: Option<IntelligentTaskKind>,
+    ) -> Result<bool, SecretaryWorkError> {
         let as_person = self.verify_intelligent_caller(person, actor)?;
         if !self.can_access_committee(person, committee, None).await? {
             return Ok(false);
@@ -525,6 +603,7 @@ impl ServerHub {
             },
             dedup_key: spec.dedup_key,
             last_claim_op: None,
+            claimed_under: None,
             last_submit_op: None,
             last_fail_op: None,
             pending_effect: None,
@@ -831,22 +910,26 @@ impl ServerHub {
             .load_task_record(task_id)
             .await?
             .ok_or_else(|| missing_task(task_id))?;
-        if !self
-            .worker_authorized_for_task(
+        let Some(basis) = self
+            .task_basis(
                 person,
                 actor,
                 &record.item.committee,
                 Some(record.item.kind),
             )
             .await?
-        {
+        else {
             return Err(SecretaryWorkError::Forbidden(format!(
                 "{actor} is not authorized to claim task {task_id}"
             )));
-        }
+        };
         let mut record = self.recover_task(record).await?;
         self.check_discovery(&record).await?;
+        let same_basis = record.claimed_under.as_ref() == basis.appointment();
         if record.last_claim_op.as_ref() == Some(&(actor.clone(), op_id.clone())) {
+            if !same_basis {
+                return Err(basis_ended());
+            }
             return Ok((record.item, true));
         }
         let now = crate::storage::now();
@@ -866,6 +949,7 @@ impl ServerHub {
             IntelligentTaskState::Claimed => {
                 if let Some(ref mut claim) = record.item.claim
                     && claim.is_active(now)
+                    && (same_basis || &claim.worker != actor)
                 {
                     if &claim.worker != actor {
                         return Err(SecretaryWorkError::Conflict(format!(
@@ -893,6 +977,7 @@ impl ServerHub {
         });
         record.item.updated_at = now;
         record.last_claim_op = Some((actor.clone(), op_id));
+        record.claimed_under = basis.appointment().cloned();
         self.save_task_record(&record).await?;
         Ok((record.item, false))
     }
@@ -910,19 +995,19 @@ impl ServerHub {
             .load_task_record(task_id)
             .await?
             .ok_or_else(|| missing_task(task_id))?;
-        if !self
-            .worker_authorized_for_task(
+        let Some(basis) = self
+            .task_basis(
                 person,
                 actor,
                 &record.item.committee,
                 Some(record.item.kind),
             )
             .await?
-        {
+        else {
             return Err(SecretaryWorkError::Forbidden(format!(
                 "{actor} is no longer authorized for task {task_id}"
             )));
-        }
+        };
         let mut record = self.recover_task(record).await?;
         if record.last_fail_op.as_ref() == Some(&(actor.clone(), op_id.clone())) {
             return Ok((record.item, true));
@@ -937,6 +1022,9 @@ impl ServerHub {
             return Err(SecretaryWorkError::Conflict(
                 "intelligent task claim expired or was replaced".into(),
             ));
+        }
+        if record.claimed_under.as_ref() != basis.appointment() {
+            return Err(basis_ended());
         }
         let trimmed = error.trim();
         let summary: String = trimmed.chars().take(MAX_ERROR_BYTES).collect();
@@ -968,19 +1056,19 @@ impl ServerHub {
             .ok_or_else(|| missing_task(task_id))?;
         // Include authority changes on the committee in the writer fence.
         let head = self.head(&record.item.committee).await?;
-        if !self
-            .worker_authorized_for_task(
+        let Some(basis) = self
+            .task_basis(
                 person,
                 actor,
                 &record.item.committee,
                 Some(record.item.kind),
             )
             .await?
-        {
+        else {
             return Err(SecretaryWorkError::Forbidden(format!(
                 "{actor} is no longer authorized to submit task {task_id}"
             )));
-        }
+        };
         let mut record = self.recover_task(record).await?;
         if record.last_submit_op.as_ref() == Some(&(actor.clone(), op_id.clone()))
             && record.item.state == IntelligentTaskState::Completed
@@ -1013,6 +1101,9 @@ impl ServerHub {
             return Err(SecretaryWorkError::Conflict(
                 "intelligent task claim lease expired".into(),
             ));
+        }
+        if record.claimed_under.as_ref() != basis.appointment() {
+            return Err(basis_ended());
         }
         if submission.kind() != record.item.kind {
             return Err(HubError::Rejected(format!(
@@ -1091,10 +1182,10 @@ impl ServerHub {
         // Fence each write, including the individual steps of an idempotent
         // digest replay. Never advance the expected head over a foreign edit.
         let write = async |event: NewEvent, expected: Seq| {
-            if !self
-                .worker_authorized_for_task(person, actor, &item.committee, Some(item.kind))
-                .await?
-            {
+            let basis = self
+                .task_basis(person, actor, &item.committee, Some(item.kind))
+                .await?;
+            if basis.is_none_or(|now| now.appointment() != record.claimed_under.as_ref()) {
                 return Err(SecretaryWorkError::Forbidden(
                     "task authority changed during validation".into(),
                 ));
