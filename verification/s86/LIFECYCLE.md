@@ -1,126 +1,133 @@
-# S8.6.3 个人授权生命周期审查
+# S8.6.3 Personal authorization lifecycle review
 
-对象：SINS v0.4.0，a823f36。行号均指该提交。测试：[tests/s86_lifecycle.rs](../../tests/s86_lifecycle.rs)。未改 `src/`。
+Subject: SINS v0.4.0, a823f36. Line numbers refer to that commit. Tests: [tests/s86_lifecycle.rs](../../tests/s86_lifecycle.rs). `src/` is unchanged on this branch.
 
-## 结论
+## Conclusions
 
-1. **有一个缺陷。** 换任事件已提交但回执丢失时，委员会 writer 继续沿用旧 Chair：旧根仍有许可，旧 Chair 名下的新根仍被接受。修复很小，已转 W2。
-2. **撤销不需要上游新增通知或序列化接口。** 撤销返回后开始的许可读取一定得到 `None`。宿主还需用自己的一把锁，把“读许可并登记开工”和“撤销”排成先后。只看 Event Log 的宿主看不到撤销。
-3. **签发先读 Chair、后取锁，在 0.4.0 语义下可接受。** 把这次读取移进锁内也挡不住换任，因为换任不取这把锁。严格任期绑定必须在 writer 内比对。
-4. 另有四处文档缺口，未发现需要处理的重复读写。
+1. **There is one defect.** When a chair event commits but its reply is lost, the committee writer stays on the old Chair. Old roots keep their permits and new roots under the old Chair are still admitted. The fix is small and has gone to W2.
+2. **Revocation needs no new upstream notice or serialization API.** Any permit read that starts after a revocation returns gets `None`. The host must also use a lock of its own to order "read the permit and record the start" against "revoke". A host that only watches the Event Log cannot see a revocation.
+3. **Issuance reads the Chair before it takes the gate. That is acceptable under 0.4.0 semantics.** Moving the read inside the gate would not stop a chair change, because chair changes never take the gate. Strict tenure binding must compare the tenure inside the writer.
+4. There are four documentation gaps. No repeated read or write needs a change.
 
-## 顺序
+## Ordering
 
-`personal_gate` 是进程内全局读写锁（`src/engine/seats.rs:26`）。
+`personal_gate` is one process-wide read-write lock (`src/engine/seats.rs:26`).
 
-|操作|锁|持有到|
+|Operation|Lock|Held until|
 |---|---|---|
-|签发、撤销|写锁，`personal_api.rs:44,69`|存储写入结束。写入在独立任务中执行，调用方取消也不会提前放锁|
-|任命、撤任秘书|写锁，`hub/secretary_work.rs:141`|授权列表和团队名单都写完|
-|个人根、子请求写入|读锁，`actors/committee.rs:1978`|事件和用量记录都提交|
-|读取许可|读锁，`actors/committee.rs:564`|许可算出|
-|换任、普通消息|不取锁|不适用|
+|Issue, revoke|Write, `personal_api.rs:44,69`|The store write ends. It runs in its own task, so a cancelled caller cannot release the lock early|
+|Appoint or dismiss a session|Write, `hub/secretary_work.rs:141`|Both the grant list and the team list are written|
+|Admit a personal root or child|Read, `actors/committee.rs:1978`|The event and its usage note are committed|
+|Read a permit|Read, `actors/committee.rs:564`|The permit is computed|
+|Change the Chair, ordinary messages|None|Not applicable|
 
-因此，写入与撤销只有两种结果：先提交、随后许可失效，或先撤销、写入被拒且日志不变。根、子请求、用量记录和许可读取的两个方向都有测试。
+An admission and a revocation therefore have two possible outcomes. Either the admission commits first and its permit then lapses, or the revocation comes first and the admission is refused with the log unchanged. Tests cover both directions for roots, children and permit reads, and the revocation-second direction for usage notes.
 
-**给 W2 的约束：** 持有写锁时不要等待 writer。writer 处理个人写入或许可读取时会等读锁，两边互等，直到 30 秒调用超时（`hub.rs:95`）。这是由锁顺序推出的，没有写成测试。
+W1's `list_grants` (feat/s86-query, 1ac5f60) takes the read lock once and then only reads the store. It never calls a writer or takes the lock again, so it adds no deadlock. It does one team read plus one grant-list read per team member under the lock, which delays grant changes for that long. This was checked by reading the code.
 
-## 发现
+**Constraint for W2:** never wait for a writer while holding the write lock. A writer handling a personal admission or a permit read waits for the read lock, so the two would block each other until the 30-second call timeout (`hub.rs:95`). This follows from the lock order and has no test.
 
-### 缺陷：换任回执丢失后沿用旧任期
+## Findings
 
-`actors/committee.rs:2119` 的 SetChair 用 `reply_or_log`。其他状态变更命令用 `reply_change`（1731 行），在提交结果不确定时让 writer 从日志重建。
+### Defect: a lost chair reply keeps the old tenure
 
-测试 `a_lost_chair_reply_must_not_keep_the_old_tenure_alive` 让换任事件落盘后返回错误。此时 `GetChair` 已返回新 Chair，但 (旧许可, 新根) 为 (true, true)，应为 (false, false)。状态会持续到 writer 重建，或下一次换任成功写入。
+SetChair uses `reply_or_log` (`actors/committee.rs:2119`). The other state-changing commands use `reply_change` (line 1731), which makes the writer rebuild from the log when a commit's outcome is uncertain.
 
-建议 SetChair 也改用 `reply_change`。在临时副本中只改这一处后，该测试和原 personal 套件均通过。本分支上该测试标为 ignore。
+The test `a_lost_chair_reply_must_not_keep_the_old_tenure_alive` stores the chair event and then returns an error. `GetChair` already names the new Chair, but (old permit, new root) is (true, true) and should be (false, false). This lasts until the writer is rebuilt or a later chair change succeeds.
 
-**同类问题排查：**
+SetChair should also use `reply_change`. With only that change in a scratch copy, this test and the existing personal suite passed. The test is marked `#[ignore]` on this branch.
 
-- `personal.rs` 的签发、撤销和撤任不在内存保留副本，每次都读存储。写入成功但返回错误时，下一次调用即看到真实状态，无需重建。测试已覆盖这三项。
-- 带授权标记的写入失败后会重建 writer（2100 行）。根和子请求的回执丢失均已测试。
-- 普通消息和在席事件的回执丢失，可能让 writer 漏记“首位代理”这一隐式 Chair。签发看日志，写入看 writer，两者不一致时拒绝，不会多给权限。此项只读了代码。
+**Search for the same problem elsewhere:**
 
-### 修复前后结论的差别
+- Issue, revoke and dismissal in `personal.rs` keep no copy in memory. Every call reads the store, so after a write that succeeds but returns an error, the next call sees the true state. Tests cover all three.
+- A failed write that carries authorization metadata already rebuilds the writer (line 2100). Tests cover lost replies for roots and children.
+- A lost reply for an ordinary message or a presence event can make the writer miss the implicit first-agent Chair. Issuance follows the log and admission follows the writer. When they disagree the request is refused, so no extra authority results. This was checked by reading the code.
 
-|结论|无修复|有修复|
+### Conclusions with and without the fix
+
+|Conclusion|Without the fix|With the fix|
 |---|---|---|
-|撤销、撤任后许可立即失效|成立|成立|
-|换任后旧许可失效|仅在换任调用成功返回，或 writer 已重建时成立|换任事件提交后即成立|
-|开工前复查许可即可|对撤销成立，对回执丢失的换任不成立|成立|
-|用 `ChairView.since` 做严格任期绑定|不可靠，它同样会停在旧值|可用|
+|Permits lapse as soon as a revocation or dismissal returns|Holds|Holds|
+|Old permits lapse after a chair change|Only if the call returned success or the writer has been rebuilt|Holds once the chair event commits|
+|Rechecking the permit before starting is enough|For revocation, but not for a chair change with a lost reply|Holds|
+|`ChairView.since` can support strict tenure binding|Unreliable, because it goes stale in the same way|Usable|
 
-无修复时，若 `PutChair` 返回 5xx，宿主应停止该委员会的派单和开工，并重试换任直到成功，或重启引擎。
+Without the fix, a host that gets a 5xx from `PutChair` should stop dispatching and starting work in that committee. It should then retry the chair change until it succeeds, or restart the engine.
 
-### 文档缺口
+### Documentation gaps
 
-1. **签发重试。** `personal_api.rs:23` 写“同一 ID 和条款可安全重试”。若 ID 已占用而条款未写入，重试永远返回 400，且与“条款不同”“已撤销”的错误完全相同。`docs/architecture.md` 已说明这种占位无效，但接口注释没有。建议补充：签发返回 5xx 后先用同一 ID 重试一次，若得 400，则撤销该 ID 并换新 ID。
-2. **派单被拒不等于没有写入。** 根已提交、回执丢失、随后撤销，此时重试返回 403，但根在日志里。503 也可能是超时，原调用仍在排队。建议写明：以日志中的事件为准。
-3. **撤销不写事件。** 文档要求开工前读取新许可，但没有提醒撤销在日志中不可见，也没有说明读取与开工之间的空隙由宿主负责。
-4. **断电。** SQLite 使用 WAL 和 `synchronous=NORMAL`（`storage/sqlite.rs:545`）。按 SQLite 的说明，进程崩溃不丢已提交内容，系统崩溃或断电可能丢失最近的提交，其中可能包括已返回成功的撤销。建议宿主保存撤销意图，异常重启后重新撤销。重复撤销是安全的。此项未实测。
+1. **Retrying an issue.** `personal_api.rs:23` says a retry with the same ID and terms is safe. If the ID was reserved but the terms were never written, every retry returns 400, with the same error as different terms or a revoked grant. `docs/architecture.md` says such a reservation is inert, but the API comment does not. Suggested text: after a 5xx, retry once with the same ID. On a 400, revoke that ID and issue a new one.
+2. **A refused dispatch does not prove that nothing was written.** If a root commits, its reply is lost and the grant is then revoked, a retry returns 403 while the root is in the log. A 503 can also be a timeout with the original call still queued. The log is the authority.
+3. **Revocation writes no event.** The documentation asks for a fresh permit before work. It does not say that a revocation is invisible in the log, or that the host owns the gap between reading the permit and starting.
+4. **Power loss.** SQLite runs in WAL mode with `synchronous=NORMAL` (`storage/sqlite.rs:545`). According to the SQLite documentation, committed data survives a process crash, but an operating system crash or power loss can lose recent commits. Those can include a revocation that already returned success. The host should store its intent to revoke and revoke again after an unclean restart. Repeating a revocation is safe. This was not tested.
 
-### 可接受
+### Acceptable
 
-- **换任可插在签发途中。** 授权会写入，但在原 Chair 回任前不能使用，等同于先签发后换任。换任先完成则签发返回 403。
-- **占用 ID 与写条款是两次写入。** 先占 ID，所以中断只会留下无效占位。同一秘书的其他授权不受影响，内存和 SQLite 重启后一致。
-- **撤任先删授权、后改名单。** 中断只会减少权限。
-- **锁是全局的。** 一次缓慢的授权写入会拖住各委员会的个人写入、子委派和许可读取，writer 在等待期间也不处理其他消息。授权变更很少，暂不值得拆锁。
+- **A chair change can land in the middle of an issue.** The grant is stored but cannot be used until the named Chair returns, exactly as if it had been issued first. If the chair change finishes first, the issue returns 403.
+- **Reserving the ID and writing the terms are two writes.** The reservation comes first, so an interruption leaves only an inert ID. Other grants for the same session are unaffected. Memory and SQLite behave the same after a restart.
+- **Dismissal removes grants before membership.** An interruption can only reduce authority.
+- **The lock is global.** One slow grant write delays personal admissions, child delegation and permit reads in every committee. A waiting writer handles no other messages. Grant changes are rare, so splitting the lock is not worthwhile now.
+- **`registry::is_privileged` omits `personal-id:` and `personal-grants:`** (`registry.rs:83`). This is not exploitable in a normal build:
+  - The check guards only the generic `ServerHub::put_registry`. Its one production caller is `Admin::save_checkpoint`, which first accepts only five unrelated key prefixes (`admin.rs:742`). Other production writes go directly to the store under keys with their own fixed prefixes.
+  - A probe with the `assembly` feature was refused for both prefixes, for writes and for reads.
+  - With the `fixture` feature, `fixture_put_registry` accepted both prefixes but refused `secretary-team:`. That feature is for internal tests, and the call needs an `Admin` handle, which only the program that starts the engine can obtain.
+  - The list still contradicts its own comment, which says these records are written only through checked operations. Adding the two prefixes is a cheap safeguard against a future caller. It is optional and does not block a release.
 
-## 读写次数
+## Storage operations
 
-内存存储上的实测，单位为次。
+Counts per call, measured on the memory store.
 
-|调用|读占位|读授权列表|读团队|写 Registry|追加调用|读线程|
+|Call|Reservation reads|Grant list reads|Team reads|Registry writes|Append calls|Thread reads|
 |---|---|---|---|---|---|---|
-|签发|1|1|1|2|0|0|
-|重复签发|1|1|1|0|0|0|
-|派单|1|2|1|0|1|0|
-|重复派单|1|2|1|0|1|1|
-|根许可|1|1|1|0|0|1|
-|委派子请求|1|1|1|0|2|2|
-|子许可|1|1|1|0|0|1|
-|重复任命|0|0|1|1|0|0|
-|撤销|1|1|0|1|0|0|
-|重复撤销|1|1|0|0|0|0|
+|Issue|1|1|1|2|0|0|
+|Repeat issue|1|1|1|0|0|0|
+|Dispatch|1|2|1|0|1|0|
+|Repeat dispatch|1|2|1|0|1|1|
+|Root permit|1|1|1|0|0|1|
+|Delegate a child|1|1|1|0|2|2|
+|Child permit|1|1|1|0|0|1|
+|Repeat appointment|0|0|1|1|0|0|
+|Revoke|1|1|0|1|0|0|
+|Repeat revoke|1|1|0|0|0|0|
 
-- 派单读两次授权列表：第一次只用来找到委员会，第二次是 writer 在锁内的正式检查，不能省。
-- 重复派单的追加由存储判为重复，不产生新事件。
-- 唯一多余的写入是重复任命时重写相同的团队名单。它不频繁且无副作用，不建议改。
+- Dispatch reads the grant list twice. The first read only finds the committee. The second is the writer's own check under the lock and must stay.
+- The store recognizes a repeated dispatch as a duplicate and adds no event.
+- The only redundant write is a repeated appointment, which rewrites the same team list. It is rare and harmless, so no change is recommended.
 
-## 撤销后如何保证不再开工
+## Keeping work from starting after revocation
 
-撤销前后日志完全相同，缓存的许可也仍能通过 `allows`，因为它只比对事件、身份和到期时间。这两种做法都会误放行。
+The log is identical before and after a revocation. A cached permit still passes `allows`, which compares only the event, the identities and the expiry. A host that relies on either one can start revoked work.
 
-可行的宿主做法：
+A host pattern that works:
 
 ```text
-开工：取宿主读锁 → ReadDelegation → allows → 登记已开工 → 放锁
-撤销：取宿主写锁 → revoke_grant → 读取已开工清单 → 放锁
+Start:  take the host read lock  → ReadDelegation → allows → record the start → release
+Revoke: take the host write lock → revoke_grant → read the list of started work → release
 ```
 
-测试 `a_host_start_gate_leaves_nothing_to_start_after_revocation` 固定了两种先后。撤销先到，任务不启动。开工先到，撤销等它登记，并能拿到完整的已开工清单，排队中的任务不再启动。
+The test `a_host_start_gate_leaves_nothing_to_start_after_revocation` fixes both orders. If the revocation comes first, the task does not start. If the start comes first, the revocation waits until it is recorded and then gets the complete list of started work. Queued tasks do not start.
 
-使用条件：
+Conditions:
 
-- 撤任秘书也会使授权失效，应走同一把锁。
-- 登记开工必须发生在持锁的进程里。若由另一进程执行，交接点就是开工点。
-- 撤销返回错误时结果未知，应保持停工并重试。
-- 已开始的外部动作无法收回，由宿主核对。
+- Dismissing a session also ends its grants, so it should take the same host lock.
+- The start must be recorded in the process that holds the lock. If another process does the work, the handover counts as the start.
+- If a revocation returns an error, its outcome is unknown. Keep work stopped and retry.
+- External effects that have already begun cannot be recalled. The host must reconcile them.
 
-若 Senate 想让界面及时刷新，可在撤销成功后自行发通知，因为撤销本来就由它发起。通知只用于显示，不能代替许可检查。
+If Senate wants its interface to update promptly, it can send its own notice after a successful revocation, since it makes that call itself. The notice is for display only and does not replace the permit check.
 
-## 保证的边界
+## Limits of the guarantees
 
-|操作|原子范围|重试|
+|Operation|Atomic unit|Retry|
 |---|---|---|
-|签发|两次写入，条款写入后生效|同 ID 同条款可重试，仅占位成功时永久失败|
-|撤销|一次写入|始终可重试|
-|派单|一个事件|同槽同文返回原根，不多占槽。异文返回 409。授权失效后返回 403|
-|子委派|子请求与用量记录分两次写入|同命令 ID 返回原子请求，并补写缺失的记录|
-|撤任|先授权、后名单|可重试|
-|换任|一个事件|每次重试都是新事件，缺陷见上|
+|Issue|Two writes, effective once the terms are written|Same ID and terms may be retried. Fails permanently if only the reservation was written|
+|Revoke|One write|Always safe|
+|Dispatch|One event|The same slot and text return the original root and use no extra slot. Different text returns 409. Returns 403 once the authority has lapsed|
+|Delegate a child|The child and its usage note are separate writes|The same command ID returns the original child and adds a missing note|
+|Dismiss|Grants first, then the team list|Safe|
+|Change the Chair|One event|Every retry is a new event. See the defect above|
 
-## 验证
+## Verification
 
 ```sh
 cargo fmt --check
@@ -130,25 +137,25 @@ nice -n 10 cargo test -j 6 --locked --features host --test s86_lifecycle -- --ig
 nice -n 10 cargo test -j 6 --locked --manifest-path verification/personal/Cargo.toml --all-targets
 ```
 
-- s86_lifecycle：12 通过，0 失败，1 忽略。增补一处撤任断言和一处注释之前，连续运行 100 次全部通过。
-- 被忽略的缺陷测试在 v0.4.0 上按预期失败：0 通过，1 失败。
-- personal：5/5。verification/personal：3/3。fmt、clippy 无告警。
+- s86_lifecycle: 12 passed, 0 failed, 1 ignored. It also passed 100 consecutive runs, before one dismissal assertion and one comment were added.
+- The ignored defect test fails on v0.4.0 as expected: 0 passed, 1 failed.
+- personal: 5/5. verification/personal: 3/3. fmt and clippy are clean.
 
-在临时副本中逐项破坏保护，确认测试能发现：
+Each protection was broken in turn in a scratch copy to confirm that the tests notice:
 
-|改动|失败的测试数|
+|Change|Failing tests|
 |---|---|
-|写入时不取读锁|3|
-|读许可时不取读锁|1|
-|由调用方而非写入任务持锁|1|
-|先写条款、后占 ID|2|
+|Admission does not take the read lock|3|
+|Permit reads do not take the read lock|1|
+|The caller holds the lock instead of the write task|1|
+|Terms are written before the ID is reserved|2|
 
-测试用包装存储在指定操作处暂停或返回错误，不使用 sleep 或计时器。
+The tests use a store wrapper that pauses or fails a named operation. They use no sleeps or timers. The registry probe also ran in a scratch copy and is not committed.
 
-## 未验证
+## Not verified
 
-- 真实的 SQLite 写入故障、进程强杀和断电。故障均由包装存储注入。
-- SQLite 上的并发顺序。竞态测试使用内存存储，SQLite 只覆盖占位中断后的重启。
-- Senate 的实际执行路径。宿主做法只在测试中的最小宿主上验证。
-- 所有权变更时 Registry 与内存名册的一致性，不在本次范围内。
-- 性能。这里只计次数，耗时由 W4 测量。
+- Real SQLite write failures, killed processes and power loss. The store wrapper injected every fault.
+- Concurrent ordering on SQLite. The race tests use the memory store. SQLite covers only a restart after an interrupted reservation.
+- Senate's real execution path. The host pattern was tested only with the minimal host in the tests.
+- Consistency between the registry and the in-memory roster when ownership changes, which was out of scope.
+- Performance. This review counts operations only. W4 measures time.
