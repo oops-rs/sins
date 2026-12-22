@@ -297,6 +297,19 @@ impl App {
         invoke(self.ctx(), who, read).await
     }
 
+    /// Alice's permit once the writer answers. A writer that rebuilds after an
+    /// uncertain commit refuses calls with 503 for a moment. Only that refusal
+    /// is retried, so any permit granted meanwhile is returned.
+    pub async fn settled_permit(&self, event: &Event) -> Result<Option<DelegationPermit>> {
+        for _ in 0..10_000 {
+            match self.permit(&self.remote(ALICE), event).await {
+                Err(e) if e.status() == 503 => tokio::task::yield_now().await,
+                answer => return Ok(answer?),
+            }
+        }
+        Err("the writer never came back".into())
+    }
+
     /// Whether Alice holds a live permit that covers exactly this event.
     pub async fn live(&self, event: &Event) -> Result<bool> {
         let owner = Name::new(ALICE)?;

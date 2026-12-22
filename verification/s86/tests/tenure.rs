@@ -184,6 +184,7 @@ async fn a_lost_chair_reply_still_ends_the_tenure(log: Log) -> Result<()> {
     let [_, (bound, root)] = pair(app).await?;
     probe.lose_next_append();
     assert!(app.appoint_chair(ALICE, "ios", NEXT_CHAIR).await.is_err());
+    assert!(app.settled_permit(&root).await?.is_none());
     app.appoint_chair(ALICE, "ios", CHAIR).await?;
     over(app, &bound, &root).await?;
     stop(run).await

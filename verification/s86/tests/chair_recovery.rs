@@ -15,8 +15,7 @@ async fn run(store: Arc<dyn LogStore>) -> Result<()> {
     probe.lose_next_append();
     assert!(app.appoint_chair(ALICE, "ios", NEXT_CHAIR).await.is_err());
     // The change is durable, so the previous chair has no authority left.
-    // A rebuilding writer may refuse a read. That grants nothing either.
-    let old_permit = app.live(&root).await.unwrap_or(false);
+    let old_permit = app.settled_permit(&root).await?.is_some();
     let new_root = app.dispatch(&g, 1, "next").await.is_ok();
     assert_eq!((old_permit, new_root), (false, false), "stale chair");
     app.stop().await?;
