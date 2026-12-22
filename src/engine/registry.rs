@@ -197,6 +197,9 @@ pub(crate) struct ScopeRecord {
     pub id: EventId,
     pub by: SenatorName,
     pub committees: BTreeSet<CommitteeId>,
+    /// The host did not verify that a person was present.
+    #[serde(default)]
+    pub unverified: bool,
     /// Every committee has recorded it. Nothing resumes it after that.
     pub done: bool,
     /// Changes before this one. A late retry of one must not undo this one.

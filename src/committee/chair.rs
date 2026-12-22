@@ -64,9 +64,13 @@ pub enum AppointmentBasis {
     Speaker {
         speaker: SenatorName,
         /// The Speaker is an agent, and its session decided. Absent: a person
-        /// did, as the host confirmed.
+        /// did, verified by the host unless `unverified` says otherwise.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         session: bool,
+        /// The host did not verify that a person was present. A record only:
+        /// it changes no authority.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unverified: bool,
     },
     /// Appointed by a secretary of this committee, under the appointment it
     /// held then ([`SecretaryAppointment`](crate::SecretaryAppointment)).
@@ -369,6 +373,7 @@ mod tests {
             basis: Some(AppointmentBasis::Speaker {
                 speaker: name("wendell"),
                 session: false,
+                unverified: false,
             }),
             ..ChairPayload::new(name(who))
         };

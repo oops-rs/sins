@@ -123,6 +123,7 @@ async fn main() -> Result<()> {
             senator: lead.clone(),
             acted_by: None,
             expected: None,
+            unverified: false,
         };
         host::ops::roles::appoint_chair(ctx, &owner, chair).await?;
         let work = invoke(ctx, &owner, None, AppendEvent(request.clone())).await?;
@@ -132,6 +133,7 @@ async fn main() -> Result<()> {
             committees: vec![committee.clone(), web.clone()],
             acted_by: None,
             expected: None,
+            unverified: false,
         };
         let scope = host::ops::roles::set_secretary_scope(ctx, &owner, scope).await?;
         assert!(scope.pending.is_empty());
@@ -146,6 +148,7 @@ async fn main() -> Result<()> {
             senator: worker.clone(),
             acted_by: None,
             expected: None,
+            unverified: false,
         };
         host::ops::roles::appoint_chair(ctx, &owner, chair).await?;
         let from = Address::senator(&worker);

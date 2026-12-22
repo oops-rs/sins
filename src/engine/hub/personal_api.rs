@@ -42,6 +42,7 @@ pub async fn appoint_chair(
     person: &Person,
     change: AppointChair,
 ) -> Result<AppointedChair, ApiFailure> {
+    only_a_person(change.unverified, change.acted_by.as_ref())?;
     let by = decided_by(ctx, person, change.acted_by.as_ref()).await?;
     let committee = &change.committee;
     ops::require_committee(committee)?;
@@ -50,11 +51,21 @@ pub async fn appoint_chair(
     let appoint = Appoint {
         id: change.id,
         expected: change.expected,
+        unverified: change.unverified,
     };
     Ok(ctx
         .hub
         .appoint_chair(committee, change.senator, Address::senator(&by), appoint)
         .await?)
+}
+
+fn only_a_person(unverified: bool, session: Option<&SenatorName>) -> Result<(), ApiFailure> {
+    if unverified && session.is_some() {
+        return Err(ApiFailure::bad_request(
+            "`unverified` is about a person's presence: leave it out when a session decided",
+        ));
+    }
+    Ok(())
 }
 
 /// Who decides: `person`, or the session of theirs the host vouches for.
@@ -104,6 +115,7 @@ pub async fn set_secretary_scope(
     person: &Person,
     change: crate::api::SetSecretaryScope,
 ) -> Result<crate::api::SecretaryScope, ApiFailure> {
+    only_a_person(change.unverified, change.acted_by.as_ref())?;
     let by = speaker_here(ctx, person, change.acted_by.as_ref()).await?;
     let secretary = ctx.hub.primary_name(&change.secretary, None).await?;
     if !change.committees.is_empty()
@@ -127,6 +139,7 @@ pub async fn set_secretary_scope(
         id: change.id,
         by,
         committees: change.committees.into_iter().collect(),
+        unverified: change.unverified,
         done: false,
         earlier: Vec::new(),
     };

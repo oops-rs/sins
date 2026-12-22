@@ -89,6 +89,19 @@ pub(crate) fn seat_command(
         .with_meta("seat_request", serde_json::json!(request))
 }
 
+/// What a person reads when an appointment was made without that check.
+fn unverified_note(basis: Option<&crate::AppointmentBasis>, locale: Locale) -> &'static str {
+    match basis {
+        Some(crate::AppointmentBasis::Speaker {
+            unverified: true, ..
+        }) => locale.pick(
+            "当时没有做真人验证。",
+            " It was not verified that a person was present.",
+        ),
+        _ => "",
+    }
+}
+
 pub(crate) struct HandoffState {
     pub accepted: Option<chrono::DateTime<chrono::Utc>>,
     pub lapsed: Option<crate::HandoffLapse>,
@@ -99,6 +112,7 @@ pub(crate) struct Appoint {
     /// The event's own id, so a retry finds what the first call wrote.
     pub id: EventId,
     pub expected: Option<crate::ChairState>,
+    pub unverified: bool,
 }
 
 #[derive(Clone)]
@@ -107,9 +121,12 @@ pub(crate) enum SecretaryChange {
         id: EventId,
         secretary: SenatorName,
         by: SenatorName,
+        unverified: bool,
     },
     End {
         secretary: SenatorName,
+        by: SenatorName,
+        unverified: bool,
     },
 }
 
@@ -1001,7 +1018,11 @@ impl CommitteeState {
         let held = self.views.chair.secretaries();
         let (secretary, payload, body) = match change {
             // Ending one is always possible: it only takes authority away.
-            SecretaryChange::End { secretary } => {
+            SecretaryChange::End {
+                secretary,
+                by,
+                unverified,
+            } => {
                 let Some(now) = held.current(&secretary) else {
                     return Ok(());
                 };
@@ -1009,7 +1030,12 @@ impl CommitteeState {
                     id: now.id.clone(),
                     secretary: secretary.clone(),
                     action: crate::SecretaryAction::End,
-                    basis: None,
+                    // Also by one who is Speaker no longer: it was decided then.
+                    basis: Some(crate::AppointmentBasis::Speaker {
+                        session: self.args.seats.snapshot().is_agent(&by),
+                        speaker: by,
+                        unverified,
+                    }),
                 };
                 let who = Address::senator(&secretary).in_text();
                 let body = locale.pick(
@@ -1018,13 +1044,19 @@ impl CommitteeState {
                 );
                 (secretary, payload, body)
             }
-            SecretaryChange::Appoint { id, secretary, by } => {
+            SecretaryChange::Appoint {
+                id,
+                secretary,
+                by,
+                unverified,
+            } => {
                 if !self.args.seats.appointed_authority() {
                     return refused("appointed authority is switched off in this Senate".into());
                 }
                 let roster = self.args.seats.snapshot();
                 let by = Address::senator(&by);
-                let Some(basis) = crate::engine::authority::speaker_basis(&roster, &by) else {
+                let Some(basis) = crate::engine::authority::speaker_basis(&roster, &by, unverified)
+                else {
                     return refused("only the Speaker appoints a secretary".into());
                 };
                 if let Some(known) = held.appointments().iter().find(|a| a.id == id) {
@@ -1072,6 +1104,7 @@ impl CommitteeState {
                 (secretary, payload, body)
             }
         };
+        let body = body + unverified_note(payload.basis.as_ref(), locale);
         let event = NewEvent::new(committee, Kind::Note, Address::Committee, body)
             .to(Address::senator(&secretary))
             .with_meta(crate::SecretaryPayload::META_KEY, payload.value());
@@ -1815,7 +1848,7 @@ impl CommitteeState {
             None
         };
         let committee = &self.args.committee;
-        if let Some(Appoint { id, expected }) = &appoint {
+        if let Some(Appoint { id, expected, .. }) = &appoint {
             if let Some(stored) = self.args.store.get_by_id(committee, id).await? {
                 let same = ChairPayload::of(&stored).is_some_and(|chair| {
                     chair.senator == senator
@@ -1846,14 +1879,14 @@ impl CommitteeState {
             )));
         }
         let roster = self.args.seats.snapshot();
-        let basis = if appoint.is_some() {
+        let basis = if let Some(Appoint { unverified, .. }) = appoint {
             if !self.args.seats.appointed_authority() {
                 return Err(LogError::Invalid(
                     "appointed authority is switched off in this Senate".into(),
                 ));
             }
             let view = &self.views.chair;
-            let basis = crate::engine::authority::appoints(view, &roster, &by, &senator)
+            let basis = crate::engine::authority::appoints(view, &roster, &by, unverified, &senator)
                 .filter(|basis| match basis {
                     crate::AppointmentBasis::Secretary { secretary, .. } => {
                         self.owner_admitted(&roster, secretary)
@@ -1875,6 +1908,7 @@ impl CommitteeState {
         let incoming = Address::senator(&senator);
         let mut payload = ChairPayload::new(senator);
         payload.by = by.as_senator().cloned();
+        let note = unverified_note(basis.as_ref(), locale);
         payload.basis = basis;
         let mut event = NewEvent::new(committee.clone(), Kind::Note, Address::Committee, "")
             .with_meta(ChairPayload::META_KEY, payload.value());
@@ -1927,6 +1961,9 @@ impl CommitteeState {
                 event.to = vec![incoming];
             }
             Some(_) => {}
+        }
+        if !event.body.is_empty() {
+            event.body.push_str(note);
         }
         self.commit(event).await.map(|done| done.event.seq)
     }

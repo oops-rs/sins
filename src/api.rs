@@ -246,6 +246,12 @@ pub struct AppointChair {
     /// refused when the committee's log says otherwise by then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected: Option<crate::ChairState>,
+    /// The person decided and the host did not verify that they were present,
+    /// for example because the machine's owner turned that off. The log says
+    /// so. It changes no authority and no retry, and is refused with
+    /// `acted_by`: a session is never a person's presence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unverified: bool,
 }
 
 /// Where a request handed to a chair ([`Handoff`](crate::Handoff)) stands. With
@@ -296,6 +302,10 @@ pub struct SetSecretaryScope {
     /// arrival of this change is refused with [`code::STATE_CHANGED`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected: Option<ScopeState>,
+    /// As in [`AppointChair::unverified`]. Recorded where the secretary is
+    /// appointed and where it is removed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unverified: bool,
 }
 
 /// What a change of a secretary's committees is decided on. Two readings are

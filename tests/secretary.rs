@@ -213,6 +213,7 @@ fn appointing(by: Option<&str>, committee: &str, chair: &str) -> AppointChair {
         senator: seat(chair),
         acted_by: by.map(seat),
         expected: None,
+        unverified: false,
     }
 }
 
@@ -328,6 +329,7 @@ impl Senate {
             committees: to.iter().map(|c| at(c)).collect(),
             acted_by: None,
             expected: None,
+            unverified: false,
         };
         set_secretary_scope(&self.0.requests, &self.local(), change).await
     }
@@ -532,6 +534,7 @@ async fn a_secretary_appoints_chairs_only_where_the_speaker_put_it() -> Result {
             committees: vec![ios],
             acted_by: None,
             expected: None,
+            unverified: false,
         };
         assert!(set_secretary_scope(ctx, &person, change).await.is_err());
         assert!(list_secretary_scopes(ctx, &person, None).await.is_err());
@@ -1071,6 +1074,7 @@ fn covering(to: &[&str], expected: ScopeState) -> SetSecretaryScope {
         committees: to.iter().map(|c| at(c)).collect(),
         acted_by: None,
         expected: Some(expected),
+        unverified: false,
     }
 }
 
@@ -1081,6 +1085,80 @@ fn changed<T: std::fmt::Debug>(reply: Reply<T>) {
         (refused.status(), refused.code()),
         (409, code::STATE_CHANGED)
     );
+}
+
+/// Whether the log of `committee` says, for each of `key`'s events, that no
+/// person's presence was verified: as recorded, and as people read it.
+async fn unverified(s: &Senate, committee: &str, key: &str) -> Result<Vec<bool>> {
+    let events = s.events(committee).await?;
+    let noted = events.iter().filter_map(|e| Some((e, e.meta.get(key)?)));
+    Ok(noted
+        .map(|(e, record)| {
+            let said = record["basis"]["unverified"] == true;
+            assert_eq!(e.body.contains("not verified"), said, "{}", e.body);
+            said
+        })
+        .collect())
+}
+
+#[tokio::test]
+async fn the_log_says_when_no_persons_presence_was_verified() -> Result {
+    let dir = tempfile::tempdir()?;
+    let url = format!("sqlite:{}", dir.path().join("log.db").display());
+    let store = Faulty::over(storage::connect(&url).await?);
+    let s = Senate::ready(store.clone()).await?;
+    let (ctx, alice) = (&s.0.requests, s.local());
+
+    let mut chair = appointing(None, "ios", "ios-lead");
+    chair.unverified = true;
+    let made = appoint_chair(ctx, &alice, chair.clone()).await?;
+    let basis = AppointmentBasis::Speaker {
+        speaker: seat("alice"),
+        session: false,
+        unverified: true,
+    };
+    assert_eq!(made.appointment.basis, basis);
+    // It is no part of what a retry must repeat, and a retry rewrites nothing.
+    chair.unverified = false;
+    assert_eq!(appoint_chair(ctx, &alice, chair).await?, made);
+    // It changes no authority.
+    let work = s.send(request("ios", "ios-lead", "worker")).await?;
+    assert!(s.permit(&work).await?.is_some());
+    s.appoint("ios", "next").await?;
+    assert_eq!(unverified(&s, "ios", meta::CHAIR).await?, [true, false]);
+
+    // A session's decision is never put down as a person's.
+    s.cover(&["ios"]).await?;
+    let mut by_session = appointing(Some("clerk"), "ios", "ios-lead");
+    by_session.unverified = true;
+    let refused = appoint_chair(ctx, &alice, by_session.clone()).await;
+    assert_eq!(refused.unwrap_err().status(), 400);
+    by_session.unverified = false;
+    appoint_chair(ctx, &alice, by_session).await?;
+
+    // One change, cut off on ops and finished after a restart.
+    store.fail(&["ops"]);
+    let mut change = covering(&["web", "ops"], ScopeState::default());
+    (change.expected, change.unverified) = (None, true);
+    let scope = set_secretary_scope(ctx, &alice, change.clone()).await?;
+    assert_eq!(pending(&scope), [("ops", false)]);
+    s.stop().await?;
+    let s = Senate::open(storage::connect(&url).await?, "alice").await?;
+    let (ctx, alice) = (&s.0.requests, s.local());
+    change.unverified = false;
+    let scope = set_secretary_scope(ctx, &alice, change).await?;
+    assert_eq!(covered(&scope), ["ops", "web"]);
+    assert!(scope.committees.iter().all(|(_, held)| held.unverified));
+
+    // Removed from one after a check, from the other without.
+    s.cover(&["ops"]).await?;
+    let mut change = covering(&[], ScopeState::default());
+    (change.expected, change.unverified) = (None, true);
+    set_secretary_scope(ctx, &alice, change).await?;
+    let key = meta::SECRETARY_APPOINTMENT;
+    assert_eq!(unverified(&s, "web", key).await?, [true, false]);
+    assert_eq!(unverified(&s, "ops", key).await?, [true, true]);
+    s.stop().await
 }
 
 #[tokio::test]
@@ -1209,6 +1287,7 @@ async fn a_speaker_that_is_an_agent_decides_in_its_own_session() -> Result {
     let basis = AppointmentBasis::Speaker {
         speaker: seat("clerk"),
         session: true,
+        unverified: false,
     };
     assert_eq!(made.basis, basis);
     let mut scope = SetSecretaryScope {
@@ -1217,6 +1296,7 @@ async fn a_speaker_that_is_an_agent_decides_in_its_own_session() -> Result {
         committees: vec![at("ios")],
         acted_by: None,
         expected: None,
+        unverified: false,
     };
     assert!(
         set_secretary_scope(ctx, &alice, scope.clone())
@@ -1588,7 +1668,8 @@ async fn the_stored_shape_is_fixed() -> Result {
         serde_json::json!([
             {"id": held, "secretary": "clerk", "action": "appoint",
              "basis": {"kind": "speaker", "speaker": "alice"}},
-            {"id": held, "secretary": "clerk", "action": "end"},
+            {"id": held, "secretary": "clerk", "action": "end",
+             "basis": {"kind": "speaker", "speaker": "alice"}},
         ])
     );
     let chair = events.iter().find(|e| e.id == term.id).unwrap();

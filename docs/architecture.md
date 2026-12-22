@@ -118,6 +118,13 @@ first call did, even if that appointment has ended, and appoints nobody again.
 (`ChairInfo::state`). The call is refused if the chair, the latest appointment
 or its end changed before it was written.
 
+If the host did not verify that the person was present, for example because the
+machine's owner turned that off, it sets `unverified`. The event then says so,
+in its text and in `AppointmentBasis::Speaker`. `SetSecretaryScope` has the same
+field, recorded where the secretary is appointed and where it is removed, also
+when the server finishes the change later. It is a record only. It changes no
+authority, a retry need not repeat it, and it is refused with `acted_by`.
+
 While the switch is on, only another appointment replaces an appointed chair. A chair stays appointed when the Speaker changes.
 `ChairInfo::appointments` lists every term with who made it, so a new Speaker
 can review them.
@@ -146,7 +153,8 @@ Send `SecretaryScope::state` back in `expected`, as shown to the Speaker, or its
 default for one never appointed. If a change arrives first after that state is
 gone, it is refused with 409 and the code `state_changed`, and nothing is
 written. `AppointChair::expected` is refused the same way. Show the present state
-and ask again.
+and ask again. One gap remains: a secretary that loses its seat in the moment
+between this check and the writing can be appointed again by that change.
 
 When a secretary is removed, the chairs it appointed stay, and
 `SecretaryScope::chairs` lists them for review. When the Speaker changes, a

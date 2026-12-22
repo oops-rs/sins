@@ -71,12 +71,15 @@ impl ServerHub {
                 let change = if removing {
                     SecretaryChange::End {
                         secretary: secretary.clone(),
+                        by: record.by.clone(),
+                        unverified: record.unverified,
                     }
                 } else {
                     SecretaryChange::Appoint {
                         id: record.id.clone(),
                         secretary: secretary.clone(),
                         by: record.by.clone(),
+                        unverified: record.unverified,
                     }
                 };
                 let result = self

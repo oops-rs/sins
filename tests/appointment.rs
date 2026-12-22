@@ -51,6 +51,7 @@ fn appointing(chair: &str) -> AppointChair {
         senator: seat(chair),
         acted_by: None,
         expected: None,
+        unverified: false,
     }
 }
 
@@ -426,6 +427,7 @@ fn the_stored_shape_is_fixed() -> Result {
     payload.basis = Some(AppointmentBasis::Speaker {
         speaker: seat("alice"),
         session: false,
+        unverified: false,
     });
     assert_eq!(
         payload.value(),

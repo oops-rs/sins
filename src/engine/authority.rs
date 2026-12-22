@@ -50,9 +50,10 @@ pub(crate) fn appoints(
     view: &ChairView,
     roster: &Roster,
     by: &Address,
+    unverified: bool,
     chair: &SenatorName,
 ) -> Option<AppointmentBasis> {
-    if let Some(basis) = speaker_basis(roster, by) {
+    if let Some(basis) = speaker_basis(roster, by, unverified) {
         return Some(basis);
     }
     let held = view.secretaries().current(by.as_senator()?)?;
@@ -114,10 +115,15 @@ pub(crate) fn speaker(roster: &Roster, by: &Address) -> Option<SenatorName> {
 }
 
 /// The basis of what the Speaker appoints, saying whether its session decided.
-pub(crate) fn speaker_basis(roster: &Roster, by: &Address) -> Option<AppointmentBasis> {
+pub(crate) fn speaker_basis(
+    roster: &Roster,
+    by: &Address,
+    unverified: bool,
+) -> Option<AppointmentBasis> {
     speaker(roster, by).map(|speaker| AppointmentBasis::Speaker {
         session: roster.is_agent(&speaker),
         speaker,
+        unverified,
     })
 }
 

@@ -30,7 +30,8 @@ pub struct SecretaryPayload {
     pub id: EventId,
     pub secretary: SenatorName,
     pub action: SecretaryAction,
-    /// The authority it was made on. An appointment without one this version
+    /// The authority it was made on. For an end, who removed the secretary; it
+    /// ends the appointment whatever it says. An appointment without one this version
     /// accepts makes nobody secretary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub basis: Option<AppointmentBasis>,
@@ -67,6 +68,10 @@ pub struct SecretaryAppointment {
     pub secretary: SenatorName,
     /// The Speaker who made it, or the later one who last confirmed it.
     pub by: SenatorName,
+    /// The host did not verify that a person was present when `by` made or
+    /// confirmed it. A record only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unverified: bool,
     pub since: Seq,
     /// The event that ended it. An ended appointment never resumes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -105,16 +110,25 @@ impl SecretaryFold {
                     self.end(&change.secretary, event.seq);
                 }
             }
-            (SecretaryAction::Appoint, Some(AppointmentBasis::Speaker { speaker, .. })) => {
+            (
+                SecretaryAction::Appoint,
+                Some(AppointmentBasis::Speaker {
+                    speaker,
+                    unverified,
+                    ..
+                }),
+            ) => {
                 if let Some(known) = self.appointments.iter_mut().find(|a| a.id == change.id) {
                     if known.ended.is_none() && known.secretary == change.secretary {
                         known.by = speaker;
+                        known.unverified = unverified;
                     }
                 } else if self.current(&change.secretary).is_none() {
                     self.appointments.push(SecretaryAppointment {
                         id: change.id,
                         secretary: change.secretary,
                         by: speaker,
+                        unverified,
                         since: event.seq,
                         ended: None,
                     });
@@ -180,6 +194,7 @@ mod tests {
             basis: Some(AppointmentBasis::Speaker {
                 speaker: name(by),
                 session: false,
+                unverified: false,
             }),
         };
         event(seq, payload.value())
