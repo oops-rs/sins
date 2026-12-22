@@ -593,8 +593,9 @@ where
     tokio::spawn(call(desk.clone(), grant.clone()))
 }
 
-/// Gives a started call a turn. While the test holds the pause it started
-/// behind, the call cannot have finished, whatever the schedule.
+/// Gives a started call a turn and checks that it has not finished. This
+/// does not show how far the call got. A test that needs a call inside the
+/// writer pauses the store there, or reads the writer's own refusal.
 async fn waits<T>(call: &tokio::task::JoinHandle<T>) {
     tokio::task::yield_now().await;
     assert!(!call.is_finished());
@@ -642,24 +643,36 @@ async fn a_bound_issue_holds_the_gate_while_a_chair_change_and_a_revocation_wait
     d.close().await
 }
 
+/// The refusal of the committee writer. The caller's own check of the Chair
+/// answers "grant requires the current Chair" instead.
+const UNAPPOINTED: &str = "a tenure-bound grant requires its Chair to hold an explicit appointment";
+
 /// The chair event is inside the writer and not yet durable when the bound
-/// issue arrives. The issue is refused and reserves nothing.
+/// issue arrives behind it, its caller's checks passed. The writer refuses
+/// the issue and reserves nothing.
 #[tokio::test]
 async fn a_bound_issue_behind_a_chair_change_in_flight_is_refused() -> Result<()> {
     let (store, d) = probed().await?;
     let bound = grant();
+    // The caller's access check is a request to the writer. It goes first.
+    let mut issue = Box::pin(d.issue_bound(&bound));
+    assert!(futures::poll!(&mut issue).is_pending());
     let paused = store.pause("append chair");
     let change = start(
         &d,
         &bound,
         |d, _| async move { d.seat_chair("worker").await },
     );
+    // The writer answered the access check and is inside the chair change.
     paused.reached.await?;
-    let issue = start(&d, &bound, |d, g| async move { d.issue_bound(&g).await });
-    waits(&issue).await;
+    // The caller reads the Chair from the log, still the old one, and sends
+    // the issue to the writer, behind the change.
+    assert!(futures::poll!(&mut issue).is_pending());
     paused.release.send(()).unwrap();
     change.await??;
-    assert_eq!(refused(issue.await?), 403);
+    // Only the writer gives this reason, so the issue did reach it.
+    let err = issue.await.unwrap_err();
+    assert_eq!((err.status(), err.message()), (403, UNAPPOINTED));
     assert_eq!(refused(d.dispatch(&bound, 0).await), 403);
     // The ID is still unused: issued under the returned Chair, it is bound
     // to that tenure and works.
@@ -921,4 +934,116 @@ async fn bound_grants_outlast_a_downgrade_and_an_upgrade() -> Result<()> {
         d.close().await?;
     }
     Ok(())
+}
+
+/// The caller of a bound issue goes away while the issue waits in the
+/// writer's mailbox. The writer drops it, as a cancelled `issue_grant` does
+/// nothing: no listing shows the grant, then or later, and its ID stays unused.
+#[tokio::test]
+async fn a_bound_issue_whose_caller_left_while_queued_never_lands() -> Result<()> {
+    use sins::engine::host::ops::secretary_work::list_grants;
+
+    for reappoint in [false, true] {
+        let (store, d) = probed().await?;
+        let g = grant();
+        // As above: the issue passes its checks and waits behind a paused
+        // appointment of the same Chair, which would not end its tenure.
+        let mut issue = Box::pin(d.issue_bound(&g));
+        assert!(futures::poll!(&mut issue).is_pending());
+        let paused = store.pause("append chair");
+        let change = start(&d, &g, |d, _| async move { d.seat_chair("lead").await });
+        paused.reached.await?;
+        assert!(futures::poll!(&mut issue).is_pending());
+        drop(issue);
+        let ctx = &d.0.requests;
+        let absent = async || -> Result<()> {
+            assert!(list_grants(ctx, &d.person()).await?.is_empty());
+            let err = d.revoke(&g).await.unwrap_err();
+            assert_eq!(
+                (err.status(), err.message()),
+                (400, "unknown personal grant")
+            );
+            Ok(())
+        };
+        absent().await?;
+        if reappoint {
+            let dismissed = SetSecretarySession {
+                senator: g.secretary.clone(),
+                appointed: false,
+            };
+            put_session(ctx.clone(), d.person(), Ok("alice".into()), Ok(dismissed)).await?;
+            d.appoint().await?;
+        }
+        paused.release.send(()).unwrap();
+        change.await??;
+        // This read asks the writer, so the writer has taken the issue.
+        d.chair().await?;
+        absent().await?;
+        assert_eq!(refused(d.dispatch(&g, 0).await), 403);
+        // Nothing was reserved: the same ID and terms can still be issued.
+        d.issue_bound(&g).await?;
+        assert_eq!(
+            list_grants(ctx, &d.person()).await?,
+            std::slice::from_ref(&g)
+        );
+        assert!(d.live(d.dispatch(&g, 0).await?.seq).await?);
+        d.close().await?;
+    }
+    Ok(())
+}
+
+/// The window that remains: the caller goes away after the writer began to
+/// store the grant. The writer finishes under the gate, as `issue_grant`
+/// does, and a listing waits for it, so the listing shows the grant.
+#[tokio::test]
+async fn a_bound_issue_whose_caller_left_during_the_write_is_stored() -> Result<()> {
+    use sins::engine::host::ops::secretary_work::list_grants;
+
+    let (store, d) = probed().await?;
+    let g = grant();
+    let paused = store.pause(&format!("put personal-id:{}", g.id));
+    let issue = start(&d, &g, |d, g| async move { d.issue_bound(&g).await });
+    // The writer holds the gate and is at its first write.
+    paused.reached.await?;
+    issue.abort();
+    assert!(issue.await.unwrap_err().is_cancelled());
+    let (ctx, person) = (&d.0.requests, d.person());
+    let mut listing = Box::pin(list_grants(ctx, &person));
+    assert!(futures::poll!(&mut listing).is_pending());
+    paused.release.send(()).unwrap();
+    assert_eq!(listing.await?, std::slice::from_ref(&g));
+    assert!(d.live(d.dispatch(&g, 0).await?.seq).await?);
+    d.issue_bound(&g).await?;
+    d.close().await
+}
+
+/// Lose an appointment reply with another caller already waiting in the
+/// mailbox. The old writer must not serve the caller using its old fold.
+#[tokio::test]
+async fn review_queued_read_is_unavailable_then_sees_the_new_chair() -> Result<()> {
+    let inner = Probe::new(Arc::new(MemoryStore::new()));
+    let outer = Probe::new(inner.clone());
+    let d = Desk::open(outer.clone()).await?;
+    d.prepare().await?;
+    let g = grant();
+    d.issue_bound(&g).await?;
+    let root = d.dispatch(&g, 0).await?;
+    assert!(d.live(root.seq).await?);
+    outer.fail("append chair", Fault::After);
+    let paused = inner.pause("append chair");
+    let change = start(&d, &g, |d, _| async move { d.seat_chair("worker").await });
+    paused.reached.await?;
+    let mut read = Box::pin(d.live(root.seq));
+    assert!(futures::poll!(&mut read).is_pending());
+    paused.release.send(()).unwrap();
+    assert_eq!(refused(change.await?), 500);
+    assert_eq!(refused(read.await), 503);
+    assert_eq!(
+        d.chair().await?,
+        (Some(name("worker")), Some(ChairSource::Set))
+    );
+    assert!(!d.live(root.seq).await?);
+    d.seat_chair("lead").await?;
+    assert_eq!(refused(d.dispatch(&g, 1).await), 403);
+    d.close().await
 }
