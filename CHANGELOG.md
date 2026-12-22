@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.0 (candidate, not released)
+## 0.5.0 (2026-12-22)
 
 - A trusted host can create a conference under a caller-chosen key with `engine::host::ops::conference::create_by_key`. Repeat the call with the same key after a timeout, a lost reply or a restart to get the same room and complete its missing opening event and invites. See [keyed conferences](docs/architecture.md#keyed-conferences). `KeyedOutcome` and `InviteDelivery` are non-exhaustive, so match them with a wildcard arm.
 - A person with no part in a keyed conference gets 404 from every call that names it, the same answer as for a conference that does not exist. Unkeyed conferences still answer 403.
@@ -11,7 +11,9 @@
 
 No storage migration is required. Existing conferences load unchanged. Before inviting an absent seat in a 0.4 room, the server checks for an invite written before an interrupted seat update. An unmarked pending seat in a 0.4 room is never invited again. An older server drops the new fields when it rewrites a conference. A later keyed retry of that conference is refused with 409 and recovers nothing. `settle_invites` still invites its `absent` seats, but not a missing opening event or a `pending` seat whose invite was never sent.
 
-## 0.4.1 (candidate, not released)
+### Personal Secretary grants
+
+These were prepared as 0.4.1, which was not released.
 
 - `issue_tenure_grant` issues a personal Secretary grant that ends with the Chair's current tenure. After any change of Chair no slot of that grant can be used, even if the same Chair returns. It requires an explicitly appointed Chair. The committee writer takes the personal gate, reads the log epoch and checks whether the caller is still waiting. If the caller has gone, it writes nothing. Cancellation or timeout after that check can still leave a committed grant or a bare ID reservation. Grants from `issue_grant` keep their 0.4.0 meaning and storage. See the [downgrade limits](docs/compatibility.md#personal-secretary-authorization).
 - `list_grants` lets a trusted local host list the calling person's own registered, unexpired personal grants on current team sessions, including unused and exhausted ones and tenure-bound grants whose tenure has ended. It is a reading, not an authorization. Dispatch and the delegation permit still decide.
@@ -26,6 +28,14 @@ These change no library code.
 - `verification/peer` adds an independent Python receiver built from the documents, for S6.4.
 - `docs/rpc.md` now says how a request through an unexported destination is refused: SINS answers `-32001`, and another receiver may answer `-32002` for an already bound ID.
 - CI's legacy loop runs `cargo test` on `verification/exchange`, so the new suites run once per published version.
+
+### Upgrading to 0.5.0
+
+1. Add a wildcard arm when matching `KeyedOutcome` or `InviteDelivery`. Both are `#[non_exhaustive]`.
+2. A host that relied on reading a conference to invite late seats must now call `settle_invites`, retry a keyed creation, or rely on the next RSVP, start or post. After a restart, settle every room that is not adjourned. See [late seats](docs/architecture.md#late-seats).
+3. Give conference keys an unguessable part. See [keyed conferences](docs/architecture.md#keyed-conferences).
+4. Calls queued behind an uncertain chair appointment can now receive 503. Retry reads. Settle a dispatch by its grant ID and slot in the history before issuing another.
+5. Rolling back: 0.4 refuses tenure-bound grants, and a 0.4 server that rewrites a keyed conference record drops its key, so later keyed retries get 409. Revoke every personal grant before rolling back to 0.3 or earlier. See [compatibility limits](docs/compatibility.md#personal-secretary-authorization).
 
 ## 0.4.0 (2026-12-19)
 
