@@ -166,7 +166,9 @@ async fn expiry_closes_every_path(log: Log) -> Result<()> {
     let root = app.dispatch(&g, 0, "work").await?;
     let child = app.delegate(&root).await?;
     let permit = app.permit(&app.local(), &child).await?.ok_or("no permit")?;
-    assert!(permit.expires_at <= g.expires_at);
+    // Optional since 0.6; this file also builds against earlier releases.
+    let ends: Option<chrono::DateTime<chrono::Utc>> = permit.expires_at.into();
+    assert!(ends.is_some_and(|end| end <= g.expires_at));
     // Expiry is a wall-clock condition, so wait for the clock itself.
     while Utc::now() <= g.expires_at {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
