@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.0 (candidate, not released)
+
+- A trusted host can create a conference under a caller-chosen key with `engine::host::ops::conference::create_by_key`. Repeat the call with the same key after a timeout, a lost reply or a restart to get the same room and complete its missing opening event and invites. See [keyed conferences](docs/architecture.md#keyed-conferences). `KeyedOutcome` and `InviteDelivery` are non-exhaustive, so match them with a wildcard arm.
+- A person with no part in a keyed conference gets 404 from every call that names it, the same answer as for a conference that does not exist. Unkeyed conferences still answer 403.
+- An interrupted conference creation no longer loses invites. Opening and invite events have fixed IDs, and an invite is marked sent only after it is in the log.
+- Listing or reading conferences no longer writes. A seat that comes online late is invited by a keyed retry or by the next RSVP, start or post, and shows as `absent` until then. A host that relied on polling to invite late seats must use one of those writes. Those writes also invite the late seats of a room already in session, which 0.4.0 left uninvited. In a convening room, late seats are invited by another seat's RSVP, a start or a keyed retry. A sign-off writes a missing opening event but sends no invite.
+- One committee refusing an invite no longer stops the invites to the seats after it. A keyed creation reports that seat as `not_sent`. Unkeyed creation still answers 400 for the refusal, although the room exists and the other seats are invited.
+
+No storage migration is required. Existing conferences load unchanged, and a seat they already invited is not invited again. An older server drops the new fields when it rewrites a conference. A later keyed retry of that conference is refused with 409, and its missing opening event and unsent invites are not recovered.
+
 ## 0.4.1 (candidate, not released)
 
 - `issue_tenure_grant` issues a personal Secretary grant that ends with the Chair's current tenure. After any change of Chair no slot of that grant can be used, even if the same Chair returns. It requires an explicitly appointed Chair. The committee writer takes the personal gate, reads the log epoch and checks whether the caller is still waiting. If the caller has gone, it writes nothing. Cancellation or timeout after that check can still leave a committed grant or a bare ID reservation. Grants from `issue_grant` keep their 0.4.0 meaning and storage. See the [downgrade limits](docs/compatibility.md#personal-secretary-authorization).
