@@ -21,7 +21,8 @@ and not measured. Dependencies must already be in the Cargo cache.
 |`tests/service.rs`|Service Speaker and bounded Chair delegation|
 |`tests/chair_recovery.rs`|A chair change that commits but loses its reply. Must fail on O and A and pass on B and AB|
 |`tests/query.rs`|`list_grants`. Built only for variants that have it|
-|`src/bin/replay.rs`|One SQLite log opened in turn by different variants, including going back to O|
+|`tests/tenure.rs`|`issue_tenure_grant`, next to default grants. Built only for variants that have it|
+|`src/bin/replay.rs`|One SQLite log opened in turn by different variants, including going back to O. The `bound` chains carry tenure-bound grants through O|
 |`src/bin/bench.rs`|Latency, CPU and storage calls for one mode and store per process|
 |`src/probe.rs`|A `LogStore` wrapper that counts calls and pauses or fails one chosen write|
 
@@ -31,10 +32,13 @@ and not measured. Dependencies must already be in the Cargo cache.
   delegated child and its permit. `personal` replaces the first two steps with
   one `dispatch` and adds a root permit read. The two modes reach the same
   state by different steps, so compare whole iterations or matching steps.
+- `tenure` is `personal` with a tenure-bound grant. `list` reads one held grant.
 - Timed runs use the plain store. Calls are counted in separate processes
   through the wrapper. A call is one `LogStore` method, not one SQL statement.
 - O2 is the O binary under another name. A difference between O and another
   variant means nothing unless it is clearly larger than O against O2.
+- Compare variants with the paired table. Other work on the host slows every
+  variant in a round alike, which the absolute numbers cannot separate.
 - CPU covers the timed loop of the whole process. Peak RSS covers the whole
   process, including startup and the growing in-memory log.
 - Run `bench` alone. The report states the load before each process.

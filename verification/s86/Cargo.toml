@@ -17,6 +17,10 @@ tenure = []
 name = "query"
 required-features = ["query"]
 
+[[test]]
+name = "tenure"
+required-features = ["tenure"]
+
 [dependencies]
 sins = { path = "../..", features = ["host"] }
 async-trait = "0.1"

@@ -27,7 +27,11 @@ VARIANTS = {
     "AB": "feat/s86-candidate",
 }
 # A feature is enabled only when the exported source has the matching API.
-FEATURES = {"query": ("src/engine/hub/personal_api.rs", "pub async fn list_grants(")}
+FEATURES = {"query": ("src/engine/hub/personal_api.rs", "pub async fn list_grants("),
+            "tenure": ("src/engine/hub/personal_api.rs", "pub async fn issue_tenure_grant(")}
+# Tests per feature, and the benchmark modes that need one.
+FEATURE_TESTS = {"query": 2, "tenure": 12}
+MODES = {"ordinary": None, "personal": None, "tenure": "tenure", "list": "query"}
 # Variants that must rebuild the writer after an uncertain chair change.
 # The others must fail that test, which shows that the test can detect it.
 CHAIR_FIX = {"B", "AB"}
@@ -160,8 +164,7 @@ def test(out, names):
                  (name, "matrix sqlite", [v["exe"]["matrix"], "sqlite::"], MATRIX_TESTS, True),
                  (name, "service", [v["exe"]["service"]], 2, True),
                  (name, "chair recovery", [v["exe"]["chair_recovery"]], 2, name in CHAIR_FIX)]
-        if "query" in v["features"]:
-            jobs.append((name, "query", [v["exe"]["query"]], 2, True))
+        jobs += [(name, f, [v["exe"][f]], FEATURE_TESTS[f], True) for f in v["features"]]
 
     def one(index):
         name, group, command, count, passes = jobs[index]
@@ -195,13 +198,17 @@ def replay(out, names):
     for n in variants:
         if n != "O":
             chains += [("O", n, "O", n), (n, "O", n)]
+            if "tenure" in variants[n]["features"]:
+                chains.append(("bound", n, "O", n))
 
     def one(chain):
         folder = out / "replay" / "-".join(chain)
         shutil.rmtree(folder, ignore_errors=True)
         folder.mkdir(parents=True)
-        for i, name in enumerate(chain):
-            step = "check" if i else "write"
+        steps = ["write"] + ["check"] * (len(chain) - 1)
+        if chain[0] == "bound":
+            chain, steps = chain[1:], ["bind", "downgrade", "upgrade"]
+        for i, (name, step) in enumerate(zip(chain, steps)):
             try:
                 sh(variants[name]["exe"]["replay"], step, folder, timeout=60)
             except (Failed, subprocess.TimeoutExpired) as e:
@@ -234,11 +241,11 @@ def bench(out, names, samples, runs):
     if "O" in exe:
         exe["O2"] = exe["O"]
     order = list(exe)
-    cases = [(m, s) for m in ("ordinary", "personal", "list") for s in ("memory", "sqlite")]
+    cases = [(m, s) for m in MODES for s in ("memory", "sqlite")]
     timings, counts, began = [], [], time.time()
 
     def has(name, mode):
-        return mode != "list" or "query" in variants[name.replace("2", "")]["features"]
+        return MODES[mode] is None or MODES[mode] in variants[name.replace("2", "")]["features"]
 
     load_before = os.getloadavg()
     for run in range(runs):
@@ -350,7 +357,18 @@ def report(out):
                 row.append(spread([r["peak_rss_bytes"] / 2**20 for r in rows], 1))
                 lines.append(f"|{n}|" + "|".join(row) + "|")
             lines.append("")
-        lines += ["### Storage calls per operation", "", "|Mode|Store|Operation|Variants|Calls|Total|", "|---|---|---|---|---|---|"]
+        lines += ["### Paired against O", "", "Each round runs every variant once, in rotating order. Cells show the median "
+                  "ratio to O in the same round and the middle half of rounds. Latency is the sum of the per-operation p50s.", "",
+                  "|Mode|Store|Variant|Latency ratio|CPU ratio|", "|---|---|---|---|---|"]
+        for (mode, store), by in cells.items():
+            for n in (n for n in by if n != "O" and "O" in by):
+                def ratios(value):
+                    base = {r["run"]: value(r) for r in by["O"]}
+                    q = statistics.quantiles([value(r) / base[r["run"]] for r in by[n]], n=4)
+                    return f"{q[1]:.2f} [{q[0]:.2f}–{q[2]:.2f}]"
+                lines.append(f"|{mode}|{store}|{n}|{ratios(lambda r: sum(quantile(v, 0.5) for v in r['ns'].values()))}|"
+                             f"{ratios(lambda r: r['loop_user_us'] + r['loop_sys_us'])}|")
+        lines += ["", "### Storage calls per operation", "", "|Mode|Store|Operation|Variants|Calls|Total|", "|---|---|---|---|---|---|"]
         seen = {}
         for c in b["counts"]:
             for op, calls in c["calls"].items():
@@ -370,7 +388,7 @@ def main():
     parser.add_argument("--repo", type=Path, default=HERE.parents[1])
     parser.add_argument("--variants", nargs="+", choices=VARIANTS, default=list(VARIANTS))
     parser.add_argument("--samples", type=int, default=300)
-    parser.add_argument("--runs", type=int, default=5)
+    parser.add_argument("--runs", type=int, default=12)
     parser.add_argument("--steps", nargs="+", required=True,
                         choices=["prepare", "test", "replay", "package", "bench", "report"])
     args = parser.parse_args()

@@ -25,6 +25,8 @@ pub struct Probe {
     // The engine sees no lease, so the wrapper keeps single ownership itself.
     lease: Mutex<Option<EngineLease>>,
     calls: Mutex<BTreeMap<&'static str, u64>>,
+    delay: AtomicBool,
+    pub reached: Notify,
     hold: AtomicBool,
     lose: AtomicBool,
     pub committed: Notify,
@@ -39,6 +41,8 @@ impl Probe {
             inner: lease.as_ref().map_or(store, EngineLease::store),
             lease: Mutex::new(lease),
             calls: Mutex::default(),
+            delay: AtomicBool::new(false),
+            reached: Notify::new(),
             hold: AtomicBool::new(false),
             lose: AtomicBool::new(false),
             committed: Notify::new(),
@@ -50,6 +54,11 @@ impl Probe {
     /// Return and reset the number of calls per method.
     pub fn take(&self) -> BTreeMap<&'static str, u64> {
         std::mem::take(&mut self.calls.lock().unwrap())
+    }
+
+    /// Pause the next append before it writes anything.
+    pub fn delay_next_append(&self) {
+        self.delay.store(true, Ordering::SeqCst);
     }
 
     /// Pause the next append after its commit and before its reply.
@@ -81,6 +90,13 @@ impl Probe {
 
     fn hit(&self, method: &'static str) {
         *self.calls.lock().unwrap().entry(method).or_default() += 1;
+    }
+
+    async fn before_append(&self) {
+        if self.delay.swap(false, Ordering::SeqCst) {
+            self.reached.notify_one();
+            self.release.acquire().await.unwrap().forget();
+        }
     }
 
     async fn after_append(&self) -> Result<()> {
@@ -118,6 +134,7 @@ impl LogStore for Probe {
     }
     async fn append(&self, event: NewEvent) -> Result<Appended> {
         self.hit("append");
+        self.before_append().await;
         let done = self.inner.append(event).await;
         self.after_append().await?;
         done
@@ -128,6 +145,7 @@ impl LogStore for Probe {
         bindings: &[(String, Value)],
     ) -> Result<Option<Appended>> {
         self.hit("append_bound");
+        self.before_append().await;
         let done = self.inner.append_bound(event, bindings).await;
         self.after_append().await?;
         done

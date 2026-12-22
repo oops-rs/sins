@@ -1,4 +1,4 @@
-//! `bench ordinary|personal|list memory|sqlite SAMPLES time|count`. One mode, one
+//! `bench ordinary|personal|tenure|list memory|sqlite SAMPLES time|count`. One mode, one
 //! store and one growing log per process, so peak RSS belongs to one mode.
 //! `time` runs on the plain store. `count` uses the wrapper and is not timed.
 use s86_consumer::{ALICE, App, Result, grant, open, probe::Probe};
@@ -81,7 +81,9 @@ impl Run {
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [mode, backend, samples, kind] = &args[..] else {
-        return Err("usage: bench ordinary|personal|list memory|sqlite SAMPLES time|count".into());
+        return Err(
+            "usage: bench ordinary|personal|tenure|list memory|sqlite SAMPLES time|count".into(),
+        );
     };
     let samples: u32 = samples.parse()?;
     let dir = tempfile::tempdir()?;
@@ -101,7 +103,14 @@ async fn main() -> Result<()> {
     let mut g = grant("ios");
     g.max_requests = WARMUP + samples;
     app.appoint(&g, true).await?;
-    app.issue(&g).await?;
+    match mode.as_str() {
+        #[cfg(feature = "tenure")]
+        "tenure" => {
+            let bind = sins::engine::host::ops::secretary_work::issue_tenure_grant;
+            Box::pin(bind(app.ctx(), &app.local(), g.clone())).await?;
+        }
+        _ => app.issue(&g).await?,
+    }
     let mut run = Run {
         app,
         probe,
@@ -116,6 +125,8 @@ async fn main() -> Result<()> {
         match mode.as_str() {
             "ordinary" => Box::pin(run.ordinary()).await?,
             "personal" => Box::pin(run.personal(&g, slot)).await?,
+            #[cfg(feature = "tenure")]
+            "tenure" => Box::pin(run.personal(&g, slot)).await?,
             #[cfg(feature = "query")]
             "list" => {
                 let me = run.app.local();

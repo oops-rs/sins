@@ -1,6 +1,9 @@
 //! One log, several SINS versions. `write DIR` creates it, `check DIR`
 //! verifies it. Every step in `check` is idempotent, so the runner can chain
 //! writer, variant and writer again on the same file.
+//!
+//! `bind`, `downgrade` and `upgrade` follow tenure-bound grants through a
+//! version that cannot read them.
 use s86_consumer::{ALICE, App, CHAIR, NEXT_CHAIR, Result, grant, open};
 use sins::{Event, procedure::TaskCommand, secretary_work::SecretaryGrant, storage::SqliteStore};
 use std::{env, fs, path::Path, sync::Arc};
@@ -17,12 +20,16 @@ async fn start(dir: &Path) -> Result<(App, String)> {
 async fn main() -> Result<()> {
     let args: Vec<String> = env::args().collect();
     let [_, step, dir] = &args[..] else {
-        return Err("usage: replay write|check DIR".into());
+        return Err("usage: replay write|check|bind|downgrade|upgrade DIR".into());
     };
     let dir = Path::new(dir);
     match step.as_str() {
         "write" => Box::pin(write(dir)).await,
         "check" => Box::pin(check(dir)).await,
+        #[cfg(feature = "tenure")]
+        "bind" => Box::pin(bind(dir)).await,
+        "downgrade" => Box::pin(downgrade(dir)).await,
+        "upgrade" => Box::pin(upgrade(dir)).await,
         _ => Err("unknown step".into()),
     }
 }
@@ -103,5 +110,71 @@ async fn check(dir: &Path) -> Result<()> {
     assert!(app.log("web").await?.contains(old));
     assert_eq!(app.spent(used).await?, [0]);
     assert_eq!(app.spent(revoked).await?, [0]);
+    app.stop().await
+}
+
+/// A default grant, a bound grant that stays in its tenure and a bound grant
+/// whose committee changes chairs while the old version runs.
+type BoundState = ([SecretaryGrant; 3], [Event; 2]);
+
+#[cfg(feature = "tenure")]
+async fn bind(dir: &Path) -> Result<()> {
+    use sins::engine::host::ops::secretary_work::issue_tenure_grant;
+    let (app, _) = start(dir).await?;
+    for committee in ["ios", "web"] {
+        app.seat(committee).await?;
+    }
+    let grants = [grant("ios"), grant("ios"), grant("web")];
+    let [default, stays, moves] = &grants;
+    app.appoint(default, true).await?;
+    app.issue(default).await?;
+    for g in [stays, moves] {
+        Box::pin(issue_tenure_grant(app.ctx(), &app.local(), g.clone())).await?;
+    }
+    let roots = [
+        app.dispatch(stays, 0, "work").await?,
+        app.dispatch(moves, 0, "work").await?,
+    ];
+    app.stop().await?;
+    let saved: BoundState = (grants, roots);
+    fs::write(dir.join("bound.json"), serde_json::to_vec(&saved)?)?;
+    Ok(())
+}
+
+fn bound(dir: &Path) -> Result<BoundState> {
+    Ok(serde_json::from_slice(&fs::read(dir.join("bound.json"))?)?)
+}
+
+/// 0.4.0 must refuse a bound grant rather than treat it as a default one.
+async fn downgrade(dir: &Path) -> Result<()> {
+    let ([default, stays, moves], roots) = bound(dir)?;
+    let (app, _) = start(dir).await?;
+    for (g, root) in [&stays, &moves].into_iter().zip(&roots) {
+        assert!(!app.live(root).await.unwrap_or(false));
+        for slot in 0..g.max_requests {
+            assert!(app.dispatch(g, slot, "work").await.is_err());
+        }
+        assert!(app.issue(g).await.is_err());
+        assert_eq!(app.spent(g).await?, [0]);
+    }
+    let event = app.dispatch(&default, 0, "work").await?;
+    assert!(app.live(&event).await?);
+    for chair in [NEXT_CHAIR, CHAIR] {
+        app.appoint_chair(ALICE, "web", chair).await?;
+    }
+    app.stop().await
+}
+
+async fn upgrade(dir: &Path) -> Result<()> {
+    let ([default, stays, moves], [kept, lost]) = bound(dir)?;
+    let (app, _) = start(dir).await?;
+    assert_eq!(app.dispatch(&stays, 0, "work").await?, kept);
+    assert!(app.live(&kept).await?);
+    assert!(app.live(&app.dispatch(&stays, 1, "next").await?).await?);
+    assert!(!app.live(&lost).await?);
+    for slot in 0..moves.max_requests {
+        assert!(app.dispatch(&moves, slot, "work").await.is_err());
+    }
+    assert!(app.live(&app.dispatch(&default, 1, "next").await?).await?);
     app.stop().await
 }
