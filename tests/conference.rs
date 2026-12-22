@@ -202,6 +202,14 @@ impl LogStore for FaultStore {
 /// Alice convenes with `lead`. Bob, a person, is always reachable. Bob's
 /// agents `scout` and `relief` are reachable only while they hold a stream.
 async fn launch(store: Arc<dyn LogStore>, url: &str) -> Result<Host> {
+    launch_with_auth(store, url, None).await
+}
+
+async fn launch_with_auth(
+    store: Arc<dyn LogStore>,
+    url: &str,
+    auth: Option<Arc<dyn sins::engine::Authenticate>>,
+) -> Result<Host> {
     let (alice, bob) = (Name::new("alice")?, Name::new("bob")?);
     // Carol holds no seat and no session in any test room.
     let carol = Name::new("carol")?;
@@ -225,10 +233,14 @@ async fn launch(store: Arc<dyn LogStore>, url: &str) -> Result<Host> {
         vec![TokenConfig::with_token(alice.clone(), "test-only")],
     );
     config.database_url = url.into();
+    let mut builder = Server::builder(config, store);
+    if let Some(auth) = auth {
+        builder = builder.auth(auth);
+    }
     Ok(host::launch(
-        Server::builder(config, store),
+        builder,
         Some(alice),
-        [bob, carol].into(),
+        [bob, carol, Name::new("lead")?].into(),
         |_| Ok(()),
         async { Ok(()) },
     )
@@ -1216,6 +1228,55 @@ async fn probe_reads_leave_the_whole_store_untouched() -> Result<()> {
         }
     }
     assert_eq!(everything(&store).await, before);
+    h.runtime.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn settling_rejects_a_managed_agent_name() -> Result<()> {
+    let store = FaultStore::new();
+    let h = seeded(&store).await?;
+    let id = make(&h, true, &LATE).await?;
+    let _online = connect(&h, "web", "scout").await?;
+    let writes = store.writes.load(SeqCst);
+    let result = settle(&h, "lead", &id).await;
+    h.runtime.shutdown().await?;
+    assert_eq!(result.unwrap_err().status(), 404);
+    assert_eq!(store.writes.load(SeqCst), writes);
+    Ok(())
+}
+
+#[tokio::test]
+async fn settling_rechecks_a_bearer_before_recovering_the_opening() -> Result<()> {
+    struct Once(AtomicU64);
+    #[async_trait]
+    impl sins::engine::Authenticate for Once {
+        async fn authenticate(&self, _: &str) -> Option<Name> {
+            (self.0.fetch_add(1, SeqCst) == 0).then(|| Name::new("alice").unwrap())
+        }
+    }
+    let store = FaultStore::new();
+    let h = seeded(&store).await?;
+    store.crash_after(1, false);
+    assert!(make(&h, true, &SEATS).await.is_err());
+    h.runtime.shutdown().await?;
+    store.heal();
+    let auth = Arc::new(Once(AtomicU64::new(0)));
+    let h = launch_with_auth(store.clone(), "memory:", Some(auth.clone())).await?;
+    let writes = store.writes.load(SeqCst);
+    let id = room_of("alice", "senator::lead", "home", "k");
+    let error = host::auth::request(async {
+        let who = host::ops::identify(&h.requests, Some("synthetic"))
+            .await
+            .unwrap();
+        conference::settle_invites(h.requests.clone(), who, id)
+            .await
+            .unwrap_err()
+    })
+    .await;
+    assert_eq!(error.status(), 401);
+    assert_eq!(auth.0.load(SeqCst), 2);
+    assert_eq!(store.writes.load(SeqCst), writes);
     h.runtime.shutdown().await?;
     Ok(())
 }

@@ -286,7 +286,9 @@ fn actor_senator(addr: &Address) -> Option<&SenatorName> {
 }
 
 fn person_controls_senator(roster: &Roster, person: &Name, senator: &SenatorName) -> bool {
-    senator.as_str() == person.as_str() || roster.owner_of(senator) == Some(person)
+    // Host-managed names can outlive a roster entry or name an agent.
+    roster.principal(person).is_some()
+        && (senator.as_str() == person.as_str() || roster.owner_of(senator) == Some(person))
 }
 
 #[cfg(feature = "host")]
