@@ -188,6 +188,32 @@ Each committee decides on its own log. The receiving committee does not see that
 the secretary was removed only at the sending one after the request was
 delivered. Nor does a committee see that a worker is a secretary elsewhere.
 
+## What appointments replace
+
+While appointed authority is on, no older authorization is issued or widened.
+A refused call gets 403 and says why. While it is off, all of this works as in
+0.5.0. A later release removes these calls.
+
+| Older authorization | While it is on | Use instead |
+|---|---|---|
+| Personal grant (`issue_grant`, `issue_tenure_grant`) | A new one is refused | `set_secretary_scope` |
+| Request under a personal grant (`dispatch`) | A slot not used before is refused | An ordinary request the chair accepts |
+| Child budget on a person's approval | The approval counts, without a budget | `appoint_chair` |
+| Approval or forward by an execution proxy | Refused, also in `meta.execution_auth` | A secretary's appointment |
+| Execution proxy rights (`SetSecretaries`) | Can be repeated, shortened or removed | A secretary's appointment |
+| Intelligent task grant (`SetIntelligentGrant`) | Can be repeated, narrowed or removed | |
+
+What was issued before the switch keeps its own rules. A personal request or a
+budget lasts until it expires or is revoked, and its chair can still delegate
+under it. Work a proxy approved is still judged as before. Repeating a call
+whose reply was lost returns the stored result.
+
+A preview of an approval that offered a budget is refused with 409 after the
+switch is turned on. Show the person the request again.
+
+The committee's writer checks each authorization it stores in order with the
+switch, so none is issued once turning it on has returned.
+
 ## Personal secretaries
 
 A team appointment gives a registered session access to the team's shared work.

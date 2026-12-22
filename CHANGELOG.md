@@ -14,6 +14,7 @@
 ### Breaking changes
 
 - While appointed authority is on, a standing mandate (`JointMandate`) no longer authorizes requests. They go to the receiving committee's appointed chair, who must accept them, or to the Speaker's desk if it has none. Questions and notes are unchanged, and so is everything while it is off.
+- While appointed authority is on, the older authorizations it replaces are no longer issued or widened: personal Secretary grants and new requests under them, child budgets on a person's approval, approvals by an execution proxy, and intelligent task grants. Such a call gets 403 with the reason. A person's approval still counts, without a budget. What was issued before keeps its own rules and can be narrowed or revoked. Nothing changes while it is off. A later release removes these calls. See [what appointments replace](docs/architecture.md#what-appointments-replace).
 - `DelegationPermit::expires_at` is now `Option<DateTime<Utc>>`. It is `None` for work under an appointment, which lasts until the appointment ends.
 - `ExecutionAuthMode` gains `Appointed` and `Unknown`. `ThreadSummary::execution_auth` can hold an unknown mode, so ask `ThreadSummary::is_authorized` instead of testing whether it is present.
 - `ExecutionAuthMode`, `ThreadSummary`, `DelegationPermit`, `ChairInfo` and `ChairPayload` are non-exhaustive. Build a `ChairPayload` with `ChairPayload::new`.

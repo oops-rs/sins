@@ -43,7 +43,9 @@ pub(crate) async fn offered_budget(
     person: &Name,
 ) -> Result<Option<DelegationBudget>, crate::HubError> {
     let policy = hub.delegation_policy;
-    if policy.max_children == 0
+    // The approval stands without one while appointments take its place.
+    if hub.appointed_authority()
+        || policy.max_children == 0
         || policy.ttl_seconds == 0
         || !eligible(root, roster)
         || !roster.principal(person).is_some_and(|p| p.kind.is_person())

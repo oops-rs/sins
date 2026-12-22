@@ -577,6 +577,11 @@ impl CommitteeState {
         if !personal::owned(&self.args.seats.snapshot(), grant) {
             return refused(personal::UNOWNED);
         }
+        if self.args.seats.appointed_authority()
+            && !personal::issued(self.args.store.as_ref(), grant).await?
+        {
+            return refused(crate::engine::authority::RETIRED);
+        }
         if self.views.chair.chair() != Some((&grant.chair, crate::ChairSource::Set)) {
             return refused(personal::UNAPPOINTED);
         }
@@ -1375,6 +1380,24 @@ impl CommitteeState {
             if !AppendReceipt::matches(event.clone(), stored) {
                 return Err(LogError::Invalid(APPEND_CONFLICT.into()));
             }
+        }
+        Ok(())
+    }
+
+    /// Refuse a new authorization of a kind that appointments replaced, in
+    /// order with the switch. A retry of a stored one is no new one.
+    async fn refuse_retired(&self, event: &NewEvent) -> Result<(), LogError> {
+        use crate::engine::authority::{RETIRED, issues_retired};
+        if self.args.seats.appointed_authority()
+            && issues_retired(event)
+            && self
+                .args
+                .store
+                .get_by_id(&event.committee, &event.id)
+                .await?
+                .is_none()
+        {
+            return Err(LogError::Invalid(RETIRED.into()));
         }
         Ok(())
     }
@@ -2681,7 +2704,7 @@ impl Actor for CommitteeActor {
                 // Never wait on a host verifier while holding the personal grant lock.
                 // Serialize dismissal and revocation through durable admission.
                 let _personal = if event.meta.contains_key(crate::meta::DELEGATION_PENDING)
-                    || event.meta.contains_key(crate::meta::DELEGATION_BUDGET)
+                    || crate::engine::authority::issues_retired(&event)
                     || event.meta.contains_key(crate::meta::EXPECTED_APPOINTMENT)
                     || state.may_be_assignment(&event)
                     || state.may_be_handoff(&event)
@@ -2690,6 +2713,10 @@ impl Actor for CommitteeActor {
                 } else {
                     None
                 };
+                if let Err(error) = state.refuse_retired(&event).await {
+                    reply_or_log(reply, Err(error));
+                    return Ok(());
+                }
                 let usage = match state.allocate_delegation(&mut event).await {
                     Ok(usage) => usage,
                     Err(error) => {

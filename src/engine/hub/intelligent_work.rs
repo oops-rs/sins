@@ -345,6 +345,18 @@ impl ServerHub {
                 }
             }
         }
+        let _switch = self.seats.personal_gate.read().await;
+        if let Some(wanted) = &stored
+            && self.appointed_authority()
+            && !self
+                .load_intelligent_grant(&worker)
+                .await?
+                .is_some_and(|held| wanted.within(&held))
+        {
+            return Err(SecretaryWorkError::Forbidden(
+                crate::engine::authority::RETIRED.into(),
+            ));
+        }
         let value = stored
             .as_ref()
             .map(serde_json::to_value)

@@ -192,6 +192,13 @@ async fn save(
     store.put_registry(&key(worker), value).await
 }
 
+/// Whether this very grant was issued already and is still registered.
+#[cfg(feature = "host")]
+pub(crate) async fn issued(store: &dyn LogStore, grant: &SecretaryGrant) -> Result<bool, LogError> {
+    let held = terms(store, &grant.secretary, &grant.id).await?;
+    Ok(held.as_ref() == Some(grant))
+}
+
 /// Returns the binding the ID holds. A retry must name the same terms and
 /// the same kind of grant. It keeps the first binding and ignores `tenure`.
 #[cfg(feature = "host")]

@@ -618,6 +618,16 @@ impl ServerHub {
         check
             .set_secretaries(principal.clone(), secretaries.clone())
             .map_err(|e| HubError::Rejected(e.to_string()))?;
+        let _switch = self.seats.personal_gate.read().await;
+        if let Some(wanted) = &execution_proxies
+            && self.appointed_authority()
+            && !crate::engine::authority::proxies_within(
+                wanted,
+                check.execution_proxies_of(&principal),
+            )
+        {
+            return Err(HubError::Rejected(crate::engine::authority::RETIRED.into()));
+        }
         let final_proxies = match execution_proxies {
             Some(grants) => {
                 check

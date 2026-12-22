@@ -1,6 +1,7 @@
 //! Trusted local host operations for person-appointed sessions.
 use super::{Appoint, CommitteeMsg, log_error};
 use crate::api::{AppointChair, AppointedChair};
+use crate::engine::authority::RETIRED;
 use crate::engine::{
     ops::{self, ApiFailure, Context, Person},
     personal,
@@ -174,6 +175,9 @@ async fn offered(ctx: &Context, person: &Person, grant: &SecretaryGrant) -> Resu
 
 /// Install one immutable grant after the host confirms its exact terms with the person.
 /// Retrying with the same ID and terms is safe. Use a fresh ID after revocation.
+///
+/// Refused for a new grant while appointed authority is on. Appoint a
+/// secretary with [`set_secretary_scope`] instead.
 pub async fn issue_grant(
     ctx: &Context,
     person: &Person,
@@ -185,6 +189,13 @@ pub async fn issue_grant(
     person.check(ctx)?;
     if !personal::owned(&hub.roster_now(), &grant) {
         return Err(ApiFailure::forbidden(personal::UNOWNED));
+    }
+    if hub.appointed_authority()
+        && !personal::issued(hub.store.as_ref(), &grant)
+            .await
+            .map_err(log_error)?
+    {
+        return Err(ApiFailure::forbidden(RETIRED));
     }
     // A cancelled caller must not release the lock while SQLite is still writing.
     tokio::spawn(async move {
@@ -213,6 +224,9 @@ pub async fn issue_grant(
 /// before the first write lands. [`list_grants`] waits for that lock, so
 /// reconcile against what it returns. An ID absent from the listing is not
 /// usable, but it may still be reserved.
+///
+/// Refused for a new grant while appointed authority is on, like
+/// [`issue_grant`].
 pub async fn issue_tenure_grant(
     ctx: &Context,
     person: &Person,
@@ -230,8 +244,13 @@ pub async fn issue_tenure_grant(
     .await?
     .map_err(|e| match e {
         LogError::Invalid(reason)
-            if [personal::UNOWNED, personal::UNAPPOINTED, personal::ENDED]
-                .contains(&reason.as_str()) =>
+            if [
+                personal::UNOWNED,
+                personal::UNAPPOINTED,
+                personal::ENDED,
+                RETIRED,
+            ]
+            .contains(&reason.as_str()) =>
         {
             ApiFailure::forbidden(reason)
         }
@@ -278,6 +297,9 @@ pub async fn list_grants(
 /// adapter must derive actor from session proof, never from message text.
 /// A zero-based slot is also the retry key. The event acknowledges a durable
 /// submission. Read a fresh delegation permit at execution time.
+///
+/// While appointed authority is on, only a slot already used is answered, with
+/// its stored request. An appointed secretary sends an ordinary request.
 pub async fn dispatch(
     ctx: &Context,
     person: &Person,

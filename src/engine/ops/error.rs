@@ -147,7 +147,8 @@ impl From<HubError> for ApiFailure {
             }
             HubError::Rejected(message)
                 if message == crate::engine::auth::GRANT_LAPSED
-                    || message == crate::engine::delegation::LAPSED =>
+                    || message == crate::engine::delegation::LAPSED
+                    || message == crate::engine::authority::RETIRED =>
             {
                 Self::forbidden(message)
             }

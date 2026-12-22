@@ -121,6 +121,39 @@ pub(crate) fn speaker_basis(roster: &Roster, by: &Address) -> Option<Appointment
     })
 }
 
+/// Appointments replace the older grants. While appointed authority is on, no
+/// new one is issued or widened. What was issued before runs out by its own
+/// rules, and can be narrowed or revoked.
+pub(crate) const RETIRED: &str = "appointed authority is on in this Senate: appoint a chair or a secretary instead of issuing this older kind of authorization";
+
+/// Whether `event` would issue an older kind of authorization: a budget for
+/// child requests, a personal secretary's request, or a proxy's approval.
+pub(crate) fn issues_retired(event: &NewEvent) -> bool {
+    event.meta.contains_key(meta::DELEGATION_BUDGET)
+        || crate::ExecutionAuthPayload::of_new(event).is_some_and(|auth| {
+            matches!(
+                auth.mode,
+                crate::ExecutionAuthMode::PersonalSecretary { .. }
+                    | crate::ExecutionAuthMode::SecretaryProxy { .. }
+            )
+        })
+}
+
+/// Whether every proxy in `wanted` was held before and lasts no longer.
+pub(crate) fn proxies_within(
+    wanted: &[crate::ExecutionProxyGrant],
+    held: &[crate::ExecutionProxyGrant],
+) -> bool {
+    wanted.iter().all(|new| {
+        held.iter().any(|old| {
+            old.secretary == new.secretary
+                && old
+                    .expires_at
+                    .is_none_or(|end| new.expires_at.is_some_and(|new| new <= end))
+        })
+    })
+}
+
 /// A grant an authenticated operation was admitted on, besides the
 /// principal itself. Recorded where the HTTP layer checks it, rechecked
 /// wherever the bearer is: the writer, a guarded command, a direct write.
