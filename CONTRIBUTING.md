@@ -22,7 +22,7 @@ For a public API or packaging change, check the actual archive from a clean chec
 bash .github/scripts/check-package.sh
 ```
 
-The [CI matrix](.github/workflows/ci.yml) covers Linux, macOS and Windows, independent feature builds and the minimum compiler. Keep the root and consumer lockfiles consistent after dependency or version changes.
+The [CI matrix](.github/workflows/ci.yml) covers Linux, macOS and Windows, independent feature builds and the minimum compiler. It compares the checkout with every published release on Linux and Windows. Keep the root and consumer lockfiles consistent after dependency or version changes.
 
 ## Review
 

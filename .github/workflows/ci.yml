@@ -31,6 +31,7 @@ jobs:
       - run: cargo +stable test --locked --features log
       - run: cargo +stable test --locked --features embedded
       - run: cargo +stable test --locked --features assembly
+      - run: cargo +stable test --locked --all-features
       - run: cargo +stable test --locked --manifest-path verification/embedded/Cargo.toml
 
   features:
@@ -53,18 +54,6 @@ jobs:
       - run: cargo +stable doc --locked --no-deps --all-features
         env:
           RUSTDOCFLAGS: -D warnings
-      - name: Compare published kernels and the candidate over SQLite and stdio
-        shell: bash
-        run: |
-          python3 verification/compat/run.py --fetch --output "$RUNNER_TEMP/compat"
-          for version in 0.1.0 0.2.0 0.3.0 0.4.0 0.5.0; do
-            suffix=""
-            if [[ "$version" != 0.1.0 ]]; then suffix="-$version"; fi
-            SINS_LEGACY_HOST="$RUNNER_TEMP/compat/published$suffix/target/debug/probe" \
-            SINS_LEGACY_ME="$RUNNER_TEMP/compat/legacy-me$suffix.json" \
-            SINS_LEGACY_VERSION="$version" \
-              cargo +stable test --locked --manifest-path verification/exchange/Cargo.toml
-          done
       - name: Verify public capability boundaries
         run: python3 scripts/check-host-surface.py
         env:
@@ -73,3 +62,44 @@ jobs:
         run: bash .github/scripts/check-package.sh
         env:
           RUSTUP_TOOLCHAIN: stable
+
+  releases:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      # The comparisons build offline.
+      - run: cargo fetch --locked
+      - name: Compare published kernels and the candidate over SQLite
+        run: python3 verification/compat/run.py --fetch --output "$RUNNER_TEMP/compat"
+        env: &probe
+          # Debug builds of the probes, published releases included, overflow
+          # the 1 MiB main-thread stack Windows gives them. Other targets ignore this.
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C link-arg=/STACK:16777216
+      - name: Exchange tasks with published kernels over stdio
+        run: |
+          for version in 0.1.0 0.2.0 0.3.0 0.4.0 0.5.0; do
+            suffix=""
+            if [[ "$version" != 0.1.0 ]]; then suffix="-$version"; fi
+            SINS_LEGACY_HOST="$RUNNER_TEMP/compat/published$suffix/target/debug/probe" \
+            SINS_LEGACY_ME="$RUNNER_TEMP/compat/legacy-me$suffix.json" \
+            SINS_LEGACY_VERSION="$version" \
+              cargo test --locked --manifest-path verification/exchange/Cargo.toml
+          done
+      - name: Read older authorizations across releases
+        run: python3 verification/tenure/older.py "$RUNNER_TEMP/tenure"
+        env: *probe
+      - name: Read appointments across releases
+        run: python3 verification/appointment/run.py "$RUNNER_TEMP/appointment"
+        env: *probe
