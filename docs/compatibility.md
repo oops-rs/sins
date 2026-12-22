@@ -179,8 +179,10 @@ grant if the worker still needs those tasks. Desk appointments stay separate.
 
 A grant from `issue_tenure_grant` keeps its tenure with the ID reservation.
 Default grants are stored as 0.4.0 stores them. 0.4.0 cannot read a bound
-reservation: every use of that ID fails there with a storage error, and it
-is never treated as a default grant. After a downgrade, dismiss the session
+reservation and never treats it as a default grant. Using that ID there
+fails: usually with a storage error (500), and with 403 where 0.4.0 refuses
+for another reason first, for example a child allocation after a Chair
+change or a dispatch after the session was dismissed. After a downgrade, dismiss the session
 to retire such grants or let them expire. A later upgrade finds them as they
 were left. `verification/tenure/downgrade.sh` runs 0.4.0 against logs written
 by this version.

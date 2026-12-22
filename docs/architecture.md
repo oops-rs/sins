@@ -148,12 +148,19 @@ for the committee's writer issues nothing, and its ID stays unused. Once the
 writer has begun to store the grant it finishes, and `list_grants` waits for
 it. A caller that went away at that point finds the grant in the listing.
 
-Hosts must handle four boundaries themselves:
+Hosts must handle these boundaries themselves:
 
-- A retry of an issue that stopped after reserving the ID always fails with
-  400, the same error as a revoked ID or changed terms. Use a fresh ID.
-- A dispatch that answers 403 or 503 may still have committed. Read the
-  committee history before deciding nothing was written.
+- An issue with an unknown outcome is settled with its original ID, kind,
+  terms and slots, never with a fresh ID alone. After a 5xx, retry once with
+  the same ID and terms. A 400 can mean an interrupted reservation, a revoked
+  ID, or the same ID already holding different terms that may still be
+  live. A 403 can mean the Chair changed before the issue. Let in-flight
+  calls finish, then compare `list_grants` with the receipt. Issue a fresh
+  ID only after the original is listed as gone or `revoke_grant` has
+  succeeded for it, so an unknown outcome never becomes two live grants.
+- A dispatch that answers 403 or 503 may still have committed. A 503 can be
+  a timeout while the original call is still queued. Let in-flight calls
+  finish first, then read the committee history. After that the log decides.
 - Revocation writes no committee event. A host that watches only the event
   log does not see it, and a permit read earlier still passes `allows`.
   Take a host lock around "read permit, record start" and hold it for
