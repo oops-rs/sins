@@ -2116,7 +2116,10 @@ impl Actor for CommitteeActor {
                 by,
                 locale,
                 reply,
-            } => reply_or_log(reply, state.set_chair(senator, by, locale).await),
+            } => {
+                let result = state.set_chair(senator, by, locale).await;
+                reply_change(reply, result)?;
+            }
             CommitteeMsg::Attach {
                 agent,
                 conn,
