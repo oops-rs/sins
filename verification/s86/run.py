@@ -122,6 +122,13 @@ def prepare(out, repo, names):
         if missing:
             raise Failed(f"{name}: the probe does not forward {sorted(missing)}")
         features = [f for f, (path, text) in FEATURES.items() if text in (kernel / path).read_text()]
+        # The lockfile names the library version of O. Only that line may differ.
+        version = re.search(r'^version = "(.+)"$', (kernel / "Cargo.toml").read_text(), re.M)[1]
+        lock = app / "Cargo.lock"
+        text, changed = re.subn(r'(name = "sins"\nversion = )".+"', rf'\1"{version}"', lock.read_text())
+        if changed != 1:
+            raise Failed(f"{name}: expected one sins entry in the lockfile, found {changed}")
+        lock.write_text(text)
         manifest = app / "Cargo.toml"
         found = sh("cargo", "pkgid", "--locked", "--manifest-path", manifest, "-p", "sins")
         if str(kernel.resolve()) not in found:
@@ -277,7 +284,8 @@ def package(out, names):
         source = out / name / "source"
         text = sh("cargo", "tree", "--locked", "--prefix", "none", "-e", "normal,build",
                   "--format", "{p} [{f}]", *args, cwd=source)
-        lines = {line.replace(" (*)", "").replace(str(source.resolve()), "SOURCE")
+        # A new version of the library itself is not a dependency change.
+        lines = {re.sub(r"^sins v\S+", "sins", line).replace(" (*)", "").replace(str(source.resolve()), "SOURCE")
                  for line in text.splitlines() if line}
         return sorted(lines)
 
