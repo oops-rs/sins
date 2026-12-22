@@ -4,21 +4,20 @@ Run `python3 verification/compat/run.py` from the library root with Python 3.11+
 and the locked packages already present in Cargo's cache. Cargo builds offline. Pass
 `--fetch` to prefetch the published dependencies with Cargo before building.
 Use `--output /path/to/new-directory` to keep binaries, synthetic databases
-and `legacy-me.json` (0.1.0) and `legacy-me-<version>.json` for 0.2.0, 0.3.0,
-0.4.0 and 0.5.0.
+and `legacy-me.json` (0.1.0) and `legacy-me-<version>.json` for later releases.
 For a separate peer test, run
 `published/target/debug/probe legacy` inside the output directory. It prints
 the original Me document from a volatile instance.
 
 The fixture manifest and lock pin the published 0.1.0 checksum. The runner
-uses the same embedded dependency graph for 0.2.0 to 0.5.0, changing only the SINS
+uses the same embedded dependency graph for later releases, changing only the SINS
 version and checksum in a scratch lockfile. Each release must build locked.
-All six independent scratch directories use the same consumer. Only the
+All independent scratch directories use the same consumer. Only the
 candidate substitutes the local SINS path and resolves any resulting lock
 changes. The runner checks the candidate lock entry and runtime Me version
 against the local manifest. Each build uses its own target. No build requires RPC.
 
-Each of the thirty-six producer and reader combinations uses three separate
+Each producer and reader combination uses three separate
 processes. The first creates a private committee and task and saves a cursor.
 The second resolves and retries the task, appends a reply and advances the
 cursor. The first reads the reply back. Both participants reject a stale epoch

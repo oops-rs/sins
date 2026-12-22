@@ -1,6 +1,7 @@
 """What published releases do with a log that holds an appointed chair, the work
-it assigned and the requests its secretary handed it, and what this checkout makes of it afterwards (Python 3.11+,
-offline)."""
+it assigned and the requests its secretary handed it, and what this checkout
+makes of it afterwards. The checkout writes one log, and each release that knows
+appointments writes its own (Python 3.11+, offline)."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -14,9 +15,10 @@ import tomllib
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE.parent / "compat"))
-from run import RELEASES  # noqa: E402
+from run import RELEASES, since  # noqa: E402
 
 VERSIONS = dict(RELEASES.values())
+FIRST = "0.6.0"  # The first release with appointments.
 
 
 def build(out: Path, version: str | None) -> Path:
@@ -31,7 +33,7 @@ def build(out: Path, version: str | None) -> Path:
     shutil.copyfile(HERE / "probe.rs", out / "probe.rs")
     # The checkout's lock pins every dependency. Only SINS itself is replaced.
     shutil.copyfile(ROOT / "Cargo.lock", out / "Cargo.lock")
-    features = ["--features", "old"] if version else []
+    features = [] if since(version, FIRST) else ["--features", "old"]
     subprocess.run(["cargo", "build", "--offline", "--quiet", "--target-dir", out / "target",
                     *features], cwd=out, check=True)
     lock = tomllib.loads((out / "Cargo.lock").read_text())
@@ -47,7 +49,7 @@ def probe(binary: Path, act: str, case: Path) -> dict:
 
 def expected(version: str | None, act: str) -> tuple[dict, dict]:
     """What the release sees, and what this checkout sees afterwards."""
-    new = version is None
+    new = since(version, FIRST)
     there = {"kept": True, "authorized": new, "permit": new, "decodes view": new,
              "permit accepted": new, "permit waiting": False,
              "permit crossing": False}
@@ -55,7 +57,7 @@ def expected(version: str | None, act: str) -> tuple[dict, dict]:
         # A retry must return the first receipt or be refused, never file twice.
         there |= {"retry": True if new else 409, "handed retry": True if new else 409, "new work stamped": new, "child": 403}
     if act == "rechair":
-        # Only this version protects an appointed chair. A release that does not
+        # Appointments protect a chair. A release that does not
         # know of appointments ends the term by naming someone else.
         there |= {"name worker": 400 if new else "ok", "name lead": "ok"}
     ended = act == "rechair" and not new
@@ -80,12 +82,16 @@ def main(out: Path):
         jobs = {v: pool.submit(build, out / f"build-{v or 'checkout'}", v)
                 for v in (*VERSIONS, None)}
         binaries = {v: job.result() for v, job in jobs.items()}
-    seed = out / "seed"
-    seed.mkdir()
-    probe(binaries[None], "seed", seed)
+    seeds = {v: out / f"seed-{v or 'checkout'}" for v in binaries if since(v, FIRST)}
+    for version, seed in seeds.items():
+        seed.mkdir()
+        probe(binaries[version], "seed", seed)
+    # Every version opens the checkout's log, and a release also its own.
+    pairs = [(v, None) for v in binaries] + [(v, v) for v in seeds if v]
     observed, failed = {}, []
-    for version, binary in binaries.items():
-        name = version or "checkout"
+    for version, writer in pairs:
+        binary, seed = binaries[version], seeds[writer]
+        name = f"{version or 'checkout'}{'-own' if writer else ''}"
         for act in ("read", "use", "rechair"):
             case = out / f"{name}-{act}"
             shutil.copytree(seed, case)
