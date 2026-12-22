@@ -44,8 +44,10 @@ enum Fault {
 }
 
 /// Records operations by label and applies one-shot faults by label prefix.
+/// Memory only. A wrapped SQLite store would run without its engine lease,
+/// so SQLite tests launch the plain store and fail writes with [`Disk`].
 struct Probe {
-    inner: Arc<dyn LogStore>,
+    inner: MemoryStore,
     faults: Mutex<Vec<(String, Fault)>>,
     done: Mutex<Vec<String>>,
 }
@@ -56,16 +58,12 @@ struct Paused {
 }
 
 impl Probe {
-    fn new(inner: Arc<dyn LogStore>) -> Arc<Self> {
+    fn memory() -> Arc<Self> {
         Arc::new(Self {
-            inner,
+            inner: MemoryStore::new(),
             faults: Mutex::default(),
             done: Mutex::default(),
         })
-    }
-
-    fn memory() -> Arc<Self> {
-        Self::new(Arc::new(MemoryStore::new()))
     }
 
     fn fail(&self, label: impl Into<String>, fault: Fault) {
@@ -229,6 +227,69 @@ impl LogStore for Probe {
     async fn put_registry(&self, key: &str, value: Option<serde_json::Value>) -> Stored<()> {
         self.run(format!("put {key}"), self.inner.put_registry(key, value))
             .await
+    }
+}
+
+/// A temporary SQLite log. The engine opens it directly and holds its lease.
+struct Disk {
+    url: String,
+    /// Installs faults and reads rows. It never writes one.
+    side: rusqlite::Connection,
+    _dir: tempfile::TempDir,
+}
+
+impl Disk {
+    async fn new() -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("history.db");
+        let url = format!("sqlite:{}", path.display());
+        // Create the schema before the side connection looks at it.
+        sins::storage::connect(&url).await?.close().await?;
+        Ok(Self {
+            url,
+            side: rusqlite::Connection::open(path)?,
+            _dir: dir,
+        })
+    }
+
+    async fn store(&self) -> Result<Arc<dyn LogStore>> {
+        Ok(sins::storage::connect(&self.url).await?)
+    }
+
+    /// Abort every write of grant terms until healed.
+    fn break_terms(&self) -> Result<()> {
+        Ok(self.side.execute_batch(
+            "CREATE TRIGGER fault BEFORE INSERT ON registry
+             WHEN NEW.key LIKE 'personal-grants:%'
+             BEGIN SELECT RAISE(ABORT, 'injected'); END",
+        )?)
+    }
+
+    fn heal(&self) -> Result<()> {
+        Ok(self.side.execute_batch("DROP TRIGGER fault")?)
+    }
+
+    fn registry(&self) -> Result<Vec<(String, String)>> {
+        let mut rows = self
+            .side
+            .prepare("SELECT key, value FROM registry ORDER BY key")?;
+        let rows = rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Whether a second server could take this log now.
+    async fn free(&self) -> Result<bool> {
+        let other = self.store().await?;
+        let free = match other.acquire_engine().await {
+            Ok(lease) => {
+                lease.expect("SQLite always has a lease").release().await;
+                true
+            }
+            Err(LogError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => false,
+            Err(e) => return Err(e.into()),
+        };
+        other.close().await?;
+        Ok(free)
     }
 }
 
@@ -562,60 +623,89 @@ async fn a_cancelled_caller_cannot_release_the_gate_early() -> Result<()> {
     Ok(())
 }
 
-/// The ID is reserved, then the process stops before the terms are written.
-#[tokio::test]
-async fn a_reserved_id_without_terms_is_inert_after_restart() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let url = format!("sqlite:{}", dir.path().join("history.db").display());
-    let memory: Arc<dyn LogStore> = Arc::new(MemoryStore::new());
-    for durable in [false, true] {
-        let mut store = Probe::new(match durable {
-            true => sins::storage::connect(&url).await?,
-            false => memory.clone(),
-        });
-        let (kept, broken) = (grant(), grant());
-        {
-            let h = open(store.clone()).await?;
-            let d = Desk::new(&h, &kept);
-            d.prepare().await?;
-            d.issue().await?;
-            store.fail("put personal-grants:", Fault::Before);
-            let error = Desk::new(&h, &broken).issue().await.unwrap_err();
-            assert_eq!(error.status(), 500);
-            h.runtime.shutdown().await?;
-        }
-        if durable {
-            drop(store);
-            store = Probe::new(sins::storage::connect(&url).await?);
-        }
-        let h = open(store.clone()).await?;
-        let d = Desk::new(&h, &broken);
-        store.take();
-        let retry = d.issue().await.unwrap_err();
-        assert_eq!(d.dispatch(0).await.unwrap_err().status(), 403);
-        d.revoke().await?;
-        assert!(!store.take().iter().any(|op| op.starts_with("put ")));
-        // Reusing an ID for other terms, and reissuing a revoked grant, answer
-        // the same way. The error does not say which of the three it was.
-        let mut other = Desk::new(&h, &kept);
-        other.g.max_requests += 1;
-        let conflict = other.issue().await.unwrap_err();
-        let k = Desk::new(&h, &kept);
-        assert!(k.dispatch(0).await.is_ok());
-        k.revoke().await?;
-        let revoked = k.issue().await.unwrap_err();
-        for error in [&conflict, &revoked] {
-            assert_eq!(
-                (error.status(), error.message()),
-                (retry.status(), retry.message())
-            );
-        }
-        assert_eq!(retry.status(), 400);
-        let fresh = Desk::new(&h, &grant());
-        fresh.issue().await?;
-        assert!(fresh.dispatch(0).await.is_ok());
-        h.runtime.shutdown().await?;
+/// The ID is reserved and the terms are not. Nothing revives them later.
+async fn check_reserved_without_terms(h: &Host, kept: &SecretaryGrant, broken: &SecretaryGrant) {
+    let d = Desk::new(h, broken);
+    let retry = d.issue().await.unwrap_err();
+    assert_eq!(retry.status(), 400);
+    assert_eq!(d.dispatch(0).await.unwrap_err().status(), 403);
+    d.revoke().await.unwrap();
+    // Reusing an ID for other terms, and reissuing a revoked grant, answer
+    // the same way. The error does not say which of the three it was.
+    let mut other = Desk::new(h, kept);
+    other.g.max_requests += 1;
+    let conflict = other.issue().await.unwrap_err();
+    let k = Desk::new(h, kept);
+    k.dispatch(0).await.unwrap();
+    k.revoke().await.unwrap();
+    let revoked = k.issue().await.unwrap_err();
+    for error in [&conflict, &revoked] {
+        assert_eq!(
+            (error.status(), error.message()),
+            (retry.status(), retry.message())
+        );
     }
+    let fresh = Desk::new(h, &grant());
+    fresh.issue().await.unwrap();
+    fresh.dispatch(0).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_reserved_id_without_terms_is_inert_in_memory() -> Result<()> {
+    let store = Probe::memory();
+    let (kept, broken) = (grant(), grant());
+    let h = open(store.clone()).await?;
+    let d = Desk::new(&h, &kept);
+    d.prepare().await?;
+    d.issue().await?;
+    store.fail("put personal-grants:", Fault::Before);
+    let b = Desk::new(&h, &broken);
+    assert_eq!(b.issue().await.unwrap_err().status(), 500);
+    h.runtime.shutdown().await?;
+    let h = open(store.clone()).await?;
+    store.take();
+    let b = Desk::new(&h, &broken);
+    assert_eq!(b.issue().await.unwrap_err().status(), 400);
+    b.revoke().await?;
+    assert!(!store.take().iter().any(|op| op.starts_with("put ")));
+    check_reserved_without_terms(&h, &kept, &broken).await;
+    h.runtime.shutdown().await?;
+    Ok(())
+}
+
+/// The same interruption on the path a real host takes: SQLite aborts the
+/// second write, the engine owns the log, and a restart takes it over.
+#[tokio::test]
+async fn a_reserved_id_without_terms_is_inert_after_a_sqlite_restart() -> Result<()> {
+    let disk = Disk::new().await?;
+    let (kept, broken) = (grant(), grant());
+    let h = open(disk.store().await?).await?;
+    let d = Desk::new(&h, &kept);
+    d.prepare().await?;
+    d.issue().await?;
+    let before = disk.registry()?;
+    disk.break_terms()?;
+    let b = Desk::new(&h, &broken);
+    assert_eq!(b.issue().await.unwrap_err().status(), 500);
+    disk.heal()?;
+    let after = disk.registry()?;
+    let added: Vec<_> = after.iter().filter(|row| !before.contains(row)).collect();
+    assert_eq!(added.len(), 1);
+    assert_eq!(added[0].0, format!("personal-id:{}", broken.id));
+    assert_eq!(after.len(), before.len() + 1);
+    assert!(!disk.free().await?);
+    h.runtime.shutdown().await?;
+    assert!(disk.free().await?);
+
+    let h = open(disk.store().await?).await?;
+    assert!(!disk.free().await?);
+    let b = Desk::new(&h, &broken);
+    assert_eq!(b.issue().await.unwrap_err().status(), 400);
+    b.revoke().await?;
+    assert_eq!(disk.registry()?, after);
+    check_reserved_without_terms(&h, &kept, &broken).await;
+    h.runtime.shutdown().await?;
+    assert!(disk.free().await?);
     Ok(())
 }
 
@@ -626,17 +716,24 @@ async fn retries_settle_an_uncertain_issue_or_revocation() -> Result<()> {
     let store = Probe::memory();
     let h = open(store.clone()).await?;
     Desk::new(&h, &grant()).prepare().await?;
-    for (key, fault, live, retry) in [
-        ("put personal-id:", Fault::Before, false, true),
-        ("put personal-id:", Fault::After, false, false),
-        ("put personal-grants:", Fault::Before, false, false),
-        ("put personal-grants:", Fault::After, true, true),
+    let status = |e: ApiFailure| e.status();
+    let refused = |code: u16| Err::<(), _>(code);
+    for (key, fault, sent, retry) in [
+        ("put personal-id:", Fault::Before, refused(403), Ok(())),
+        ("put personal-id:", Fault::After, refused(403), refused(400)),
+        (
+            "put personal-grants:",
+            Fault::Before,
+            refused(403),
+            refused(400),
+        ),
+        ("put personal-grants:", Fault::After, Ok(()), Ok(())),
     ] {
         let d = Desk::new(&h, &grant());
         store.fail(key, fault);
         assert_eq!(d.issue().await.unwrap_err().status(), 500);
-        assert_eq!(d.dispatch(0).await.is_ok(), live);
-        assert_eq!(d.issue().await.is_ok(), retry);
+        assert_eq!(d.dispatch(0).await.map(drop).map_err(status), sent);
+        assert_eq!(d.issue().await.map_err(status), retry);
         d.revoke().await?;
     }
     for (fault, live) in [(Fault::Before, true), (Fault::After, false)] {
@@ -729,10 +826,10 @@ async fn an_interrupted_dismissal_retires_grants_before_membership() -> Result<(
     d.issue().await?;
     let root = d.dispatch(0).await?;
     store.fail("put personal-grants:", Fault::Before);
-    assert!(d.appoint(false).await.is_err());
+    assert_eq!(d.appoint(false).await.unwrap_err().status(), 500);
     assert!(d.permit(root.seq).await?.is_some());
     store.fail("put secretary-team:", Fault::Before);
-    assert!(d.appoint(false).await.is_err());
+    assert_eq!(d.appoint(false).await.unwrap_err().status(), 500);
     assert!(d.permit(root.seq).await?.is_none());
     assert_eq!(d.issue().await.unwrap_err().status(), 400);
     // Still a member, so the person can issue a new grant.
@@ -740,7 +837,7 @@ async fn an_interrupted_dismissal_retires_grants_before_membership() -> Result<(
     next.issue().await?;
     // Removed, with only the reply lost. The next call reads the store.
     store.fail("put secretary-team:", Fault::After);
-    assert!(next.appoint(false).await.is_err());
+    assert_eq!(next.appoint(false).await.unwrap_err().status(), 500);
     assert_eq!(next.dispatch(0).await.unwrap_err().status(), 403);
     let after = Desk::new(&h, &grant());
     assert_eq!(after.issue().await.unwrap_err().status(), 400);
@@ -905,7 +1002,7 @@ async fn a_lost_chair_reply_must_not_keep_the_old_tenure_alive() -> Result<()> {
     let root = d.dispatch(0).await?;
     assert!(d.permit(root.seq).await?.is_some());
     store.fail("append chair", Fault::After);
-    assert!(d.seat_chair("worker").await.is_err());
+    assert_eq!(d.seat_chair("worker").await.unwrap_err().status(), 500);
     let chair = invoke(
         &h.requests,
         &d.person(),
@@ -915,8 +1012,30 @@ async fn a_lost_chair_reply_must_not_keep_the_old_tenure_alive() -> Result<()> {
     .await?;
     assert_eq!(chair.chair, Some("worker".parse()?));
     let live = settled(|| d.permit(root.seq)).await?.is_some();
-    let admitted = settled(|| d.dispatch(1)).await.is_ok();
-    assert_eq!((live, admitted), (false, false), "(old permit, new root)");
+    let sent = settled(|| d.dispatch(1)).await.map(drop);
+    assert_eq!(
+        (live, sent.map_err(|e| e.status())),
+        (false, Err(403)),
+        "(old permit, new root)"
+    );
     h.runtime.shutdown().await?;
+    Ok(())
+}
+
+/// Adapted from the independent review, which found the earlier SQLite case
+/// running on an unclaimed log. Injecting a fault must not change ownership.
+#[tokio::test]
+async fn a_sqlite_host_owns_the_log_until_shutdown_even_with_a_fault() -> Result<()> {
+    let disk = Disk::new().await?;
+    assert!(disk.free().await?);
+    for faulty in [false, true] {
+        let h = open(disk.store().await?).await?;
+        if faulty {
+            disk.break_terms()?;
+        }
+        assert!(!disk.free().await?);
+        h.runtime.shutdown().await?;
+        assert!(disk.free().await?);
+    }
     Ok(())
 }

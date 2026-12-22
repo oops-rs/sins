@@ -1,10 +1,12 @@
 # S8.6.3 Personal authorization lifecycle review
 
-Subject: SINS v0.4.0, a823f36. Line numbers refer to that commit. Tests: [tests/s86_lifecycle.rs](../../tests/s86_lifecycle.rs). `src/` is unchanged on this branch.
+Subject: SINS v0.4.0, a823f36. Line numbers refer to that commit, and the findings describe it. Tests: [tests/s86_lifecycle.rs](../../tests/s86_lifecycle.rs). The review itself changed no source.
+
+**Status in the candidate:** 1e56cec fixes the SetChair defect and its test now runs. ef925c2 adds the two missing registry prefixes.
 
 ## Conclusions
 
-1. **There is one defect.** When a chair event commits but its reply is lost, the committee writer stays on the old Chair. Old roots keep their permits and new roots under the old Chair are still admitted. The fix is small and has gone to W2.
+1. **There is one defect.** When a chair event commits but its reply is lost, the committee writer stays on the old Chair. Old roots keep their permits and new roots under the old Chair are still admitted. This is the state at a823f36. The candidate fixes it in 1e56cec.
 2. **Revocation needs no new upstream notice or serialization API.** Any permit read that starts after a revocation returns gets `None`. The host must also use a lock of its own to order "read the permit and record the start" against "revoke". A host that only watches the Event Log cannot see a revocation.
 3. **Issuance reads the Chair before it takes the gate. That is acceptable under 0.4.0 semantics.** Moving the read inside the gate would not stop a chair change, because chair changes never take the gate. Strict tenure binding must compare the tenure inside the writer.
 4. There are four documentation gaps. No repeated read or write needs a change.
@@ -35,7 +37,7 @@ SetChair uses `reply_or_log` (`actors/committee.rs:2119`). The other state-chang
 
 The test `a_lost_chair_reply_must_not_keep_the_old_tenure_alive` stores the chair event and then returns an error. `GetChair` already names the new Chair, but (old permit, new root) is (true, true) and should be (false, false). This lasts until the writer is rebuilt or a later chair change succeeds.
 
-SetChair should also use `reply_change`. With only that change in a scratch copy, this test and the existing personal suite passed. The test is marked `#[ignore]` on this branch.
+SetChair should also use `reply_change`. With only that change in a scratch copy, this test and the existing personal suite passed. At a823f36 the test fails, so the review branch first carried it as `#[ignore]`. Commit 1e56cec makes this change in the candidate and enables the test.
 
 **Search for the same problem elsewhere:**
 
@@ -52,26 +54,26 @@ SetChair should also use `reply_change`. With only that change in a scratch copy
 |Rechecking the permit before starting is enough|For revocation, but not for a chair change with a lost reply|Holds|
 |`ChairView.since` can support strict tenure binding|Unreliable, because it goes stale in the same way|Usable|
 
-Without the fix, a host that gets a 5xx from `PutChair` should stop dispatching and starting work in that committee. It should then retry the chair change until it succeeds, or restart the engine.
+Without the fix, a host that gets a 5xx from `PutChair` should stop dispatching and starting work in that committee. It should then read `GetChair`, because every retry is a new appointment and could override a later one. If the intended Chair is still wanted, repeat the change until it succeeds, or restart the engine.
 
 ### Documentation gaps
 
-1. **Retrying an issue.** `personal_api.rs:23` says a retry with the same ID and terms is safe. If the ID was reserved but the terms were never written, every retry returns 400, with the same error as different terms or a revoked grant. `docs/architecture.md` says such a reservation is inert, but the API comment does not. Suggested text: after a 5xx, retry once with the same ID. On a 400, revoke that ID and issue a new one.
-2. **A refused dispatch does not prove that nothing was written.** If a root commits, its reply is lost and the grant is then revoked, a retry returns 403 while the root is in the log. A 503 can also be a timeout with the original call still queued. The log is the authority.
+1. **Retrying an issue.** `personal_api.rs:23` says a retry with the same ID and terms is safe. If the ID was reserved but the terms were never written, every retry returns 400, with the same error as different terms or a revoked grant. `docs/architecture.md` says such a reservation is inert, but the API comment does not. Suggested text: after a 5xx, retry once with the same ID. On a 400, check that the ID was not used for other terms that are still wanted. Then revoke that ID and issue a new one.
+2. **A refused dispatch does not prove that nothing was written.** If a root commits, its reply is lost and the grant is then revoked, a retry returns 403 while the root is in the log. A 503 can also be a timeout with the original call still queued, so a log read made straight away can be too early. Let calls in flight finish first. After that, the log is the authority.
 3. **Revocation writes no event.** The documentation asks for a fresh permit before work. It does not say that a revocation is invisible in the log, or that the host owns the gap between reading the permit and starting.
 4. **Power loss.** SQLite runs in WAL mode with `synchronous=NORMAL` (`storage/sqlite.rs:545`). According to the SQLite documentation, committed data survives a process crash, but an operating system crash or power loss can lose recent commits. Those can include a revocation that already returned success. The host should store its intent to revoke and revoke again after an unclean restart. Repeating a revocation is safe. This was not tested.
 
 ### Acceptable
 
 - **A chair change can land in the middle of an issue.** The grant is stored but cannot be used until the named Chair returns, exactly as if it had been issued first. If the chair change finishes first, the issue returns 403.
-- **Reserving the ID and writing the terms are two writes.** The reservation comes first, so an interruption leaves only an inert ID. Other grants for the same session are unaffected. Memory and SQLite behave the same after a restart.
+- **Reserving the ID and writing the terms are two writes.** The reservation comes first, so an interruption leaves only an inert ID. Other grants for the same session are unaffected. Memory and SQLite behave the same after a restart. The SQLite test runs with the engine lease held and released normally.
 - **Dismissal removes grants before membership.** An interruption can only reduce authority.
 - **The lock is global.** One slow grant write delays personal admissions, child delegation and permit reads in every committee. A waiting writer handles no other messages. Grant changes are rare, so splitting the lock is not worthwhile now.
 - **`registry::is_privileged` omits `personal-id:` and `personal-grants:`** (`registry.rs:83`). This is not exploitable in a normal build:
   - The check guards only the generic `ServerHub::put_registry`. Its one production caller is `Admin::save_checkpoint`, which first accepts only five unrelated key prefixes (`admin.rs:742`). Other production writes go directly to the store under keys with their own fixed prefixes.
   - A probe with the `assembly` feature was refused for both prefixes, for writes and for reads.
   - With the `fixture` feature, `fixture_put_registry` accepted both prefixes but refused `secretary-team:`. That feature is for internal tests, and the call needs an `Admin` handle, which only the program that starts the engine can obtain.
-  - The list still contradicts its own comment, which says these records are written only through checked operations. Adding the two prefixes is a cheap safeguard against a future caller. It is optional and does not block a release.
+  - The list still contradicts its own comment, which says these records are written only through checked operations. Adding the two prefixes is a cheap safeguard against a future caller. The candidate does so in ef925c2.
 
 ## Storage operations
 
@@ -133,29 +135,31 @@ If Senate wants its interface to update promptly, it can send its own notice aft
 cargo fmt --check
 nice -n 10 cargo clippy -j 6 --locked --all-targets --all-features -- -D warnings
 nice -n 10 cargo test -j 6 --locked --features host --test s86_lifecycle --test personal
-nice -n 10 cargo test -j 6 --locked --features host --test s86_lifecycle -- --ignored
 nice -n 10 cargo test -j 6 --locked --manifest-path verification/personal/Cargo.toml --all-targets
 ```
 
-- s86_lifecycle: 12 passed, 0 failed, 1 ignored. It also passed 100 consecutive runs, before one dismissal assertion and one comment were added.
-- The ignored defect test fails on v0.4.0 as expected: 0 passed, 1 failed.
-- personal: 5/5. verification/personal: 3/3. fmt and clippy are clean.
+|Source|s86_lifecycle|
+|---|---|
+|a823f36|14 passed, 1 failed. The failure is the SetChair defect|
+|Candidate afea730|15 passed, 0 failed, 0 ignored. 20 of 20 repeated runs passed|
 
-Each protection was broken in turn in a scratch copy to confirm that the tests notice:
+On the candidate, personal passes 5/5 and fmt and clippy are clean. verification/personal passed 3/3 on the review branch and was not repeated for this update.
+
+Each protection was broken in turn in a scratch copy of afea730 to confirm that the tests notice:
 
 |Change|Failing tests|
 |---|---|
 |Admission does not take the read lock|3|
 |Permit reads do not take the read lock|1|
 |The caller holds the lock instead of the write task|1|
-|Terms are written before the ID is reserved|2|
+|Terms are written before the ID is reserved|3|
 
-The tests use a store wrapper that pauses or fails a named operation. They use no sleeps or timers. The registry probe also ran in a scratch copy and is not committed.
+The race tests use a memory store wrapper that pauses or fails a named operation. The SQLite tests open the plain store, so the engine takes its lease, and a trigger aborts the chosen write. They also check that a second handle cannot take the log until shutdown. An earlier version wrapped SQLite and ran without the lease, which the independent review caught. No test uses sleeps or timers. The registry probe also ran in a scratch copy and is not committed.
 
 ## Not verified
 
-- Real SQLite write failures, killed processes and power loss. The store wrapper injected every fault.
-- Concurrent ordering on SQLite. The race tests use the memory store. SQLite covers only a restart after an interrupted reservation.
+- SQLite disk errors, killed processes and power loss. On SQLite the only injected fault is a trigger that aborts one statement. A write that commits and then reports an error was simulated only in memory.
+- Concurrent ordering on SQLite. The race tests use the memory store. SQLite covers log ownership and a restart after an interrupted reservation.
 - Senate's real execution path. The host pattern was tested only with the minimal host in the tests.
 - Consistency between the registry and the in-memory roster when ownership changes, which was out of scope.
 - Performance. This review counts operations only. W4 measures time.
