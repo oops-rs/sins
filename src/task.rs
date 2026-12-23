@@ -659,8 +659,9 @@ pub const UNTITLED_CHARS: usize = 40;
 #[derive(Debug, Clone, Default)]
 pub struct TaskBoard {
     head: Seq,
-    threads: BTreeMap<Seq, ThreadSummary>,
-    discussions: BTreeMap<Seq, ThreadSummary>,
+    // Boxed: a map leaves up to half of its slots empty.
+    threads: BTreeMap<Seq, Box<ThreadSummary>>,
+    discussions: BTreeMap<Seq, Box<ThreadSummary>>,
     delivered_targets: BTreeMap<Seq, (crate::CommitteeId, Seq)>,
     include_discussions: bool,
     output_level: OutputLevel,
@@ -767,6 +768,8 @@ fn note_directed(
     thread
         .directed
         .retain(|d| !(&d.person == person && d.escalated == escalated));
+    // Most threads have one or two, and a grown Vec has room for four.
+    thread.directed.reserve_exact(1);
     thread.directed.push(Directed {
         person: person.clone(),
         seq: event.seq,

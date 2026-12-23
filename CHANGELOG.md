@@ -6,6 +6,7 @@
 - Naming another committee, as a message to it does, no longer asks every committee whether it is archived. Only the answer that there is no such committee still reads the whole list.
 - Reading a committee's threads checks access only to the committees its threads link to, and a docket, one agent's threads and the watchdog no longer copy every finished thread. `ReadThreads` without a filter still returns every task thread, so its reply grows with them.
 - Changing which committees a secretary covers reads each committee once, not four times. Startup reads them once for all the changes it resumes. Stored data is unchanged.
+- A server keeps a finished task thread in about half the memory. Stored data and the API are unchanged.
 
 ## 0.6.1 (2026-12-23)
 
