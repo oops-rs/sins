@@ -157,8 +157,14 @@ Send `SecretaryScope::state` back in `expected`, as shown to the Speaker, or its
 default for one never appointed. If a change arrives first after that state is
 gone, it is refused with 409 and the code `state_changed`, and nothing is
 written. `AppointChair::expected` is refused the same way. Show the present state
-and ask again. One gap remains: a secretary that loses its seat in the moment
-between this check and the writing can be appointed again by that change.
+and ask again. An appointment that ends after this check, while the change is
+being written, stays ended too. The change is still made on the other
+committees, and the reply shows what the secretary covers.
+
+One gap remains: a committee whose writer does not answer within 30 seconds is
+listed as pending, but may still record that addition later. If a later change
+has left the committee out by then, the secretary is appointed there all the
+same. `list_secretary_scopes` shows it, and one more change removes it.
 
 When a secretary is removed, the chairs it appointed stay, and
 `SecretaryScope::chairs` lists them for review. When the Speaker changes, a

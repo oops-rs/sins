@@ -5,6 +5,7 @@
 - A message between committees no longer reads every standing mandate ever stored. The server keeps those that have not ended in memory and reads them again after one is opened or dissolved. It still confirms the one it uses in the store. Stored data is unchanged.
 - Naming another committee, as a message to it does, no longer asks every committee whether it is archived. Only the answer that there is no such committee still reads the whole list.
 - Reading a committee's threads checks access only to the committees its threads link to, and a docket, one agent's threads and the watchdog no longer copy every finished thread. `ReadThreads` without a filter still returns every task thread, so its reply grows with them.
+- Changing which committees a secretary covers reads each committee once, not four times. Startup reads them once for all the changes it resumes. Stored data is unchanged.
 
 ## 0.6.1 (2026-12-23)
 
