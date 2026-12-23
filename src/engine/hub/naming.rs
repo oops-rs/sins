@@ -82,7 +82,7 @@ impl ServerHub {
         if beat.is_none() && (template.contains("{dir}") || template.contains("{branch}")) {
             return Ok(());
         }
-        let mut aliases = self.aliases.write().await;
+        let aliases = self.aliases.clone().write_owned().await;
         if self.presence.is_unseated(committee, agent)
             || aliases.alias_of(committee, agent).is_some()
         {
@@ -126,10 +126,7 @@ impl ServerHub {
                 .await
                 .map_err(log_error)?;
         }
-        registry::put_aliases(self.store.as_ref(), &next)
-            .await
-            .map_err(log_error)?;
-        *aliases = next;
+        self.put_aliases(aliases, next).await?;
         Ok(())
     }
 

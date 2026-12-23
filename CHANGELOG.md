@@ -7,6 +7,9 @@
 - Reading a committee's threads checks access only to the committees its threads link to, and a docket, one agent's threads and the watchdog no longer copy every finished thread. `ReadThreads` without a filter still returns every task thread, so its reply grows with them.
 - Changing which committees a secretary covers reads each committee once, not four times. Startup reads them once for all the changes it resumes. Stored data is unchanged.
 - A server keeps a finished task thread in about half the memory. Stored data and the API are unchanged.
+- An event that the store kept, though it reported an error, now counts at once. Before, if something else was written first, the committee's writer ignored the event until a restart, also after a retry was confirmed. A request closed that way could still start, and one delivered that way could not be accepted. The caller still gets the error and repeats the call. Such an error no longer closes the committee's open streams. If the log cannot be read either, calls to that committee fail with 503 until it can.
+- A change that its caller gave up on, for example because the connection closed, is now finished before the next one of its kind starts. With SQLite, such a change could still be stored after a later, confirmed one, so that a restart brought it back. This applies to the authority switch, aliases, secretaries and execution proxies, limited task grants and the state of standing orders.
+- An answer to a question that the Speaker's desk forwarded is no longer lost if it could not be passed back at first. Repeating the answer passes it back, and so do the next answer in that thread and the next start. It is not passed back if, after it was given, the asker's thread was answered or archived, or either committee changed who may read it. While the asker's committee is archived, the answer waits. The first start with this version also passes back such answers from earlier versions.
 
 ## 0.6.1 (2026-12-23)
 

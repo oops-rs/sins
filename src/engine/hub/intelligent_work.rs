@@ -328,6 +328,7 @@ impl ServerHub {
 
     pub(crate) async fn set_intelligent_grant_by_person(
         &self,
+        gate: tokio::sync::OwnedMutexGuard<()>,
         person: &Name,
         actor: &crate::SenatorName,
         worker: crate::SenatorName,
@@ -400,10 +401,12 @@ impl ServerHub {
             .map(serde_json::to_value)
             .transpose()
             .map_err(|e| HubError::Other(Box::new(e)))?;
-        self.store
-            .put_registry(&grant_key(&worker), value)
-            .await
-            .map_err(log_error)?;
+        let store = self.store.clone();
+        super::finish(async move {
+            let _gate = gate;
+            store.put_registry(&grant_key(&worker), value).await
+        })
+        .await?;
         Ok(stored)
     }
 
@@ -1648,8 +1651,9 @@ mod tests {
         assert!(allowed(&worker, &committee, Some(route)).await);
         assert!(!allowed(&worker, &committee, Some(triage)).await);
         assert!(!allowed(&worker, &CommitteeId::new("other").unwrap(), Some(route)).await);
+        let gate = hub.secretary_gate.clone().lock_owned().await;
         assert!(
-            hub.set_intelligent_grant_by_person(&person, &principal, worker.clone(), None)
+            hub.set_intelligent_grant_by_person(gate, &person, &principal, worker.clone(), None)
                 .await
                 .is_ok()
         );

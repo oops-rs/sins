@@ -61,6 +61,43 @@ struct Faulty {
     reads: AtomicUsize,
     /// How often every mandate was read.
     mandate_scans: AtomicUsize,
+    /// What becomes of the next writes that match.
+    fault: Mutex<Option<Fault>>,
+    /// No log can be read, though single events can.
+    unreadable: AtomicBool,
+    late: Arc<Late>,
+}
+
+enum Write<'a> {
+    Append(&'a NewEvent),
+    Put(&'a str, Option<&'a serde_json::Value>),
+}
+
+struct Fault {
+    hits: Box<dyn Fn(&Write<'_>) -> bool + Send>,
+    act: Act,
+    times: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Act {
+    /// It is not stored.
+    Fail,
+    /// It is stored, and the caller gets an error.
+    LoseReply,
+    /// It is stored once released, also when its caller has gone away: SQLite
+    /// finishes a write it began.
+    Late,
+}
+
+#[derive(Default)]
+struct Late {
+    release: Notify,
+    stored: Notify,
+}
+
+fn injected<T>() -> Stored<T> {
+    Err(LogError::Task("injected".into()))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -87,7 +124,28 @@ impl Faulty {
             steps: Default::default(),
             reads: Default::default(),
             mandate_scans: Default::default(),
+            fault: Default::default(),
+            unreadable: Default::default(),
+            late: Default::default(),
         })
+    }
+
+    fn next(&self, times: usize, act: Act, hits: impl Fn(&Write<'_>) -> bool + Send + 'static) {
+        let hits = Box::new(hits);
+        *self.fault.lock().unwrap() = Some(Fault { hits, act, times });
+    }
+
+    fn fault(&self, write: Write<'_>) -> Option<Act> {
+        let mut fault = self.fault.lock().unwrap();
+        let hit = fault.as_mut().filter(|f| f.times > 0 && (f.hits)(&write))?;
+        hit.times -= 1;
+        Some(hit.act)
+    }
+
+    /// Every write [`Faulty::next`] named has come.
+    fn spent(&self) -> bool {
+        let fault = self.fault.lock().unwrap();
+        fault.as_ref().is_none_or(|f| f.times == 0)
     }
 
     async fn pause(&self, at: At) {
@@ -122,6 +180,15 @@ impl LogStore for Faulty {
         self.inner.close().await
     }
     async fn append(&self, event: NewEvent) -> Stored<Appended> {
+        match self.fault(Write::Append(&event)) {
+            Some(Act::Fail) => return injected(),
+            Some(Act::LoseReply) => {
+                self.inner.append(event).await?;
+                return injected();
+            }
+            Some(Act::Late) => unreachable!("only a registry write is late"),
+            None => {}
+        }
         if event.meta.contains_key(meta::SECRETARY_APPOINTMENT) {
             self.pause(At::Appointment).await;
         }
@@ -136,7 +203,7 @@ impl LogStore for Faulty {
         if self.lose_reply.load(Relaxed) {
             self.inner.append(event).await?;
         }
-        Err(LogError::Task("injected".into()))
+        injected()
     }
     async fn append_bound(
         &self,
@@ -147,6 +214,9 @@ impl LogStore for Faulty {
     }
     async fn read(&self, c: &CommitteeId, after: Seq, limit: usize) -> Stored<Vec<Event>> {
         self.reads.fetch_add(1, Relaxed);
+        if self.unreadable.load(Relaxed) {
+            return injected();
+        }
         let page = self.inner.read(c, after, limit).await;
         self.step().await;
         page
@@ -244,6 +314,25 @@ impl LogStore for Faulty {
         self.inner.bind_registry(entries).await
     }
     async fn put_registry(&self, key: &str, value: Option<serde_json::Value>) -> Stored<()> {
+        match self.fault(Write::Put(key, value.as_ref())) {
+            Some(Act::Fail) => return injected(),
+            Some(Act::LoseReply) => {
+                self.inner.put_registry(key, value).await?;
+                return injected();
+            }
+            Some(Act::Late) => {
+                self.held.notify_one();
+                let (inner, late, key) = (self.inner.clone(), self.late.clone(), key.to_owned());
+                let write = tokio::spawn(async move {
+                    late.release.notified().await;
+                    let stored = inner.put_registry(&key, value).await;
+                    late.stored.notify_one();
+                    stored
+                });
+                return write.await.unwrap();
+            }
+            None => {}
+        }
         if key.starts_with("secretary-scope:") {
             self.pause(At::Scope).await;
         }
@@ -2716,3 +2805,6 @@ mod tasks {
         Ok(())
     }
 }
+
+#[path = "secretary/recovery.rs"]
+mod recovery;

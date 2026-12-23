@@ -40,6 +40,13 @@ The default feature set exposes data types and deterministic folds. The `memory`
 
 The engine reserves a persistent store before restoring writers. Keep its sidecar files and the database together in an application-controlled directory. Test migrations on a copy before upgrading a durable installation. Do not write to the active store through an independent handle. Raw writes would skip live delivery and the engine's admission checks.
 
+A store can keep an event and still report an error, for example when its reply
+is lost. The caller gets that error and repeats the call with the same event ID.
+The committee's writer does not wait for it: it first reads from the log what it
+has not seen, in order. So every later answer counts the event, and open streams
+get it. While the log cannot be read, requests to that committee's writer fail
+with 503. Its streams stay open.
+
 ## Trust boundary
 
 - Give routine consumers a Client. Limit an Observer to its intended projection. Keep raw storage and administrative handles inside the trusted host.

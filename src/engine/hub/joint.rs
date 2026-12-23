@@ -1,4 +1,4 @@
-use super::{ServerHub, log_error};
+use super::{ServerHub, finish, log_error};
 use crate::{
     CommitteeId, HubError, Kind, engine::registry, joint::JointCommittee, storage::LogError,
 };
@@ -88,14 +88,12 @@ impl ServerHub {
         write: impl Future<Output = Result<T, LogError>> + Send + 'static,
     ) -> Result<T, HubError> {
         let cache = self.open_joints.clone();
-        tokio::spawn(async move {
+        finish(async move {
             let mut cache = cache.lock().await;
             *cache = None;
             write.await
         })
         .await
-        .map_err(|e| HubError::Other(Box::new(e)))?
-        .map_err(log_error)
     }
 }
 

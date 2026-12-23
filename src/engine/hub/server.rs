@@ -404,14 +404,14 @@ impl ServerBuilder {
             #[cfg(feature = "fixture")]
             notes: said,
             children: RwLock::new(loaded),
-            aliases: tokio::sync::RwLock::new(aliases),
+            aliases: Arc::new(tokio::sync::RwLock::new(aliases)),
             joint_gate: tokio::sync::Mutex::new(()),
             open_joints: Default::default(),
             scope_gate: Arc::default(),
             #[cfg(feature = "host")]
             conference_gate: tokio::sync::Mutex::new(()),
             conference_changes: tokio::sync::watch::channel(()).0,
-            secretary_updates: tokio::sync::Mutex::new(()),
+            secretary_updates: Arc::default(),
             secretary_gate: Arc::default(),
             senate: config.senate_name(),
             parent: RwLock::new(config.parent.clone()),
@@ -457,6 +457,7 @@ impl ServerBuilder {
                 .map_err(|e| ServerError::Aliases(e.to_string()))?;
             hub.resume_secretary_scopes().await;
             hub.catch_up_deterministic_triage().await;
+            hub.catch_up_relays().await;
 
             let bound = bind.await?;
 

@@ -136,22 +136,19 @@ impl ServerHub {
         } else if !request.appointed {
             list.retain(|member| member != &senator);
         }
-        // A cancelled caller must not release either gate while a blocking
-        // registry write is outstanding. Retire authority before membership.
+        // Retire authority before membership.
         let personal = self.seats.personal_gate.clone().write_owned().await;
         let store = self.store.clone();
         let owner = principal.clone();
-        let mut list = tokio::spawn(async move {
+        let mut list = super::finish(async move {
             let _guards = (guard, personal);
             if !request.appointed {
                 crate::engine::personal::dismiss(store.as_ref(), owner.name(), &senator).await?;
             }
             registry::put_team_members(store.as_ref(), &owner, &list).await?;
-            Ok::<_, crate::storage::LogError>(list)
+            Ok(list)
         })
-        .await
-        .map_err(|e| HubError::Other(Box::new(e)))?
-        .map_err(log_error)?;
+        .await?;
         list.retain(|member| session_owner(&roster, member).is_some());
         Ok(Secretaries::from_iter(
             (!list.is_empty()).then_some((principal, list)),
@@ -249,7 +246,7 @@ impl ServerHub {
             }
             SecretaryWorkOp::SetIntelligentGrant { worker, grant } => {
                 let saved = self
-                    .set_intelligent_grant_by_person(person, &actor, worker.clone(), grant)
+                    .set_intelligent_grant_by_person(guard, person, &actor, worker.clone(), grant)
                     .await?;
                 return Ok(SecretaryWorkReply::IntelligentGrantSaved {
                     worker,
