@@ -8,6 +8,7 @@
 - Changing which committees a secretary covers reads each committee once, not four times. Startup reads them once for all the changes it resumes. Stored data is unchanged.
 - A server keeps a finished task thread in about half the memory. Stored data and the API are unchanged.
 - An event that the store kept, though it reported an error, now counts at once. Before, if something else was written first, the committee's writer ignored the event until a restart, also after a retry was confirmed. A request closed that way could still start, and one delivered that way could not be accepted. The caller still gets the error and repeats the call. Such an error no longer closes the committee's open streams. If the log cannot be read either, calls to that committee fail with 503 until it can.
+- A change that its caller gave up on, for example because the connection closed, is now finished before the next one of its kind starts. With SQLite, such a change could still be stored after a later, confirmed one, so that a restart brought it back. This applies to the authority switch, aliases, secretaries and execution proxies, limited task grants and the state of standing orders.
 
 ## 0.6.1 (2026-12-23)
 

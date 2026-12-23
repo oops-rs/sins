@@ -216,7 +216,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 pub struct OrderEngine {
     hub: Arc<ServerHub>,
-    gate: tokio::sync::Mutex<()>,
+    /// Held until the state it orders is stored: see [`OrderEngine::save`].
+    gate: Arc<tokio::sync::Mutex<()>>,
     wake: tokio::sync::Notify,
     #[cfg(feature = "host")]
     recent: Mutex<HashMap<EventId, VecDeque<Instant>>>,
@@ -226,7 +227,7 @@ impl OrderEngine {
     pub(crate) fn new(hub: Arc<ServerHub>) -> Self {
         Self {
             hub,
-            gate: tokio::sync::Mutex::new(()),
+            gate: Arc::default(),
             wake: tokio::sync::Notify::new(),
             #[cfg(feature = "host")]
             recent: Mutex::new(HashMap::new()),
@@ -263,6 +264,10 @@ impl OrderEngine {
         })
     }
 
+    async fn lock(&self) -> super::DecisionGuard {
+        Arc::new(self.gate.clone().lock_owned().await)
+    }
+
     fn locale(&self) -> Locale {
         self.hub.locale()
     }
@@ -278,14 +283,21 @@ impl OrderEngine {
             .unwrap_or_default())
     }
 
-    async fn save(&self, committee: &CommitteeId, order: &Name, runtime: &Runtime) -> Result<()> {
-        self.hub
-            .store
-            .put_registry(
-                &state_key(committee, order),
-                Some(serde_json::to_value(runtime)?),
-            )
-            .await?;
+    /// Store what `gate` orders. The write keeps `gate` until it is done.
+    async fn save(
+        &self,
+        gate: &super::DecisionGuard,
+        committee: &CommitteeId,
+        order: &Name,
+        runtime: &Runtime,
+    ) -> Result<()> {
+        let (gate, store) = (gate.clone(), self.hub.store.clone());
+        let (key, value) = (state_key(committee, order), serde_json::to_value(runtime)?);
+        super::finish(async move {
+            let _gate = gate;
+            store.put_registry(&key, Some(value)).await
+        })
+        .await?;
         Ok(())
     }
 
@@ -619,7 +631,7 @@ impl OrderEngine {
         name: &Name,
         now: DateTime<Utc>,
     ) -> Result<()> {
-        let _gate = self.gate.lock().await;
+        let gate = self.lock().await;
         let Some((order, rejections)) = self.order(committee, name).await? else {
             return Ok(());
         };
@@ -655,7 +667,7 @@ impl OrderEngine {
         }
         if order.spec.state != OrderState::Active {
             if changed {
-                self.save(committee, name, &runtime).await?;
+                self.save(&gate, committee, name, &runtime).await?;
             }
             return Ok(());
         }
@@ -716,7 +728,7 @@ impl OrderEngine {
             changed = true;
         }
         if changed {
-            self.save(committee, name, &runtime).await?;
+            self.save(&gate, committee, name, &runtime).await?;
         }
         Ok(())
     }
@@ -798,7 +810,7 @@ impl OrderEngine {
         name: &Name,
         matter: &str,
     ) -> Result<()> {
-        let _gate = self.gate.lock().await;
+        let gate = self.lock().await;
         self.known_order(committee, name).await?;
         let mut runtime = self.runtime(committee, name).await?;
         if runtime.in_run(matter) {
@@ -809,7 +821,7 @@ impl OrderEngine {
         if runtime.pending.remove(matter).is_none() {
             return Err(OrderError::NotFound(format!("no pending matter {matter}")));
         }
-        self.save(committee, name, &runtime).await
+        self.save(&gate, committee, name, &runtime).await
     }
 
     /// A person's Run-Now: dispatched at once, whatever the intake mode.
@@ -820,7 +832,7 @@ impl OrderEngine {
         person: &Name,
         matters: Vec<String>,
     ) -> Result<RunOrderResponse> {
-        let _gate = self.gate.lock().await;
+        let gate = self.lock().await;
         let (order, rejections) = self.known_order(committee, name).await?;
         if order.spec.state == OrderState::Revoked {
             return Err(OrderError::Conflict(format!(
@@ -862,7 +874,7 @@ impl OrderEngine {
                 matters,
             )
             .await?;
-        self.save(committee, name, &runtime).await?;
+        self.save(&gate, committee, name, &runtime).await?;
         Ok(run)
     }
 }
@@ -893,7 +905,7 @@ impl OrderEngine {
                 "commit_sha is not a commit id".into(),
             ));
         }
-        let _gate = self.gate.lock().await;
+        let gate = self.lock().await;
         let (order, rejections) = self.known_order(committee, name).await?;
         let mut runtime = self.runtime(committee, name).await?;
         let Some(run) = runtime.active.as_ref().filter(|run| &run.run_id == run_id) else {
@@ -929,7 +941,7 @@ impl OrderEngine {
                 },
             )
             .await?;
-        self.save(committee, name, &runtime).await?;
+        self.save(&gate, committee, name, &runtime).await?;
         Ok(done)
     }
 
@@ -940,7 +952,7 @@ impl OrderEngine {
         machine: &Name,
         person: &Name,
     ) -> Result<Option<ClaimedOrderRun>> {
-        let _gate = self.gate.lock().await;
+        let gate = self.lock().await;
         let mut candidates = Vec::new();
         for (key, value) in self.hub.store.registry(STATE_PREFIX).await? {
             let Some((committee, order)) = key
@@ -985,7 +997,7 @@ impl OrderEngine {
                 .iter()
                 .filter_map(|(m, _)| runtime.pending.get(m).map(|p| runtime.view(m, p)))
                 .collect();
-            self.save(&committee, &name, &runtime).await?;
+            self.save(&gate, &committee, &name, &runtime).await?;
             return Ok(Some(ClaimedOrderRun {
                 committee,
                 order: name,
@@ -1112,7 +1124,7 @@ impl OrderEngine {
         }
         let digest = sha256_hex(format!("{matter}\0{body}").as_bytes());
 
-        let _gate = self.gate.lock().await;
+        let gate = self.lock().await;
         let (order, rejections) = self.known_order(committee, name).await?;
         if order.spec.intake.is_none() {
             return Err(OrderError::NotFound(format!(
@@ -1196,7 +1208,7 @@ impl OrderEngine {
                 .await?;
             run_seq = Some(run.run_seq);
         }
-        self.save(committee, name, &runtime).await?;
+        self.save(&gate, committee, name, &runtime).await?;
         Ok((true, receipt(false, run_seq)))
     }
 

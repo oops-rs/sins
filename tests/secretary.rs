@@ -65,10 +65,12 @@ struct Faulty {
     fault: Mutex<Option<Fault>>,
     /// No log can be read, though single events can.
     unreadable: AtomicBool,
+    late: Arc<Late>,
 }
 
 enum Write<'a> {
     Append(&'a NewEvent),
+    Put(&'a str, Option<&'a serde_json::Value>),
 }
 
 struct Fault {
@@ -83,6 +85,15 @@ enum Act {
     Fail,
     /// It is stored, and the caller gets an error.
     LoseReply,
+    /// It is stored once released, also when its caller has gone away: SQLite
+    /// finishes a write it began.
+    Late,
+}
+
+#[derive(Default)]
+struct Late {
+    release: Notify,
+    stored: Notify,
 }
 
 fn injected<T>() -> Stored<T> {
@@ -115,6 +126,7 @@ impl Faulty {
             mandate_scans: Default::default(),
             fault: Default::default(),
             unreadable: Default::default(),
+            late: Default::default(),
         })
     }
 
@@ -174,6 +186,7 @@ impl LogStore for Faulty {
                 self.inner.append(event).await?;
                 return injected();
             }
+            Some(Act::Late) => unreachable!("only a registry write is late"),
             None => {}
         }
         if event.meta.contains_key(meta::SECRETARY_APPOINTMENT) {
@@ -301,6 +314,25 @@ impl LogStore for Faulty {
         self.inner.bind_registry(entries).await
     }
     async fn put_registry(&self, key: &str, value: Option<serde_json::Value>) -> Stored<()> {
+        match self.fault(Write::Put(key, value.as_ref())) {
+            Some(Act::Fail) => return injected(),
+            Some(Act::LoseReply) => {
+                self.inner.put_registry(key, value).await?;
+                return injected();
+            }
+            Some(Act::Late) => {
+                self.held.notify_one();
+                let (inner, late, key) = (self.inner.clone(), self.late.clone(), key.to_owned());
+                let write = tokio::spawn(async move {
+                    late.release.notified().await;
+                    let stored = inner.put_registry(&key, value).await;
+                    late.stored.notify_one();
+                    stored
+                });
+                return write.await.unwrap();
+            }
+            None => {}
+        }
         if key.starts_with("secretary-scope:") {
             self.pause(At::Scope).await;
         }

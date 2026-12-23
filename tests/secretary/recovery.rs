@@ -4,7 +4,13 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use futures::{Stream, StreamExt};
-use sins::engine::{host::ops::Frame, procedure::Subscribe};
+use host::ops::{common, orders, roles, secretary_work};
+use sins::{
+    api::{ProposalAction, ResolveProposalRequest},
+    engine::{host::ops::Frame, procedure::Subscribe},
+    procedure::ResolveProposal,
+    secretary_work::{SecretaryWorkOp, SecretaryWorkRequest},
+};
 
 use super::*;
 
@@ -217,4 +223,221 @@ async fn a_presence_stored_with_a_lost_reply_is_not_written_again() -> Result {
     let log = s.events("ios").await?.split_off(before);
     assert_eq!(log.len(), 1, "{log:?}");
     s.stop().await
+}
+
+/// `older` is given up while the store still writes to `key`, which it finishes
+/// only once `newer` had time to be confirmed.
+async fn overtaken<T>(
+    store: &Faulty,
+    key: &'static str,
+    older: impl Future<Output = Reply<T>>,
+    newer: impl Future<Output = Reply<T>>,
+) -> Result<T> {
+    let empty = serde_json::json!([]);
+    store.next(1, Act::Late, move |w| match w {
+        Write::Put(k, Some(value)) => k.starts_with(key) && **value != empty,
+        _ => false,
+    });
+    {
+        let mut older = Box::pin(older);
+        tokio::select! {
+            done = &mut older => return Err(format!("not held: {:?}", done.err()).into()),
+            () = store.held.notified() => {}
+        }
+    }
+    let mut newer = Box::pin(newer);
+    let early = tokio::time::timeout(Duration::from_millis(200), &mut newer).await;
+    store.late.release.notify_one();
+    store.late.stored.notified().await;
+    Ok(match early {
+        Ok(done) => done?,
+        Err(_) => newer.await?,
+    })
+}
+
+#[tokio::test]
+async fn a_switch_given_up_midway_does_not_undo_a_later_one() -> Result {
+    let dir = tempfile::tempdir()?;
+    for inner in stores(&dir).await? {
+        let store = Faulty::over(inner.clone());
+        let s = Senate::staffed(store.clone()).await?;
+        let handed = async |s: &Senate| -> Result<bool> {
+            let sent = s.send(request("ios", "clerk", "ios-lead")).await?;
+            Ok(Handoff::of(&sent).is_some())
+        };
+        s.1.set_appointed_authority(false).await?;
+        let set = async |on| Ok(s.1.set_appointed_authority(on).await?);
+        overtaken(&store, "appointed-authority", set(true), set(false)).await?;
+        assert!(!handed(&s).await?);
+        s.stop().await?;
+
+        let s = Senate::open(inner, "alice").await?;
+        s.beat("ios", "clerk", "alice").await?;
+        s.beat("ios", "ios-lead", "alice").await?;
+        assert!(!handed(&s).await?, "after a restart");
+        s.stop().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_alias_given_up_midway_does_not_undo_a_later_one() -> Result {
+    let dir = tempfile::tempdir()?;
+    for inner in stores(&dir).await? {
+        let store = Faulty::over(inner.clone());
+        let s = Senate::ready(store.clone()).await?;
+        let session = Address::senator(&seat("claude-1"));
+        s.send(NewEvent::new(at("ios"), Kind::Note, session, "ready"))
+            .await?;
+        let name = async |alias: &str| {
+            let body = serde_json::json!({"alias": alias, "committee": "ios"});
+            let body = Ok(serde_json::from_value(body).unwrap());
+            let ctx = s.0.requests.clone();
+            common::set_alias(ctx, s.remote("alice"), seat("claude-1"), body).await
+        };
+        let aliases = async |s: &Senate| {
+            let ctx = s.0.requests.clone();
+            common::committee_aliases(ctx, s.remote("alice"), None).await
+        };
+        overtaken(&store, "committee-aliases", name("older"), name("newer")).await?;
+        let known = aliases(&s).await?;
+        assert_eq!(
+            known.alias_of(&at("ios"), &seat("claude-1")),
+            Some(&seat("newer"))
+        );
+        s.stop().await?;
+
+        let s = Senate::open(inner, "alice").await?;
+        assert_eq!(aliases(&s).await?, known, "after a restart");
+        s.stop().await?;
+    }
+    Ok(())
+}
+
+/// Who may speak and act for a person, both withdrawn.
+#[tokio::test]
+async fn a_proxy_given_up_midway_does_not_come_back() -> Result {
+    let dir = tempfile::tempdir()?;
+    for inner in stores(&dir).await? {
+        for key in ["secretaries:", "execution-proxies:"] {
+            // As an earlier version stored them. No call issues a proxy.
+            let (clerk, proxy) = (["next"], [serde_json::json!({"secretary": "next"})]);
+            for (key, held) in [
+                ("secretaries:alice", serde_json::json!(clerk)),
+                ("execution-proxies:alice", serde_json::json!(proxy)),
+            ] {
+                inner.put_registry(key, Some(held)).await?;
+            }
+            let store = Faulty::over(inner.clone());
+            let s = Senate::ready(store.clone()).await?;
+            let set = async |body: serde_json::Value| {
+                let body = Ok(serde_json::from_value(body).unwrap());
+                let ctx = s.0.requests.clone();
+                let who = Ok("alice".to_owned());
+                roles::put_secretaries(false, ctx, s.remote("alice"), who, body).await
+            };
+            let same = serde_json::json!({"secretaries": clerk, "execution_proxies": proxy});
+            let none = serde_json::json!({"secretaries": [], "execution_proxies": []});
+            let left = overtaken(&store, key, set(same), set(none)).await?;
+            assert!(left.is_empty(), "{left:?}");
+            s.stop().await?;
+
+            let s = Senate::open(inner.clone(), "alice").await?;
+            let left = roles::secretaries(s.0.requests.clone(), s.remote("alice")).await?;
+            assert!(left.is_empty(), "after a restart: {left:?}");
+            s.stop().await?;
+            for (key, stored) in inner.registry(key).await? {
+                assert_eq!(stored, serde_json::json!([]), "{key}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_task_grant_given_up_midway_does_not_come_back() -> Result {
+    let dir = tempfile::tempdir()?;
+    for inner in stores(&dir).await? {
+        // As an earlier version stored it. No call issues one.
+        let key = "intelligent-grant:clerk";
+        let grant = |kinds: &[&str]| serde_json::json!({"kinds": kinds, "committees": ["ios"]});
+        let wide = grant(&["route_selection", "brief_top"]);
+        inner.put_registry(key, Some(wide)).await?;
+        let store = Faulty::over(inner.clone());
+        let s = Senate::ready(store.clone()).await?;
+        let set = async |grant: Option<serde_json::Value>| {
+            let request = SecretaryWorkRequest {
+                actor: seat("alice"),
+                principal: None,
+                operation: SecretaryWorkOp::SetIntelligentGrant {
+                    worker: seat("clerk"),
+                    grant: grant.map(|g| serde_json::from_value(g).unwrap()),
+                },
+            };
+            let ctx = s.0.requests.clone();
+            Box::pin(secretary_work::work(ctx, s.remote("alice"), Ok(request))).await
+        };
+        let narrower = Some(grant(&["route_selection"]));
+        overtaken(&store, "intelligent-grant:", set(narrower), set(None)).await?;
+        assert_eq!(inner.registry_value(key).await?, None);
+        s.stop().await?;
+    }
+    Ok(())
+}
+
+/// The run last confirmed is the one that the order is in.
+#[tokio::test]
+async fn an_order_run_given_up_midway_does_not_replace_a_later_one() -> Result {
+    let dir = tempfile::tempdir()?;
+    for inner in stores(&dir).await? {
+        let store = Faulty::over(inner.clone());
+        let s = Senate::staffed(store.clone()).await?;
+        let (ios, sweep, alice) = (at("ios"), Name::new("sweep")?, Name::new("alice")?);
+        let effect = serde_json::json!({"kind": "standing_order", "spec": {
+            "name": "sweep", "title": "t", "prompt": "look",
+            "scope": {"kind": "advisory"}, "schedule": {"cron": "0 0 1 1 *"},
+        }});
+        let payload = serde_json::json!({
+            "v": 1, "title": "t", "resolution": "r", "effect": effect,
+        });
+        let asked = NewEvent::new(ios.clone(), Kind::Note, senator("ios-lead"), "please");
+        let asked = s.send(asked.with_meta(meta::PROPOSAL, payload)).await?;
+        let approve = ResolveProposalRequest {
+            action: ProposalAction::Approve,
+            expected_revision: asked.id.clone(),
+        };
+        let approve = ResolveProposal(ios.clone(), asked.seq, approve);
+        Box::pin(invoke(&s.0.requests, &s.remote("alice"), None, approve)).await?;
+        // Senate itself first stores when the order is due.
+        while inner.registry("order-state:").await?.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let run = async || {
+            Ok(s.1
+                .run_order(&alice, &ios, &sweep, Default::default())
+                .await?)
+        };
+        let complete = async |s: &Senate, run: &EventId| {
+            let path = ("ios".into(), "sweep".into(), run.to_string());
+            let done = serde_json::json!({"outcome": "finding", "summary": "done"});
+            let done = Ok(serde_json::from_value(done).unwrap());
+            let ctx = s.0.requests.clone();
+            Box::pin(orders::complete(ctx, s.local(), None, Ok(path), done)).await
+        };
+        let first = run().await?.run_id;
+        let done = async { complete(&s, &first).await.map(|_| None) };
+        let next = async {
+            // Nothing is left to do if the first call got that far.
+            let _ = complete(&s, &first).await;
+            run().await.map(Some)
+        };
+        let next = overtaken(&store, "order-state:", done, next).await?;
+        s.stop().await?;
+
+        let s = Senate::open(inner, "alice").await?;
+        complete(&s, &next.expect("a run").run_id).await?;
+        s.stop().await?;
+    }
+    Ok(())
 }

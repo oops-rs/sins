@@ -102,9 +102,26 @@ fn log_error(error: LogError) -> HubError {
     }
 }
 
+/// Finish a change of the registry, and of what is kept of it in memory, also
+/// when its caller goes away. `change` owns the lock that orders such changes.
+/// SQLite finishes a write it began, so without this an abandoned change could
+/// be stored after a later one that was confirmed, and undo it.
+///
+/// A new task has none of the caller's task-locals: check its bearer before.
+async fn finish<T: Send + 'static>(
+    change: impl Future<Output = Result<T, LogError>> + Send + 'static,
+) -> Result<T, HubError> {
+    tokio::spawn(change)
+        .await
+        .map_err(|e| HubError::Other(Box::new(e)))?
+        .map_err(log_error)
+}
+
 // A queued decision must keep child presence and secretary authority stable
 // even if the requesting future times out or is cancelled before commit.
 pub(crate) type DecisionGuard = Arc<tokio::sync::OwnedMutexGuard<()>>;
+
+type AliasGuard = tokio::sync::OwnedRwLockWriteGuard<CommitteeAliases>;
 
 pub struct ServerHub {
     #[cfg(feature = "federation")]
@@ -132,7 +149,7 @@ pub struct ServerHub {
     #[cfg(feature = "fixture")]
     notes: Vec<String>,
     children: RwLock<BTreeMap<Name, ChildSenate>>,
-    aliases: tokio::sync::RwLock<CommitteeAliases>,
+    aliases: Arc<tokio::sync::RwLock<CommitteeAliases>>,
     pub(crate) joint_gate: tokio::sync::Mutex<()>,
     open_joints: joint::JointCache,
     /// Serializes changes of which committees a secretary covers.
@@ -140,7 +157,7 @@ pub struct ServerHub {
     #[cfg(feature = "host")]
     conference_gate: tokio::sync::Mutex<()>,
     conference_changes: tokio::sync::watch::Sender<()>,
-    secretary_updates: tokio::sync::Mutex<()>,
+    secretary_updates: Arc<tokio::sync::Mutex<()>>,
     secretary_gate: Arc<tokio::sync::Mutex<()>>,
     senate: Name,
     parent: RwLock<Option<SenatePath>>,
@@ -605,8 +622,8 @@ impl ServerHub {
         secretaries: Vec<SenatorName>,
         execution_proxies: Option<Vec<ExecutionProxyGrant>>,
     ) -> Result<Secretaries, HubError> {
-        let _guard = self.secretary_updates.lock().await;
-        self.write_secretaries(principal, secretaries, execution_proxies)
+        let guard = self.secretary_updates.clone().lock_owned().await;
+        self.write_secretaries(guard, principal, secretaries, execution_proxies)
             .await
     }
 
@@ -616,26 +633,27 @@ impl ServerHub {
         additions: Vec<SenatorName>,
         execution_proxies: Option<Vec<ExecutionProxyGrant>>,
     ) -> Result<Secretaries, HubError> {
-        let _guard = self.secretary_updates.lock().await;
+        let guard = self.secretary_updates.clone().lock_owned().await;
         let mut secretaries = self.seats.snapshot().secretaries_of(&principal).to_vec();
         for secretary in additions {
             if !secretaries.contains(&secretary) {
                 secretaries.push(secretary);
             }
         }
-        self.write_secretaries(principal, secretaries, execution_proxies)
+        self.write_secretaries(guard, principal, secretaries, execution_proxies)
             .await
     }
 
     async fn write_secretaries(
         &self,
+        guard: tokio::sync::OwnedMutexGuard<()>,
         principal: SenatorName,
         secretaries: Vec<SenatorName>,
         execution_proxies: Option<Vec<ExecutionProxyGrant>>,
     ) -> Result<Secretaries, HubError> {
         // Keep principal refresh from changing the grantor or delegate
         // between validation, persistence and publication.
-        let _principals = self.aliases.read().await;
+        let principals = self.aliases.clone().read_owned().await;
         let mut check = self.seats.snapshot();
         if execution_proxies.is_some() && !check.is_human_person(&principal) {
             return Err(HubError::Rejected(
@@ -672,24 +690,39 @@ impl ServerHub {
         };
         // A crash between the two legacy registry keys must never pair a
         // new desk with an old, possibly orphaned, execution grant.
-        registry::put_execution_proxies(self.store.as_ref(), &principal, &[])
-            .await
-            .map_err(log_error)?;
-        registry::put_secretaries(self.store.as_ref(), &principal, &secretaries)
-            .await
-            .map_err(log_error)?;
-        if !final_proxies.is_empty() {
-            registry::put_execution_proxies(self.store.as_ref(), &principal, &final_proxies)
-                .await
-                .map_err(log_error)?;
-        }
-        self.seats
-            .update(|roster| -> Result<(), crate::RosterError> {
-                roster.set_secretaries(principal.clone(), secretaries)?;
-                roster.set_execution_proxies(principal, final_proxies)
-            })
-            .map_err(|e| HubError::Rejected(e.to_string()))?;
+        let (store, seats) = (self.store.clone(), self.seats.clone());
+        finish(async move {
+            let _guards = (guard, principals);
+            let store = store.as_ref();
+            registry::put_execution_proxies(store, &principal, &[]).await?;
+            registry::put_secretaries(store, &principal, &secretaries).await?;
+            if !final_proxies.is_empty() {
+                registry::put_execution_proxies(store, &principal, &final_proxies).await?;
+            }
+            seats
+                .update(|roster| -> Result<(), crate::RosterError> {
+                    roster.set_secretaries(principal.clone(), secretaries)?;
+                    roster.set_execution_proxies(principal, final_proxies)
+                })
+                .map_err(|e| LogError::Invalid(e.to_string()))
+        })
+        .await?;
         Ok(self.secretaries())
+    }
+
+    /// Replace the alias table. Returns the lock, still held.
+    async fn put_aliases(
+        &self,
+        mut aliases: AliasGuard,
+        next: CommitteeAliases,
+    ) -> Result<AliasGuard, HubError> {
+        let store = self.store.clone();
+        finish(async move {
+            registry::put_aliases(store.as_ref(), &next).await?;
+            *aliases = next;
+            Ok(aliases)
+        })
+        .await
     }
 
     pub(crate) async fn aliases(&self) -> CommitteeAliases {
@@ -754,7 +787,7 @@ impl ServerHub {
                 }
             },
         };
-        let mut aliases = self.aliases.write().await;
+        let aliases = self.aliases.clone().write_owned().await;
         let roster = self.seats.snapshot();
         if (runs_it && roster.may_act_as(person, primary).is_err())
             || (!runs_it && !roster.is_agent(primary))
@@ -804,16 +837,11 @@ impl ServerHub {
             registry::put_seat(self.store.as_ref(), primary, person)
                 .await
                 .map_err(log_error)?;
-        }
-        registry::put_aliases(self.store.as_ref(), &next)
-            .await
-            .map_err(log_error)?;
-        if runs_it {
             self.seats
                 .act_as(person, primary)
                 .map_err(|error| HubError::Rejected(error.to_string()))?;
         }
-        *aliases = next;
+        self.put_aliases(aliases, next).await?;
         Ok(qualified(&alias))
     }
 
@@ -831,7 +859,7 @@ impl ServerHub {
         committee: Option<&CommitteeId>,
         acted_by: Option<&SenatorName>,
     ) -> Result<(), HubError> {
-        let mut aliases = self.aliases.write().await;
+        let aliases = self.aliases.clone().write_owned().await;
         let found: Vec<QualifiedAlias> = aliases
             .matches(alias)
             .into_iter()
@@ -849,10 +877,7 @@ impl ServerHub {
         for q in &found {
             next.remove(&q.committee, &q.alias);
         }
-        registry::put_aliases(self.store.as_ref(), &next)
-            .await
-            .map_err(log_error)?;
-        *aliases = next;
+        self.put_aliases(aliases, next).await?;
         Ok(())
     }
 
@@ -863,7 +888,7 @@ impl ServerHub {
         primary: &SenatorName,
         unseat_id: &EventId,
     ) -> Result<Vec<SenatorName>, HubError> {
-        let mut aliases = self.aliases.write().await;
+        let aliases = self.aliases.clone().write_owned().await;
         let to_remove: Vec<SenatorName> = aliases
             .iter()
             .filter(|q| &q.committee == committee && &q.primary == primary)
@@ -889,10 +914,7 @@ impl ServerHub {
         for alias in &to_remove {
             next.remove(committee, alias);
         }
-        registry::put_aliases(self.store.as_ref(), &next)
-            .await
-            .map_err(log_error)?;
-        *aliases = next;
+        self.put_aliases(aliases, next).await?;
         Ok(to_remove)
     }
 
@@ -1017,13 +1039,16 @@ impl ServerHub {
     /// effect before it is stored and on only after, so a failure either way
     /// leaves it off in this process.
     pub async fn set_appointed_authority(&self, on: bool) -> Result<(), HubError> {
-        let _gate = self.seats.personal_gate.write().await;
-        self.seats.set_appointed_authority(false);
-        registry::put_appointed_authority(self.store.as_ref(), on)
-            .await
-            .map_err(log_error)?;
-        self.seats.set_appointed_authority(on);
-        Ok(())
+        let gate = self.seats.personal_gate.clone().write_owned().await;
+        let (store, seats) = (self.store.clone(), self.seats.clone());
+        finish(async move {
+            let _gate = gate;
+            seats.set_appointed_authority(false);
+            registry::put_appointed_authority(store.as_ref(), on).await?;
+            seats.set_appointed_authority(on);
+            Ok(())
+        })
+        .await
     }
 
     pub(crate) async fn handoff_state(
@@ -1848,7 +1873,7 @@ impl ServerHub {
     /// changing nothing, when the new people break the roster's rules.
     pub async fn set_principals(&self, principals: Vec<Principal>) -> Result<(), HubError> {
         let _guard = self.secretary_gate.lock().await;
-        let mut aliases = self.aliases.write().await;
+        let aliases = self.aliases.clone().write_owned().await;
         if let Some(p) = principals.iter().find(|p| aliases.is_alias(&p.path())) {
             return Err(HubError::Rejected(format!(
                 "{} is already a senator alias",
@@ -1862,12 +1887,11 @@ impl ServerHub {
         let next_roster = preview.snapshot();
         let mut next = aliases.clone();
         next.retain(|primary| next_roster.owner_of(primary).is_some());
-        if next != *aliases {
-            registry::put_aliases(self.store.as_ref(), &next)
-                .await
-                .map_err(log_error)?;
-            *aliases = next;
-        }
+        let _aliases = if next == *aliases {
+            aliases
+        } else {
+            self.put_aliases(aliases, next).await?
+        };
         self.seats
             .replace_principals(principals)
             .map_err(|e| HubError::Rejected(e.to_string()))?;
