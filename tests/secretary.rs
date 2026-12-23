@@ -1120,6 +1120,50 @@ async fn an_appointment_that_ends_while_the_change_is_made_stays_ended() -> Resu
     Ok(())
 }
 
+/// Only the logs say where a secretary is in office and which chairs it
+/// appointed, so a change reads every committee, but once.
+#[tokio::test]
+async fn a_change_reads_each_other_committee_once() -> Result {
+    const OTHERS: usize = 100;
+    let store = Faulty::over(memory());
+    let s = Senate::staffed(store.clone()).await?;
+    for n in 0..OTHERS {
+        let note = NewEvent::new(at(&format!("other-{n}")), Kind::Note, senator("clerk"), "x");
+        s.send(note).await?;
+    }
+    let reads = || store.reads.swap(0, Relaxed);
+    reads();
+    // A removal, an addition, and a chair left behind.
+    let scope = s.cover(&["web", "ops"]).await?;
+    let read = reads();
+    assert_eq!(
+        (covered(&scope), pending(&scope)),
+        (vec!["ops", "web"], vec![])
+    );
+    assert_eq!(scope.chairs[0].0, at("ios"));
+    assert!((OTHERS..2 * OTHERS).contains(&read), "{read} reads");
+
+    // Startup reads them once for all the changes it resumes.
+    store.fail(&["ios"]);
+    for secretary in ["next", "worker"] {
+        let scope = s.set(&EventId::new(), secretary, &["ios"]).await?;
+        assert_eq!(pending(&scope), [("ios", false)]);
+    }
+    s.stop().await?;
+    store.fail(&[]);
+    reads();
+    let s = Senate::open(store.clone(), "alice").await?;
+    let resuming = reads();
+    let scopes = list_secretary_scopes(&s.0.requests, &s.local(), None).await?;
+    assert!(scopes.iter().all(|scope| scope.pending.is_empty()));
+    s.stop().await?;
+    reads();
+    let s = Senate::open(store.clone(), "alice").await?;
+    let more = resuming.saturating_sub(reads());
+    assert!((OTHERS..2 * OTHERS).contains(&more), "{more} more reads");
+    s.stop().await
+}
+
 #[tokio::test]
 async fn a_change_stored_without_what_it_kept_appoints_nobody() -> Result {
     let key = "secretary-scope:clerk";

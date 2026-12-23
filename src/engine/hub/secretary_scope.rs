@@ -62,7 +62,9 @@ fn undecided(record: &ScopeRecord) -> Option<String> {
 }
 
 impl ServerHub {
-    /// Every committee's chair and secretaries, archived ones included.
+    /// Every committee's chair and secretaries, archived ones included. Each
+    /// change needs this once: only the logs say where a secretary is in
+    /// office and which chairs it appointed.
     async fn chairs_everywhere(&self) -> Result<BTreeMap<CommitteeId, ChairInfo>, HubError> {
         let mut seen = BTreeMap::new();
         for committee in self.committees().await? {
@@ -72,20 +74,25 @@ impl ServerHub {
         Ok(seen)
     }
 
-    /// Write what is outstanding. The caller holds `scope_gate`. No addition
-    /// is written while a removal has failed.
+    /// Write what is outstanding. The caller holds `scope_gate` since before
+    /// it read `seen`. No addition is written while a removal has failed.
+    ///
+    /// Meanwhile an appointment in `seen` can end, but only a change makes one.
+    /// So `seen` stays good enough to decide what to ask for: the writer has
+    /// nothing to do for one that has ended. Afterwards only the committees
+    /// that are listed or had the secretary in office are read again.
     async fn apply_scope(
         &self,
         secretary: &SenatorName,
         record: &mut ScopeRecord,
+        seen: &mut BTreeMap<CommitteeId, ChairInfo>,
     ) -> Result<SecretaryScope, HubError> {
         let mut failed = BTreeMap::new();
         for removing in [true, false] {
-            let seen = self.chairs_everywhere().await?;
             if !failed.is_empty() {
                 break;
             }
-            for (committee, _) in outstanding(secretary, record, &seen)
+            for (committee, _) in outstanding(secretary, record, seen)
                 .into_iter()
                 .filter(|(_, removal)| *removal == removing)
             {
@@ -121,29 +128,46 @@ impl ServerHub {
                 }
             }
         }
-        let seen = self.chairs_everywhere().await?;
-        if !record.done && outstanding(secretary, record, &seen).is_empty() {
+        let mut touched = record.committees.clone();
+        touched.extend(in_force(secretary, seen).map(|(c, _)| c.clone()));
+        for committee in touched {
+            let info = self.chair(&committee).await?;
+            seen.insert(committee, info);
+        }
+        if !record.done && outstanding(secretary, record, seen).is_empty() {
             record.done = true;
             registry::put_scope(self.store.as_ref(), secretary, record)
                 .await
                 .map_err(log_error)?;
         }
-        Ok(scope(secretary, record, &seen, failed))
+        Ok(scope(secretary, record, seen, failed))
     }
 
     /// Finish the changes a stop interrupted. One that still cannot finish
     /// stays pending and is listed; it does not keep the Senate from starting.
     pub(super) async fn resume_secretary_scopes(&self) {
         let _gate = self.scope_gate.lock().await;
-        let records = match registry::scopes(self.store.as_ref()).await {
+        let mut records = match registry::scopes(self.store.as_ref()).await {
             Ok(records) => records,
             Err(error) => {
                 tracing::warn!(%error, "secretary changes not resumed");
                 return;
             }
         };
-        for (secretary, mut record) in records.into_iter().filter(|(_, r)| !r.done) {
-            match self.apply_scope(&secretary, &mut record).await {
+        records.retain(|(_, record)| !record.done);
+        if records.is_empty() {
+            return;
+        }
+        // Read once for all: a change of one secretary moves no other.
+        let mut seen = match self.chairs_everywhere().await {
+            Ok(seen) => seen,
+            Err(error) => {
+                tracing::warn!(%error, "secretary changes not resumed");
+                return;
+            }
+        };
+        for (secretary, mut record) in records {
+            match self.apply_scope(&secretary, &mut record, &mut seen).await {
                 Ok(scope) if scope.pending.is_empty() => {
                     tracing::info!(%secretary, change = %record.id, "resumed a secretary change");
                 }
@@ -205,7 +229,7 @@ impl ServerHub {
         let prior = registry::scope(self.store.as_ref(), &secretary)
             .await
             .map_err(log_error)?;
-        let seen = self.chairs_everywhere().await?;
+        let mut seen = self.chairs_everywhere().await?;
         let stale = || {
             Err(HubError::Rejected(format!(
                 "{}: what {secretary} covers {}",
@@ -265,7 +289,7 @@ impl ServerHub {
                     .await
                     .map_err(log_error)?;
             }
-            hub.apply_scope(&secretary, &mut record).await
+            hub.apply_scope(&secretary, &mut record, &mut seen).await
         })
         .await
         .map_err(|e| HubError::Unavailable(e.to_string()))?
