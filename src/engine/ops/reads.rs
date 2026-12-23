@@ -1,11 +1,10 @@
 //! A committee's task board and memory, as a reader with access sees them.
 
-use std::collections::BTreeSet;
-
+use crate::CommitteeId;
 use crate::api::{
     DEFAULT_SEARCH, MAX_SEARCH, MemoryQuery, MemoryResults, ThreadsPage, ThreadsQuery,
 };
-use crate::{CommitteeId, ThreadSummary};
+use crate::engine::hub::Viewer;
 
 use super::{ApiFailure, Context, Person};
 
@@ -24,43 +23,25 @@ pub async fn threads(
     state
         .require_committee_access(person, &committee, caller)
         .await?;
-    let mut readable = BTreeSet::new();
-    for c in state.hub.committees().await? {
-        if state
-            .hub
-            .can_access_committee(&person.0, &c, caller)
-            .await?
-        {
-            readable.insert(c);
-        }
-    }
     let params = params?;
+    let viewer = Viewer {
+        person: &person.0,
+        caller,
+    };
     if params.include_discussions && params.agent.is_none() {
         return Ok(state
             .hub
-            .committee_threads(&committee, &params, |dst| readable.contains(dst))
+            .committee_threads(&committee, &params, Some(viewer))
             .await?);
     }
-    let board = state.hub.tasks(&committee).await?;
-    let mut threads: Vec<ThreadSummary> = match &params.agent {
-        Some(agent) => board
-            .threads_for(
-                &state.hub.primary_name(agent, Some(&committee)).await?,
-                params.state,
-            )
-            .into_iter()
-            .cloned()
-            .collect(),
-        None => board.threads(params.state).into_iter().cloned().collect(),
+    let agent = match &params.agent {
+        Some(agent) => Some(state.hub.primary_name(agent, Some(&committee)).await?),
+        None => None,
     };
-    state
+    Ok(state
         .hub
-        .project_linked_downstream(&board, &mut threads, |dst| readable.contains(dst))
-        .await;
-    Ok(ThreadsPage {
-        threads,
-        head: board.head(),
-    })
+        .task_threads(&committee, agent.as_ref(), params.state, viewer)
+        .await?)
 }
 
 /// `GET .../memory`: `committee`'s memory points matching `params.q`

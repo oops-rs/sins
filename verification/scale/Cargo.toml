@@ -1,0 +1,18 @@
+[package]
+name = "scale"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[workspace]
+
+[dependencies]
+sins = { path = "../..", features = ["assembly"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+
+[profile.dev]
+debug = false
+split-debuginfo = "off"
