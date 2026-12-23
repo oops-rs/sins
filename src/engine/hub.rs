@@ -1256,8 +1256,9 @@ impl ServerHub {
         }
         // A committee exists here once it has an event, or a seat: an agent
         // connected to it before anything was said.
-        let (open, archived) = self.committees_by_archive().await?;
-        if archived.contains(&target) {
+        let logged =
+            !crate::is_conference_stream(&target) && self.committee_exists(&target).await?;
+        if logged && self.is_archived(&target).await? {
             return Ok(Resolved::Unknown {
                 reason: format!(
                     "the committee {target} in {path} is archived and takes no new threads \
@@ -1265,11 +1266,12 @@ impl ServerHub {
                 ),
             });
         }
-        let exists = Some(&target) == committee
-            || open.contains(&target)
-            || !self.presence.agents_on(&target).is_empty();
+        let exists =
+            Some(&target) == committee || logged || !self.presence.agents_on(&target).is_empty();
         if !exists {
             return Ok(if named_here {
+                // Only this answer names other committees.
+                let (open, _) = self.committees_by_archive().await?;
                 Resolved::Unknown {
                     reason: crate::ids::no_committee(&path, &target, &open),
                 }
@@ -3584,5 +3586,41 @@ impl ServerHub {
         })
         .await?
         .map_err(HubError::Rejected)
+    }
+}
+
+// These start the engine to reach its hub.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{Server, ServerConfig};
+    use crate::storage::MemoryStore;
+    use crate::{Principal, RosterConfig, roster::SeatedAgent};
+
+    #[tokio::test]
+    async fn a_committee_with_only_a_connected_agent_is_here()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let person = Name::new("alice")?;
+        let agent: SenatorName = "worker".parse()?;
+        let roster = RosterConfig {
+            principals: vec![Principal::new(person.clone())],
+            agents: vec![SeatedAgent::new(agent.clone(), person)],
+            ..Default::default()
+        };
+        let config = ServerConfig::new(roster, Vec::new());
+        let running = Server::builder(config, Arc::new(MemoryStore::new()))
+            .start_embedded()
+            .await?;
+        let hub = running.test_hub();
+        let (from, quiet) = (CommitteeId::new("ios")?, CommitteeId::new("quiet")?);
+        let name: Locator = "quiet::senator::worker".parse()?;
+        assert_eq!(hub.resolve(&name, Some(&from)).await?, Resolved::Elsewhere);
+        let (sender, _stream) = mpsc::channel(1);
+        hub.presence.add(&quiet, &agent, 1, sender.downgrade());
+        let found = hub.resolve(&name, Some(&from)).await?;
+        assert!(matches!(found, Resolved::Here { committee, .. } if committee == quiet));
+        assert!(!hub.committee_exists(&quiet).await?);
+        running.shutdown().await?;
+        Ok(())
     }
 }
