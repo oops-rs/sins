@@ -54,6 +54,9 @@ struct Faulty {
     hold: Mutex<Option<At>>,
     held: Notify,
     go_on: Notify,
+    /// Stop once after this many more steps, counting down from here. A step
+    /// is one read or write of a log or the registry, already done.
+    steps: AtomicUsize,
     /// How often a log or the registry was read.
     reads: AtomicUsize,
     /// How often every mandate was read.
@@ -81,6 +84,7 @@ impl Faulty {
             hold: Default::default(),
             held: Default::default(),
             go_on: Default::default(),
+            steps: Default::default(),
             reads: Default::default(),
             mandate_scans: Default::default(),
         })
@@ -89,6 +93,16 @@ impl Faulty {
     async fn pause(&self, at: At) {
         let hit = self.hold.lock().unwrap().take_if(|hold| *hold == at);
         if hit.is_some() {
+            self.held.notify_one();
+            self.go_on.notified().await;
+        }
+    }
+
+    async fn step(&self) {
+        let left = self
+            .steps
+            .try_update(Relaxed, Relaxed, |n| n.checked_sub(1));
+        if left == Ok(1) {
             self.held.notify_one();
             self.go_on.notified().await;
         }
@@ -115,7 +129,9 @@ impl LogStore for Faulty {
             || event.meta.contains_key(meta::ORIGIN))
             && self.failing.lock().unwrap().contains(&event.committee);
         if !hit {
-            return self.inner.append(event).await;
+            let done = self.inner.append(event).await;
+            self.step().await;
+            return done;
         }
         if self.lose_reply.load(Relaxed) {
             self.inner.append(event).await?;
@@ -131,7 +147,9 @@ impl LogStore for Faulty {
     }
     async fn read(&self, c: &CommitteeId, after: Seq, limit: usize) -> Stored<Vec<Event>> {
         self.reads.fetch_add(1, Relaxed);
-        self.inner.read(c, after, limit).await
+        let page = self.inner.read(c, after, limit).await;
+        self.step().await;
+        page
     }
     async fn get(&self, c: &CommitteeId, seq: Seq) -> Stored<Option<Event>> {
         self.reads.fetch_add(1, Relaxed);
@@ -207,6 +225,7 @@ impl LogStore for Faulty {
     async fn registry_value(&self, key: &str) -> Stored<Option<serde_json::Value>> {
         self.reads.fetch_add(1, Relaxed);
         let found = self.inner.registry_value(key).await;
+        self.step().await;
         if key.starts_with("joint:") {
             self.pause(At::Mandate).await;
         }
@@ -228,7 +247,9 @@ impl LogStore for Faulty {
         if key.starts_with("secretary-scope:") {
             self.pause(At::Scope).await;
         }
-        self.inner.put_registry(key, value).await
+        let done = self.inner.put_registry(key, value).await;
+        self.step().await;
+        done
     }
 }
 
@@ -1116,6 +1137,92 @@ async fn an_appointment_that_ends_while_the_change_is_made_stays_ended() -> Resu
         );
         assert_eq!(s.info("web").await?.secretaries.len(), 1);
         s.stop().await?;
+    }
+    Ok(())
+}
+
+/// The appointment on web ends after each single step of a change that lists
+/// it, from the check of `expected` to the last write. It is never made again:
+/// not by the change, nor by a retry, nor by startup.
+#[tokio::test]
+async fn an_end_at_any_step_of_a_change_is_never_undone() -> Result {
+    for speaker in ["alice", "bob"] {
+        // Bob confirms what Alice made, so there the writer has work on web too.
+        let (mut made, mut refused) = (0, 0);
+        for step in 1.. {
+            let store = Faulty::over(memory());
+            let s = Senate::ready(store.clone()).await?;
+            let shown = s.cover(&["ios", "web"]).await?;
+            s.stop().await?;
+            let s = Senate::open(store.clone(), speaker).await?;
+            let (ctx, by) = (&s.0.requests, s.local());
+            let mut change = covering(&["ios", "web", "ops"], shown.state());
+
+            store.steps.store(step, Relaxed);
+            let first = async {
+                let reply = set_secretary_scope(ctx, &by, change.clone()).await;
+                // Later steps are not part of the change.
+                let stopped = store.steps.swap(0, Relaxed) == 0;
+                if !stopped {
+                    store.held.notify_one();
+                }
+                (reply, stopped)
+            };
+            let meanwhile = async {
+                store.held.notified().await;
+                let mut end = std::pin::pin!(reseat(&s, "web"));
+                // It waits its turn when web's own writer is what stopped.
+                let brief = std::time::Duration::from_millis(100);
+                let early = tokio::time::timeout(brief, &mut end).await;
+                store.go_on.notify_one();
+                match early {
+                    Ok(done) => done,
+                    Err(_) => end.await,
+                }
+            };
+            let ((reply, stopped), ended) = tokio::join!(first, meanwhile);
+            ended?;
+            if !stopped {
+                reply?;
+                s.stop().await?;
+                break;
+            }
+            let events = s.events("ops").await?;
+            let on_ops = events
+                .iter()
+                .any(|e| e.meta.contains_key(meta::SECRETARY_APPOINTMENT));
+            let expected = if reply.is_ok() {
+                made += 1;
+                assert!(on_ops, "{speaker}, step {step}");
+                vec!["ios", "ops"]
+            } else {
+                changed(reply);
+                refused += 1;
+                assert!(!on_ops, "{speaker}, step {step}: refused, yet written");
+                changed(set_secretary_scope(ctx, &by, change.clone()).await);
+                vec!["ios"]
+            };
+            if on_ops {
+                change.expected = None;
+                let again = set_secretary_scope(ctx, &by, change).await?;
+                assert_eq!(covered(&again), expected, "{speaker}, step {step}");
+            }
+            // Startup resumes a change that is not marked done.
+            let key = "secretary-scope:clerk";
+            let mut record = store.registry_value(key).await?.unwrap();
+            record["done"] = false.into();
+            store.put_registry(key, Some(record)).await?;
+            s.stop().await?;
+            let s = Senate::open(store, speaker).await?;
+            let scope = list_secretary_scopes(&s.0.requests, &s.local(), None)
+                .await?
+                .remove(0);
+            assert_eq!(pending(&scope), [], "{speaker}, step {step}");
+            assert_eq!(covered(&scope), expected, "{speaker}, step {step}");
+            assert_eq!(s.info("web").await?.secretaries.len(), 1);
+            s.stop().await?;
+        }
+        assert!(made > 3 && refused > 0, "{speaker}: {made}, {refused}");
     }
     Ok(())
 }
