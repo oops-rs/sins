@@ -137,10 +137,19 @@ async fn handoff(
         let now = chrono::Utc::now();
         let leads = here.chair.as_ref() == Some(from);
         let member = leads || hub.committee_agents(&event.committee).await?.contains(from);
-        let Some(joint) = hub.joints().await?.into_iter().find(|j| {
-            j.covers(&event.committee, target, &Kind::Request, now)
-                && (leads || member && j.mandate.participants == JointParticipants::AllMembers)
-        }) else {
+        let mandates = hub.open_joints().await?;
+        let open_to_sender = mandates
+            .open
+            .iter()
+            .filter(|j| {
+                j.covers(&event.committee, target, &Kind::Request, now)
+                    && (leads || member && j.mandate.participants == JointParticipants::AllMembers)
+            })
+            .collect();
+        let Some(joint) = hub
+            .first_covering(open_to_sender, &event.committee, target, &Kind::Request)
+            .await?
+        else {
             return Ok(None);
         };
         HandoffBasis::Joint {

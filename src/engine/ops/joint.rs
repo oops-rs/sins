@@ -94,8 +94,8 @@ pub(crate) async fn route(
         return Ok(None);
     }
     let _guard = hub.joint_gate.lock().await;
-    let mandates = hub.joints().await?;
-    if mandates.is_empty() {
+    let mandates = hub.open_joints().await?;
+    if !mandates.any {
         return Ok(None);
     }
     let previous = match existing_receipt(hub, event, target).await? {
@@ -123,7 +123,8 @@ pub(crate) async fn route(
     };
     let now = Utc::now();
     let relevant: Vec<_> = mandates
-        .into_iter()
+        .open
+        .iter()
         .filter(|j| {
             j.covers(&event.committee, target, &event.kind, now)
                 && previous
@@ -140,9 +141,16 @@ pub(crate) async fn route(
             .committee_agents(&event.committee)
             .await?
             .contains(agent);
-    let Some(joint) = relevant.into_iter().find(|j| {
-        is_chair || (is_member && j.mandate.participants == JointParticipants::AllMembers)
-    }) else {
+    let open_to_sender = relevant
+        .into_iter()
+        .filter(|j| {
+            is_chair || (is_member && j.mandate.participants == JointParticipants::AllMembers)
+        })
+        .collect();
+    let Some(joint) = hub
+        .first_covering(open_to_sender, &event.committee, target, &event.kind)
+        .await?
+    else {
         return fallback();
     };
     let recipient = match address {

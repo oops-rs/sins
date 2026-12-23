@@ -134,6 +134,7 @@ pub struct ServerHub {
     children: RwLock<BTreeMap<Name, ChildSenate>>,
     aliases: tokio::sync::RwLock<CommitteeAliases>,
     pub(crate) joint_gate: tokio::sync::Mutex<()>,
+    open_joints: joint::JointCache,
     /// Serializes changes of which committees a secretary covers.
     scope_gate: Arc<tokio::sync::Mutex<()>>,
     #[cfg(feature = "host")]
@@ -3417,6 +3418,12 @@ impl ServerHub {
             return Err(HubError::Rejected(
                 "use the authorized registration operation for this key".into(),
             ));
+        }
+        if joint::is_joint(key) {
+            let (store, key) = (self.store.clone(), key.to_owned());
+            return self
+                .change_joints(async move { store.put_registry(&key, value).await })
+                .await;
         }
         self.store.put_registry(key, value).await.map_err(log_error)
     }

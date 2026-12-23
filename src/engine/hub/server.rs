@@ -406,6 +406,7 @@ impl ServerBuilder {
             children: RwLock::new(loaded),
             aliases: tokio::sync::RwLock::new(aliases),
             joint_gate: tokio::sync::Mutex::new(()),
+            open_joints: Default::default(),
             scope_gate: Arc::default(),
             #[cfg(feature = "host")]
             conference_gate: tokio::sync::Mutex::new(()),
