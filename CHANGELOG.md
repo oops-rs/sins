@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.6.2 (2026-12-23)
+
+No API or stored format changes since 0.6.1.
+
+On the first start, answers that earlier versions failed to pass back are passed back if they are still wanted. Several can arrive at once.
 
 - A message between committees no longer reads every standing mandate ever stored. The server keeps those that have not ended in memory and reads them again after one is opened or dissolved. It still confirms the one it uses in the store. Stored data is unchanged.
 - Naming another committee, as a message to it does, no longer asks every committee whether it is archived. Only the answer that there is no such committee still reads the whole list.
@@ -10,6 +14,7 @@
 - An event that the store kept, though it reported an error, now counts at once. Before, if something else was written first, the committee's writer ignored the event until a restart, also after a retry was confirmed. A request closed that way could still start, and one delivered that way could not be accepted. The caller still gets the error and repeats the call. Such an error no longer closes the committee's open streams. If the log cannot be read either, calls to that committee fail with 503 until it can.
 - A change that its caller gave up on, for example because the connection closed, is now finished before the next one of its kind starts. With SQLite, such a change could still be stored after a later, confirmed one, so that a restart brought it back. This applies to the authority switch, aliases, secretaries and execution proxies, limited task grants and the state of standing orders.
 - An answer to a question that the Speaker's desk forwarded is no longer lost if it could not be passed back at first. Repeating the answer passes it back, and so do the next answer in that thread and the next start. It is not passed back if, after it was given, the asker's thread was answered or archived, or either committee changed who may read it. While the asker's committee is archived, the answer waits. The first start with this version also passes back such answers from earlier versions.
+- The documentation of `ThreadSummary::is_authorized` now says that it reports what was recorded, not whether work may start now.
 
 ## 0.6.1 (2026-12-23)
 
