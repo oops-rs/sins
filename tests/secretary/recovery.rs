@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use futures::{Stream, StreamExt};
-use host::ops::{common, orders, roles, secretary_work};
+use host::ops::{committee_seat, common, orders, roles, secretary_work};
 use sins::{
     api::{ProposalAction, ResolveProposalRequest},
     engine::{host::ops::Frame, procedure::Subscribe},
@@ -440,4 +440,205 @@ async fn an_order_run_given_up_midway_does_not_replace_a_later_one() -> Result {
         s.stop().await?;
     }
     Ok(())
+}
+
+/// A question that alice forwards from `ios` to `web`: as asked, and there.
+async fn forwarded(s: &Senate) -> Result<(Event, Event)> {
+    let ask = |on, from| NewEvent::new(at(on), Kind::Question, from, "which port?");
+    let asked = ask("ios", senator("ios-lead")).to(Address::Speaker);
+    let asked = s.send(asked).await?;
+    let origin = Origin {
+        locator: "ios::senator::ios-lead".parse()?,
+        thread: asked.seq,
+    };
+    let there = ask("web", Address::Speaker)
+        .to(senator("worker"))
+        .with_meta(meta::ACTED_BY, "alice".into())
+        .with_meta(meta::ORIGIN, serde_json::json!(origin));
+    let there = s.send(there).await?;
+    Ok((asked, there))
+}
+
+fn answer(root: &Event, from: &str, body: &str) -> NewEvent {
+    NewEvent::new(root.committee.clone(), Kind::Answer, senator(from), body).in_thread(root.seq)
+}
+
+/// Every answer in the asker's thread.
+async fn told(s: &Senate, asked: &Event) -> Result<Vec<String>> {
+    let events = s.events("ios").await?.into_iter();
+    let answers = events.filter(|e| e.thread == Some(asked.seq) && e.kind == Kind::Answer);
+    Ok(answers.map(|e| e.body).collect())
+}
+
+fn relays(w: &Write<'_>) -> bool {
+    matches!(w, Write::Append(e) if e.meta.contains_key(meta::ANSWERED_BY))
+}
+
+#[tokio::test]
+async fn a_repeated_answer_is_relayed_if_the_first_was_not() -> Result {
+    let dir = tempfile::tempdir()?;
+    for inner in stores(&dir).await? {
+        let store = Faulty::over(inner);
+        let s = Senate::ready(store.clone()).await?;
+        for act in [Act::Fail, Act::LoseReply] {
+            let (asked, there) = forwarded(&s).await?;
+            let first = answer(&there, "worker", "8080");
+            store.next(2, act, relays);
+            let sent = s.send(first.clone()).await?;
+            if !store.spent() {
+                assert_eq!(s.send(first.clone()).await?, sent);
+            }
+            for _ in 0..2 {
+                assert_eq!(s.send(first.clone()).await?, sent, "a duplicate");
+                assert_eq!(told(&s, &asked).await?, ["8080"]);
+            }
+        }
+        // Earlier versions derived the same ID, so theirs count too.
+        let log = s.events("web").await?;
+        let given = log.iter().rfind(|e| e.kind == Kind::Answer).unwrap();
+        let ms = u64::try_from(given.ts.timestamp_millis())?;
+        let id = EventId::derived(ms, &format!("relay:{}", given.id));
+        assert!(s.events("ios").await?.iter().any(|e| e.id == id));
+
+        // The next answer takes along the one before it.
+        let (asked, there) = forwarded(&s).await?;
+        store.next(1, Act::Fail, relays);
+        s.send(answer(&there, "worker", "8080")).await?;
+        assert!(store.spent());
+        s.send(answer(&there, "worker", "no, 9090")).await?;
+        assert_eq!(told(&s, &asked).await?, ["8080", "no, 9090"]);
+        s.stop().await?;
+    }
+    Ok(())
+}
+
+/// Nobody repeats the answers. One that cannot be relayed holds up neither the
+/// start nor the others, and what was relayed is not relayed again.
+#[tokio::test]
+async fn a_start_relays_the_answers_that_were_not() -> Result {
+    let dir = tempfile::tempdir()?;
+    for inner in stores(&dir).await? {
+        let store = Faulty::over(inner.clone());
+        let s = Senate::ready(store.clone()).await?;
+        let mut asked = Vec::new();
+        for lost in [false, true, true] {
+            let (question, there) = forwarded(&s).await?;
+            store.next(usize::from(lost), Act::Fail, relays);
+            s.send(answer(&there, "worker", "8080")).await?;
+            assert!(store.spent());
+            assert_eq!(told(&s, &question).await?.is_empty(), lost);
+            asked.push(question);
+        }
+        s.stop().await?;
+
+        // One relay fails at this start.
+        let store = Faulty::over(inner.clone());
+        store.next(1, Act::Fail, relays);
+        let s = Senate::open(store.clone(), "alice").await?;
+        assert!(store.spent());
+        assert!(told(&s, &asked[1]).await?.is_empty());
+        assert_eq!(told(&s, &asked[2]).await?, ["8080"]);
+        s.stop().await?;
+
+        for _ in 0..2 {
+            let s = Senate::open(inner.clone(), "alice").await?;
+            for question in &asked {
+                assert_eq!(told(&s, question).await?, ["8080"]);
+            }
+            s.stop().await?;
+        }
+    }
+    Ok(())
+}
+
+/// What happened since the answer decides whether it may still be relayed, by
+/// a repeat or by a start.
+#[tokio::test]
+async fn an_answer_that_came_too_late_is_not_relayed() -> Result {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Since {
+        Archived,
+        Answered,
+        Private(&'static str),
+        Provisional,
+        Nothing,
+    }
+    for since in [
+        Since::Archived,
+        Since::Answered,
+        Since::Private("ios"),
+        Since::Private("web"),
+        Since::Provisional,
+        Since::Nothing,
+    ] {
+        let inner = memory();
+        let store = Faulty::over(inner.clone());
+        let s = Senate::ready(store.clone()).await?;
+        let (asked, there) = forwarded(&s).await?;
+        let mut late = answer(&there, "worker", "8080");
+        if since == Since::Provisional {
+            late.from = Address::Speaker;
+            late = late
+                .with_meta(meta::ACTED_BY, "alice".into())
+                .with_meta(meta::PROVISIONAL, true.into());
+        } else {
+            store.next(1, Act::Fail, relays);
+        }
+        s.send(late.clone()).await?;
+        assert!(store.spent());
+        let expected: &[&str] = match since {
+            Since::Archived => {
+                s.send(close(&asked)).await?;
+                &[]
+            }
+            Since::Answered => {
+                s.send(answer(&asked, "clerk", "9090")).await?;
+                &["9090"]
+            }
+            // Also once everybody may read it again.
+            Since::Private(committee) => {
+                for private in [true, false] {
+                    let body = serde_json::json!({"private": private, "id": EventId::new()});
+                    let body = Ok(serde_json::from_value(body)?);
+                    let (ctx, on) = (s.0.requests.clone(), Ok(committee.to_owned()));
+                    committee_seat::put_visibility(ctx, s.local(), None, on, body).await?;
+                }
+                &[]
+            }
+            Since::Provisional => &[],
+            Since::Nothing => &["8080"],
+        };
+        s.send(late).await?;
+        assert_eq!(told(&s, &asked).await?, expected, "{since:?}");
+        s.stop().await?;
+        let s = Senate::open(inner, "alice").await?;
+        assert_eq!(told(&s, &asked).await?, expected, "{since:?}");
+        s.stop().await?;
+    }
+    Ok(())
+}
+
+/// Nobody reads an archived committee. The answer is there once it is open.
+#[tokio::test]
+async fn an_answer_waits_while_the_committee_that_asked_is_archived() -> Result {
+    let inner = memory();
+    let store = Faulty::over(inner.clone());
+    let s = Senate::ready(store.clone()).await?;
+    let (asked, there) = forwarded(&s).await?;
+    store.next(2, Act::Fail, relays);
+    s.send(answer(&there, "worker", "8080")).await?;
+    s.stop().await?;
+    for archived in [true, false] {
+        let s = Senate::open(store.clone(), "alice").await?;
+        assert!(told(&s, &asked).await?.is_empty());
+        let body = serde_json::json!({"archived": archived, "id": EventId::new()});
+        let body = Ok(serde_json::from_value(body)?);
+        let (ctx, on) = (s.0.requests.clone(), Ok("ios".to_owned()));
+        committee_seat::put_archive(ctx, s.local(), on, body).await?;
+        s.stop().await?;
+    }
+    assert!(store.spent());
+    let s = Senate::open(inner, "alice").await?;
+    assert_eq!(told(&s, &asked).await?, ["8080"]);
+    s.stop().await
 }

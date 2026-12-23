@@ -457,6 +457,7 @@ impl ServerBuilder {
                 .map_err(|e| ServerError::Aliases(e.to_string()))?;
             hub.resume_secretary_scopes().await;
             hub.catch_up_deterministic_triage().await;
+            hub.catch_up_relays().await;
 
             let bound = bind.await?;
 

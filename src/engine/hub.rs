@@ -67,6 +67,7 @@ mod naming;
 pub mod orders;
 #[cfg(feature = "host")]
 pub(crate) mod personal_api;
+pub(crate) mod relay;
 pub(crate) mod secretary;
 mod secretary_scope;
 #[cfg(feature = "host")]
@@ -2848,77 +2849,6 @@ impl ServerHub {
         Ok(!self.commit(note).await?.duplicate)
     }
 
-    /// An answer in a thread the Speaker's desk forwarded from another
-    /// committee of this Senate (its root is `from: speaker` with
-    /// [`meta::ORIGIN`]) goes back into the asker's thread: an `answer` from
-    /// `speaker` there, [`meta::ANSWERED_BY`] naming who answered and
-    /// [`meta::ACTED_BY`] the desk worker that forwarded it (else the
-    /// Speaker). Its id is derived from the answer's, so it is stored once.
-    /// A provisional answer leaves the question open, and is not relayed.
-    async fn relay_answer(&self, event: &Event) -> Result<(), HubError> {
-        if event.kind != Kind::Answer
-            || crate::is_provisional(event)
-            || event.meta.contains_key(meta::ANSWERED_BY)
-        {
-            return Ok(());
-        }
-        let Some(root) = event.thread else {
-            return Ok(());
-        };
-        let Some(root) = self.get(&event.committee, root).await? else {
-            return Ok(());
-        };
-        if root.from != Address::Speaker {
-            return Ok(());
-        }
-        let Some(origin) = Origin::of(&root) else {
-            return Ok(());
-        };
-        let path = self.senate_path();
-        if origin.locator.senate().is_some_and(|s| !path.ends_with(s)) {
-            // Another Senate's: the machine's uplink relays across levels.
-            return Ok(());
-        }
-        let Some(asked_on) = origin.locator.committee().cloned() else {
-            return Ok(());
-        };
-        let acted_by = root
-            .meta
-            .get(meta::ACTED_BY)
-            .and_then(|v| v.as_str())
-            .map(str::to_owned)
-            .or_else(|| self.office().map(|o| o.speaker.name().to_string()));
-        let answered_by = Locator::at(path, event.committee.clone(), event.from.clone());
-        let mut relay = NewEvent::new(asked_on, Kind::Answer, Address::Speaker, &event.body)
-            .with_id(EventId::derived(
-                u64::try_from(event.ts.timestamp_millis()).unwrap_or_default(),
-                &format!("relay:{}", event.id),
-            ))
-            .in_thread(origin.thread)
-            .with_meta(
-                meta::ANSWERED_BY,
-                serde_json::Value::String(answered_by.to_string()),
-            )
-            .with_meta(
-                meta::RELAYED_EVENT_ID,
-                serde_json::Value::String(event.id.to_string()),
-            );
-        relay.to = vec![origin.locator.address().clone()];
-        relay.refs = event.refs.clone();
-        if let Some(acted_by) = acted_by {
-            relay = relay.with_meta(meta::ACTED_BY, serde_json::Value::String(acted_by));
-        }
-        let relayed = self.commit(relay).await?;
-        tracing::info!(
-            from = %event.committee,
-            seq = %event.seq,
-            to = %relayed.event.committee,
-            thread = %origin.thread,
-            "answer relayed into the thread it was asked in"
-        );
-        Ok(())
-    }
-
     /// The agent's latest heartbeat for the committee.
     #[cfg(feature = "fixture")]
     pub async fn last_heartbeat(
@@ -3356,7 +3286,7 @@ impl ServerHub {
         let appended = self.commit_scoped(event, receipt).await?;
         // Everything below is the server's own follow-up to a durable,
         // admitted event. It runs without the caller's bearer: revoking it
-        // now must not strand a relay a retry would skip as a duplicate.
+        // now must not strand them: a retry skips most of them.
         crate::engine::auth::consequence(async {
             if !appended.duplicate
                 && let Some(agent) = appended.event.from.as_senator()
@@ -3382,13 +3312,14 @@ impl ServerHub {
                         "offline child hold notice on append failed: {e}"
                     );
                 }
-                if let Err(e) = self.relay_answer(&appended.event).await {
-                    tracing::warn!(
-                        committee = %appended.event.committee,
-                        seq = %appended.event.seq,
-                        "relaying the answer back to where it was asked: {e}"
-                    );
-                }
+            }
+            // A repeat relays what the first call could not.
+            if let Err(e) = self.relay_answer(&appended.event).await {
+                tracing::warn!(
+                    committee = %appended.event.committee,
+                    seq = %appended.event.seq,
+                    "relaying the answer back to where it was asked: {e}"
+                );
             }
             Ok::<_, HubError>(())
         })

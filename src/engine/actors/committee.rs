@@ -240,6 +240,8 @@ pub(crate) enum CommitteeMsg {
     /// The seq of the current explicit unseat, if any.
     IsUnseated(SenatorName, RpcReplyPort<Option<Seq>>),
     RetiredSeats(RpcReplyPort<Vec<(SenatorName, Seq)>>),
+    /// The forwarded questions here, and the relays that arrived.
+    Relays(RpcReplyPort<crate::engine::hub::relay::Relays>),
     /// Whether the committee is archived: the seq it was archived at.
     IsArchived(RpcReplyPort<Option<Seq>>),
     RecheckOwners(RpcReplyPort<Result<(), LogError>>),
@@ -322,6 +324,7 @@ impl CommitteeMsg {
             | Self::IsUnseated(..)
             | Self::RetiredSeats(_)
             | Self::IsArchived(_)
+            | Self::Relays(_)
             | Self::Visibility(_)
             | Self::SeatPolicy(_)
             | Self::ExternalBotSeats(_)
@@ -3052,6 +3055,7 @@ impl Actor for CommitteeActor {
                     state.args.store.get(&state.args.committee, seq).await,
                 );
             }
+            CommitteeMsg::Relays(reply) => reply_or_log(reply, state.views.relays.clone()),
             CommitteeMsg::IsArchived(reply) => {
                 reply_or_log(reply, state.views.archive.archived());
             }

@@ -247,8 +247,12 @@ impl LogStore for SqliteStore {
             };
             events(
                 conn,
-                "SELECT envelope FROM events \
-                 WHERE committee = ?1 AND (seq = ?2 OR (thread = ?2 AND seq > ?2)) ORDER BY seq",
+                // With `OR`, SQLite reads everything after the root instead of
+                // using the index on `thread`.
+                "SELECT envelope, seq FROM events WHERE committee = ?1 AND seq = ?2 \
+                 UNION ALL \
+                 SELECT envelope, seq FROM events \
+                 WHERE committee = ?1 AND thread = ?2 AND seq > ?2 ORDER BY seq",
                 params![committee, root],
             )
         })
