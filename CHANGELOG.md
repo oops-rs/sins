@@ -7,6 +7,7 @@
 - Reading a committee's threads checks access only to the committees its threads link to, and a docket, one agent's threads and the watchdog no longer copy every finished thread. `ReadThreads` without a filter still returns every task thread, so its reply grows with them.
 - Changing which committees a secretary covers reads each committee once, not four times. Startup reads them once for all the changes it resumes. Stored data is unchanged.
 - A server keeps a finished task thread in about half the memory. Stored data and the API are unchanged.
+- An event that the store kept, though it reported an error, now counts at once. Before, if something else was written first, the committee's writer ignored the event until a restart, also after a retry was confirmed. A request closed that way could still start, and one delivered that way could not be accepted. The caller still gets the error and repeats the call. Such an error no longer closes the committee's open streams. If the log cannot be read either, calls to that committee fail with 503 until it can.
 
 ## 0.6.1 (2026-12-23)
 

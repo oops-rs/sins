@@ -9,18 +9,18 @@
 //! every later commit reaches the new stream, and every earlier one is already
 //! in the store.
 //!
-//! An append whose commit succeeded but whose result was lost (the store
-//! reported an error after the commit) is not fanned out then. Its retry
-//! comes back `duplicate`, and the actor fans it out at that point if its seq
-//! is beyond everything fanned out so far, so live consumers see it without
-//! waiting for the next gap. `fanned` is that high-water mark, so nothing is
-//! fanned out twice.
+//! The actor takes in every event of the log once and in order: `fanned` is
+//! the last one its views have seen and its streams were sent. An append can
+//! fail although the store kept the event. So after a failed append, and when
+//! a commit lands beyond the next seq, the actor first reads from the log what
+//! it has not taken in. While that read fails it answers nothing, and its
+//! streams stay open.
 //!
-//! The actor keeps no state the store cannot rebuild (the leases included): `fanned` is reloaded
-//! from the store's head in `pre_start` (a restarted writer cannot tell what
-//! its predecessor fanned out, and its clients replay from the store anyway),
-//! and the proxies (with their live connections) die with it, so their clients
-//! reconnect and replay.
+//! The actor keeps no state the store cannot rebuild (the leases included). A
+//! restarted writer takes the whole log into its views in `pre_start`. It
+//! cannot tell what its predecessor fanned out: the proxies (with their live
+//! connections) died with that one, so their clients reconnect and replay from
+//! the store.
 //!
 //! # Presence
 //!
@@ -349,8 +349,11 @@ pub(crate) struct CommitteeArgs {
 
 pub(crate) struct CommitteeState {
     args: CommitteeArgs,
-    /// Highest seq fanned out, or the store's head when this writer started.
+    /// The last event taken in. Everything before it has been, too.
     fanned: Seq,
+    /// The log may hold events after `fanned`. Nothing is answered until they
+    /// are taken in.
+    behind: bool,
     proxies: HashMap<SenatorName, ActorRef<ProxyMsg>>,
     /// Streams of people who are only reading (carrying who opened each).
     watchers: Vec<(ConnId, Option<Name>, mpsc::Sender<Arc<Event>>)>,
@@ -1559,50 +1562,83 @@ impl CommitteeState {
                 event.committee, self.args.committee
             )));
         }
-        // Only reserve after the writer's checks. A cancelled caller may
-        // have left a committed event that has yet to be fanned out. Never
-        // let a conflicting caller trigger that fan-out or other effects.
+        // Only reserve after the writer's checks.
         let result = match receipt {
             Some(receipt) => receipt.append(self.args.store.as_ref(), event).await,
             None => self.args.store.append(event).await,
         };
-        if result.is_err() {
-            self.args.maintenance.reconcile(&self.args.committee);
-        }
-        if let Ok(appended) = &result {
-            let seq = appended.event.seq;
-            if !appended.duplicate && seq != self.fanned.next() {
-                tracing::warn!(
-                    committee = %self.args.committee,
-                    fanned = %self.fanned,
-                    %seq,
-                    "seq skipped ahead of the last fanned-out event \
-                     (a commit whose result was lost, or another server writing this log)"
-                );
-            }
-            // Every new event, and a duplicate beyond the high-water
-            // mark: the retry of a commit whose result was lost.
-            if !appended.duplicate || seq > self.fanned {
-                if let Some(change) = self.views.observe(&appended.event) {
-                    self.seat_changed(&appended.event, &change);
-                }
-                if appended.duplicate {
-                    tracing::info!(
+        match &result {
+            Ok(appended) if appended.event.seq <= self.fanned => {}
+            Ok(Appended { event, .. }) => {
+                if event.seq == self.fanned.next() {
+                    self.args.maintenance.committed(event);
+                } else {
+                    tracing::warn!(
                         committee = %self.args.committee,
-                        %seq,
-                        "fanning out a retried append whose commit result was lost"
+                        fanned = %self.fanned,
+                        seq = %event.seq,
+                        "events were stored that this writer has not seen \
+                         (their result was lost, or another server writes this log)"
+                    );
+                    self.catch_up(Some(event.seq)).await?;
+                }
+                self.take_in(event);
+            }
+            Err(error) => {
+                self.args.maintenance.reconcile(&self.args.committee);
+                if !matches!(error, LogError::Invalid(_))
+                    && let Err(error) = self.catch_up(None).await
+                {
+                    tracing::warn!(
+                        committee = %self.args.committee,
+                        %error,
+                        "the log could not be read after a failed append; the next request tries again"
                     );
                 }
-                if seq != self.fanned.next() {
-                    self.args.maintenance.reconcile(&self.args.committee);
-                } else {
-                    self.args.maintenance.committed(&appended.event);
-                }
-                self.fanned = self.fanned.max(seq);
-                self.fan_out(&appended.event);
             }
         }
         result
+    }
+
+    /// The next event of the log: the views fold it and every stream gets it.
+    fn take_in(&mut self, event: &Event) {
+        if let Some(change) = self.views.observe(event) {
+            self.seat_changed(event, &change);
+        }
+        self.fanned = event.seq;
+        self.fan_out(event);
+    }
+
+    /// Take in what the log holds after `fanned`, up to `end` if given. Nobody
+    /// acts on the results of these events, so what a presence or an agent's
+    /// first event leaves behind is recorded here.
+    async fn catch_up(&mut self, end: Option<Seq>) -> Result<(), LogError> {
+        self.behind = true;
+        self.args.maintenance.reconcile(&self.args.committee);
+        loop {
+            let (store, committee) = (&self.args.store, &self.args.committee);
+            let mut page = store.read(committee, self.fanned, SCAN_PAGE).await?;
+            let last = page.len() < SCAN_PAGE;
+            page.retain(|event| end.is_none_or(|end| event.seq < end));
+            if page.is_empty() {
+                break;
+            }
+            let people = self.args.seats.snapshot().people();
+            for event in &page {
+                tracing::info!(committee = %event.committee, seq = %event.seq, "taking in a stored event whose result was lost");
+                self.take_in(event);
+                if let Some(presence) = PresencePayload::of(event) {
+                    self.leases.apply(&presence, event.seq);
+                    self.seat_logged = true;
+                }
+                self.seat_logged |= people.as_agent(&event.from).is_some();
+            }
+            if last {
+                break;
+            }
+        }
+        self.behind = false;
+        Ok(())
     }
 
     /// A v1 proposal's revision, or a vote on it, is refused unless the
@@ -2488,21 +2524,6 @@ async fn restore_views(
     Ok((board, authors, views))
 }
 
-/// A storage failure can mean the commit landed without its ACK. As
-/// for SetSeat, the next command must see folds rebuilt from the log.
-/// Validation conflicts leave the writer and its live streams intact.
-fn reply_change<T: Send + 'static>(
-    reply: RpcReplyPort<Result<T, LogError>>,
-    result: Result<T, LogError>,
-) -> Result<(), ActorProcessingErr> {
-    let uncertain = matches!(&result, Err(error) if !matches!(error, LogError::Invalid(_)));
-    reply_or_log(reply, result);
-    if uncertain {
-        return Err("committee state change did not return a result".into());
-    }
-    Ok(())
-}
-
 impl Actor for CommitteeActor {
     type Msg = CommitteeMsg;
     type State = CommitteeState;
@@ -2513,10 +2534,10 @@ impl Actor for CommitteeActor {
         _myself: ActorRef<Self::Msg>,
         args: CommitteeArgs,
     ) -> Result<CommitteeState, ActorProcessingErr> {
-        let head = args.store.head(&args.committee).await?;
         let mut leases = Leases::new(args.leases);
         let (board, authors, views) =
             restore_views(args.store.as_ref(), &args.committee, &args.seats).await?;
+        let head = views.chair.head();
         let seats = views.seats.clone();
         let active = board.agents();
         for agent in seats.unseated() {
@@ -2567,6 +2588,7 @@ impl Actor for CommitteeActor {
                 .collect(),
             args,
             fanned: head,
+            behind: false,
             proxies: HashMap::new(),
             watchers: Vec::new(),
             leases,
@@ -2605,6 +2627,14 @@ impl Actor for CommitteeActor {
         message: CommitteeMsg,
         state: &mut CommitteeState,
     ) -> Result<(), ActorProcessingErr> {
+        if state.behind
+            && let Err(error) = state.catch_up(None).await
+        {
+            // Dropping the message tells its caller that nothing is known.
+            // Answering would rest on views that miss an event.
+            tracing::warn!(committee = %state.args.committee, %error, "the log cannot be read; a request is dropped");
+            return Ok(());
+        }
         let message = if let CommitteeMsg::Guarded(proof, denied, inner) = message {
             if let Err(reason) = proof.check(|| state.args.seats.snapshot()).await {
                 // Signal before dropping the inner reply port.
@@ -2883,14 +2913,7 @@ impl Actor for CommitteeActor {
                         .people()
                         .as_agent(&event.from)
                         .is_some();
-                let indexed = budget
-                    || usage.is_some()
-                    || event.meta.contains_key(crate::meta::DELEGATION_REVOKED);
                 let result = state.commit_scoped(*event, receipt.as_deref()).await;
-                if indexed && result.is_err() {
-                    reply_change(reply, result)?;
-                    return Ok(());
-                }
                 if let (Some((parent, usage)), Ok(child)) = (usage, &result)
                     && let Err(error) = state.record_usage(parent, usage, child).await
                 {
@@ -2910,7 +2933,7 @@ impl Actor for CommitteeActor {
                 reply,
             } => {
                 let result = state.set_chair(senator, by, appoint, locale).await;
-                reply_change(reply, result)?;
+                reply_or_log(reply, result);
             }
             CommitteeMsg::SetSecretary {
                 change,
@@ -2918,7 +2941,7 @@ impl Actor for CommitteeActor {
                 reply,
             } => {
                 let result = state.set_secretary(change, locale).await;
-                reply_change(reply, result)?;
+                reply_or_log(reply, result);
             }
             CommitteeMsg::ReadHandoff { root, reply } => {
                 let _ = reply.send(state.read_handoff(root).await);
@@ -2946,7 +2969,7 @@ impl Actor for CommitteeActor {
             }
             CommitteeMsg::AcceptHandoff { root, chair, reply } => {
                 let result = state.accept_handoff(root, chair).await;
-                reply_change(reply, result)?;
+                reply_or_log(reply, result);
             }
             CommitteeMsg::Attach {
                 agent,
@@ -3017,7 +3040,7 @@ impl Actor for CommitteeActor {
                 reply_or_log(reply, seats);
             }
             CommitteeMsg::RecheckOwners(reply) => {
-                reply_change(reply, state.recheck_owners().await)?
+                reply_or_log(reply, state.recheck_owners().await);
             }
             CommitteeMsg::Delegation(seq, owner, reply) => {
                 reply_or_log(reply, state.delegation(seq, &owner).await);
@@ -3039,7 +3062,7 @@ impl Actor for CommitteeActor {
                 reply,
             } => {
                 let result = state.set_archive(change, id, locale).await;
-                reply_change(reply, result)?;
+                reply_or_log(reply, result);
             }
             CommitteeMsg::Visibility(reply) => {
                 let info = state.views.visibility.info(state.args.committee.clone());
@@ -3053,7 +3076,7 @@ impl Actor for CommitteeActor {
                 reply,
             } => {
                 let result = state.set_visibility(change, public_only, id, locale).await;
-                reply_change(reply, result)?;
+                reply_or_log(reply, result);
             }
             CommitteeMsg::SeatPolicy(reply) => {
                 reply_or_log(reply, state.seat_policy_snapshot());
@@ -3065,7 +3088,7 @@ impl Actor for CommitteeActor {
                 reply,
             } => {
                 let result = state.set_seat_policy(change, id, locale).await;
-                reply_change(reply, result)?;
+                reply_or_log(reply, result);
             }
             CommitteeMsg::ExternalBotSeats(reply) => {
                 reply_or_log(reply, state.views.bot_seats.clone());
@@ -3077,7 +3100,7 @@ impl Actor for CommitteeActor {
                 reply,
             } => {
                 let result = state.set_external_bot_seat(change, id, locale).await;
-                reply_change(reply, result)?;
+                reply_or_log(reply, result);
             }
             CommitteeMsg::SetSeat {
                 change,
@@ -3086,7 +3109,7 @@ impl Actor for CommitteeActor {
                 reply,
             } => {
                 let result = state.set_seat(change, request, locale).await;
-                reply_change(reply, result)?;
+                reply_or_log(reply, result);
             }
             CommitteeMsg::Contact(agent, reply) => {
                 // An archived committee seats nobody.

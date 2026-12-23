@@ -1173,7 +1173,7 @@ async fn a_lost_chair_reply_must_not_keep_the_old_tenure_alive() -> Result {
         read.await
     });
     assert_eq!(refused(changed), 500);
-    assert_eq!(refused(read), 503);
+    assert!(read?.is_none());
     let chair = settled(|| d.chair()).await?;
     assert_eq!(chair, (Some(seat("worker")), Some(ChairSource::Set)));
     assert!(settled(|| d.permit(noted("root"))).await?.is_none());

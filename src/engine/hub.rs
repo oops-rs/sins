@@ -1721,7 +1721,7 @@ impl ServerHub {
                 }
                 Ok(CallResult::SenderError) => {
                     return Err(HubError::Unavailable(format!(
-                        "the writer for {committee} stopped while handling the request"
+                        "the writer for {committee} could not finish the request"
                     )));
                 }
                 Err(MessagingErr::SendErr(_) | MessagingErr::ChannelClosed) => continue,

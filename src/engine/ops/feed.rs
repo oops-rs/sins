@@ -206,8 +206,8 @@ impl Feed {
             self.retired = true;
             return true;
         }
-        // The writer's fence, ordered with seat changes and rebuilt after an
-        // uncertain commit; presence bookkeeping is not.
+        // The writer's fence, ordered with seat changes, uncertain ones
+        // included; presence bookkeeping is not.
         match self
             .hub
             .is_explicitly_unseated(&self.committee, agent)
