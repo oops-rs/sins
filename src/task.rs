@@ -325,8 +325,8 @@ pub struct ThreadSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desk_person: Option<Name>,
     /// Execution authorization attached to the root (`meta::EXECUTION_AUTH`),
-    /// even one this version does not accept. Being present is not enough to
-    /// proceed: ask [`ThreadSummary::is_authorized`].
+    /// even one this version does not accept. It records what was written; see
+    /// [`ThreadSummary::is_authorized`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_auth: Option<crate::ExecutionAuthPayload>,
     /// Cross-committee origin carried on a forwarded root (`meta::ORIGIN`).
@@ -568,6 +568,11 @@ impl ThreadSummary {
     /// Whether an execution authorization this version accepts is attached to
     /// the thread. Prefer this to testing `execution_auth` for presence: a
     /// mode from a later version must not count as authorization.
+    ///
+    /// This is what was recorded, not whether work may start now. It stays
+    /// true after the appointment behind it has ended. For work under an
+    /// appointment, ask the engine's `ReadDelegation` before starting. That
+    /// gives no permit for work a person approved directly.
     pub fn is_authorized(&self) -> bool {
         self.execution_auth
             .as_ref()
