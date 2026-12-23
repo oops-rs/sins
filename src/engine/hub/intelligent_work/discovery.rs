@@ -176,18 +176,23 @@ impl ServerHub {
             }
         }
         if kinds.contains(&Task::SemanticTriage) {
-            let board = self.tasks(c).await?;
-            for t in board.threads(Some(StatusState::Processing)) {
-                if only.is_some_and(|seq| seq != t.root)
-                    || t.kind != Kind::Question
-                    || t.answered
-                    || t.triage.is_some()
-                    || t.takeover.is_some()
-                    || t.escalation.is_some()
-                {
-                    continue;
-                }
-                let Some(root) = self.get(c, t.root).await? else {
+            let untriaged = self.with_tasks(c, |board| {
+                board
+                    .threads_where(|t| {
+                        t.state == StatusState::Processing
+                            && only.is_none_or(|seq| seq == t.root)
+                            && t.kind == Kind::Question
+                            && !t.answered
+                            && t.triage.is_none()
+                            && t.takeover.is_none()
+                            && t.escalation.is_none()
+                    })
+                    .into_iter()
+                    .map(|t| t.root)
+                    .collect::<Vec<Seq>>()
+            });
+            for seq in untriaged.await? {
+                let Some(root) = self.get(c, seq).await? else {
                     continue;
                 };
                 if !root.is_simulated()

@@ -154,13 +154,12 @@ struct Stall {
 // is considered immediately, without caching time-dependent verdicts.
 fn watched(board: &TaskBoard) -> impl Iterator<Item = (&ThreadSummary, &ThreadObligations)> {
     board
-        .threads(None)
-        .into_iter()
-        .filter(|thread| {
+        .threads_where(|thread| {
             !matches!(thread.state, StatusState::Archived | StatusState::Suspended)
                 && thread.escalation.is_none()
                 && thread.takeover.is_none()
         })
+        .into_iter()
         .filter_map(|thread| Some((thread, board.obligations(thread.root)?)))
 }
 
@@ -171,9 +170,8 @@ async fn check(
     now: DateTime<Utc>,
     report: &mut WatchdogReport,
 ) -> Result<bool, HubError> {
-    let board = hub.tasks(committee).await?;
-    let mut threads = watched(&board).peekable();
-    if threads.peek().is_none() {
+    let watching = |board: &TaskBoard| watched(board).next().is_some();
+    if !hub.with_tasks(committee, watching).await? {
         return Ok(false);
     }
     let presence: BTreeMap<SenatorName, (PresenceState, DateTime<Utc>)> = hub
@@ -190,14 +188,25 @@ async fn check(
         now,
     };
     let started = started_actions(hub, committee).await?;
-    for (thread, obligations) in threads {
-        let mut found = stalls(&board, thread, obligations, config, inputs);
-        if let Some(action) = started.get(&thread.root) {
-            found.extend(action_stall(obligations, action, config, now));
+    // The notes are written once the board is free again: a write waits for
+    // the committee's writer.
+    let stalled = hub.with_tasks(committee, |board| {
+        let mut stalled = Vec::new();
+        for (thread, obligations) in watched(board) {
+            let mut found = stalls(board, thread, obligations, config, inputs);
+            if let Some(action) = started.get(&thread.root) {
+                found.extend(action_stall(obligations, action, config, now));
+            }
+            if !found.is_empty() {
+                stalled.push((thread.clone(), found));
+            }
         }
+        stalled
+    });
+    for (thread, found) in stalled.await? {
         for stall in found {
             let appended = hub
-                .append(note(hub.locale(), committee, thread, &stall))
+                .append(note(hub.locale(), committee, &thread, &stall))
                 .await?;
             if !appended.duplicate {
                 report.emitted.push(Emitted {

@@ -303,6 +303,41 @@ struct Cached<T> {
 
 type Caches<T> = Mutex<HashMap<CommitteeId, Arc<tokio::sync::Mutex<Cached<T>>>>>;
 
+/// Who reads, and from which committee when it is an agent's session.
+#[derive(Clone, Copy)]
+pub(crate) struct Viewer<'a> {
+    pub person: &'a Name,
+    pub caller: Option<&'a CommitteeId>,
+}
+
+/// Threads copied from a board, and which of them were delivered to which
+/// thread of another committee, by their place in the page.
+struct LinkedPage {
+    page: crate::api::ThreadsPage,
+    targets: BTreeMap<CommitteeId, Vec<(usize, Seq)>>,
+}
+
+impl LinkedPage {
+    fn of(board: &TaskBoard, threads: Vec<&crate::ThreadSummary>) -> Self {
+        let mut targets = BTreeMap::<_, Vec<_>>::new();
+        for (i, thread) in threads.iter().enumerate() {
+            if let Some((committee, root)) = board.delivered_target(thread.root) {
+                targets
+                    .entry(committee.clone())
+                    .or_default()
+                    .push((i, *root));
+            }
+        }
+        Self {
+            page: crate::api::ThreadsPage {
+                threads: threads.into_iter().cloned().collect(),
+                head: board.head(),
+            },
+            targets,
+        }
+    }
+}
+
 /// A registered live stream: every event the committee commits after
 /// registration arrives on `events`, in commit order. The channel closes when
 /// the server drops the connection (slow client, writer restart, shutdown).
@@ -1441,7 +1476,27 @@ impl ServerHub {
         holder: Option<SenatorName>,
     ) -> Result<DocketPage, HubError> {
         let head = self.head(committee).await?;
-        let board = self.tasks(committee).await?;
+        let (open_threads, unanswered) = self
+            .with_tasks(committee, |board| {
+                let mut open = HashMap::<SenatorName, usize>::new();
+                for thread in board.threads_where(|t| t.waits().is_some()) {
+                    // An agent named twice still has the thread once.
+                    for agent in thread.agents().collect::<BTreeSet<_>>() {
+                        *open.entry(agent.clone()).or_default() += 1;
+                    }
+                }
+                let unanswered: Vec<(Seq, Vec<SenatorName>)> = board
+                    .threads_where(|t| {
+                        t.state == StatusState::Processing
+                            && t.kind == Kind::Question
+                            && !t.answered
+                    })
+                    .into_iter()
+                    .map(|t| (t.root, t.agents.clone()))
+                    .collect();
+                (open, unanswered)
+            })
+            .await?;
         let roster = self.seats.snapshot();
         let latest: HashMap<SenatorName, CheckpointFacts> = {
             let cached = self.folded(&self.checkpoints, committee).await?;
@@ -1488,11 +1543,7 @@ impl ServerHub {
                     .find(|p| &p.agent == agent)
                     .and_then(|p| p.last_seen),
                 checkpoint: latest.get(agent).cloned(),
-                open_threads: board
-                    .threads_for(agent, None)
-                    .into_iter()
-                    .filter(|t| t.waits().is_some())
-                    .count(),
+                open_threads: open_threads.get(agent).copied().unwrap_or_default(),
                 duty: duties.get(agent).cloned(),
                 paused: presence
                     .iter()
@@ -1501,15 +1552,9 @@ impl ServerHub {
             });
         }
         let mut covered = BTreeMap::new();
-        for thread in board.threads(Some(StatusState::Processing)) {
-            if thread.kind != Kind::Question || thread.answered {
-                continue;
-            }
-            let agents: Vec<SenatorName> = thread
-                .agents()
-                .filter(|a| Some(*a) != holder.as_ref() && !self.presence.is_unseated(committee, a))
-                .cloned()
-                .collect();
+        for (root, mut agents) in unanswered {
+            agents
+                .retain(|a| Some(a) != holder.as_ref() && !self.presence.is_unseated(committee, a));
             let away = !agents.is_empty()
                 && agents
                     .iter()
@@ -1517,7 +1562,7 @@ impl ServerHub {
             if !away {
                 continue;
             }
-            let Some(event) = self.get(committee, thread.root).await? else {
+            let Some(event) = self.get(committee, root).await? else {
                 continue;
             };
             if event.is_chair_discussion() {
@@ -1529,7 +1574,7 @@ impl ServerHub {
             if let [only] = agents.as_slice()
                 && let Some(secretary) = self.present_secretary(&roster, committee, only)
             {
-                covered.insert(thread.root, secretary);
+                covered.insert(root, secretary);
                 continue;
             }
             items.push(DocketItem {
@@ -2630,8 +2675,28 @@ impl ServerHub {
             }
         };
         for committee in open {
-            let board = match self.tasks(&committee).await {
-                Ok(board) => board,
+            let roots = self.with_tasks(&committee, |board| {
+                board
+                    .threads(Some(StatusState::Processing))
+                    .into_iter()
+                    .filter(|thread| {
+                        !thread.answered
+                            && !thread.is_authorized()
+                            && thread.escalation.is_none()
+                            && thread.takeover.is_none()
+                            && match (&thread.kind, thread.triage) {
+                                (Kind::Request | Kind::Question, None) => {
+                                    thread.updated == thread.root
+                                }
+                                (Kind::Request, Some(TriageVerdict::NeedsHuman)) => true,
+                                _ => false,
+                            }
+                    })
+                    .map(|thread| thread.root)
+                    .collect::<Vec<Seq>>()
+            });
+            let roots = match roots.await {
+                Ok(roots) => roots,
                 Err(error) => {
                     tracing::warn!(
                         %committee,
@@ -2641,22 +2706,6 @@ impl ServerHub {
                     continue;
                 }
             };
-            let roots: Vec<Seq> = board
-                .threads(Some(StatusState::Processing))
-                .into_iter()
-                .filter(|thread| {
-                    !thread.answered
-                        && !thread.is_authorized()
-                        && thread.escalation.is_none()
-                        && thread.takeover.is_none()
-                        && match (&thread.kind, thread.triage) {
-                            (Kind::Request | Kind::Question, None) => thread.updated == thread.root,
-                            (Kind::Request, Some(TriageVerdict::NeedsHuman)) => true,
-                            _ => false,
-                        }
-                })
-                .map(|thread| thread.root)
-                .collect();
             for root in roots {
                 let event = match self.get(&committee, root).await {
                     Ok(Some(event)) => event,
@@ -2862,57 +2911,75 @@ impl ServerHub {
         &self,
         committee: &CommitteeId,
         query: &crate::api::ThreadsQuery,
-        can_read_committee: impl Fn(&CommitteeId) -> bool,
+        viewer: Option<Viewer<'_>>,
     ) -> Result<crate::api::ThreadsPage, HubError> {
-        let cached = self.folded(&self.discussions, committee).await?;
-        let board = &cached.fold.0;
-        let mut threads: Vec<crate::ThreadSummary> = board
-            .committee_threads(
-                query.state,
-                query.include_archived,
-                query.before,
-                query.limit.unwrap_or(41).clamp(1, 101),
+        let page = {
+            let cached = self.folded(&self.discussions, committee).await?;
+            let board = &cached.fold.0;
+            LinkedPage::of(
+                board,
+                board.committee_threads(
+                    query.state,
+                    query.include_archived,
+                    query.before,
+                    query.limit.unwrap_or(41).clamp(1, 101),
+                ),
             )
-            .into_iter()
-            .cloned()
-            .collect();
-        self.project_linked_downstream(board, &mut threads, can_read_committee)
-            .await;
-        Ok(crate::api::ThreadsPage {
-            threads,
-            head: board.head(),
-        })
+        };
+        self.link_downstream(page, viewer).await
     }
 
-    pub(crate) async fn project_linked_downstream(
+    /// `committee`'s task threads in `state`, of one agent when named.
+    pub(crate) async fn task_threads(
         &self,
-        source_board: &TaskBoard,
-        threads: &mut [crate::ThreadSummary],
-        can_read_committee: impl Fn(&CommitteeId) -> bool,
-    ) {
-        let mut cache: HashMap<CommitteeId, TaskBoard> = HashMap::new();
-        for thread in threads {
-            let Some((dst_committee, dst_root)) = source_board.delivered_target(thread.root) else {
-                continue;
-            };
-            if !can_read_committee(dst_committee) {
+        committee: &CommitteeId,
+        agent: Option<&SenatorName>,
+        state: Option<StatusState>,
+        viewer: Viewer<'_>,
+    ) -> Result<crate::api::ThreadsPage, HubError> {
+        let page = self
+            .with_tasks(committee, |board| {
+                let threads = match agent {
+                    Some(agent) => board.threads_for(agent, state),
+                    None => board.threads(state),
+                };
+                LinkedPage::of(board, threads)
+            })
+            .await?;
+        self.link_downstream(page, Some(viewer)).await
+    }
+
+    /// Adds the state of work delivered to other committees that `viewer`
+    /// may read. Without a viewer no thread shows its link. No fold is held
+    /// while access is checked, and one at a time after that.
+    async fn link_downstream(
+        &self,
+        LinkedPage { mut page, targets }: LinkedPage,
+        viewer: Option<Viewer<'_>>,
+    ) -> Result<crate::api::ThreadsPage, HubError> {
+        let Some(viewer) = viewer else {
+            return Ok(page);
+        };
+        for (dst, roots) in targets {
+            if crate::is_conference_stream(&dst)
+                || !self
+                    .can_access_committee(viewer.person, &dst, viewer.caller)
+                    .await?
+            {
                 continue;
             }
-            if !cache.contains_key(dst_committee)
-                && let Ok(board) = self.tasks(dst_committee).await
-            {
-                cache.insert(dst_committee.clone(), board);
-            }
-            if let Some(dst_summary) = cache
-                .get(dst_committee)
-                .and_then(|board| board.get(*dst_root))
-            {
-                thread.linked_downstream = Some(crate::LinkedTaskSummary::from_thread(
-                    dst_committee.clone(),
-                    dst_summary,
-                ));
+            let linked = self.with_tasks(&dst, |board| {
+                for (i, root) in roots {
+                    page.threads[i].linked_downstream = board
+                        .get(root)
+                        .map(|thread| crate::LinkedTaskSummary::from_thread(dst.clone(), thread));
+                }
+            });
+            if let Err(error) = linked.await {
+                tracing::debug!(committee = %dst, %error, "threads without their links");
             }
         }
+        Ok(page)
     }
 
     #[cfg(feature = "host")]
@@ -3505,10 +3572,20 @@ impl ServerHub {
         Ok(brief)
     }
 
-    /// Folds what the committee committed since the cached board's head, like
-    /// `Admin::brief`.
+    /// Reads the committee's task board where it is, brought up to the log's
+    /// head. `read` cannot wait, so the board is never held across a call.
+    pub(super) async fn with_tasks<R>(
+        &self,
+        committee: &CommitteeId,
+        read: impl FnOnce(&TaskBoard) -> R,
+    ) -> Result<R, HubError> {
+        Ok(read(&self.folded(&self.tasks, committee).await?.fold))
+    }
+
+    /// A copy of the whole board, finished threads included, for
+    /// `Admin::tasks`. The server itself uses [`ServerHub::with_tasks`].
     pub(super) async fn tasks(&self, committee: &CommitteeId) -> Result<TaskBoard, HubError> {
-        Ok(self.folded(&self.tasks, committee).await?.fold.clone())
+        self.with_tasks(committee, TaskBoard::clone).await
     }
 
     pub(super) async fn seat_grants(

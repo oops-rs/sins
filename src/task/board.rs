@@ -53,11 +53,15 @@ impl TaskBoard {
 
     /// Threads in `state` (all when `None`), longest in that state first.
     pub fn threads(&self, state: Option<StatusState>) -> Vec<&ThreadSummary> {
-        let mut out: Vec<_> = self
-            .threads
-            .values()
-            .filter(|t| state.is_none_or(|s| t.state == s))
-            .collect();
+        self.threads_where(|t| state.is_none_or(|s| t.state == s))
+    }
+
+    /// The threads `keep` accepts, longest in their state first.
+    pub(crate) fn threads_where(
+        &self,
+        keep: impl Fn(&ThreadSummary) -> bool,
+    ) -> Vec<&ThreadSummary> {
+        let mut out: Vec<_> = self.threads.values().filter(|t| keep(t)).collect();
         out.sort_by_key(|t| (t.since, t.root));
         out
     }
@@ -97,9 +101,7 @@ impl TaskBoard {
         agent: &SenatorName,
         state: Option<StatusState>,
     ) -> Vec<&ThreadSummary> {
-        let mut out = self.threads(state);
-        out.retain(|t| t.is_for(agent));
-        out
+        self.threads_where(|t| state.is_none_or(|s| t.state == s) && t.is_for(agent))
     }
 
     pub fn observe(&mut self, event: &Event) {

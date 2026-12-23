@@ -209,7 +209,7 @@ impl Reader {
         query: &ThreadsQuery,
     ) -> Result<ThreadsPage, HubError> {
         self.admit(id).await?;
-        let result = self.hub.committee_threads(id, query, |_| false).await?;
+        let result = self.hub.committee_threads(id, query, None).await?;
         self.admit(id).await?;
         Ok(result)
     }
