@@ -166,6 +166,8 @@ impl ThreadObligations {
                 recipients.push(RecipientFacts::asked(to.clone(), event));
             }
         }
+        // Most threads have one, and a grown Vec has room for four.
+        recipients.shrink_to_fit();
         Self {
             root: event.seq,
             bot_call: is_bot_call_root(event),

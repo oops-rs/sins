@@ -28,7 +28,7 @@ impl TaskBoard {
     }
 
     pub fn get(&self, root: Seq) -> Option<&ThreadSummary> {
-        self.threads.get(&root)
+        self.threads.get(&root).map(Box::as_ref)
     }
 
     /// Downstream `(committee, root_seq)` when the Speaker delivered `root` across committees.
@@ -44,6 +44,7 @@ impl TaskBoard {
         self.threads
             .values()
             .chain(self.discussions.values())
+            .map(Box::as_ref)
             .filter(move |thread| {
                 &thread.from == author
                     && thread.kind == Kind::Question
@@ -61,7 +62,12 @@ impl TaskBoard {
         &self,
         keep: impl Fn(&ThreadSummary) -> bool,
     ) -> Vec<&ThreadSummary> {
-        let mut out: Vec<_> = self.threads.values().filter(|t| keep(t)).collect();
+        let mut out: Vec<_> = self
+            .threads
+            .values()
+            .map(Box::as_ref)
+            .filter(|t| keep(t))
+            .collect();
         out.sort_by_key(|t| (t.since, t.root));
         out
     }
@@ -85,6 +91,7 @@ impl TaskBoard {
                         .as_ref()
                         .is_some_and(|a| a.other_committee.is_some())
             }))
+            .map(Box::as_ref)
             .filter(|t| state.is_none_or(|s| t.state == s))
             .filter(|t| include_archived || t.state != StatusState::Archived)
             .filter(|t| before.is_none_or(|before| t.updated < before))
@@ -155,11 +162,12 @@ impl TaskBoard {
                     .any(|a| self.people.is_agent_address(a) || a.as_child().is_some()))
             || is_bot_call_root(event)
             || crate::work::is_work_root(event);
-        let agents = event
+        let mut agents: Vec<_> = event
             .to
             .iter()
             .filter_map(|a| self.people.as_agent(a).cloned())
             .collect();
+        agents.shrink_to_fit();
         let threads = if is_task {
             &mut self.threads
         } else if self.include_discussions && is_message(event) {
@@ -169,7 +177,7 @@ impl TaskBoard {
         };
         threads.insert(
             event.seq,
-            ThreadSummary {
+            Box::new(ThreadSummary {
                 root: event.seq,
                 kind: event.kind.clone(),
                 from: event.from.clone(),
@@ -215,7 +223,7 @@ impl TaskBoard {
                 next_owner: None,
                 awaiting_acceptance: false,
                 linked_downstream: None,
-            },
+            }),
         );
         if is_task {
             self.obligations

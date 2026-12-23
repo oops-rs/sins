@@ -10,8 +10,9 @@ use std::{
 
 use serde_json::json;
 use sins::{
-    Address, Administration, CommitteeId, EventId, Kind, Locator, Name, NewEvent, Principal,
-    RosterConfig, SeatedAgent, SenatorName, Seq, StatusPayload, StatusState, ThreadSummary,
+    Address, Administration, CommitteeId, EventId, Kind, Locator, Name, NewEvent, People,
+    Principal, RosterConfig, SeatedAgent, SenatorName, Seq, StatusPayload, StatusState, TaskBoard,
+    ThreadSummary,
     api::{ResolveQuery, Resolved, SetCommitteeArchive, SetCommitteeVisibility, ThreadsQuery},
     engine::{
         ApiFailure, Server, ServerConfig, TokenConfig, assembly,
@@ -29,10 +30,11 @@ type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 thread_local! {
     static ALLOCATED: Cell<usize> = const { Cell::new(0) };
+    static FREED: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Counts what each thread allocates. A test's runtime and its server run on
-/// the test's own thread, so other tests do not show.
+/// Counts what each thread allocates and frees. A test's runtime and its
+/// server run on the test's own thread, so other tests do not show.
 struct Counting;
 
 #[allow(unsafe_code)]
@@ -43,6 +45,7 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.alloc(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        FREED.with(|n| n.set(n.get() + layout.size()));
         unsafe { System.dealloc(ptr, layout) }
     }
 }
@@ -75,8 +78,8 @@ async fn request(store: &dyn LogStore, committee: &str) -> Result<Seq> {
 async fn finished(store: &dyn LogStore, committee: &str, threads: usize) -> Result {
     for _ in 0..threads {
         let root = request(store, committee).await?;
-        let answer = event(committee, "worker", Kind::Answer).in_thread(root);
-        store.append(answer).await?;
+        let answer = event(committee, "worker", Kind::Answer).to(senator("lead"));
+        store.append(answer.in_thread(root)).await?;
         let archived = json!(StatusPayload::new(StatusState::Archived));
         let status = event(committee, "lead", Kind::Status).in_thread(root);
         store
@@ -273,6 +276,26 @@ async fn finished_threads_are_not_copied() -> Result {
     for (i, what) in names.into_iter().enumerate() {
         assert_level(what, [costs[0][i], costs[1][i]]);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_finished_thread_takes_little_more_than_its_summary() -> Result {
+    const THREADS: usize = 4000;
+    let store = MemoryStore::new();
+    finished(&store, "ios", THREADS).await?;
+    let events = store.read(&at("ios"), Seq(0), THREADS * 3).await?;
+    let (allocated, freed) = (ALLOCATED.get(), FREED.get());
+    let mut board = TaskBoard::new(People::default());
+    for event in &events {
+        board.observe(event);
+    }
+    let live = (ALLOCATED.get() - allocated) - (FREED.get() - freed);
+    assert_eq!(board.threads(Some(StatusState::Archived)).len(), THREADS);
+    // About 700 bytes of text, obligations and map slots besides. Empty slots
+    // for summaries, recipients or addressed people take 400 to 1700 more.
+    let (each, most) = (live / THREADS, size_of::<ThreadSummary>() + 900);
+    assert!(each < most, "{each} bytes a thread, expected under {most}");
     Ok(())
 }
 
