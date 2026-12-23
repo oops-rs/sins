@@ -56,12 +56,16 @@ struct Faulty {
     go_on: Notify,
     /// How often a log or the registry was read.
     reads: AtomicUsize,
+    /// How often every mandate was read.
+    mandate_scans: AtomicUsize,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum At {
     /// After reading one mandate.
     Mandate,
+    /// Before storing a new mandate.
+    NewMandate,
     /// Before storing which committees a secretary covers.
     Scope,
     /// Before writing a secretary's appointment to a log.
@@ -78,6 +82,7 @@ impl Faulty {
             held: Default::default(),
             go_on: Default::default(),
             reads: Default::default(),
+            mandate_scans: Default::default(),
         })
     }
 
@@ -194,6 +199,9 @@ impl LogStore for Faulty {
     }
     async fn registry(&self, prefix: &str) -> Stored<Vec<(String, serde_json::Value)>> {
         self.reads.fetch_add(1, Relaxed);
+        if "joint:".starts_with(prefix) {
+            self.mandate_scans.fetch_add(1, Relaxed);
+        }
         self.inner.registry(prefix).await
     }
     async fn registry_value(&self, key: &str) -> Stored<Option<serde_json::Value>> {
@@ -208,6 +216,9 @@ impl LogStore for Faulty {
         self.inner.registry_slots(prefix, limit).await
     }
     async fn insert_registry(&self, key: &str, value: serde_json::Value) -> Stored<bool> {
+        if key.starts_with("joint:") {
+            self.pause(At::NewMandate).await;
+        }
         self.inner.insert_registry(key, value).await
     }
     async fn bind_registry(&self, entries: &[(String, serde_json::Value)]) -> Stored<bool> {
@@ -456,7 +467,7 @@ impl Senate {
     /// The copy of `sent` that `committee` received.
     async fn delivered(&self, committee: &str, sent: &Event) -> Result<Option<Event>> {
         Ok(self.events(committee).await?.into_iter().find(|e| {
-            e.kind == Kind::Request
+            e.kind == sent.kind
                 && Origin::of(e).is_some_and(|o| {
                     o.thread == sent.seq && o.locator.committee() == Some(&sent.committee)
                 })
@@ -1692,6 +1703,107 @@ async fn a_mandate_keeps_its_old_rule_while_the_switch_is_off() -> Result {
     let before = s.events("web").await?.len();
     assert_eq!(s.send(handed).await?, sent);
     assert_eq!(s.events("web").await?.len(), before);
+    Ok(())
+}
+
+fn all() -> serde_json::Value {
+    serde_json::json!({"participants": "all"})
+}
+
+/// Goes to the desk unless a mandate for all members covers it.
+fn asking(kind: Kind) -> NewEvent {
+    NewEvent::new(at("ios"), kind, senator("worker"), "what now?")
+        .with_meta(meta::INTENDED, "web::senator::next".into())
+}
+
+#[tokio::test]
+async fn ended_mandates_are_not_read_for_each_message() -> Result {
+    let store = Faulty::over(memory());
+    let s = chaired(store.clone()).await?;
+    for n in 0..20 {
+        mandate(&s, &format!("a{n}"), all()).await?;
+        dissolve(&s, &format!("a{n}")).await?;
+    }
+    mandate(&s, "open", all()).await?;
+    let first = s.send(asking(Kind::Question)).await?;
+    assert!(s.delivered("web", &first).await?.is_some());
+    store.mandate_scans.store(0, Relaxed);
+    for on in [true, false] {
+        s.1.set_appointed_authority(on).await?;
+        for kind in [Kind::Question, Kind::Note, Kind::Request] {
+            let sent = s.send(asking(kind)).await?;
+            assert!(s.delivered("web", &sent).await?.is_some());
+        }
+    }
+    assert_eq!(store.mandate_scans.load(Relaxed), 0);
+
+    // A change counts at once, and what was delivered can still be repeated.
+    let question = asking(Kind::Question);
+    let sent = s.send(question.clone()).await?;
+    dissolve(&s, "open").await?;
+    let before = s.events("web").await?.len();
+    assert_eq!(s.send(question).await?, sent);
+    assert_eq!(s.send(asking(Kind::Note)).await?.to, [Address::Speaker]);
+    assert_eq!(s.events("web").await?.len(), before);
+    mandate(&s, "again", all()).await?;
+    let sent = s.send(asking(Kind::Note)).await?;
+    assert!(s.delivered("web", &sent).await?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_end_written_to_the_store_itself_counts_too() -> Result {
+    let store = memory();
+    let s = chaired(store.clone()).await?;
+    for name in ["m1", "m2"] {
+        mandate(&s, name, all()).await?;
+    }
+    for (on, kind) in [
+        (true, Kind::Request),
+        (false, Kind::Request),
+        (true, Kind::Note),
+    ] {
+        s.1.set_appointed_authority(on).await?;
+        let sent = s.send(asking(kind)).await?;
+        assert!(s.delivered("web", &sent).await?.is_some());
+    }
+    for name in ["m1", "m2"] {
+        let key = format!("joint:{name}");
+        let mut row = store.registry_value(&key).await?.unwrap();
+        row["expires_at"] = serde_json::json!(Utc::now());
+        store.put_registry(&key, Some(row)).await?;
+        for (on, kind) in [
+            (true, Kind::Request),
+            (false, Kind::Request),
+            (true, Kind::Note),
+        ] {
+            s.1.set_appointed_authority(on).await?;
+            let sent = s.send(asking(kind)).await?;
+            let copy = s.delivered("web", &sent).await?;
+            assert_eq!(copy.is_some(), name == "m1", "after {name}, on: {on}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_mandate_whose_caller_went_away_is_still_seen() -> Result {
+    let store = Faulty::over(memory());
+    let s = chaired(store.clone()).await?;
+    let none = s.send(asking(Kind::Note)).await?;
+    assert_eq!(none.to, [Address::Speaker]);
+    *store.hold.lock().unwrap() = Some(At::NewMandate);
+    tokio::select! {
+        opened = mandate(&s, "late", all()) => panic!("not held: {opened:?}"),
+        () = store.held.notified() => {}
+    }
+    // The write is under way. A message now waits for it.
+    let release = async {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        store.go_on.notify_one();
+    };
+    let (sent, ()) = tokio::join!(s.send(asking(Kind::Note)), release);
+    assert!(s.delivered("web", &sent?).await?.is_some());
     Ok(())
 }
 

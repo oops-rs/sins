@@ -137,17 +137,12 @@ pub async fn dissolve(
         )));
     }
     let _guard = hub.joint_gate.lock().await;
-    let mut joint = hub
-        .joints()
-        .await?
-        .into_iter()
-        .find(|j| j.mandate.name == name)
-        .ok_or_else(|| {
-            ApiFailure::not_found(
-                hub.locale()
-                    .pick("找不到联席委员会。", "Joint committee not found."),
-            )
-        })?;
+    let mut joint = hub.joint(&name).await?.ok_or_else(|| {
+        ApiFailure::not_found(
+            hub.locale()
+                .pick("找不到联席委员会。", "Joint committee not found."),
+        )
+    })?;
     let newly = joint.dissolved_at.is_none();
     joint.dissolved_at.get_or_insert_with(Utc::now);
     hub.save_joint(&joint).await?;

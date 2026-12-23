@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A message between committees no longer reads every standing mandate ever stored. The server keeps those that have not ended in memory and reads them again after one is opened or dissolved. It still confirms the one it uses in the store. Stored data is unchanged.
+
 ## 0.6.1 (2026-12-23)
 
 No API or stored format changes since 0.6.0.
