@@ -1,4 +1,13 @@
 use super::{ServerHub, finish, log_error};
+#[cfg(feature = "host")]
+use crate::{
+    Address, EventId, NewEvent,
+    conference::Unrecorded,
+    engine::{
+        auth::consequence,
+        hub::closings::{Outcome, Turn},
+    },
+};
 use crate::{
     CommitteeId, HubError, Kind, engine::registry, joint::JointCommittee, storage::LogError,
 };
@@ -122,9 +131,23 @@ impl ServerHub {
         Arc::new(self.joint_gate.clone().lock_owned().await)
     }
 
+    /// Store what a call decided under `gate`. A mandate that will owe a
+    /// note is marked for the server before the write, which is why a lost
+    /// answer or a caller that goes away needs no restart.
+    pub(crate) async fn save_joint(
+        &self,
+        gate: &super::DecisionGuard,
+        joint: &JointCommittee,
+    ) -> Result<(), HubError> {
+        if !joint.owed.is_empty() {
+            self.mark_mandate(&joint.mandate.name);
+        }
+        self.store_joint(gate, joint).await
+    }
+
     /// Store what `gate` orders. The write keeps `gate` until it is done,
     /// also when its caller goes away, so the next change reads this one.
-    pub(crate) async fn save_joint(
+    async fn store_joint(
         &self,
         gate: &super::DecisionGuard,
         joint: &JointCommittee,
@@ -139,5 +162,138 @@ impl ServerHub {
             store.put_registry(&key, Some(value)).await
         })
         .await
+    }
+
+    /// The mandates that owe a note, for the start of the server.
+    pub(super) async fn mandates_owing(&self) -> Result<Vec<CommitteeId>, HubError> {
+        Ok(self
+            .joints()
+            .await?
+            .into_iter()
+            .filter(|joint| !joint.owed.is_empty())
+            .map(|joint| joint.mandate.name)
+            .collect())
+    }
+
+    /// Write the note of a dissolution to each member committee that is
+    /// still owed it, as the server. Returns the mandate as stored
+    /// afterwards, and whether the result of a write is unknown, in which
+    /// case the mandate still owes it. `None`: there is no such mandate. See
+    /// [`crate::engine::hub::closings`] for the steps and the locks.
+    async fn settle_mandate(
+        &self,
+        name: &CommitteeId,
+        turn: Option<Turn<'_>>,
+    ) -> Result<Option<(JointCommittee, bool)>, HubError> {
+        consequence(async {
+            let _turn = self.closings.turn(turn).await;
+            let gate = self.joint_lock().await;
+            let Some(joint) = self.joint(name).await? else {
+                return Ok(None);
+            };
+            drop(gate);
+            let Some(body) = joint.roll_up(joint.summary.as_deref(), self.locale()) else {
+                return Ok(Some((joint, false)));
+            };
+            if joint.owed.is_empty() {
+                return Ok(Some((joint, false)));
+            }
+            let ended = joint
+                .dissolved_at
+                .map_or(0, |t| t.timestamp_millis().cast_unsigned());
+            // The note's text and ID follow from the record, so writing it
+            // again stores nothing new. One committee that does not answer
+            // costs one timeout, however many there are.
+            let notes = joint.owed.iter().map(|committee| {
+                let note = NewEvent::new(committee.clone(), Kind::Note, Address::Speaker, &body)
+                    .with_id(EventId::derived(
+                        ended,
+                        &format!("joint-dissolved:{name}:{committee}"),
+                    ));
+                async move { self.settle_owed(&note).await }
+            });
+            let outcomes = futures::future::join_all(notes).await;
+
+            let gate = self.joint_lock().await;
+            let Some(mut stored) = self.joint(name).await? else {
+                return Ok(None);
+            };
+            let (mut changed, mut unknown) = (false, false);
+            for (committee, outcome) in joint.owed.iter().zip(outcomes) {
+                if let Outcome::Unknown(error) = &outcome {
+                    tracing::warn!(%committee, joint = %name, %error, "closings: a mandate still owes its note");
+                    unknown = true;
+                    continue;
+                }
+                changed = true;
+                stored.owed.retain(|owed| owed != committee);
+                if let Outcome::Refused(reason) = outcome {
+                    tracing::warn!(%committee, joint = %name, "the note of the dissolution was refused: {reason}");
+                    stored.unrecorded.push(Unrecorded {
+                        committee: committee.clone(),
+                        reason,
+                    });
+                }
+            }
+            if changed {
+                self.store_joint(&gate, &stored).await?;
+            }
+            Ok(Some((stored, unknown)))
+        })
+        .await
+    }
+
+    /// Let go of the gate, then write the notes a stored dissolution owes and
+    /// answer with the mandate as it stands then. The end is stored, so a
+    /// note that could not be written is no error: the mandate lists it as
+    /// owed and the task goes on.
+    pub(crate) async fn conclude_mandate(
+        &self,
+        gate: super::DecisionGuard,
+        joint: JointCommittee,
+    ) -> JointCommittee {
+        if joint.owed.is_empty() {
+            return joint;
+        }
+        // Never wait for the closings lock while holding a gate.
+        let turn = self.closings.take();
+        drop(gate);
+        let name = &joint.mandate.name;
+        match self.settle_mandate(name, turn).await {
+            Ok(Some((stored, unknown))) => {
+                if unknown {
+                    self.mark_mandate(name);
+                }
+                stored
+            }
+            Ok(None) => joint,
+            Err(error) => {
+                tracing::warn!(joint = %name, %error, "closings: a mandate still owes its note");
+                self.mark_mandate(name);
+                joint
+            }
+        }
+    }
+
+    /// One look by the task. Whether the mandate needs another: the result
+    /// of a write is unknown, or the record could not be read or stored.
+    pub(super) async fn look_at_mandate(&self, name: &CommitteeId) -> bool {
+        // Under the gate and without the lock, as for a room.
+        let owes = async {
+            let _gate = self.joint_lock().await;
+            Ok(self.joint(name).await?.is_some_and(|j| !j.owed.is_empty()))
+        };
+        let settled = match owes.await {
+            Ok(true) => self.settle_mandate(name, None).await,
+            Ok(false) => return false,
+            Err(error) => Err(error),
+        };
+        match settled {
+            Ok(settled) => settled.is_some_and(|(_, unknown)| unknown),
+            Err(error) => {
+                tracing::warn!(joint = %name, %error, "closings: a mandate still owes its note");
+                true
+            }
+        }
     }
 }

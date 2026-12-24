@@ -23,8 +23,6 @@
 //! ([`Closings::take`]), and the task looks at a marked record under the gate
 //! before it asks for the lock. Whoever comes second finds nothing owed.
 
-#![expect(dead_code, reason = "mandates use the rest in the next change")]
-
 use std::{sync::Arc, time::Duration};
 
 use super::{ServerHub, log_error};
@@ -110,6 +108,9 @@ impl ServerHub {
         for room in self.rooms_owing().await? {
             self.mark_room(&room);
         }
+        for mandate in self.mandates_owing().await? {
+            self.mark_mandate(&mandate);
+        }
         Ok(())
     }
 
@@ -125,8 +126,11 @@ impl ServerHub {
                 again.push((true, room));
             }
         }
-        // Mandates are not marked yet.
-        self.closings.mandates.take();
+        for mandate in self.closings.mandates.take() {
+            if self.look_at_mandate(&mandate).await {
+                again.push((false, mandate));
+            }
+        }
         again
     }
 

@@ -1,7 +1,7 @@
 use super::{ApiFailure, Context, Person};
-use crate::engine::hub::ServerHub;
+use crate::engine::auth::admit;
 use crate::{
-    Address, CommitteeId, EventId, Kind, NewEvent,
+    Address, CommitteeId,
     joint::{JointCommittee, JointDissolve, JointInfo, JointMandate},
 };
 use chrono::Utc;
@@ -25,26 +25,6 @@ fn person_at_desk(state: &Context, person: &Person) -> Result<(), ApiFailure> {
             "请由 Speaker 本人通过受信任的守护进程确认。",
             "The human Speaker must confirm through the trusted daemon.",
         )))
-    }
-}
-
-async fn roll_up(hub: &ServerHub, joint: &JointCommittee, summary: Option<&str>) {
-    let Some(body) = joint.roll_up(summary, hub.locale()) else {
-        return;
-    };
-    let ended = joint
-        .dissolved_at
-        .map_or(0, |t| t.timestamp_millis().cast_unsigned());
-    for committee in &joint.mandate.committees {
-        let note = NewEvent::new(committee.clone(), Kind::Note, Address::Speaker, &body).with_id(
-            EventId::derived(
-                ended,
-                &format!("joint-dissolved:{}:{committee}", joint.mandate.name),
-            ),
-        );
-        if let Err(error) = hub.append(note).await {
-            tracing::warn!(%committee, joint = %joint.mandate.name, "joint roll-up note not recorded: {error}");
-        }
     }
 }
 
@@ -108,6 +88,9 @@ pub async fn open(
         created_at,
         expires_at,
         dissolved_at: None,
+        summary: None,
+        owed: vec![],
+        unrecorded: vec![],
     };
     if !hub.insert_joint(&joint).await? {
         return Err(ApiFailure::conflict(hub.locale().pick(
@@ -143,11 +126,26 @@ pub async fn dissolve(
                 .pick("找不到联席委员会。", "Joint committee not found."),
         )
     })?;
-    let newly = joint.dissolved_at.is_none();
-    joint.dissolved_at.get_or_insert_with(Utc::now);
-    hub.save_joint(&gate, &joint).await?;
-    if newly {
-        roll_up(hub, &joint, summary.as_deref()).await;
+    // Once the end is stored, writing its notes belongs to the server, so
+    // this is the last look at who is asking.
+    admit(hub).await?;
+    let changed = if joint.dissolved_at.is_none() {
+        joint.dissolved_at = Some(Utc::now());
+        joint.summary = summary.filter(|s| !s.trim().is_empty());
+        joint.owed = joint.mandate.committees.clone();
+        true
+    } else {
+        // The first outcome stands. A person who asks again has the notes
+        // that a committee refused tried once more, which the server does
+        // not do by itself.
+        let refused = std::mem::take(&mut joint.unrecorded);
+        joint
+            .owed
+            .extend(refused.iter().map(|r| r.committee.clone()));
+        !refused.is_empty()
+    };
+    if changed {
+        hub.save_joint(&gate, &joint).await?;
     }
-    Ok(joint.info(Utc::now()))
+    Ok(hub.conclude_mandate(gate, joint).await.info(Utc::now()))
 }

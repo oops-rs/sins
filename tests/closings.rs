@@ -1410,7 +1410,8 @@ async fn notes(w: &World, committee: &str) -> Result<Vec<String>> {
 /// stands with no note, or is dissolved with one note, and the outcome in
 /// it, in each member committee.
 async fn mandate_faults(w: &World) -> Result<Vec<String>> {
-    let dissolved = !w.stored("joint:migrate").await?["dissolved_at"].is_null();
+    let record = w.stored("joint:migrate").await?;
+    let dissolved = !record["dissolved_at"].is_null();
     let mut faults = Vec::new();
     for committee in ["ios", "web"] {
         let notes = notes(w, committee).await?;
@@ -1423,26 +1424,48 @@ async fn mandate_faults(w: &World) -> Result<Vec<String>> {
             (true, more) => faults.push(format!("{committee}: {} notes", more.len())),
         }
     }
+    let left = record["owed"].as_array().map_or(0, Vec::len);
+    if faults.is_empty() && left > 0 {
+        faults.push(format!("all written, {left} still marked as owed"));
+    }
     Ok(faults)
 }
 
 async fn mandate_faults_soon(w: &World) -> Result<Vec<String>> {
-    let until = tokio::time::Instant::now() + grace();
+    let end = tokio::time::Instant::now() + grace();
     loop {
         let faults = mandate_faults(w).await?;
-        if faults.is_empty() || tokio::time::Instant::now() >= until {
+        if faults.is_empty() || tokio::time::Instant::now() >= end {
             return Ok(faults);
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
-/// A dissolution makes three writes: the mandate, then a note for each
-/// member committee. Cut it at each, stored or not, and report what each cut
-/// leaves behind after `then`.
+async fn mandate_faults_after_a_turn(w: &World) -> Result<Vec<String>> {
+    w.turn().await;
+    mandate_faults_soon(w).await
+}
+
+/// How many writes a dissolution makes when nothing fails: the mandate, a
+/// note for each member committee, and since 0.6.2 the mandate again.
+async fn writes_of_a_dissolution(backing: Backing) -> Result<i64> {
+    let w = World::open(backing).await?;
+    open_mandate(&w, json!({})).await?;
+    let before = w.store.writes.load(SeqCst);
+    dissolve(&w).await?;
+    assert_eq!(mandate_faults(&w).await?, [""; 0]);
+    let writes = w.store.writes.load(SeqCst) - before;
+    w.stop().await?;
+    Ok(writes as i64)
+}
+
+/// Cut a dissolution at each of its writes, stored or not, and report what
+/// each cut leaves behind after `then`.
 async fn cut_each_write_of_a_dissolution(then: Then, backing: Backing) -> Result<Vec<String>> {
+    let writes = writes_of_a_dissolution(backing).await?;
     let mut report = Vec::new();
-    for at in 0..3 {
+    for at in 0..writes {
         for stored in [false, true] {
             let mut w = World::open(backing).await?;
             open_mandate(&w, json!({})).await?;
@@ -1464,14 +1487,14 @@ async fn cut_each_write_of_a_dissolution(then: Then, backing: Backing) -> Result
                 }
                 Then::Alone => {
                     w.store.heal();
-                    mandate_faults_soon(&w).await?
+                    mandate_faults_after_a_turn(&w).await?
                 }
             };
             if !faults.is_empty() {
                 let stored = if stored { "stored" } else { "not stored" };
                 let answer = if answer.is_ok() { "ok" } else { "an error" };
                 report.push(format!(
-                    "{then:?}, write {at} of 3 {stored}, answered {answer}: {faults:?}"
+                    "{then:?}, write {at} of {writes} {stored}, answered {answer}: {faults:?}"
                 ));
             }
             w.stop().await?;
@@ -1482,9 +1505,8 @@ async fn cut_each_write_of_a_dissolution(then: Then, backing: Backing) -> Result
 
 /// Whether the person repeats the call or the server starts again, each
 /// committee has to end up with its note, and the outcome the person gave in
-/// it.
+/// it. On 0.6.2 a note that was not written the first time never is.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "fails on 0.6.2: a note that was not written the first time is never written"]
 async fn no_cut_leaves_a_dissolution_without_its_notes() {
     on_both(async |backing| {
         let mut report = Vec::new();
@@ -1499,7 +1521,6 @@ async fn no_cut_leaves_a_dissolution_without_its_notes() {
 
 /// The same cuts on a server that keeps running, with nobody calling again.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "fails on 0.6.2: a running server writes no note on its own"]
 async fn no_cut_leaves_a_dissolution_without_its_notes_while_the_server_runs() {
     on_both(async |backing| {
         let report = cut_each_write_of_a_dissolution(Then::Alone, backing).await?;
@@ -1509,21 +1530,23 @@ async fn no_cut_leaves_a_dissolution_without_its_notes_while_the_server_runs() {
     .await;
 }
 
-/// Nothing fails. The person's client goes away while one of the three
-/// writes is on its way.
+/// Nothing fails. The person's client goes away while one of the writes is
+/// on its way, the first of them being the mandate's own. Nobody calls again
+/// and nobody tells the server to look. On 0.6.2 the notes are written in
+/// the caller's task and stop with it.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "fails on 0.6.2: the notes are written in the caller's task and stop with it"]
 async fn a_caller_that_leaves_does_not_leave_a_dissolution_without_its_notes() {
     on_both(async |backing| {
+        let writes = writes_of_a_dissolution(backing).await?;
         let mut report = Vec::new();
-        for at in 0..3 {
+        for at in 0..writes {
             let w = World::open(backing).await?;
             open_mandate(&w, json!({})).await?;
             w.store.hold(at);
             w.leave(dissolve(&w)).await?;
             let faults = mandate_faults_soon(&w).await?;
             if !faults.is_empty() {
-                report.push(format!("left at write {at} of 3: {faults:?}"));
+                report.push(format!("left at write {at} of {writes}: {faults:?}"));
             }
             w.stop().await?;
         }
@@ -1533,47 +1556,70 @@ async fn a_caller_that_leaves_does_not_leave_a_dissolution_without_its_notes() {
     .await;
 }
 
-/// One committee's log fails once. The call answers as if nothing had
-/// happened, and neither a repeat nor a restart writes the note.
+/// The mandate is stored as dissolved and only that answer is lost: the
+/// person gets an error and does not call again, nothing else fails, and
+/// nobody tells the server to look. The mandate was marked before that save,
+/// so the server writes the notes.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "fails on 0.6.2: the failure is a warning in the server's log and nothing else"]
-async fn a_note_that_failed_is_written_later() {
+async fn a_dissolution_whose_answer_was_lost_is_finished_without_a_call() {
     on_both(async |backing| {
-        let mut w = World::open(backing).await?;
+        let w = World::open(backing).await?;
         open_mandate(&w, json!({})).await?;
-        *w.store.down.lock().unwrap() = Some("web".parse()?);
-        let answer = dissolve(&w).await;
-        // What 0.6.2 does: the person is told that all is well.
-        assert!(answer.is_ok(), "{answer:?}");
-        assert_eq!(mandate_faults(&w).await?, ["web: no note"]);
-        w.store.heal();
-        let mut faults = Vec::new();
-        dissolve(&w).await?;
-        if !mandate_faults(&w).await?.is_empty() {
-            faults.push("a repeat does not write it");
-        }
-        w.restart().await?;
-        if !mandate_faults_soon(&w).await?.is_empty() {
-            faults.push("a restart does not write it");
-        }
-        assert!(faults.is_empty(), "{faults:?}");
+        w.store.lose_the_answer_of(0);
+        assert!(dissolve(&w).await.is_err());
+        assert_eq!(mandate_faults_soon(&w).await?, [""; 0]);
         w.stop().await
     })
     .await;
 }
 
-/// The mandate has to keep what the person said and what it still owes, and
-/// the list has to show it.
+/// One committee's log fails. The dissolution stands and is answered, and
+/// the answer says which note is owed. A repeat writes it, and so does the
+/// server. On 0.6.2 the failure is a warning in the server's log and nothing
+/// else.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "fails on 0.6.2: the outcome is not stored and nothing says that notes are owed"]
+async fn a_note_that_failed_is_written_later() {
+    on_both(async |backing| {
+        for by_repeat in [true, false] {
+            let w = World::open(backing).await?;
+            open_mandate(&w, json!({})).await?;
+            *w.store.down.lock().unwrap() = Some("web".parse()?);
+            let answer = dissolve(&w).await?;
+            assert_eq!(mandate_faults(&w).await?, ["web: no note"]);
+            let mut faults = Vec::new();
+            if answer["owed"] != json!(["web"]) {
+                faults.push(format!("the answer shows owed: {}", answer["owed"]));
+            }
+            w.store.heal();
+            let left = if by_repeat {
+                dissolve(&w).await?;
+                mandate_faults(&w).await?
+            } else {
+                mandate_faults_after_a_turn(&w).await?
+            };
+            if !left.is_empty() {
+                let who = if by_repeat { "a repeat" } else { "the server" };
+                faults.push(format!("{who} does not write it: {left:?}"));
+            }
+            assert!(faults.is_empty(), "{faults:#?}");
+            w.stop().await?;
+        }
+        Ok(())
+    })
+    .await;
+}
+
+/// The mandate has to keep what the person said and what it still owes, and
+/// the list has to show it. On 0.6.2 the outcome is not stored and nothing
+/// says that notes are owed.
+#[tokio::test(flavor = "multi_thread")]
 async fn an_owed_dissolution_keeps_its_outcome_and_shows_in_the_list() {
     on_both(async |backing| {
         let w = World::open(backing).await?;
         open_mandate(&w, json!({})).await?;
-        // The mandate is stored, and the process ends before the first note.
+        // The mandate is stored and no note can be written.
         w.store.cut(1, false);
         let _ = dissolve(&w).await;
-        w.store.heal();
         let record = w.stored("joint:migrate").await?;
         assert!(!record["dissolved_at"].is_null());
         let mut faults = Vec::new();
@@ -1581,10 +1627,15 @@ async fn an_owed_dissolution_keeps_its_outcome_and_shows_in_the_list() {
             faults.push("the record does not hold the outcome".to_owned());
         }
         let shown = listed(&w).await?;
-        if shown["owed"] != json!(["ios", "web"]) {
-            faults.push(format!("the list shows owed: {}", shown["owed"]));
+        if shown["owed"] != json!(["ios", "web"]) || shown["summary"] != OUTCOME {
+            faults.push(format!("the list shows {shown}"));
         }
         assert!(faults.is_empty(), "{faults:#?}");
+        // Once the notes are written the mandate keeps only the outcome.
+        w.store.heal();
+        assert_eq!(mandate_faults_after_a_turn(&w).await?, [""; 0]);
+        let shown = listed(&w).await?;
+        assert!(shown["owed"].is_null() && shown["summary"] == OUTCOME);
         w.stop().await
     })
     .await;
@@ -1592,25 +1643,33 @@ async fn an_owed_dissolution_keeps_its_outcome_and_shows_in_the_list() {
 
 /// An archived committee takes no new thread, so it refuses the note. The
 /// other committee still gets its note, and the mandate says which one did
-/// not.
+/// not. The server does not try that note again, also once the committee is
+/// open again. The person who repeats the dissolution has it tried once more.
+/// On 0.6.2 the refusal is a warning in the server's log and nothing else.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "fails on 0.6.2: the refusal is a warning in the server's log and nothing else"]
 async fn a_note_refused_by_an_archived_committee_is_reported() {
     on_both(async |backing| {
-        let w = World::open(backing).await?;
+        let mut w = World::open(backing).await?;
         open_mandate(&w, json!({})).await?;
         w.archive("web", true).await?;
         let answer = dissolve(&w).await?;
-        // What 0.6.2 does already: the other committee gets its note.
         assert_eq!(notes(&w, "ios").await?.len(), 1);
         assert!(notes(&w, "web").await?.is_empty());
         let mut faults = Vec::new();
         for (view, info) in [("answer", answer), ("list", listed(&w).await?)] {
-            if !info["unrecorded"].to_string().contains("web") {
-                faults.push(format!("the {view} does not say that web holds no note"));
+            if info["unrecorded"][0]["committee"] != "web" || !info["owed"].is_null() {
+                faults.push(format!("the {view} does not say that web refused: {info}"));
             }
         }
         assert!(faults.is_empty(), "{faults:#?}");
+        w.archive("web", false).await?;
+        w.turn().await;
+        w.restart().await?;
+        w.turn().await;
+        assert!(notes(&w, "web").await?.is_empty(), "the server tried again");
+        let answer = dissolve(&w).await?;
+        assert!(answer["unrecorded"].is_null(), "{answer}");
+        assert_eq!(mandate_faults(&w).await?, [""; 0]);
         w.stop().await
     })
     .await;
@@ -1633,16 +1692,17 @@ async fn a_dissolved_name_is_not_used_again() {
     .await;
 }
 
-/// What 0.6.2 does when a mandate runs out: nothing is written. A person
+/// A mandate that runs out gets no note: nobody gave an outcome. A person
 /// who dissolves it afterwards gets the notes, dated when they did.
 #[tokio::test(flavor = "multi_thread")]
-async fn probe_an_expired_mandate_gets_no_note_until_it_is_dissolved() {
+async fn an_expired_mandate_gets_no_note_until_it_is_dissolved() {
     on_both(async |backing| {
         let mut w = World::open(backing).await?;
         open_mandate(&w, json!({ "ttl_secs": 1 })).await?;
         tokio::time::sleep(Duration::from_millis(1_100)).await;
         assert_eq!(listed(&w).await?["status"], "expired");
         w.restart().await?;
+        w.turn().await;
         assert_eq!(listed(&w).await?["status"], "expired");
         for committee in ["ios", "web"] {
             assert!(notes(&w, committee).await?.is_empty());
@@ -1656,28 +1716,125 @@ async fn probe_an_expired_mandate_gets_no_note_until_it_is_dissolved() {
     .await;
 }
 
-/// The reader of a mandate is the one 0.6.2 has. It takes a record with
-/// fields it does not know. When it dissolves that mandate again it stores
-/// the record without them.
+/// A mandate that 0.6.2 dissolved has no outcome and no list of what is
+/// owed in its record. It is left as it is: no note is made up for it at a
+/// start or when the dissolution is repeated.
 #[tokio::test(flavor = "multi_thread")]
-async fn probe_a_mandate_with_unknown_fields_loads_and_loses_them_when_stored() {
+async fn a_mandate_dissolved_before_the_upgrade_is_left_as_it_is() {
     on_both(async |backing| {
-        let w = World::open(backing).await?;
+        let mut w = World::open(backing).await?;
         open_mandate(&w, json!({})).await?;
-        dissolve(&w).await?;
         let mut record = w.stored("joint:migrate").await?;
-        record["summary"] = json!(OUTCOME);
-        record["owed"] = json!(["web"]);
+        record["dissolved_at"] = json!(Utc::now());
         w.log
             .put_registry("joint:migrate", Some(record.clone()))
             .await?;
-        assert_eq!(listed(&w).await?["status"], "dissolved");
-        // A client built on 0.6.2 reads an answer with fields it does not know.
-        record["status"] = json!("dissolved");
-        serde_json::from_value::<sins::joint::JointInfo>(record)?;
-        assert!(w.stored("joint:migrate").await?["owed"].is_array());
+        w.restart().await?;
+        w.turn().await;
+        let info = dissolve(&w).await?;
+        assert_eq!(info["status"], "dissolved");
+        assert!(info["owed"].is_null() && info["summary"].is_null());
+        assert_eq!(w.stored("joint:migrate").await?, record);
+        for committee in ["ios", "web"] {
+            assert!(notes(&w, committee).await?.is_empty());
+        }
+        w.stop().await
+    })
+    .await;
+}
+
+// ---- C. The task -----------------------------------------------------------
+
+/// With nothing owed the server reads each kind of record once at its
+/// start. After that it reads and writes nothing for them.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_server_reads_and_writes_nothing_for_closings() {
+    on_both(async |backing| {
+        let mut w = World::open(backing).await?;
+        let id = room(&w).await?;
+        adjourn(&w, &id).await?;
+        open_mandate(&w, json!({})).await?;
         dissolve(&w).await?;
-        assert!(w.stored("joint:migrate").await?["owed"].is_null());
+        let scans = |w: &World| (w.store.reads("conference:"), w.store.reads("joint:"));
+        let before = scans(&w);
+        w.restart().await?;
+        until("the server reads what is owed at its start", async || {
+            Ok(scans(&w) == (before.0 + 1, before.1 + 1))
+        })
+        .await?;
+        let reads = w.store.reads.lock().unwrap().clone();
+        let writes = w.store.writes.load(SeqCst);
+        let handed = w.store.appended.lock().unwrap().len();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(*w.store.reads.lock().unwrap(), reads);
+        assert_eq!(w.store.writes.load(SeqCst), writes);
+        assert_eq!(w.store.appended.lock().unwrap().len(), handed);
+        w.stop().await
+    })
+    .await;
+}
+
+/// A record is marked before the save that would make it owe something. If
+/// that save is not stored, the mark costs the task one read of the record
+/// and nothing else.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mark_whose_save_was_not_stored_costs_one_read() {
+    on_both(async |backing| {
+        let w = World::open(backing).await?;
+        let id = room(&w).await?;
+        let key = room_key(&id);
+        let (reads, writes) = (w.store.reads(&key), w.store.writes.load(SeqCst));
+        let handed = w.store.appended.lock().unwrap().len();
+        w.store.cut(0, false);
+        assert!(adjourn(&w, &id).await.is_err());
+        // The call read the room once, and the task once.
+        until("the task looks at the room", async || {
+            Ok(w.store.reads(&key) == reads + 2)
+        })
+        .await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(w.store.reads(&key), reads + 2);
+        assert_eq!(w.store.writes.load(SeqCst), writes + 1);
+        assert_eq!(w.store.appended.lock().unwrap().len(), handed);
+        assert_eq!(w.stored(&key).await?["state"], "in_session");
+        w.stop().await
+    })
+    .await;
+}
+
+/// A call and the task look at the same record. One of them writes: each
+/// record is handed to its log once, and the end is stored twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_and_the_task_write_each_record_once() {
+    on_both(async |backing| {
+        let w = World::open(backing).await?;
+        for (close, writes) in [(Close::Adjourn, 7), (Close::LastApproval, 9)] {
+            for _ in 0..4 {
+                let id = close.ready(&w).await?;
+                let before = w.store.writes.load(SeqCst);
+                close.call(&w, &id).await?;
+                // The task has its look, and one more.
+                w.turn().await;
+                until("the task looks at the room", async || {
+                    Ok(w.store.reads(&room_key(&id)) >= 4)
+                })
+                .await?;
+                assert_eq!(room_faults(&w, &id).await?, [""; 0]);
+                assert_eq!(w.store.writes.load(SeqCst) - before, writes, "{close:?}");
+            }
+        }
+        open_mandate(&w, json!({})).await?;
+        let before = w.store.writes.load(SeqCst);
+        dissolve(&w).await?;
+        w.turn().await;
+        until("the task looks at the mandate", async || {
+            Ok(w.store.reads("joint:migrate") >= 4)
+        })
+        .await?;
+        assert_eq!(w.store.writes.load(SeqCst) - before, 4);
+        let appended = w.store.appended.lock().unwrap().clone();
+        let once: BTreeSet<_> = appended.iter().collect();
+        assert_eq!(once.len(), appended.len(), "a record was handed over twice");
         w.stop().await
     })
     .await;
