@@ -247,6 +247,47 @@ take turns on one SQLite file: a run that 0.6.2 dispatched is completed here,
 0.6.2 starts a run over a staged entry and removes the field, and a staged
 entry that 0.6.2 only read is finished here and its run completed by 0.6.2.
 
+### Closing records
+
+After 0.6.2, the registry entry of a conference (`conference:<id>`) can hold
+`refused`, and that of a joint mandate (`joint:<name>`) can hold `summary`,
+`owed` and `unrecorded`. They say which records of an adjournment or a
+dissolution a committee's log does not hold. `refused`, `owed` and `unrecorded`
+are left out when empty, and `summary` is kept once a person gave an outcome.
+No SQLite migration is needed and the log format is unchanged: the records are
+the same events under the same IDs.
+
+Upgrade:
+
+- A conference that an earlier release left adjourned with records still
+  listed in `publications`, or in session with every seat approved, is finished
+  at the first start, with nobody calling. A record that a committee refuses is
+  set aside in `refused` and shown as `unrecorded`.
+- A mandate that an earlier release dissolved is left as it is. Its entry has
+  neither the outcome nor the committees a note is owed to, so a note that was
+  not written then is not written now, also when `dissolve` is repeated.
+
+Downgrade:
+
+- Releases up to 0.6.2 read the entries and ignore the new fields. Their
+  answers do not show `owed` or `unrecorded`.
+- A conference that owes records is finished by 0.6.2 as it always was: when
+  somebody repeats `adjourn`, `signoff`, `rsvp` or `start`. Nothing happens
+  without such a call. That write of the entry removes `refused`.
+- A conference with nothing owed and a record set aside is not stored again by
+  0.6.2, which answers a repeated `adjourn` with 409. The record is still
+  listed after a later upgrade.
+- 0.6.2 never writes a note that a mandate owes. If it only reads the entry,
+  this version writes the note at its next start. A repeated `dissolve` on
+  0.6.2 stores the entry without the new fields: the note is then lost, and
+  the outcome with it.
+- Before going back to an earlier release, start this version once with logs
+  that can be written, and stop it. It then leaves nothing owed. Records that
+  a committee refused stay refused.
+
+`verification/compat/closings.sh` lets the published 0.6.2 and this version
+take turns on one SQLite file for each of these cases.
+
 ### Older authorizations
 
 Earlier versions issued child budgets on a person's approval, execution proxies
