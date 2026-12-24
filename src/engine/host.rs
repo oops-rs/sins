@@ -118,6 +118,12 @@ impl Runtime {
     pub async fn tick_standing_orders(&self, now: chrono::DateTime<chrono::Utc>) {
         self.core.tick_standing_orders(now).await
     }
+    /// Write now what every adjourned conference and dissolved joint mandate
+    /// still owes to committee logs. The server does this by itself at start,
+    /// after each such end, and every 15 s while a write's result is unknown.
+    pub async fn settle_closings(&self) {
+        self.core.settle_closings().await
+    }
     pub async fn shutdown(self) -> Result<(), ServerError> {
         self.shutdown_with(|| {}, async { Ok(()) }).await
     }

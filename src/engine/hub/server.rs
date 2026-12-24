@@ -405,11 +405,13 @@ impl ServerBuilder {
             notes: said,
             children: RwLock::new(loaded),
             aliases: Arc::new(tokio::sync::RwLock::new(aliases)),
-            joint_gate: tokio::sync::Mutex::new(()),
+            joint_gate: Arc::default(),
             open_joints: Default::default(),
             scope_gate: Arc::default(),
             #[cfg(feature = "host")]
-            conference_gate: tokio::sync::Mutex::new(()),
+            conference_gate: Arc::default(),
+            #[cfg(feature = "host")]
+            closings: Default::default(),
             conference_changes: tokio::sync::watch::channel(()).0,
             secretary_updates: Arc::default(),
             secretary_gate: Arc::default(),
@@ -479,6 +481,10 @@ impl ServerBuilder {
         let scheduler = triggers.start().await;
         let orders = Arc::new(crate::engine::hub::orders::OrderEngine::new(hub.clone()));
         let order_scheduler = orders.start();
+        #[cfg(feature = "host")]
+        let closings = Some(hub.start_closings());
+        #[cfg(not(feature = "host"))]
+        let closings = None;
         let watchdog =
             crate::engine::watchdog::Watchdog::new(hub.clone(), config.watchdog.clone()).start();
         let managed = crate::managed::Health::default();
@@ -490,6 +496,9 @@ impl ServerBuilder {
                 lease,
                 scheduler,
                 order_scheduler: Some(order_scheduler),
+                closings,
+                #[cfg(feature = "host")]
+                hub: hub.clone(),
                 #[cfg(feature = "host")]
                 orders,
                 watchdog,
@@ -544,6 +553,11 @@ pub(in crate::engine) struct Core {
     scheduler: Option<JoinHandle<()>>,
     /// The standing-order engine's scheduler ([`crate::engine::hub::orders`]).
     order_scheduler: Option<JoinHandle<()>>,
+    /// The task that writes what stored ends owe
+    /// ([`crate::engine::hub::closings`]).
+    closings: Option<JoinHandle<()>>,
+    #[cfg(feature = "host")]
+    hub: Arc<ServerHub>,
     /// For the transport's orders intake and its test clock.
     #[cfg(feature = "host")]
     pub orders: Arc<crate::engine::hub::orders::OrderEngine>,
@@ -561,11 +575,19 @@ impl Core {
         self.orders.tick(now).await;
     }
 
-    /// Stop the trigger, standing-order and watchdog schedules.
+    /// Write now what every adjourned room and dissolved mandate still
+    /// owes, without waiting for the task's next turn.
+    #[cfg(feature = "host")]
+    pub async fn settle_closings(&self) {
+        self.hub.settle_closings().await;
+    }
+
+    /// Stop the trigger, standing-order, closing and watchdog schedules.
     pub async fn stop_schedules(&mut self) {
         for task in [
             self.scheduler.take(),
             self.order_scheduler.take(),
+            self.closings.take(),
             self.watchdog.take(),
         ]
         .into_iter()
@@ -611,6 +633,7 @@ impl Drop for Core {
         for task in [
             self.scheduler.take(),
             self.order_scheduler.take(),
+            self.closings.take(),
             self.watchdog.take(),
         ]
         .into_iter()

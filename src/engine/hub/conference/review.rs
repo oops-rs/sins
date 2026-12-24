@@ -7,8 +7,10 @@ use crate::{Address, Kind, Locale, Name, NewEvent, Roster, SenatorName, meta};
 use chrono::{DateTime, Utc};
 use serde_json::json;
 
-use super::{ConferenceError, ConferenceRecord, ServerHub};
+use super::{ConferenceError, ConferenceRecord, Refused, ServerHub};
+use crate::HubError;
 use crate::engine::auth::{admit, consequence};
+use crate::engine::hub::closings::{Outcome, Turn};
 
 impl ConferenceRecord {
     pub(super) fn ledger_at(&self, now: DateTime<Utc>) -> Vec<SignoffRow> {
@@ -26,6 +28,18 @@ impl ConferenceRecord {
         self.state != ConferenceState::Adjourned
             && self.deadline.is_some_and(|due| {
                 due <= now && seat.signoffs.first().is_none_or(|s| s.updated_at >= due)
+            })
+    }
+
+    /// Whether the room is in session and every seat's holder approved, in
+    /// time. That decides its adjournment.
+    pub(super) fn approved_by_all(&self, now: DateTime<Utc>) -> bool {
+        self.state == ConferenceState::InSession
+            && !self.seats.is_empty()
+            && self.seats.iter().all(|seat| {
+                !self.seat_missed_deadline(seat, now)
+                    && matches!(&seat.status, SeatStatus::Seated { participant, .. }
+                        if seat.signoffs.last().is_some_and(|s| s.stance == Stance::Approve && &s.by == participant))
             })
     }
 
@@ -165,7 +179,7 @@ impl ServerHub {
         id: &ConferenceId,
         request: SignoffRequest,
     ) -> Result<ConferenceSummary, ConferenceError> {
-        let _guard = self.conference_gate.lock().await;
+        let gate = self.conference_lock().await;
         let mut record = self.load_conference_for(id, person).await?;
         let actor = self.review_actor(person, request.from).await?;
         let roster = self.roster_now();
@@ -204,9 +218,6 @@ impl ServerHub {
             )
         })?;
         if record.state == ConferenceState::Adjourned {
-            if !record.publications.is_empty() {
-                return self.resume_adjournment(&mut record).await;
-            }
             return Err(ConferenceError::Conflict(
                 self.locale()
                     .pick("会议已休会", "conference is adjourned")
@@ -236,7 +247,7 @@ impl ServerHub {
                 note,
                 updated_at: Utc::now(),
             });
-            self.save_conference(&record).await?;
+            self.save_conference(&gate, &record).await?;
         } else {
             // Replaying an existing position skips the guarded registry write.
             admit(self).await?;
@@ -266,31 +277,18 @@ impl ServerHub {
             .with_meta(meta::CONFERENCE_STATE, json!(record.state));
         consequence(async {
             if self.settle_opening(&mut record).await? {
-                self.save_conference(&record).await?;
+                self.save_conference(&gate, &record).await?;
             }
             self.commit(event).await?;
-            self.maybe_auto_adjourn(&mut record, &roster).await
+            Ok::<_, ConferenceError>(())
         })
-        .await
+        .await?;
+        self.conclude(gate, record).await
     }
 
-    pub(super) async fn maybe_auto_adjourn(
-        &self,
-        record: &mut ConferenceRecord,
-        roster: &Roster,
-    ) -> Result<ConferenceSummary, ConferenceError> {
-        let now = Utc::now();
-        if record.state != ConferenceState::InSession
-            || record.seats.is_empty()
-            || !record.seats.iter().all(|seat| {
-                !record.seat_missed_deadline(seat, now)
-                    && matches!(&seat.status, SeatStatus::Seated { participant, .. }
-                        if seat.signoffs.last().is_some_and(|s| s.stance == Stance::Approve && &s.by == participant))
-            })
-        {
-            return Ok(record.summary());
-        }
-
+    /// Decide the adjournment of a room that every seat approved, as its
+    /// convener. Nothing is stored or written here.
+    async fn close_unanimous(&self, record: &mut ConferenceRecord) -> Result<(), ConferenceError> {
         let topic = &record.topic;
         let summary = self.locale().pick(
             format!("所有获邀席位一致批准：{topic}"),
@@ -316,7 +314,7 @@ impl ServerHub {
             from: None,
         };
         let convener = record.convener.clone();
-        self.close_conference(record, &convener, request, roster)
+        self.close_conference(record, &convener, request, &self.roster_now())
             .await
     }
 
@@ -390,44 +388,175 @@ impl ServerHub {
         Ok(summary)
     }
 
-    pub(super) async fn publish_adjournment(
+    /// Finish what the room owes, as the server: the adjournment that every
+    /// seat's approval decided, then the records of an adjournment. Returns
+    /// the room as stored afterwards, and an error if the result of a write
+    /// is unknown, in which case the record still owes it. See
+    /// [`crate::engine::hub::closings`] for the steps and the locks.
+    pub(super) async fn settle_room(
         &self,
-        record: &mut ConferenceRecord,
-    ) -> Result<ConferenceSummary, ConferenceError> {
-        for publication in &record.publications {
-            let appended = self.commit(publication.clone()).await?;
-            if let Some(details) = publication.meta.get(meta::CONFERENCE_DECISION) {
-                let memory = crate::MemoryPayload::Point {
-                    refs: vec![appended.event.seq],
-                    supersedes: vec![],
-                    digest: None,
-                };
+        id: &ConferenceId,
+        turn: Option<Turn<'_>>,
+    ) -> Result<(ConferenceSummary, Option<HubError>), ConferenceError> {
+        consequence(async {
+            let _turn = self.closings.turn(turn).await;
+            let gate = self.conference_lock().await;
+            let mut record = self.load_conference(id).await?;
+            if record.approved_by_all(Utc::now()) {
+                self.close_unanimous(&mut record).await?;
+                self.store_conference(&gate, &record).await?;
+                self.conference_changes.send_replace(());
+            }
+            drop(gate);
+            if record.publications.is_empty() {
+                return Ok((record.summary(), None));
+            }
+
+            // One committee that does not answer costs one timeout, however
+            // many there are. Each committee's events keep their order.
+            let mut logs: Vec<Vec<&NewEvent>> = Vec::new();
+            for event in &record.publications {
+                match logs.iter_mut().find(|l| l[0].committee == event.committee) {
+                    Some(log) => log.push(event),
+                    None => logs.push(vec![event]),
+                }
+            }
+            let passes = logs.into_iter().map(|log| self.settle_log(&record, log));
+            let passes = futures::future::join_all(passes).await;
+
+            let gate = self.conference_lock().await;
+            let mut record = self.load_conference(id).await?;
+            let mut unknown = None;
+            let mut changed = false;
+            for pass in passes {
+                changed |=
+                    !pass.written.is_empty() || !pass.refused.is_empty() || pass.decision.is_some();
+                record
+                    .publications
+                    .retain(|event| !pass.written.contains(&event.id));
+                for refused in pass.refused {
+                    record
+                        .publications
+                        .retain(|event| event.id != refused.event.id);
+                    tracing::warn!(
+                        conference = %record.id, committee = %refused.event.committee,
+                        "a record of the adjournment was refused: {}", refused.reason
+                    );
+                    record.refused.push(refused);
+                }
+                if pass.decision.is_some() {
+                    record.decision_record = pass.decision;
+                }
+                unknown = unknown.or(pass.unknown);
+            }
+            if changed {
+                self.store_conference(&gate, &record).await?;
+                self.conference_changes.send_replace(());
+            }
+            Ok((record.summary(), unknown))
+        })
+        .await
+    }
+
+    /// Append the events a room owes to one committee, in their order.
+    async fn settle_log(&self, record: &ConferenceRecord, events: Vec<&NewEvent>) -> LogPass {
+        let mut pass = LogPass::default();
+        for event in events {
+            let mut outcome = self.settle_owed(event).await;
+            // A decision record counts as written with its memory point.
+            // Both have fixed IDs, so writing them again stores nothing new.
+            if let Outcome::Stored(stored) = &outcome
+                && let Some(details) = event.meta.get(meta::CONFERENCE_DECISION)
+            {
                 let point = NewEvent::new(
-                    publication.committee.clone(),
+                    event.committee.clone(),
                     Kind::Note,
                     Address::Speaker,
-                    publication.body.clone(),
+                    event.body.clone(),
                 )
                 .with_id(crate::EventId::derived(
                     record.created_at.timestamp_millis() as u64,
                     &format!("{}:decision-memory", record.id),
                 ))
-                .with_meta(meta::MEMORY, memory.to_value())
+                .with_meta(
+                    meta::MEMORY,
+                    crate::MemoryPayload::Point {
+                        refs: vec![stored.seq],
+                        supersedes: vec![],
+                        digest: None,
+                    }
+                    .to_value(),
+                )
                 .with_meta(meta::CONFERENCE_ID, json!(record.id))
                 .with_meta(meta::CONFERENCE_DECISION, details.clone());
-                let indexed = self.commit(point).await?;
-                record.decision_record = Some(crate::conference::DecisionReference {
-                    committee: publication.committee.clone(),
-                    record_seq: appended.event.seq,
-                    memory_seq: indexed.event.seq,
-                });
+                let record_seq = stored.seq;
+                outcome = self.settle_owed(&point).await;
+                if let Outcome::Stored(indexed) = &outcome {
+                    pass.decision = Some(crate::conference::DecisionReference {
+                        committee: event.committee.clone(),
+                        record_seq,
+                        memory_seq: indexed.seq,
+                    });
+                }
+            }
+            match outcome {
+                Outcome::Stored(_) => pass.written.push(event.id.clone()),
+                Outcome::Refused(reason) => pass.refused.push(Refused {
+                    event: event.clone(),
+                    reason,
+                }),
+                // The rest waits for the next pass, so that a room's
+                // opening stays before its report.
+                Outcome::Unknown(error) => {
+                    pass.unknown = Some(error);
+                    break;
+                }
             }
         }
-        record.publications.clear();
-        self.save_conference(record).await?;
-        self.conference_changes.send_replace(());
-        Ok(record.summary())
+        pass
     }
+
+    /// One look by the task. Whether the room needs another: the result of
+    /// a write is unknown, or the record could not be read or stored.
+    pub(in crate::engine::hub) async fn look_at_room(&self, id: &ConferenceId) -> bool {
+        // Under the gate and without the lock: a call that is deciding this
+        // room's end writes its records itself, and a mark whose save was
+        // not stored costs this one read.
+        let owes = async {
+            let _gate = self.conference_lock().await;
+            Ok(self.load_conference(id).await?.owes(Utc::now()))
+        };
+        let settled = match owes.await {
+            Ok(true) => self.settle_room(id, None).await,
+            Ok(false) => return false,
+            Err(error) => Err(error),
+        };
+        match settled {
+            Ok((_, None)) | Err(ConferenceError::NotFound(_)) => false,
+            Ok((_, Some(error))) | Err(ConferenceError::Hub(error)) => {
+                tracing::warn!(conference = %id, %error, "closings: a room still owes records");
+                true
+            }
+            // Nothing a later look would change.
+            Err(
+                ConferenceError::BadRequest(reason)
+                | ConferenceError::Forbidden(reason)
+                | ConferenceError::Conflict(reason),
+            ) => {
+                tracing::warn!(conference = %id, "closings: a room cannot be adjourned: {reason}");
+                false
+            }
+        }
+    }
+}
+
+/// What became of the events a room owed to one committee.
+#[derive(Default)]
+struct LogPass {
+    written: Vec<crate::EventId>,
+    refused: Vec<Refused>,
+    decision: Option<crate::conference::DecisionReference>,
+    unknown: Option<HubError>,
 }
 
 #[cfg(test)]

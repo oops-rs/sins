@@ -1,4 +1,5 @@
 //! Standing person-authorized routes between existing committee logs.
+use crate::conference::Unrecorded;
 use crate::{Address, CommitteeId, Kind, Locale};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
@@ -156,6 +157,16 @@ pub struct JointCommittee {
     pub created_at: DateTime<Utc>,
     pub expires_at: Option<DateTime<Utc>>,
     pub dissolved_at: Option<DateTime<Utc>>,
+    /// How it came out, as the person who dissolved it said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// The member committees whose log may not hold the note of the
+    /// dissolution yet. The server goes on writing it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owed: Vec<CommitteeId>,
+    /// The member committees that refused that note.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unrecorded: Vec<Unrecorded>,
 }
 
 /// Server-stamped authority on the source receipt and destination delivery.
@@ -250,6 +261,9 @@ mod tests {
             authorized_by: Address::Speaker,
             created_at: now,
             dissolved_at: None,
+            summary: None,
+            owed: vec![],
+            unrecorded: vec![],
             expires_at: mandate.validate(now, Locale::En).expect("valid duration"),
             mandate,
         };
@@ -308,6 +322,9 @@ mod tests {
             authorized_by: Address::Speaker,
             created_at: now,
             dissolved_at: None,
+            summary: None,
+            owed: vec![],
+            unrecorded: vec![],
             expires_at: None,
             mandate,
         };

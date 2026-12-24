@@ -56,3 +56,13 @@ flight across the upgrade and an order entry that holds `staged` across a
 downgrade. See [standing-order runs](../../docs/compatibility.md#standing-order-runs).
 To run the whole file against 0.6.2, use `cargo test --offline --test secretary
 order_runs` in the scratch directory's `old` package.
+
+## Closing records
+
+`verification/compat/closings.sh <scratch directory>` does the same with
+`tests/closings.rs` and its module `versions`. It covers an adjournment and a
+last approval that 0.6.2 left unfinished, a dissolution of 0.6.2 that lost a
+note, and entries with `refused` or `owed` that 0.6.2 reads or stores. See
+[closing records](../../docs/compatibility.md#closing-records). With `released`
+as a second argument it runs the whole file against 0.6.2, where the tests of
+a fault of 0.6.2 fail.
