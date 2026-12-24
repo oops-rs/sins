@@ -58,6 +58,8 @@ use crate::engine::rules::check_may_change_state;
 use crate::engine::seats::Seats;
 
 mod actions;
+#[cfg(feature = "host")]
+mod closings;
 mod conference;
 mod governance;
 #[cfg(feature = "host")]
@@ -159,6 +161,9 @@ pub struct ServerHub {
     /// Orders changes of a room. A save keeps it until it is stored.
     #[cfg(feature = "host")]
     conference_gate: Arc<tokio::sync::Mutex<()>>,
+    /// What stored ends still owe to committee logs.
+    #[cfg(feature = "host")]
+    closings: closings::Closings,
     conference_changes: tokio::sync::watch::Sender<()>,
     secretary_updates: Arc<tokio::sync::Mutex<()>>,
     secretary_gate: Arc<tokio::sync::Mutex<()>>,
