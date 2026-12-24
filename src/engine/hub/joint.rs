@@ -117,14 +117,25 @@ impl ServerHub {
             .await
     }
 
-    pub(crate) async fn save_joint(&self, joint: &JointCommittee) -> Result<(), HubError> {
+    /// The gate every change of a mandate holds from its read to its save.
+    pub(crate) async fn joint_lock(&self) -> super::DecisionGuard {
+        Arc::new(self.joint_gate.clone().lock_owned().await)
+    }
+
+    /// Store what `gate` orders. The write keeps `gate` until it is done,
+    /// also when its caller goes away, so the next change reads this one.
+    pub(crate) async fn save_joint(
+        &self,
+        gate: &super::DecisionGuard,
+        joint: &JointCommittee,
+    ) -> Result<(), HubError> {
         let value = serde_json::to_value(joint).map_err(|e| HubError::Other(Box::new(e)))?;
         let key = format!("{PREFIX}{}", joint.mandate.name);
         // A committee's writer relies on a mandate only while holding this.
-        let gate = self.seats.personal_gate.clone().write_owned().await;
-        let store = self.store.clone();
+        let personal = self.seats.personal_gate.clone().write_owned().await;
+        let (gate, store) = (gate.clone(), self.store.clone());
         self.change_joints(async move {
-            let _gate = gate;
+            let (_gate, _personal) = (gate, personal);
             store.put_registry(&key, Some(value)).await
         })
         .await

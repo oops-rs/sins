@@ -136,7 +136,7 @@ pub async fn dissolve(
             "The summary is at most 2000 characters.",
         )));
     }
-    let _guard = hub.joint_gate.lock().await;
+    let gate = hub.joint_lock().await;
     let mut joint = hub.joint(&name).await?.ok_or_else(|| {
         ApiFailure::not_found(
             hub.locale()
@@ -145,7 +145,7 @@ pub async fn dissolve(
     })?;
     let newly = joint.dissolved_at.is_none();
     joint.dissolved_at.get_or_insert_with(Utc::now);
-    hub.save_joint(&joint).await?;
+    hub.save_joint(&gate, &joint).await?;
     if newly {
         roll_up(hub, &joint, summary.as_deref()).await;
     }

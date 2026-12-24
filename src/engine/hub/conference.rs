@@ -52,6 +52,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "host")]
 use serde_json::json;
 
+#[cfg(feature = "host")]
+use super::{DecisionGuard, finish};
 use super::{ServerHub, log_error};
 
 const CONFERENCE_KEY_PREFIX: &str = "conference:";
@@ -394,15 +396,28 @@ impl ServerHub {
         Ok(record)
     }
 
-    async fn save_conference(&self, record: &ConferenceRecord) -> Result<(), ConferenceError> {
+    /// The gate every change of a room holds from its read to its last save.
+    async fn conference_lock(&self) -> DecisionGuard {
+        std::sync::Arc::new(self.conference_gate.clone().lock_owned().await)
+    }
+
+    /// Store what `gate` orders. The write keeps `gate` until it is done,
+    /// also when its caller goes away, so the next change reads this one.
+    async fn save_conference(
+        &self,
+        gate: &DecisionGuard,
+        record: &ConferenceRecord,
+    ) -> Result<(), ConferenceError> {
         let val = serde_json::to_value(record).map_err(|e| HubError::Other(Box::new(e)))?;
         // For registry-first transitions this is the admission point. Once
         // saved, completing the transition belongs to the server.
         admit(self).await?;
-        self.store
-            .put_registry(&registry_key(&record.id), Some(val))
-            .await
-            .map_err(log_error)?;
+        let (gate, store, key) = (gate.clone(), self.store.clone(), registry_key(&record.id));
+        finish(async move {
+            let _gate = gate;
+            store.put_registry(&key, Some(val)).await
+        })
+        .await?;
         Ok(())
     }
 
@@ -811,6 +826,7 @@ impl ServerHub {
     /// Unless `live`, write nothing and only report.
     async fn finish_creation(
         &self,
+        gate: &DecisionGuard,
         record: &mut ConferenceRecord,
         live: bool,
     ) -> Result<Invites, ConferenceError> {
@@ -818,7 +834,7 @@ impl ServerHub {
             let opened = live && self.settle_opening(record).await?;
             let invites = self.settle_invites(record, true, live).await?;
             if opened || invites.changed {
-                self.save_conference(record).await?;
+                self.save_conference(gate, record).await?;
             }
             Ok(invites)
         })
@@ -828,14 +844,14 @@ impl ServerHub {
     /// Invite late seats after another committed change to the room. A
     /// failure stays unmarked for the next attempt and never undoes or
     /// misreports that change.
-    async fn settle_late_invites(&self, record: &mut ConferenceRecord) {
+    async fn settle_late_invites(&self, gate: &DecisionGuard, record: &mut ConferenceRecord) {
         let settled = consequence(async {
             if !self.may_invite_late(record).await? {
                 return Ok(None);
             }
             let invites = self.settle_invites(record, false, true).await?;
             if invites.changed {
-                self.save_conference(record).await?;
+                self.save_conference(gate, record).await?;
             }
             Ok::<_, ConferenceError>(invites.failure)
         })
@@ -847,6 +863,7 @@ impl ServerHub {
 
     async fn commit_conference_state_note(
         &self,
+        gate: &DecisionGuard,
         record: &mut ConferenceRecord,
         body: impl Into<String>,
         to: Vec<Address>,
@@ -854,7 +871,7 @@ impl ServerHub {
         // State notes always describe a transition already in the registry.
         consequence(async {
             if self.settle_opening(record).await? {
-                self.save_conference(record).await?;
+                self.save_conference(gate, record).await?;
             }
             self.commit(state_note(record, body, to)).await?;
             Ok(())
@@ -924,6 +941,7 @@ impl ServerHub {
     /// point: a room that is saved exists, whatever happens next.
     async fn open_conference(
         &self,
+        gate: &DecisionGuard,
         id: ConferenceId,
         params: ConferenceParams,
         creation: Option<KeyedCreation>,
@@ -1007,7 +1025,7 @@ impl ServerHub {
             "conference-opening",
             record.id.as_str(),
         ])));
-        self.save_conference(&record).await?;
+        self.save_conference(gate, &record).await?;
         Ok(record)
     }
 
@@ -1016,13 +1034,17 @@ impl ServerHub {
         person: &Name,
         request: CreateConferenceRequest,
     ) -> Result<ConferenceSummary, ConferenceError> {
-        let _guard = self.conference_gate.lock().await;
+        let gate = self.conference_lock().await;
         let params = self.conference_params(person, request).await?;
         let mut record = self
-            .open_conference(ConferenceId::fresh(), params, None)
+            .open_conference(&gate, ConferenceId::fresh(), params, None)
             .await?;
         // Without a delivery report, a refused invite can only be an error.
-        match self.finish_creation(&mut record, true).await?.failure {
+        match self
+            .finish_creation(&gate, &mut record, true)
+            .await?
+            .failure
+        {
             Some(error) => Err(error),
             None => Ok(record.summary()),
         }
@@ -1036,7 +1058,7 @@ impl ServerHub {
         key: ConferenceCreateKey,
         request: CreateConferenceRequest,
     ) -> Result<KeyedConference, ConferenceError> {
-        let _guard = self.conference_gate.lock().await;
+        let gate = self.conference_lock().await;
         // A retry has to prove the convening session again, like any caller.
         let params = self.conference_params(person, request).await?;
         if let Some(origin) = &params.origin
@@ -1078,14 +1100,16 @@ impl ServerHub {
             }
             Err(ConferenceError::NotFound(_)) => {
                 let params = creation.params.clone();
-                let record = self.open_conference(id, params, Some(creation)).await?;
+                let record = self
+                    .open_conference(&gate, id, params, Some(creation))
+                    .await?;
                 (record, KeyedOutcome::Created)
             }
             Err(error) => return Err(error),
         };
         let live = record.state != ConferenceState::Adjourned;
         let delivery = self
-            .finish_creation(&mut record, live)
+            .finish_creation(&gate, &mut record, live)
             .await?
             .into_delivery()?;
         Ok(KeyedConference {
@@ -1101,13 +1125,13 @@ impl ServerHub {
         person: &Name,
         id: &ConferenceId,
     ) -> Result<Vec<SeatDelivery>, ConferenceError> {
-        let _guard = self.conference_gate.lock().await;
+        let gate = self.conference_lock().await;
         let mut record = self.load_accessible_conference(id, person).await?;
         // Everything below is a consequence of the saved room, and there may
         // be nothing to write, so this is where the bearer is rechecked.
         admit(self).await?;
         let live = self.may_invite_late(&record).await?;
-        self.finish_creation(&mut record, live)
+        self.finish_creation(&gate, &mut record, live)
             .await?
             .into_delivery()
     }
@@ -1229,7 +1253,7 @@ impl ServerHub {
         id: &ConferenceId,
         action: ConferenceRsvpAction,
     ) -> Result<ConferenceSummary, ConferenceError> {
-        let _guard = self.conference_gate.lock().await;
+        let gate = self.conference_lock().await;
         let mut record = self.load_conference_for(id, person).await?;
         let roster = self.roster_now();
 
@@ -1259,7 +1283,7 @@ impl ServerHub {
 
         if record.state == ConferenceState::Adjourned {
             if !record.publications.is_empty() {
-                return self.resume_adjournment(&mut record).await;
+                return self.resume_adjournment(&gate, &mut record).await;
             }
             return Err(ConferenceError::Conflict(format!(
                 "conference {id} is already adjourned"
@@ -1394,11 +1418,11 @@ impl ServerHub {
                     .filter(|a| a != participant),
             );
         }
-        self.save_conference(&record).await?;
+        self.save_conference(&gate, &record).await?;
         if changed {
             self.conference_changes.send_replace(());
         }
-        self.commit_conference_state_note(&mut record, note_body, seat_update)
+        self.commit_conference_state_note(&gate, &mut record, note_body, seat_update)
             .await?;
 
         if transitioned {
@@ -1407,12 +1431,12 @@ impl ServerHub {
                 "Conference in session (quorum reached): {} — senate://conference/{}",
                 record.topic, record.id
             );
-            self.commit_conference_state_note(&mut record, session_msg, seated_targets)
+            self.commit_conference_state_note(&gate, &mut record, session_msg, seated_targets)
                 .await?;
         }
 
-        self.settle_late_invites(&mut record).await;
-        consequence(self.maybe_auto_adjourn(&mut record, &roster)).await
+        self.settle_late_invites(&gate, &mut record).await;
+        consequence(self.maybe_auto_adjourn(&gate, &mut record, &roster)).await
     }
 
     pub(crate) async fn start_conference(
@@ -1420,7 +1444,7 @@ impl ServerHub {
         person: &Name,
         id: &ConferenceId,
     ) -> Result<ConferenceSummary, ConferenceError> {
-        let _guard = self.conference_gate.lock().await;
+        let gate = self.conference_lock().await;
         let mut record = self.load_conference_for(id, person).await?;
         let roster = self.roster_now();
         if !person_controls_address(&roster, person, &record.convener) {
@@ -1431,27 +1455,27 @@ impl ServerHub {
         }
         if record.state == ConferenceState::Adjourned {
             if !record.publications.is_empty() {
-                return self.resume_adjournment(&mut record).await;
+                return self.resume_adjournment(&gate, &mut record).await;
             }
             return Err(ConferenceError::Conflict(format!(
                 "conference {id} is already adjourned"
             )));
         }
         if record.state == ConferenceState::InSession {
-            return self.maybe_auto_adjourn(&mut record, &roster).await;
+            return self.maybe_auto_adjourn(&gate, &mut record, &roster).await;
         }
         record.state = ConferenceState::InSession;
-        self.save_conference(&record).await?;
+        self.save_conference(&gate, &record).await?;
 
         let seated_targets = record.push_participants();
         let note = format!(
             "Conference started by convener (bypassing absent/pending seats): {} — senate://conference/{}",
             record.topic, record.id
         );
-        self.commit_conference_state_note(&mut record, note, seated_targets)
+        self.commit_conference_state_note(&gate, &mut record, note, seated_targets)
             .await?;
-        self.settle_late_invites(&mut record).await;
-        consequence(self.maybe_auto_adjourn(&mut record, &roster)).await
+        self.settle_late_invites(&gate, &mut record).await;
+        consequence(self.maybe_auto_adjourn(&gate, &mut record, &roster)).await
     }
 
     pub(crate) async fn post_conference_event(
@@ -1460,7 +1484,7 @@ impl ServerHub {
         id: &ConferenceId,
         request: PostConferenceEventRequest,
     ) -> Result<PostConferenceEventResponse, ConferenceError> {
-        let _guard = self.conference_gate.lock().await;
+        let gate = self.conference_lock().await;
         let mut record = self.load_conference_for(id, person).await?;
         match record.state {
             ConferenceState::Adjourned => {
@@ -1551,8 +1575,8 @@ impl ServerHub {
         self.settle_opening(&mut record).await?;
         let appended = self.commit(new_event).await?;
         // The guarded message append already admitted this floor update.
-        consequence(self.save_conference(&record)).await?;
-        self.settle_late_invites(&mut record).await;
+        consequence(self.save_conference(&gate, &record)).await?;
+        self.settle_late_invites(&gate, &mut record).await;
 
         Ok(PostConferenceEventResponse {
             event: appended.event,
@@ -1568,7 +1592,7 @@ impl ServerHub {
         id: &ConferenceId,
         mut request: AdjournConferenceRequest,
     ) -> Result<ConferenceSummary, ConferenceError> {
-        let _guard = self.conference_gate.lock().await;
+        let gate = self.conference_lock().await;
         let mut record = self.load_conference_for(id, person).await?;
         let roster = self.roster_now();
         if !self
@@ -1581,7 +1605,7 @@ impl ServerHub {
         }
         if record.state == ConferenceState::Adjourned {
             if !record.publications.is_empty() {
-                return self.resume_adjournment(&mut record).await;
+                return self.resume_adjournment(&gate, &mut record).await;
             }
             return Err(ConferenceError::Conflict(format!(
                 "conference {id} is already adjourned"
@@ -1590,22 +1614,24 @@ impl ServerHub {
 
         let actor = self.review_actor(person, request.from.take()).await?;
 
-        self.close_conference(&mut record, &actor, request, &roster)
+        self.close_conference(&gate, &mut record, &actor, request, &roster)
             .await
     }
 
     async fn resume_adjournment(
         &self,
+        gate: &DecisionGuard,
         record: &mut ConferenceRecord,
     ) -> Result<ConferenceSummary, ConferenceError> {
         // A retry needs fresh authority to trigger replay. The saved close
         // already determines every publication and its idempotency key.
         admit(self).await?;
-        consequence(self.publish_adjournment(record)).await
+        consequence(self.publish_adjournment(gate, record)).await
     }
 
     async fn close_conference(
         &self,
+        gate: &DecisionGuard,
         record: &mut ConferenceRecord,
         actor: &Address,
         request: AdjournConferenceRequest,
@@ -1729,7 +1755,7 @@ impl ServerHub {
             record.publications.push(note);
         }
 
-        self.save_conference(record).await?;
-        consequence(self.publish_adjournment(record)).await
+        self.save_conference(gate, record).await?;
+        consequence(self.publish_adjournment(gate, record)).await
     }
 }

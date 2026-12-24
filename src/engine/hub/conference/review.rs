@@ -7,7 +7,7 @@ use crate::{Address, Kind, Locale, Name, NewEvent, Roster, SenatorName, meta};
 use chrono::{DateTime, Utc};
 use serde_json::json;
 
-use super::{ConferenceError, ConferenceRecord, ServerHub};
+use super::{ConferenceError, ConferenceRecord, DecisionGuard, ServerHub};
 use crate::engine::auth::{admit, consequence};
 
 impl ConferenceRecord {
@@ -165,7 +165,7 @@ impl ServerHub {
         id: &ConferenceId,
         request: SignoffRequest,
     ) -> Result<ConferenceSummary, ConferenceError> {
-        let _guard = self.conference_gate.lock().await;
+        let gate = self.conference_lock().await;
         let mut record = self.load_conference_for(id, person).await?;
         let actor = self.review_actor(person, request.from).await?;
         let roster = self.roster_now();
@@ -205,7 +205,7 @@ impl ServerHub {
         })?;
         if record.state == ConferenceState::Adjourned {
             if !record.publications.is_empty() {
-                return self.resume_adjournment(&mut record).await;
+                return self.resume_adjournment(&gate, &mut record).await;
             }
             return Err(ConferenceError::Conflict(
                 self.locale()
@@ -236,7 +236,7 @@ impl ServerHub {
                 note,
                 updated_at: Utc::now(),
             });
-            self.save_conference(&record).await?;
+            self.save_conference(&gate, &record).await?;
         } else {
             // Replaying an existing position skips the guarded registry write.
             admit(self).await?;
@@ -266,16 +266,17 @@ impl ServerHub {
             .with_meta(meta::CONFERENCE_STATE, json!(record.state));
         consequence(async {
             if self.settle_opening(&mut record).await? {
-                self.save_conference(&record).await?;
+                self.save_conference(&gate, &record).await?;
             }
             self.commit(event).await?;
-            self.maybe_auto_adjourn(&mut record, &roster).await
+            self.maybe_auto_adjourn(&gate, &mut record, &roster).await
         })
         .await
     }
 
     pub(super) async fn maybe_auto_adjourn(
         &self,
+        gate: &DecisionGuard,
         record: &mut ConferenceRecord,
         roster: &Roster,
     ) -> Result<ConferenceSummary, ConferenceError> {
@@ -316,7 +317,7 @@ impl ServerHub {
             from: None,
         };
         let convener = record.convener.clone();
-        self.close_conference(record, &convener, request, roster)
+        self.close_conference(gate, record, &convener, request, roster)
             .await
     }
 
@@ -392,6 +393,7 @@ impl ServerHub {
 
     pub(super) async fn publish_adjournment(
         &self,
+        gate: &DecisionGuard,
         record: &mut ConferenceRecord,
     ) -> Result<ConferenceSummary, ConferenceError> {
         for publication in &record.publications {
@@ -424,7 +426,7 @@ impl ServerHub {
             }
         }
         record.publications.clear();
-        self.save_conference(record).await?;
+        self.save_conference(gate, record).await?;
         self.conference_changes.send_replace(());
         Ok(record.summary())
     }

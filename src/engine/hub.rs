@@ -151,12 +151,14 @@ pub struct ServerHub {
     notes: Vec<String>,
     children: RwLock<BTreeMap<Name, ChildSenate>>,
     aliases: Arc<tokio::sync::RwLock<CommitteeAliases>>,
-    pub(crate) joint_gate: tokio::sync::Mutex<()>,
+    /// Orders changes of a mandate. A save keeps it until it is stored.
+    pub(crate) joint_gate: Arc<tokio::sync::Mutex<()>>,
     open_joints: joint::JointCache,
     /// Serializes changes of which committees a secretary covers.
     scope_gate: Arc<tokio::sync::Mutex<()>>,
+    /// Orders changes of a room. A save keeps it until it is stored.
     #[cfg(feature = "host")]
-    conference_gate: tokio::sync::Mutex<()>,
+    conference_gate: Arc<tokio::sync::Mutex<()>>,
     conference_changes: tokio::sync::watch::Sender<()>,
     secretary_updates: Arc<tokio::sync::Mutex<()>>,
     secretary_gate: Arc<tokio::sync::Mutex<()>>,

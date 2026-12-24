@@ -405,11 +405,11 @@ impl ServerBuilder {
             notes: said,
             children: RwLock::new(loaded),
             aliases: Arc::new(tokio::sync::RwLock::new(aliases)),
-            joint_gate: tokio::sync::Mutex::new(()),
+            joint_gate: Arc::default(),
             open_joints: Default::default(),
             scope_gate: Arc::default(),
             #[cfg(feature = "host")]
-            conference_gate: tokio::sync::Mutex::new(()),
+            conference_gate: Arc::default(),
             conference_changes: tokio::sync::watch::channel(()).0,
             secretary_updates: Arc::default(),
             secretary_gate: Arc::default(),

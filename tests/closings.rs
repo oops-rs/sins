@@ -789,11 +789,10 @@ async fn a_caller_that_leaves_does_not_leave_an_adjournment_unfinished() {
     .await;
 }
 
-/// A caller that goes away lets go of the rooms' gate while its write is
-/// still on its way. The next caller reads the room as it was before, and
-/// the write that lands last undoes the other.
+/// On 0.6.2 a caller that goes away lets go of the rooms' gate while its
+/// write is still on its way. The next caller reads the room as it was
+/// before, and the write that lands last undoes the other.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "fails on 0.6.2: an approval that was answered 200 is gone from the room"]
 async fn a_save_whose_caller_left_does_not_undo_a_later_one() {
     on_both(async |backing| {
         let w = World::open(backing).await?;
