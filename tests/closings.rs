@@ -39,14 +39,23 @@ use std::{
     },
     time::Duration,
 };
+use tokio::sync::Notify;
 
 type Host = host::Hosted<(), ()>;
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Reply<T> = std::result::Result<T, ApiFailure>;
 type Stored<T> = std::result::Result<T, LogError>;
 
-/// How long a server gets to finish a closing on its own after it started.
+/// How long a server gets to finish a closing on its own. A server that
+/// tries again on a timer needs a way to be told to look now, as
+/// `tick_standing_orders` is for orders: call it in the two `*_faults_soon`.
 const GRACE: Duration = Duration::from_millis(400);
+
+/// `wait`, or an error once it has taken ten seconds.
+async fn soon<T>(wait: impl Future<Output = T>) -> Result<T> {
+    let wait = tokio::time::timeout(Duration::from_secs(10), wait);
+    Ok(wait.await.map_err(|_| "waited ten seconds")?)
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Backing {
@@ -58,7 +67,11 @@ enum Backing {
 async fn on_both(case: impl AsyncFn(Backing) -> Result) {
     let mut failed = Vec::new();
     for backing in [Backing::Memory, Backing::Sqlite] {
-        match AssertUnwindSafe(case(backing)).catch_unwind().await {
+        // The cases are deep: keep them off the test thread's stack.
+        match AssertUnwindSafe(Box::pin(case(backing)))
+            .catch_unwind()
+            .await
+        {
             Ok(Ok(())) => {}
             Ok(Err(error)) => failed.push(format!("{backing:?}: {error}")),
             Err(_) => failed.push(format!("{backing:?}: panicked, see above")),
@@ -90,6 +103,18 @@ struct Faulty {
     /// A closing event for this committee is not stored.
     down: Mutex<Option<CommitteeId>>,
     writes: AtomicU64,
+    /// Closing writes to let through before one is held. Negative: none is.
+    hold: AtomicI64,
+    late: Arc<Late>,
+}
+
+/// A write that waits to be let through. It is stored then, whether or not
+/// its caller is still there: SQLite finishes a write it began.
+#[derive(Default)]
+struct Late {
+    held: Notify,
+    release: Notify,
+    stored: Notify,
 }
 
 impl Faulty {
@@ -100,7 +125,45 @@ impl Faulty {
             lose_reply: false.into(),
             down: Mutex::default(),
             writes: AtomicU64::new(0),
+            hold: AtomicI64::new(-1),
+            late: Arc::default(),
         })
+    }
+    /// Hold closing write `at`, counted from 0 from now on, until released.
+    fn hold(&self, at: i64) {
+        self.hold.store(at, SeqCst);
+    }
+    fn holds(&self, ours: bool) -> bool {
+        if !ours {
+            return false;
+        }
+        match self.hold.load(SeqCst) {
+            0 => {
+                self.hold.store(-1, SeqCst);
+                true
+            }
+            left => {
+                if left > 0 {
+                    self.hold.store(left - 1, SeqCst);
+                }
+                false
+            }
+        }
+    }
+    /// Make `write` once it is released, also if nobody waits for it by then.
+    async fn late<T: Send + 'static>(
+        &self,
+        write: impl Future<Output = Stored<T>> + Send + 'static,
+    ) -> Stored<T> {
+        let late = self.late.clone();
+        late.held.notify_one();
+        let write = tokio::spawn(async move {
+            late.release.notified().await;
+            let done = write.await;
+            late.stored.notify_one();
+            done
+        });
+        write.await.unwrap()
     }
     /// The process ends at closing write `at`, counted from 0 from now on:
     /// that write is `stored` or not, and neither it nor a later one answers.
@@ -147,6 +210,10 @@ impl LogStore for Faulty {
         if ours && self.down.lock().unwrap().as_ref() == Some(&event.committee) {
             return injected();
         }
+        if self.holds(ours) {
+            let inner = self.inner.clone();
+            return self.late(async move { inner.append(event).await }).await;
+        }
         let (write, reply) = self.admit(ours);
         if write {
             let done = self.inner.append(event).await;
@@ -157,6 +224,11 @@ impl LogStore for Faulty {
         injected()
     }
     async fn put_registry(&self, key: &str, value: Option<Value>) -> Stored<()> {
+        if self.holds(closing_key(key)) {
+            let (inner, key) = (self.inner.clone(), key.to_owned());
+            let write = async move { inner.put_registry(&key, value).await };
+            return self.late(write).await;
+        }
         let (write, reply) = self.admit(closing_key(key));
         if write {
             self.inner.put_registry(key, value).await?;
@@ -302,7 +374,7 @@ impl World {
             }
         };
         let store = Faulty::over(log.clone());
-        let host = launch(store.clone()).await?;
+        let host = Box::pin(launch(store.clone())).await?;
         let world = Self {
             log,
             store,
@@ -341,12 +413,26 @@ impl World {
     async fn restart(&mut self) -> Result {
         self.host.take().unwrap().runtime.shutdown().await?;
         self.store.heal();
-        self.host = Some(launch(self.store.clone()).await?);
+        self.host = Some(Box::pin(launch(self.store.clone())).await?);
         Ok(())
     }
 
     async fn stop(mut self) -> Result {
         Ok(self.host.take().unwrap().runtime.shutdown().await?)
+    }
+
+    /// Start `call`, and go away once it has reached the write that is
+    /// held. That write is then stored.
+    async fn leave<T>(&self, call: impl Future<Output = T>) -> Result {
+        let late = self.store.late.clone();
+        let mut call = Box::pin(call);
+        tokio::select! {
+            _ = &mut call => return Err("the call ended before the held write".into()),
+            () = late.held.notified() => {}
+        }
+        drop(call);
+        late.release.notify_one();
+        soon(late.stored.notified()).await
     }
 
     async fn events(&self, committee: &str) -> Result<Vec<Event>> {
@@ -382,7 +468,7 @@ async fn room(w: &World) -> Result<ConferenceId> {
         "origin": "home", "sla_secs": 3600
     }))?;
     let ctx = w.h().requests.clone();
-    let made = conference::create(ctx, w.who("alice"), None, Ok(body)).await?;
+    let made = Box::pin(conference::create(ctx, w.who("alice"), None, Ok(body))).await?;
     for target in SEATS {
         attend(w, &made.id, target).await?;
     }
@@ -392,7 +478,13 @@ async fn room(w: &World) -> Result<ConferenceId> {
 async fn attend(w: &World, id: &ConferenceId, target: &str) -> Reply<()> {
     let action = serde_json::from_value(json!({ "action": "attend", "target": target })).unwrap();
     let ctx = w.h().requests.clone();
-    conference::rsvp(ctx, w.who("bob"), Ok(id.to_string()), Ok(action)).await?;
+    Box::pin(conference::rsvp(
+        ctx,
+        w.who("bob"),
+        Ok(id.to_string()),
+        Ok(action),
+    ))
+    .await?;
     Ok(())
 }
 
@@ -403,7 +495,8 @@ async fn adjourn(w: &World, id: &ConferenceId) -> Reply<Value> {
     }))
     .unwrap();
     let ctx = w.h().requests.clone();
-    let summary = conference::adjourn(ctx, w.who("alice"), Ok(id.to_string()), Ok(body)).await?;
+    let adjourn = conference::adjourn(ctx, w.who("alice"), Ok(id.to_string()), Ok(body));
+    let summary = Box::pin(adjourn).await?;
     Ok(serde_json::to_value(summary).unwrap())
 }
 
@@ -411,7 +504,13 @@ async fn adjourn(w: &World, id: &ConferenceId) -> Reply<Value> {
 async fn approve(w: &World, id: &ConferenceId, target: &str) -> Reply<()> {
     let body = serde_json::from_value(json!({ "stance": "approve", "target": target })).unwrap();
     let ctx = w.h().requests.clone();
-    conference::signoff(ctx, w.who("bob"), Ok(id.to_string()), Ok(body)).await?;
+    Box::pin(conference::signoff(
+        ctx,
+        w.who("bob"),
+        Ok(id.to_string()),
+        Ok(body),
+    ))
+    .await?;
     Ok(())
 }
 
@@ -527,6 +626,8 @@ enum Then {
     Repeat,
     /// The server starts again and nobody calls.
     Restart,
+    /// The server keeps running and nobody calls.
+    Alone,
 }
 
 impl Close {
@@ -544,22 +645,23 @@ impl Close {
             Self::LastApproval => approve(w, id, SEATS[1]).await,
         }
     }
+    /// How many writes this end makes when nothing fails.
+    async fn writes(self, backing: Backing) -> Result<i64> {
+        let w = World::open(backing).await?;
+        let id = self.ready(&w).await?;
+        let before = w.store.writes.load(SeqCst);
+        self.call(&w, &id).await?;
+        assert_eq!(room_faults(&w, &id).await?, Vec::<String>::new());
+        let writes = w.store.writes.load(SeqCst) - before;
+        w.stop().await?;
+        Ok(writes as i64)
+    }
 }
 
 /// Cut the close at each of its writes, stored or not, and report what each
 /// cut leaves behind after `then`.
 async fn cut_each_write_of(close: Close, then: Then, backing: Backing) -> Result<Vec<String>> {
-    // How many writes the close makes when nothing fails.
-    let writes = {
-        let w = World::open(backing).await?;
-        let id = close.ready(&w).await?;
-        let before = w.store.writes.load(SeqCst);
-        close.call(&w, &id).await?;
-        assert_eq!(room_faults(&w, &id).await?, Vec::<String>::new());
-        let writes = w.store.writes.load(SeqCst) - before;
-        w.stop().await?;
-        writes as i64
-    };
+    let writes = close.writes(backing).await?;
     let mut report = Vec::new();
     for at in 0..writes {
         for stored in [false, true] {
@@ -585,6 +687,10 @@ async fn cut_each_write_of(close: Close, then: Then, backing: Backing) -> Result
                     w.restart().await?;
                     room_faults_soon(&w, &id).await?
                 }
+                Then::Alone => {
+                    w.store.heal();
+                    room_faults_soon(&w, &id).await?
+                }
             };
             if !faults.is_empty() {
                 let stored = if stored { "stored" } else { "not stored" };
@@ -595,6 +701,27 @@ async fn cut_each_write_of(close: Close, then: Then, backing: Backing) -> Result
             }
             w.stop().await?;
         }
+    }
+    Ok(report)
+}
+
+/// Let the caller of the close go away at each of its writes. The write it
+/// left is stored, the server keeps running and nobody calls again.
+async fn leave_at_each_write_of(close: Close, backing: Backing) -> Result<Vec<String>> {
+    let writes = close.writes(backing).await?;
+    let mut report = Vec::new();
+    for at in 0..writes {
+        let w = World::open(backing).await?;
+        let id = close.ready(&w).await?;
+        w.store.hold(at);
+        w.leave(close.call(&w, &id)).await?;
+        let faults = room_faults_soon(&w, &id).await?;
+        if !faults.is_empty() {
+            report.push(format!(
+                "{close:?}, left at write {at} of {writes}: {faults:?}"
+            ));
+        }
+        w.stop().await?;
     }
     Ok(report)
 }
@@ -625,6 +752,78 @@ async fn no_cut_leaves_an_adjournment_unfinished() {
         }
         assert!(report.is_empty(), "{} cuts: {report:#?}", report.len());
         Ok(())
+    })
+    .await;
+}
+
+/// The same cuts on a server that keeps running: the store fails once, the
+/// caller gets an error or none and does not call again. That includes the
+/// end that is stored while its reply is lost.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "fails on 0.6.2: a running server finishes nothing on its own"]
+async fn no_cut_leaves_an_adjournment_unfinished_while_the_server_runs() {
+    on_both(async |backing| {
+        let mut report = Vec::new();
+        for close in [Close::Adjourn, Close::LastApproval] {
+            report.extend(cut_each_write_of(close, Then::Alone, backing).await?);
+        }
+        assert!(report.is_empty(), "{} cuts: {report:#?}", report.len());
+        Ok(())
+    })
+    .await;
+}
+
+/// Nothing fails. The caller goes away while one of the writes is on its
+/// way, and the rest of the end goes with it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "fails on 0.6.2: the end is carried out in its caller's task and stops with it"]
+async fn a_caller_that_leaves_does_not_leave_an_adjournment_unfinished() {
+    on_both(async |backing| {
+        let mut report = Vec::new();
+        for close in [Close::Adjourn, Close::LastApproval] {
+            report.extend(leave_at_each_write_of(close, backing).await?);
+        }
+        assert!(report.is_empty(), "{} writes: {report:#?}", report.len());
+        Ok(())
+    })
+    .await;
+}
+
+/// A caller that goes away lets go of the rooms' gate while its write is
+/// still on its way. The next caller reads the room as it was before, and
+/// the write that lands last undoes the other.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "fails on 0.6.2: an approval that was answered 200 is gone from the room"]
+async fn a_save_whose_caller_left_does_not_undo_a_later_one() {
+    on_both(async |backing| {
+        let w = World::open(backing).await?;
+        let id = room(&w).await?;
+        // Bob approves for ios and goes away while that is being stored.
+        w.store.hold(0);
+        let late = w.store.late.clone();
+        let mut first = Box::pin(approve(&w, &id, SEATS[0]));
+        tokio::select! {
+            _ = &mut first => return Err("the sign-off ended before its write".into()),
+            () = late.held.notified() => {}
+        }
+        drop(first);
+        // He approves for web. Either this waits for the first write, or it
+        // must not be lost to it.
+        let mut second = Box::pin(approve(&w, &id, SEATS[1]));
+        let early = tokio::time::timeout(Duration::from_millis(200), &mut second).await;
+        late.release.notify_one();
+        soon(late.stored.notified()).await?;
+        match early {
+            Ok(answer) => answer?,
+            Err(_) => soon(&mut second).await??,
+        }
+        drop(second);
+        let record = w.stored(&format!("conference:{id}")).await?;
+        let approved: Vec<bool> = (record["seats"].as_array().unwrap().iter())
+            .map(|seat| seat["signoffs"].as_array().is_some_and(|s| !s.is_empty()))
+            .collect();
+        assert_eq!(approved, [true, true], "an answered approval is not stored");
+        w.stop().await
     })
     .await;
 }
@@ -845,7 +1044,7 @@ async fn dissolve(w: &World) -> Reply<Value> {
     };
     let ctx = w.h().requests.clone();
     let name = "migrate".parse().unwrap();
-    let info = mandates::dissolve(ctx, w.who("alice"), name, Some(body)).await?;
+    let info = Box::pin(mandates::dissolve(ctx, w.who("alice"), name, Some(body))).await?;
     Ok(serde_json::to_value(info).unwrap())
 }
 
@@ -897,48 +1096,96 @@ async fn mandate_faults_soon(w: &World) -> Result<Vec<String>> {
 }
 
 /// A dissolution makes three writes: the mandate, then a note for each
-/// member committee. Cut it at each, stored or not. Whether the person
-/// repeats the call or the server starts again, each committee has to end up
-/// with its note, and the outcome the person gave in it.
+/// member committee. Cut it at each, stored or not, and report what each cut
+/// leaves behind after `then`.
+async fn cut_each_write_of_a_dissolution(then: Then, backing: Backing) -> Result<Vec<String>> {
+    let mut report = Vec::new();
+    for at in 0..3 {
+        for stored in [false, true] {
+            let mut w = World::open(backing).await?;
+            open_mandate(&w, json!({})).await?;
+            w.store.cut(at, stored);
+            let answer = dissolve(&w).await;
+            let faults = match then {
+                Then::Repeat => {
+                    w.store.heal();
+                    let again = dissolve(&w).await;
+                    let mut faults = mandate_faults(&w).await?;
+                    if let Err(error) = again {
+                        faults.push(format!("the repeat answered {error:?}"));
+                    }
+                    faults
+                }
+                Then::Restart => {
+                    w.restart().await?;
+                    mandate_faults_soon(&w).await?
+                }
+                Then::Alone => {
+                    w.store.heal();
+                    mandate_faults_soon(&w).await?
+                }
+            };
+            if !faults.is_empty() {
+                let stored = if stored { "stored" } else { "not stored" };
+                let answer = if answer.is_ok() { "ok" } else { "an error" };
+                report.push(format!(
+                    "{then:?}, write {at} of 3 {stored}, answered {answer}: {faults:?}"
+                ));
+            }
+            w.stop().await?;
+        }
+    }
+    Ok(report)
+}
+
+/// Whether the person repeats the call or the server starts again, each
+/// committee has to end up with its note, and the outcome the person gave in
+/// it.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "fails on 0.6.2: a note that was not written the first time is never written"]
 async fn no_cut_leaves_a_dissolution_without_its_notes() {
     on_both(async |backing| {
         let mut report = Vec::new();
         for then in [Then::Repeat, Then::Restart] {
-            for at in 0..3 {
-                for stored in [false, true] {
-                    let mut w = World::open(backing).await?;
-                    open_mandate(&w, json!({})).await?;
-                    w.store.cut(at, stored);
-                    let answer = dissolve(&w).await;
-                    let faults = match then {
-                        Then::Repeat => {
-                            w.store.heal();
-                            let again = dissolve(&w).await;
-                            let mut faults = mandate_faults(&w).await?;
-                            if let Err(error) = again {
-                                faults.push(format!("the repeat answered {error:?}"));
-                            }
-                            faults
-                        }
-                        Then::Restart => {
-                            w.restart().await?;
-                            mandate_faults_soon(&w).await?
-                        }
-                    };
-                    if !faults.is_empty() {
-                        let stored = if stored { "stored" } else { "not stored" };
-                        let answer = if answer.is_ok() { "ok" } else { "an error" };
-                        report.push(format!(
-                            "{then:?}, write {at} of 3 {stored}, answered {answer}: {faults:?}"
-                        ));
-                    }
-                    w.stop().await?;
-                }
-            }
+            report.extend(cut_each_write_of_a_dissolution(then, backing).await?);
         }
         assert!(report.is_empty(), "{} cuts: {report:#?}", report.len());
+        Ok(())
+    })
+    .await;
+}
+
+/// The same cuts on a server that keeps running, with nobody calling again.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "fails on 0.6.2: a running server writes no note on its own"]
+async fn no_cut_leaves_a_dissolution_without_its_notes_while_the_server_runs() {
+    on_both(async |backing| {
+        let report = cut_each_write_of_a_dissolution(Then::Alone, backing).await?;
+        assert!(report.is_empty(), "{} cuts: {report:#?}", report.len());
+        Ok(())
+    })
+    .await;
+}
+
+/// Nothing fails. The person's client goes away while one of the three
+/// writes is on its way.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "fails on 0.6.2: the notes are written in the caller's task and stop with it"]
+async fn a_caller_that_leaves_does_not_leave_a_dissolution_without_its_notes() {
+    on_both(async |backing| {
+        let mut report = Vec::new();
+        for at in 0..3 {
+            let w = World::open(backing).await?;
+            open_mandate(&w, json!({})).await?;
+            w.store.hold(at);
+            w.leave(dissolve(&w)).await?;
+            let faults = mandate_faults_soon(&w).await?;
+            if !faults.is_empty() {
+                report.push(format!("left at write {at} of 3: {faults:?}"));
+            }
+            w.stop().await?;
+        }
+        assert!(report.is_empty(), "{} writes: {report:#?}", report.len());
         Ok(())
     })
     .await;
