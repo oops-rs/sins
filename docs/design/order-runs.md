@@ -1,6 +1,6 @@
 # Standing-order runs: one dispatch and one completion per run
 
-Status: implemented in `src/engine/hub/orders.rs`, not released. Baseline `main@704c614` (0.6.2). See [Decisions](#decisions).
+Status: released in 0.7.0, in `src/engine/hub/orders.rs`. Baseline `main@704c614` (0.6.2). See [Decisions](#decisions).
 
 ## Conclusion
 

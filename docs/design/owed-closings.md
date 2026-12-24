@@ -1,6 +1,6 @@
 # Owed closing records: an end that is stored gets its records written
 
-Status: implemented after 0.6.2. "0.6.2" below is the published crate. See [Decisions](#decisions) and [What differs from the proposal](#what-differs-from-the-proposal).
+Status: released in 0.7.0. "0.6.2" below is the published crate. See [Decisions](#decisions) and [What differs from the proposal](#what-differs-from-the-proposal).
 
 ## Conclusion
 
