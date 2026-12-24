@@ -120,6 +120,9 @@ fn closing_key(key: &str) -> bool {
 /// presence event cannot shift a cut.
 struct Faulty {
     inner: Arc<dyn LogStore>,
+    /// Held while a write is counted. A close writes to several logs at once,
+    /// and two writes must not take the same turn.
+    counting: Mutex<()>,
     /// Closing writes still allowed. Each later one fails. Negative: all pass.
     budget: AtomicI64,
     /// With an exhausted budget, store the first failing write anyway.
@@ -159,6 +162,7 @@ impl Faulty {
     fn over(inner: Arc<dyn LogStore>) -> Arc<Self> {
         Arc::new(Self {
             inner,
+            counting: Mutex::default(),
             budget: AtomicI64::new(-1),
             lose_reply: false.into(),
             once: false.into(),
@@ -210,6 +214,7 @@ impl Faulty {
         if !ours {
             return false;
         }
+        let _one = self.counting.lock().unwrap();
         match self.hold.load(SeqCst) {
             0 => {
                 self.hold.store(-1, SeqCst);
@@ -260,6 +265,7 @@ impl Faulty {
         if !ours {
             return (true, true);
         }
+        let _one = self.counting.lock().unwrap();
         self.writes.fetch_add(1, SeqCst);
         match self.budget.load(SeqCst) {
             0 => {
