@@ -222,7 +222,7 @@ written by each release since 0.6.0.
 
 ### Standing-order runs
 
-After 0.6.2, an order's entry in the registry (`order-state:<committee>:<name>`)
+Since 0.7.0, an order's entry in the registry (`order-state:<committee>:<name>`)
 can hold `staged`: a dispatch or a completion note that the server decided and
 has not yet confirmed in the log. The field is there only between two writes, or
 after a stop or a failing log cut a change off. The server finishes such a
@@ -249,7 +249,7 @@ entry that 0.6.2 only read is finished here and its run completed by 0.6.2.
 
 ### Closing records
 
-After 0.6.2, the registry entry of a conference (`conference:<id>`) can hold
+Since 0.7.0, the registry entry of a conference (`conference:<id>`) can hold
 `refused`, and that of a joint mandate (`joint:<name>`) can hold `summary`,
 `owed` and `unrecorded`. They say which records of an adjournment or a
 dissolution a committee's log does not hold. `refused`, `owed` and `unrecorded`
