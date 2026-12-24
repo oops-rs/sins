@@ -220,6 +220,33 @@ treats it as no authorization. `verification/appointment` runs each published
 release against a log written by this version, and this version against a log
 written by each release since 0.6.0.
 
+### Standing-order runs
+
+After 0.6.2, an order's entry in the registry (`order-state:<committee>:<name>`)
+can hold `staged`: a dispatch or a completion note that the server decided and
+has not yet confirmed in the log. The field is there only between two writes, or
+after a stop or a failing log cut a change off. The server finishes such a
+change when it starts. No SQLite migration is needed, the log format is
+unchanged, and an entry with nothing staged is what 0.6.2 stores.
+
+- Releases up to 0.6.2 read an entry with `staged` and ignore the field. To
+  them the order is as it was before the change: a staged run was not
+  dispatched, so they may dispatch one of their own, and a staged completion
+  note is never written, so the run it belongs to is not in flight and gets no
+  end in the log. Their first write of the entry removes the field.
+- After that write, a later upgrade replays nothing. If the earlier release
+  only read the entry, this version finds the field as it was and finishes the
+  change.
+- Before going back to an earlier release, start this version once with a log
+  that can be written, and stop it. It then leaves nothing staged.
+- Runs that an earlier release dispatched twice, or left in flight after their
+  completion note was written, stay as they are.
+
+`verification/compat/order_runs.sh` lets the published 0.6.2 and this version
+take turns on one SQLite file: a run that 0.6.2 dispatched is completed here,
+0.6.2 starts a run over a staged entry and removes the field, and a staged
+entry that 0.6.2 only read is finished here and its run completed by 0.6.2.
+
 ### Older authorizations
 
 Earlier versions issued child budgets on a person's approval, execution proxies

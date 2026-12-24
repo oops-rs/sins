@@ -23,7 +23,7 @@ use sins::{
         SetSecretaryScope, code,
     },
     engine::{
-        ApiFailure, Server, ServerConfig, TokenConfig, assembly,
+        ApiFailure, Authenticate, Server, ServerConfig, TokenConfig, assembly,
         host::{
             self,
             ops::roles::{appoint_chair, list_secretary_scopes, set_secretary_scope},
@@ -88,6 +88,9 @@ enum Act {
     /// It is stored once released, also when its caller has gone away: SQLite
     /// finishes a write it began.
     Late,
+    /// As [`Act::Late`], and the append panics, which ends the committee's
+    /// writer while the write is on its way.
+    Die,
 }
 
 #[derive(Default)]
@@ -110,6 +113,10 @@ enum At {
     Scope,
     /// Before writing a secretary's appointment to a log.
     Appointment,
+    /// Before writing a standing order's run to a log.
+    OrderRun,
+    /// Before writing a standing order, or a change of its state, to a log.
+    Order,
 }
 
 impl Faulty {
@@ -187,10 +194,26 @@ impl LogStore for Faulty {
                 return injected();
             }
             Some(Act::Late) => unreachable!("only a registry write is late"),
+            Some(Act::Die) => {
+                let (inner, late) = (self.inner.clone(), self.late.clone());
+                tokio::spawn(async move {
+                    late.release.notified().await;
+                    let stored = inner.append(event).await;
+                    late.stored.notify_one();
+                    stored
+                });
+                panic!("injected: the writer dies during an append");
+            }
             None => {}
         }
         if event.meta.contains_key(meta::SECRETARY_APPOINTMENT) {
             self.pause(At::Appointment).await;
+        }
+        if event.meta.contains_key(meta::ORDER_RUN) {
+            self.pause(At::OrderRun).await;
+        }
+        if event.meta.contains_key(meta::STANDING_ORDER) {
+            self.pause(At::Order).await;
         }
         let hit = (event.meta.contains_key(meta::SECRETARY_APPOINTMENT)
             || event.meta.contains_key(meta::ORIGIN))
@@ -320,6 +343,7 @@ impl LogStore for Faulty {
                 self.inner.put_registry(key, value).await?;
                 return injected();
             }
+            Some(Act::Die) => unreachable!("only an append ends its writer"),
             Some(Act::Late) => {
                 self.held.notify_one();
                 let (inner, late, key) = (self.inner.clone(), self.late.clone(), key.to_owned());
@@ -391,6 +415,15 @@ const AGENTS: [&str; 7] = [
 
 impl Senate {
     async fn open(store: Arc<dyn LogStore>, speaker: &str) -> Result<Self> {
+        Self::open_with(store, speaker, None).await
+    }
+
+    /// As [`Senate::open`], with `auth` in place of the configured tokens.
+    async fn open_with(
+        store: Arc<dyn LogStore>,
+        speaker: &str,
+        auth: Option<Arc<dyn Authenticate>>,
+    ) -> Result<Self> {
         let (alice, bob) = (Name::new("alice")?, Name::new("bob")?);
         let agents = AGENTS.map(|agent| {
             let owner = if agent == "bob-agent" { &bob } else { &alice };
@@ -411,8 +444,12 @@ impl Senate {
         );
         config.owners = vec![alice.clone()];
         let local = if speaker == "bob" { &bob } else { &alice }.clone();
+        let builder = Server::builder(config, store);
         let (hosted, admin) = assembly::launch(
-            Server::builder(config, store),
+            match auth {
+                Some(auth) => builder.auth(auth),
+                None => builder,
+            },
             Administration::ServicesAndGovernance,
             Some(local),
             [alice, bob].into(),
@@ -425,21 +462,27 @@ impl Senate {
 
     /// Three committees with every agent seated, and the switch on.
     async fn ready(store: Arc<dyn LogStore>) -> Result<Self> {
-        let senate = Self::open(store, "alice").await?;
+        Self::open(store, "alice").await?.seated().await
+    }
+
+    async fn seated(self) -> Result<Self> {
         for committee in ["ios", "web", "ops"] {
-            senate.join_all(committee).await?;
+            self.join_all(committee).await?;
         }
-        senate.1.set_appointed_authority(true).await?;
-        Ok(senate)
+        self.1.set_appointed_authority(true).await?;
+        Ok(self)
     }
 
     /// `clerk` covers ios and web and has appointed a chair on each.
     async fn staffed(store: Arc<dyn LogStore>) -> Result<Self> {
-        let s = Self::ready(store).await?;
-        s.cover(&["ios", "web"]).await?;
-        s.appoint_as("clerk", "ios", "ios-lead").await?;
-        s.appoint_as("clerk", "web", "web-lead").await?;
-        Ok(s)
+        Self::ready(store).await?.with_chairs().await
+    }
+
+    async fn with_chairs(self) -> Result<Self> {
+        self.cover(&["ios", "web"]).await?;
+        self.appoint_as("clerk", "ios", "ios-lead").await?;
+        self.appoint_as("clerk", "web", "web-lead").await?;
+        Ok(self)
     }
 
     fn local(&self) -> host::ops::Person {
@@ -2808,3 +2851,6 @@ mod tasks {
 
 #[path = "secretary/recovery.rs"]
 mod recovery;
+
+#[path = "secretary/order_runs.rs"]
+mod order_runs;

@@ -45,3 +45,14 @@ Each writer also emits English and Chinese seat triage payloads. Both
 readers check the verdict, rule and full legacy reason. Writers from 0.3.0 onward
 include structured matches. Readers from 0.3.0 onward verify the exact
 evidence and its absence in older records. This fixture checks decoding only.
+
+## Standing-order runs
+
+`verification/compat/order_runs.sh <scratch directory>` builds
+`tests/secretary.rs` against the published 0.6.2 in a scratch package and lets
+that build and the checkout take turns on one SQLite file, each running one
+ignored step of `tests/secretary/order_runs.rs` (`versions`). It covers a run in
+flight across the upgrade and an order entry that holds `staged` across a
+downgrade. See [standing-order runs](../../docs/compatibility.md#standing-order-runs).
+To run the whole file against 0.6.2, use `cargo test --offline --test secretary
+order_runs` in the scratch directory's `old` package.

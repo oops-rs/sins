@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+No API or log format changes since 0.6.2. A standing order's entry in the registry can hold a new field, `staged`. See the [downgrade limits](docs/compatibility.md#standing-order-runs).
+
+- A standing order's run is no longer dispatched twice, and its end is no longer recorded twice. The server wrote a run to the committee's log and then stored the order's state. When the second write failed, its reply was lost, the caller went away or the server stopped in between, the next tick, delivery or Run-Now started the same run again under a new id, or a repeated report added a second completion note, and a run that had ended could later be recorded as timed out. The server now stores what it decided before it writes to the log, and finishes it at the next look at the order, at the latest when it starts. A dispatch that could not be written is dropped if its order was paused or revoked or its committee archived in the meantime. A tick dropped that way runs when the order is resumed. See [the design](docs/design/order-runs.md).
+- After an error from Run-Now, a delivery or a report of a run, the change may have been made all the same. Repeat the call: Run-Now answers 409 and names the run in flight, a delivery answers 200 as a duplicate, and a report answers 409 once the run has ended. Runs that were dispatched twice, or left without an end, before this version are not repaired.
+- A bearer that stops being valid while its request waits can no longer claim a run, dismiss a pending matter or end a run that writes no note. These calls had no last check of the bearer.
+- A report of a run on an archived committee ends the run. Before, it wrote the completion note and then failed if a matter was waiting for the next run. On an archived committee a due tick and waiting matters wait until it is opened again, and looking at them stores nothing.
+- A dispatch and a completion with a note each store the order's state twice, where they stored it once. A look at an order with nothing to do still writes nothing.
+
 ## 0.6.2 (2026-12-23)
 
 No API or stored format changes since 0.6.1.
