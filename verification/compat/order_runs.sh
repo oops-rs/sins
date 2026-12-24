@@ -4,16 +4,18 @@
 # tests/secretary/order_runs.rs (`versions`). 0.6.2 runs the same test file,
 # built against the published crate in a scratch package.
 #
-#   verification/compat/order_runs.sh <empty scratch directory>
+#   verification/compat/order_runs.sh <scratch directory>
 #
 # It needs sins 0.6.2 and its dependencies in the local cargo registry, and
 # builds offline. Remove the scratch directory afterwards.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
-work=${1:?usage: order_runs.sh <empty scratch directory>}
+work=${1:?usage: order_runs.sh <scratch directory>}
 mkdir -p "$work/old"
 work=$(cd "$work" && pwd)
+# Each case starts from no log.
+rm -f "$work"/upgrade.db* "$work"/taken.db* "$work"/kept.db*
 
 cat > "$work/old/Cargo.toml" <<TOML
 [package]

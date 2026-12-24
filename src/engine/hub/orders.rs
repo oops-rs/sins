@@ -25,8 +25,7 @@ use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use crate::api::{
-    ActiveOrderRun, CompleteOrderRunResponse, OrderView, OrdersPage, PendingMatterView,
-    PendingMattersPage, RunOrderResponse,
+    ActiveOrderRun, OrderView, OrdersPage, PendingMatterView, PendingMattersPage, RunOrderResponse,
 };
 use crate::engine::auth;
 use crate::standing_order::order_sender;
@@ -38,8 +37,8 @@ use crate::{
 #[cfg(feature = "host")]
 use {
     crate::api::{
-        ClaimedOrderRun, CompleteOrderRunRequest, OrderGrantView, OrderIntakePayload,
-        OrderIntakeReceipt, OrderTokenAdmin, OrderTokenResponse,
+        ClaimedOrderRun, CompleteOrderRunRequest, CompleteOrderRunResponse, OrderGrantView,
+        OrderIntakePayload, OrderIntakeReceipt, OrderTokenAdmin, OrderTokenResponse,
     },
     crate::standing_order::{
         INTAKE_RATE_PER_MINUTE, MAX_INTAKE_BODY_BYTES, MAX_INTAKE_KEY_CHARS, MAX_RUN_SUMMARY_CHARS,

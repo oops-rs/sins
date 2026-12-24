@@ -1,205 +1,197 @@
 # Standing-order runs: one dispatch and one completion per run
 
-Status: design for review, second revision. Nothing in `src/` has changed. Baseline `main@704c614` (0.6.2).
-
-Revised after review (thread 442, seq 454): a refusal by the writer no longer counts as proof that nothing was written, staged events are appended as the server and not with a caller's bearer, and there is a rule for an order that changed before its events reached the log. See [Settling](#settling).
+Status: implemented in `src/engine/hub/orders.rs`, not released. Baseline `main@704c614` (0.6.2). Wendell decided the open points on 2026-12-24 (thread 442, seq 459). See [Decisions](#decisions).
 
 ## Conclusion
 
-A standing order writes a run to the committee log and then stores the order's state in the registry, as two writes. A failure, a lost reply or a caller that goes away between them makes the next tick, delivery or Run-Now repeat the run under a new id. Ten ignored tests in [`tests/secretary/order_runs.rs`](../../tests/secretary/order_runs.rs) show this on the memory and SQLite stores. Two more in that file pass today and pin behaviour that the design relies on.
+A standing order wrote a run to the committee log and then stored the order's state in the registry, as two writes. A failure, a lost reply or a caller that went away between them made the next tick, delivery or Run-Now repeat the run under a new id, or add a second completion note.
 
-Recommendation: store the decision first. The order's registry entry gets one optional field, `staged`, which holds the events that a state change has decided, each with its final id. The engine saves the entry, appends those events, and saves again to clear the field. Whoever next holds the order's gate appends them again with the same ids, and the log already ignores a second append of a known id. The change stays in `src/engine/hub/orders.rs`. It needs no new event, no change to the log format, no new store method and no change in Senate.
+The order's registry entry now has one optional field, `staged`. It holds the events that a change of the state decided, each with its final id. The engine stores the entry, appends those events, and stores the entry again without the field. Whoever next holds the order's gate appends them again with the same ids, and the log stores a known id once. The change is in `src/engine/hub/orders.rs` alone. There is no new event, no change to the log format, no new store method, no API change and no change in Senate.
 
 The log then holds one dispatch per decided run and at most one completion note per run. Carrying a run out stays at-least-once in the places listed under [Limits](#limits).
 
-## What happens today
+## What happened before
 
-Checked in the code and by the tests.
+Checked in the code of 0.6.2 and by the tests.
 
-- `dispatch` appends the event and only then sets `Runtime.active` in memory (`orders.rs:429`). The caller saves later (`:731`, `:877`, `:1211`). `finish` appends the completion note (`:550`), may dispatch a follow-up, and the caller saves after that (`:670`, `:944`).
-- Every dispatch draws a new event id, so a repeat is a second event. `LogStore::append` treats a known `(committee, id)` as a duplicate and stores nothing, which today protects nothing here.
-- A reply can be lost after the event is stored. The call to the committee's writer also gives up after 30 s while the append may still land. The engine treats both as "not written".
-- `save` finishes on its own task, so a caller that goes away during the save is covered. A caller that goes away during the append is not: the event lands, nothing is saved, and the gate is free while the append is still queued.
-- A silent clear completion writes no event. The log alone cannot tell a run in flight from one that ended silently.
-- The server gives a run up after 6 hours (`RUN_TIMEOUT`, `:53`), not 2. The 2 hours are Senate's own limit for a run's session (`order_runner.rs`).
+- `dispatch` appended the event and only then set `Runtime.active` in memory. The caller stored the state later. `finish` appended the completion note, could dispatch a follow-up, and the caller stored the state after that.
+- Every dispatch drew a new event id, so a repeat was a second event. `LogStore::append` treats a known `(committee, id)` as a duplicate and stores nothing, which protected nothing there.
+- A reply can be lost after the event is stored. The call to the committee's writer also gives up after 30 s while the append may still land. The engine took both for "not written".
+- A caller that went away during the append left the event in the log and nothing in the registry.
+- A silent clear completion writes no event, so the log alone cannot tell a run in flight from one that ended silently.
+- The server gives a run up after 6 hours (`RUN_TIMEOUT`). The 2 hours are Senate's own limit for a run's session.
 
-### Where it can be cut
-
-"Cut" means that the events are in the log, or may be, and the save after them did not happen: a failed or lost registry write, a lost append reply, a writer timeout, a dropped caller or a process exit. A scheduled tick looks again every 15 seconds, so a fault that lasts repeats the damage on each look.
-
-| Entry | Cut after | Result | Kind |
-| --- | --- | --- | --- |
-| tick, schedule due | dispatch | The same tick is due at the next look and is dispatched again. An advisory run asks the chair twice. A worktree run leaves a first dispatch that no machine can claim. | runs twice (advisory), recorded twice (worktree) |
-| tick, timeout | failure note | The run stays in flight. Each look adds another failure note. | recorded twice or more |
-| tick, timeout | follow-up dispatch | As above, and each look dispatches another follow-up. | runs twice or more |
-| tick, waiting intake | dispatch | Same as a due tick. | runs twice |
-| intake | dispatch | The run carries the matter, but the registry has neither the delivery, the matter nor the run. A repeated delivery is taken as new and sets off a second run. With no repeat, the matter is gone from the pool, and for a worktree order no machine ever runs it. | runs twice, or lost |
-| run_now | dispatch | The person gets an error. Asking again dispatches a second run. The first can never be completed (409). | runs twice |
-| complete | note | The run stays in flight. A repeated report adds a second note, and a commit it names is counted twice by the action fold. With no repeat, the order is blocked until the timeout adds a `failed` note to a run that the log says ended. Its matters stay pending and a later run carries them again. | recorded twice, wrong outcome |
-| complete | follow-up dispatch | As above, and a repeated report dispatches a second follow-up. | runs twice |
-| complete, silent | (no event) | Only the save can fail. A repeat works. With no repeat, the run fails at the timeout. | lost completion |
-| claim | (no event) | A failed save claims nothing. A save that is stored with its reply lost leaves the run claimed by a machine that never learnt of it. No later claim returns it, and it fails at the timeout. Senate's runner gives a claim 10 seconds. | lost run |
-
-`dismiss` and an intake that only queues make one registry write and cannot be cut.
+`no_cut_repeats_or_loses_a_run` cuts each operation at each of its writes. On the released 0.6.2 it reports 72 faults on each store: a second dispatch that nothing holds (tick, waiting matter, delivery, Run-Now, follow-up), a run with two or more completion notes (report, timeout), and a run in flight that the log says ended.
 
 ## Options
 
 | Option | Result |
 | --- | --- |
-| **A. Stage in the registry, then append** (recommended) | One registry write decides the whole change. The appends repeat safely because their ids are stored. Works on every store. Costs a second registry write for a change that writes events. |
-| B. Rebuild the state from the log | Not enough. The log has no silent completions, no matter generations, no claims and no next tick. An append with an unknown result can land after the rebuild, so ids must be fixed anyway. It needs a scan per order and new events to fill the gaps. |
-| C. One transaction for the event and the registry | Possible in the memory store and SQLite, where both share a lock or a database. `append_bound` does this for keys that are only ever inserted, and the order's state is overwritten. It needs a new `LogStore` method that takes up to two events and a put, and a new writer message, because appends must pass the committee writer. Custom stores cannot be required to have it, so the two-write path stays as well. A lost reply still needs a retry by id. |
-| D. Derive the run's id from the registry state | No extra write: a repeat computes the same id. Rejected. Ids match forever, so a counter that an older version drops and restarts would match old runs and silently dispatch nothing. The change also stays split, and the registry would have to read back the stored event and adopt it. |
-
-A is the simplest because it relies on two things every store already does and the conformance suite already tests: one registry write is atomic, and an append with a known id stores nothing. One mechanism covers dispatch, completion, follow-up, timeout and lost replies. Recovery replays stored events. It reads the log only to look one event up by its id, in the two cases under [Settling](#settling).
+| **A. Stage in the registry, then append** (taken) | One registry write decides the whole change. The appends repeat safely because their ids are stored. Works on every store. Costs a second registry write for a change that writes events. |
+| B. Rebuild the state from the log | Not enough. The log has no silent completions, no matter generations, no claims and no next tick. An append with an unknown result can land after the rebuild, so ids must be fixed anyway. |
+| C. One transaction for the event and the registry | Needs a new `LogStore` method and a new writer message. Custom stores cannot be required to have it, so the two-write path would stay as well. A lost reply still needs a retry by id. |
+| D. Derive the run's id from the registry state | Ids match forever, so a counter that an older version drops and restarts would match old runs and silently dispatch nothing. |
 
 ## Design
 
 ```text
 gate
 settle   what an earlier change left staged, as the server
-decide   Writes nothing. Compute the next state and its events, with new ids, into runtime.staged.
+decide   Writes nothing. Compute the next state and its events, with their ids, into runtime.staged.
 admit    the caller's bearer, checked last (`auth::admit`). Refused: nothing is stored.
 save 1   The change is decided.
 settle   Append each staged event, as the server. The id is the same on every attempt.
-save 2   Move the staged run to `active`, clear `staged`.
+save 2   The dispatched run becomes `active`, `staged` is cleared.
 answer
 ```
 
 ```rust
 struct Staged {
-    /// In append order: a completion note, a dispatch, or both.
-    events: Vec<NewEvent>,
-    /// The run that the staged dispatch starts. `run_seq` and `started_at`
-    /// come from the stored dispatch.
-    run: Option<ActiveRun>,
+    /// The completion note of the run that ended.
+    note: Option<NewEvent>,
+    /// The dispatch of the run that starts.
+    dispatch: Option<NewEvent>,
+    /// The matters that run carries, with the generation each had.
+    matters: Vec<(String, u64)>,
 }
 ```
 
-- **The old fields never claim what the log may not hold.** `active` is set at save 2. For a completion, save 1 already clears `active`, drops the handled matters and sets `last_outcome`. For intake, save 1 holds the matter and the delivery. For a tick, save 1 holds the next tick.
-- **Settle first.** Every path that takes the gate settles a staged entry before it reads anything else: tick, intake, run_now, complete, dismiss and claim.
+- **The old fields never claim what the log may not hold.** `active` is set at save 2, from the stored dispatch: its seq, and its time as the run's start. For a completion, save 1 already clears `active`, drops the handled matters and sets `last_outcome`. For a delivery, save 1 holds the matter and the delivery. For a tick, save 1 holds the next tick.
+- **Settle first.** Every path that takes the gate settles a staged entry before it reads anything else: tick, intake, Run-Now, complete, dismiss, and claim for every order it looks at.
 - **Errors.** An error before save 1 means nothing happened. An error after it means the change is decided and not yet confirmed. The same call repeated gives the answers under [API and callers](#api-and-callers).
 
 ### Whose credentials
 
-`commit_server` passes the caller's bearer to the writer (`Proof::current()` in `commit_scoped`, `hub.rs:2561`), and the writer answers a lapsed bearer with the same `HubError::Rejected` as any other refusal. Today that is the caller's last check, made when its dispatch is appended. With save 1 ahead of the append it has to move, and a replay must not carry anyone's bearer. `src/engine/auth.rs` has both pieces.
-
-- **`auth::admit` before save 1.** It checks the current bearer against the roster of now and does nothing when there is none: a tick, a local identity, or an intake, whose order token `authorize` checked on entry as it does today. A refused caller leaves no staged entry and no event.
-- **`auth::consequence` around every settle.** It runs the appends in a scope without a bearer, which is what it is for: "a server-owned consequence of an already admitted, durable operation". Save 1 is that operation. A caller whose bearer lapses after save 1, or a later caller with a lapsed bearer, cannot get a decided event refused. The later caller's own change is still refused at its own `admit`.
-
-Paths that write only the registry (`claim`, `dismiss`, a silent `complete`, an intake that only queues) have no last check today. I read this in the code and did not reproduce it. With `admit` before save 1 they get the same check as the rest.
+- **`auth::admit` before save 1.** It checks the caller's bearer against the roster of now and does nothing when there is none: a tick, a local identity, or a delivery, whose order token is checked on entry. A refused caller leaves no staged entry and no event. This is also the last check of the paths that only write the registry (`claim`, `dismiss`, a silent `complete`), which had none: a bearer withdrawn after it was admitted could still claim a run, dismiss a matter or end a run silently. The tests `a_lapsed_bearer_*` show this on 0.6.2.
+- **`auth::consequence` around every append and lookup of a staged event.** They are the server's own writes of a change that was admitted and stored. A caller whose bearer lapses after save 1, or a later caller with a lapsed bearer, cannot get a decided event refused. The later caller's own change is still refused at its own `admit`.
 
 ### Settling
 
-Under the gate and as the server, for each staged event in order.
+Under the gate and as the server.
 
 1. **A completion note** is appended. It has a thread, which an archived committee still accepts, and it does not depend on the order's state.
-2. **A dispatch** is appended if the order may still start it: the order is `Active`, or the run is a person's Run-Now and the order is not `Revoked`. These are the conditions each trigger has today. A changed revision does not matter. The run goes out as decided and carries the revision it was decided under, as a run dispatched a moment before an amendment does today.
-3. **A dispatch whose order may no longer start it** is not appended. The engine asks the committee's writer one question (`ServerHub::is_archived` will do) and then looks the event up with `LogStore::get_by_id`.
+2. **A dispatch** is appended if the order may still start it: the order is active, or the run is a person's Run-Now and the order is paused. A changed revision does not matter. The run goes out as decided.
+3. **A dispatch whose order may no longer start it** is not appended. The engine asks the committee's writer one question (`ServerHub::is_archived`) and then looks the event up with `LogStore::get_by_id`.
 4. **Result of an append.**
    - Stored, or already stored: done.
-   - `HubError::Rejected`: the writer refused it this time, for example because the committee was archived since. That says nothing about an earlier attempt, which the writer checks for only in the store, after its own rules. Look the event up by id.
-   - Any other error: unknown. The entry stays staged and the next holder of the gate, at the latest the next tick, tries again.
+   - `HubError::Rejected`: the writer refused it this time, for example because the committee was archived since. The writer applies its own rules before it looks for the id, so this says nothing about an earlier attempt. Look the event up by id.
+   - Any other error: unknown. The entry stays staged, and the next holder of the gate, at the latest the next tick, tries again.
 5. **After a lookup.**
-   - Found: the event counts as appended. A dispatch becomes the run in flight even though its order is now paused or revoked or its committee archived. That is how a run dispatched a moment before the change is treated today, and the timeout still ends it.
-   - Not found: the event is dropped. A dropped dispatch starts no run. Its matters and deliveries were stored at save 1 and stay pending, so a repeated delivery is still a duplicate and a later run carries the matters. A dropped scheduled dispatch puts `next_tick` back to the tick it was for, which its trigger names. The tick is then still due when the order is resumed or the committee unarchived, and runs once, as a tick missed during a pause does today (`a_tick_missed_while_paused_runs_once_on_resume`).
+   - Found: the event counts as appended. A dispatch becomes the run in flight even though its order is now paused or revoked or its committee archived, as a run dispatched a moment before the change is. The timeout still ends it.
+   - Not found: the event is dropped, with a warning. A dropped dispatch starts no run. Its matters and deliveries were stored at save 1 and stay pending. A dropped scheduled dispatch puts `next_tick` back to the tick it was for, so the tick runs once when the order is resumed or the committee opened again. A Run-Now whose own dispatch is dropped answers with the refusal. A delivery is acknowledged without a run.
 
-The lookup is exact. It follows a round trip through the committee's writer made under the gate: the refused append, or the question in step 3. The writer handles its mailbox in order, so an earlier attempt left by a caller that went away or timed out has been handled by then, and no one else can append the event without the gate. This relies on a committee having one writer at a time, which the engine lease provides.
+**The lookup is exact** because it follows a round trip through the committee's writer made under the gate: the refused append, or the question in step 3. The writer handles its queue in order, so an attempt that a caller left there has been handled by then, and nobody else can append the event without the gate. `a_run_its_caller_left_in_the_queue_is_looked_up_after_the_writer_handled_it` fails without the question in step 3. See limit 8 for what this relies on.
 
-**No deciding into a refusal.** An active order on an archived committee would otherwise decide, be refused and drop the same dispatch every 15 seconds, with two registry writes each time. So a decision that would dispatch asks first whether the committee is archived and, if it is, refuses as the writer does today: a tick logs a warning and stores nothing, and Run-Now and intake return the writer's error. Step 4 then only meets a refusal when the committee was archived between the decision and the append, or before a replay.
+**No deciding into a refusal.** An active order on an archived committee would otherwise decide, be refused and drop the same dispatch every 15 seconds, with two registry writes each time. So a change that would start a run asks first whether the committee is archived. If it is, Run-Now and a delivery that would start a run are refused in the writer's words and store nothing, as before. A due tick stays due and a waiting matter waits, each with a warning. A completion ends its run and starts no follow-up.
 
-**Age alone drops nothing.** Nobody can pause or revoke an order while the server is down, so a dispatch staged before a long stop goes out when the server starts if its order is still active. A stop already produces one late tick today, and the next due tick joins the run in flight.
+**Age alone drops nothing.** A dispatch staged before a long stop goes out when the server starts if its order may still start it.
 
-**An order the fold does not know.** `tick_one` returns at once today when `order()` is `None`. Orders never leave the fold (a revoked one stays, as `Revoked`), and the tick takes its names from the fold, so this is only a guard. It moves after settling: an unknown order may not start a run, so notes are appended and a dispatch is kept if the log has it and dropped if not. `claim` does the same before it skips such an entry.
+**An order the fold does not know** may start nothing: after settling, the tick returns as before.
 
 ### After a restart
 
-Checked in the code and with a test that passes today on both stores, `a_restart_looks_at_the_orders_without_being_asked`.
+`start_writers` starts a writer at launch for every committee that has events, each writer marks its committee for the order scheduler when its log is not empty, and the scheduler takes every marked committee in its first pass. A staged entry is settled there, with no call to prompt it (`a_restart_finishes_a_cut_run_without_being_asked`).
 
-- `start_writers` (`hub.rs:1693`) starts a writer at launch for every committee that has events. Conference streams are left out.
-- Each writer marks its committee for the order scheduler in `pre_start` when its log is not empty (`committee.rs:2584`).
-- The scheduler starts right after and takes every marked committee in its first pass. A staged entry is settled there, with no call to prompt it.
-- A writer that stops later is started again only on demand. That does not delay anything here: a committee with orders stays in the scheduler's set and is looked at every 15 seconds.
+## Cost
+
+Registry writes of the order's state, counted by `what_each_change_writes`.
+
+| Change | 0.6.2 | Now |
+| --- | --- | --- |
+| A look with nothing to do, or at a run in flight | 0 | 0 |
+| Dispatch (tick, delivery, Run-Now) | 1 | 2 |
+| Completion with a note, with or without a follow-up | 1 | 2 |
+| Completion without a note, a delivery that waits, claim, dismiss | 1 | 1 |
+
+A change that could start a run also asks the committee's writer whether it is archived, which reads nothing from the store. A tick that is due on an archived committee asks every 15 seconds and writes nothing.
 
 ## Storage
 
-- One new optional field, `Runtime.staged`, omitted when empty. No new key, no schema change, no migration.
-- **Old data.** Entries without the field read as before. A run in flight during the upgrade stays in `active` and completes normally. Damage from before the upgrade is not repaired: an orphan dispatch stays in the log, and a run whose note was written and whose state was not saved still fails at its timeout.
-- **0.6.2 and earlier reading new data.** `Runtime` ignores unknown fields when it reads and writes back only the fields it knows. A settled entry is the same for both versions. An entry that is still staged, which needs a crash or a failing log just before the downgrade, looks to the old version like the state before the dispatch, so it behaves as it does today: it may dispatch again or skip that tick, and a staged note is never written. Its first save removes the field.
-- **Downgrade, then upgrade.** If the old version saved the entry, the field is gone and nothing is replayed. If it never touched the entry, the field is intact and still exact, and the new version settles it. Starting the new version once before a downgrade settles everything.
-- If the optional answer to `complete` below is taken, it adds a second optional field with the same behaviour.
+- One new optional field, `Runtime.staged`, omitted when empty. No new key, no schema change, no migration. An entry with nothing staged has exactly the fields 0.6.2 stores (`a_settled_entry_is_what_0_6_2_stores`).
+- **Old data.** Entries without the field read as before. A run in flight during the upgrade stays in `active` and completes normally. Damage from before the upgrade is not repaired: an orphan dispatch stays in the log, and a run whose note was written and whose state was not stored still fails at its timeout.
+- **0.6.2 and earlier reading new data.** They ignore the field and write back only the fields they know. An entry that is still staged, which needs a crash or a failing log just before the downgrade, looks to them like the state before the dispatch: they may dispatch again or skip that tick, and a staged note is never written. Their first write of the entry removes the field.
+- **Downgrade, then upgrade.** If the old version stored the entry, the field is gone and nothing is replayed. If it only read the entry, the field is intact and this version settles it. Starting this version once before a downgrade settles everything.
+
+`verification/compat/order_runs.sh` runs these three cases with the published 0.6.2 and the checkout taking turns on one SQLite file.
 
 ## API and callers
 
-No request, response or error code changes for the fix itself.
+No request, response or error code changed.
 
 | Call repeated after an error | Answer |
 | --- | --- |
-| `run_now` | 409 "has a run in flight (seq N)", which names the run it started, or a new run if nothing was decided. Same as a second Run-Now today. |
-| `intake` | 200 with `duplicate: true` if the delivery was stored, else 201. `run_seq` is absent on a duplicate, as today. |
-| `complete` | 409 "not in flight" once the run has ended, as today. Optional: remember the last ended run and its answer, and return 200 with the same body. |
+| `run_now` | 409 "has a run in flight (seq N)", which names the run it started, or a new run if nothing was decided. |
+| `intake` | 200 with `duplicate: true` if the delivery was stored, else 201. |
+| `complete` | 409 "not in flight" once the run has ended. |
 | `claim` | Unchanged. See decision 3. |
 
-**Senate** (read at `b60b4a84`, pinned to `sins =0.6.1`) needs no code change. Its runner already treats 404 and 409 from `complete` as "done" (`reap_order_runs`), `settle_advisory_run` ignores 409, and Run-Now errors go to the person. It gets the fix by moving its pin. It only needs a change if claims become repeatable.
+**Senate** (read at `b60b4a84`, pinned to `sins =0.6.1`) needs no code change. Its runner already treats 404 and 409 from `complete` as done, and Run-Now errors go to the person.
 
 ## Limits
 
 These stay at-least-once or at-most-once.
 
-1. **Carrying out a run.** The log holds one dispatch. Delivering it to the chair's agent, and a runner's session, belong to the consumer. A claimed run is handed out once.
+1. **Carrying out a run.** The log holds one dispatch. Delivering it to the chair's agent, and a runner's session, belong to the consumer. A claimed run is handed out once, and a claim whose reply is lost is not handed out again (decision 3).
 2. **Matters.** A matter that changed during its run, was not handled, or was carried by a failed run is carried again.
 3. **Deliveries.** The last 2,000 delivery ids per order are remembered. An older one repeated is taken as new.
 4. **Timeout.** A report that arrives after the 6 hour timeout loses to it. A silent completion that was never stored is unknown to the server.
 5. **An error is not "nothing happened".** After save 1 the run is dispatched within a tick even if the caller saw an error, unless its order was stopped or its committee archived before the dispatch reached the log.
 6. **Downgrade with a staged entry**, and damage from before the upgrade, as above.
-7. **Schedule.** A missed stretch counts as one tick, as today.
-8. **One writer per committee.** The lookup by id is exact only while one server holds the log.
+7. **Schedule.** A missed stretch counts as one tick.
+8. **An append that outlives its writer.** The lookup in step 5 is exact while one server holds the log and no append lands after the writer that sent it has gone. Checked for the two built-in stores:
+   - A writer handles one message at a time. `stop` takes effect between messages (ractor 0.16.6, `ActorPortSet::listen_in_priority`), the supervisor waits for each writer when it stops, and nothing in SINS calls `kill`.
+   - A writer is cut off during an append only if the store's own future panics, or if the supervisor itself fails, and then no writer answers in that server, so no lookup follows.
+   - The in-memory store appends within one poll. SQLite finishes a write whose caller went away, and refuses a queued write once its engine lease is released, which a new server waits for.
 
-## Acceptance tests
+   A store that panics in `append` and still finishes the write later can land a dispatch after the lookup. `a_dispatch_that_lands_after_its_writer_died_is_held` (ignored) does that with a test store: the dispatch is then in the log and nothing holds it, as on 0.6.2. It also needs the order to be stopped or the committee archived in between. No change in the engine makes a lookup exact against such a store.
 
-Written, ignored, each failing on 0.6.2 on both stores. `claim` waits for decision 3.
+## Tests
 
-| Test | On 0.6.2 |
+In [`tests/secretary/order_runs.rs`](../../tests/secretary/order_runs.rs), each on the memory store and on SQLite, and on the second also when the first fails. "0.6.2" is the same test file built against the published crate.
+
+| Test | 0.6.2 | Now |
+| --- | --- | --- |
+| `no_cut_repeats_or_loses_a_run`: nine operations (due tick, timeout, timeout with a waiting matter, waiting matter, delivery, Run-Now, report, silent report, report with a follow-up), each cut at each write, failed or with its reply lost, then repeated, restarted and repeated, or restarted | fails, 72 faults per store | passes |
+| `a_run_cut_off_after_its_dispatch_is_not_dispatched_again`, `a_dispatch_with_a_lost_reply_…`, `a_dispatch_whose_caller_went_away_…`, `a_due_tick_is_dispatched_once`, `a_delivery_repeated_after_an_error_sets_off_one_run` | fail: 2 dispatches | pass |
+| `a_dispatch_stored_before_its_committee_was_archived_stays_in_flight`, `…_its_order_was_stopped_…` (pause, revoke) | fail: nothing holds the run | pass |
+| `a_completion_cut_off_after_its_note_is_recorded_once`, `a_run_that_the_log_says_ended_is_not_timed_out` | fail: 2 notes | pass |
+| `a_restart_finishes_a_cut_run_without_being_asked` | fails | passes |
+| `a_lapsed_bearer_claims_no_run`, `…_dismisses_no_matter`, `…_ends_no_run` | fail: the call succeeds | pass |
+| `a_report_on_an_archived_committee_ends_its_run` | fails: 400 after the note is written | passes |
+| `a_run_that_never_reached_an_archived_committee_is_dropped`, `…_the_log_of_a_stopped_order_is_dropped`, `a_decided_run_now_goes_out_on_a_paused_order_only`, `a_decided_completion_note_is_written_for_a_stopped_order`, `a_decided_run_is_dispatched_whatever_the_next_caller_may_do`, `a_run_its_caller_left_in_the_queue_…` | fail, for want of a staged entry: they test the new state, not an old fault | pass |
+| `what_each_change_writes` | fails: it pins the new cost | passes |
+| `a_tick_dropped_for_a_pause_runs_once_on_resume`, `a_tick_due_on_an_archived_committee_waits_and_stores_nothing`, `a_lapsed_bearer_starts_no_run`, `a_tick_missed_while_paused_runs_once_on_resume`, `a_restart_looks_at_the_orders_without_being_asked`, `a_second_report_of_a_run_is_a_conflict`, `a_settled_entry_is_what_0_6_2_stores` | pass | pass: guards for what must stay |
+| `a_claim_with_a_lost_reply_can_be_made_again` (ignored, decision 3) | fails | fails |
+| `a_dispatch_that_lands_after_its_writer_died_is_held` (ignored, limit 8) | fails | fails |
+
+In all, 29 tests run and 9 are ignored: the two above and the seven steps of the version script. On 0.6.2, 22 of the 29 fail and the 7 guards pass.
+
+Each rule was broken once in the code, the tests were run, and the code was restored.
+
+| Rule broken | Tests that fail |
 | --- | --- |
-| `a_run_cut_off_after_its_dispatch_is_not_dispatched_again` (restart) | 2 dispatches |
-| `a_dispatch_with_a_lost_reply_is_not_dispatched_again` | 2 dispatches |
-| `a_dispatch_whose_caller_went_away_is_not_dispatched_again` | 2 dispatches |
-| `a_dispatch_stored_before_its_committee_was_archived_stays_in_flight` | 1 dispatch, no run in flight |
-| `a_dispatch_stored_before_its_order_was_stopped_stays_in_flight` (pause, revoke) | 1 dispatch, no run in flight |
-| `a_due_tick_is_dispatched_once` | 2 dispatches |
-| `a_delivery_repeated_after_an_error_sets_off_one_run` | 2 dispatches |
-| `a_completion_cut_off_after_its_note_is_recorded_once` | 2 notes |
-| `a_run_that_the_log_says_ended_is_not_timed_out` | `finding`, then `failed` |
-| `a_claim_with_a_lost_reply_can_be_made_again` | the run is never handed out |
+| The events are appended before the state is first stored | 18 |
+| A refused event is not looked up by id | 2: the dispatch stored before an archive, a pause or a revocation |
+| Staged events are appended with the caller's bearer | 1: `a_decided_run_is_dispatched_whatever_the_next_caller_may_do` |
+| The writer is not asked before the lookup | 1: `a_run_its_caller_left_in_the_queue_…` |
+| No `admit` before the first write | 5: the four `a_lapsed_bearer_*` and the one above them |
+| No check for an archived committee before deciding | 2: the due tick and the report on an archived committee |
+| A stopped order's dispatch is appended anyway | 2: `a_decided_run_now_goes_out_on_a_paused_order_only`, `a_run_that_never_reached_the_log_of_a_stopped_order_is_dropped` |
 
-The archived test also shows that the writer refuses an order's dispatch on an archived committee: the second Run-Now adds nothing to the log. It would fail under the first revision of this design, which dropped the staged dispatch on that refusal.
+## Decisions
 
-To add with the implementation.
+Decided by Wendell on 2026-12-24.
 
-| Test | Can it fail on 0.6.2? |
-| --- | --- |
-| Fault matrix: each operation (tick due, tick timeout, waiting intake, intake, run_now, complete with a note, silent, and with a follow-up), each store write in turn, failed or with its reply lost, followed by a repeat, a restart, or a restart and a tick. One dispatch per decision, at most one completion per run, the run in flight is a dispatched and unfinished one, every acknowledged delivery is pending or was carried. | Yes |
-| A completion with a matter waiting, cut and repeated: one follow-up. | Yes |
-| After a cut and a restart with no call at all, the registry's run in flight is the one the log dispatched. | Yes |
-| A staged dispatch that never reached the log, then the committee is archived: the stage is cleared, no run starts, the matter and the delivery stay, a repeated delivery is a duplicate. | No. It needs a staged entry. |
-| The same with the order paused or revoked. A Run-Now staged on a paused order still goes out. A staged completion note of a stopped order is still written. A scheduled dispatch dropped for a pause runs once on resume. | No. It needs a staged entry. |
-| An active order with a due tick on an archived committee stores nothing while it waits. | No. It stores nothing today either. A guard against the new decide-and-drop loop. |
-| A caller with a lapsed bearer arrives at a staged entry: the staged event is appended and the caller is refused. | No. It needs a replay. |
-| A bearer that lapses before save 1 leaves no staged entry and no event. | For `run_now`, no: the writer refuses it today. For `claim`, `dismiss` and a silent `complete` it should, by my reading of the code, which I did not reproduce. |
-| A 0.6.2 entry with a run in flight completes. A staged entry parses under 0.6.2 in the version comparison. | No. Guards for unchanged and new state. |
+1. Option A is implemented.
+2. A repeated `complete` stays 409. No field was added for its first answer.
+3. A claim whose reply is lost is not fixed here: the run fails at 6 hours. Letting a machine name the runs it holds, so the server hands back one it does not name, is separate work and needs a change in Senate's runner. `a_claim_with_a_lost_reply_can_be_made_again` stays ignored until then.
+4. An entry staged at the moment of a downgrade behaves as 0.6.2 does, and damage from before the upgrade is not repaired.
 
-The bearer tests need a verifier that can revoke, as `tests/embedded.rs` has, and an order call made under a bearer (`host::ops::identify` inside `host::auth::request`).
+## Where the implementation differs from the design as reviewed
 
-## Implementation
-
-1. `orders.rs`: add `Staged`, split `dispatch` and `finish` into a decision that writes nothing and `settle`, call `auth::admit` before save 1, and settle at every gated entry inside `auth::consequence`. About 300 changed lines.
-2. Enable the nine tests and add the rest of the list. About 400 lines in `tests/`.
-3. Optional and separate: the repeatable `complete` answer, and repeatable claims (`api`, `ops`, and Senate's runner).
-4. Changelog and a note on downgrade in `docs/compatibility.md`.
-
-## Decisions for Wendell
-
-1. Go ahead with option A?
-2. Should a repeated `complete` return 200 with the first answer (one more optional registry field), or stay 409?
-3. A claim whose reply is lost: leave it, so the run fails at 6 hours, or let a machine list the runs it holds (`ClaimOrderRunRequest.holding`) so the server hands back one it does not list? The second needs a change in Senate's runner to take effect. I recommend it as a follow-up after the fix.
-4. Accept that an entry staged at the moment of a downgrade behaves as 0.6.2 does today, and that earlier damage is not repaired?
+- `Staged` names its note and its dispatch and holds the carried matters, where the design had a list of events and a whole run. No run is stored with a seq it does not have yet.
+- A completion on an archived committee ends its run and starts no follow-up. The design named only tick, Run-Now and delivery there. On 0.6.2 such a completion wrote its note and then failed.
+- A tick on an archived committee stores what else it decided, such as a timeout. Only the due tick and the waiting matter wait.
+- After a timeout, the waiting matters are run by the rule for waiting matters in the same look. If a tick is due in that look too, the run is that tick's and is marked `schedule`, not `follow_up`. It carries the same matters.
+- `claim` settles every order that has something staged before it chooses a run, and skips one it cannot settle.
+- A run's start, and `last_run_at`, are the stored dispatch's time, so a dispatch that is settled later does not start its six hours later.

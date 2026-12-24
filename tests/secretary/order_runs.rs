@@ -43,6 +43,12 @@ async fn on_both(case: impl AsyncFn(Backing) -> Result) {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// `wait`, or an error once it has taken ten seconds.
+async fn soon<T>(wait: impl Future<Output = T>) -> Result<T> {
+    let wait = tokio::time::timeout(Duration::from_secs(10), wait);
+    Ok(wait.await.map_err(|_| "waited ten seconds")?)
+}
+
 /// The order's state, as the registry holds it.
 fn state(write: &Write<'_>) -> bool {
     matches!(write, Write::Put(key, Some(_)) if *key == STATE)
@@ -92,10 +98,13 @@ async fn enact(s: &Senate, log: &Arc<dyn LogStore>, more: serde_json::Value) -> 
     };
     let approve = ResolveProposal(at("ios"), asked.seq, approve);
     Box::pin(invoke(&s.0.requests, &s.remote("alice"), None, approve)).await?;
-    while log.registry_value(STATE).await?.is_none() {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    Ok(())
+    soon(async {
+        while log.registry_value(STATE).await?.is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Ok(())
+    })
+    .await?
 }
 
 /// What the log says of the order's runs.
@@ -624,9 +633,13 @@ async fn a_dispatch_whose_caller_went_away_is_not_dispatched_again() {
             }
         }
         o.store.go_on.notify_one();
-        while runs(&o.log).await?.dispatched.is_empty() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        soon(async {
+            while runs(&o.log).await?.dispatched.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Result::Ok(())
+        })
+        .await??;
         let _ = run_now(o.s()).await;
         o.holds(1).await?;
         o.stop().await
@@ -911,11 +924,40 @@ async fn a_tick_due_on_an_archived_committee_waits_and_stores_nothing() {
     .await;
 }
 
-/// A run's dispatch waits in the writer's queue behind a pause of its order,
-/// and the caller that sent it has gone away. Whoever settles the run next
-/// sees a paused order. It asks the writer first, which has by then handled
-/// the dispatch, and only then looks the run up. Otherwise the run would be
-/// dropped and then written.
+/// A report of a run on an archived committee ends the run, with a matter
+/// waiting too. The matter waits until the committee is open again, and
+/// looking at it stores nothing.
+#[tokio::test]
+async fn a_report_on_an_archived_committee_ends_its_run() {
+    on_both(async |backing| {
+        let o = Sweep::enacted(backing, serde_json::json!({"intake": {}})).await?;
+        o.deliver("d1").await?;
+        let run = runs(&o.log).await?.ids().pop().ok_or("no run")?;
+        o.deliver("d2").await?;
+        o.archive(true).await?;
+        complete(o.s(), &run, "finding").await?;
+        let ended = runs(&o.log).await?.ended;
+        assert_eq!(ended, [(run, OrderRunOutcome::Finding)]);
+        assert_eq!(in_flight(&o.log).await?, None);
+        let counts = o.count();
+        o.tick(Utc::now()).await;
+        assert_eq!(pos(&counts), (0, 0));
+        assert!(stored(&o.log).await?["pending"].get("d2").is_some());
+
+        o.archive(false).await?;
+        o.tick(Utc::now()).await;
+        o.holds(2).await?;
+        assert_eq!(runs(&o.log).await?.dispatched[1].1, ["d2"]);
+        o.stop().await
+    })
+    .await;
+}
+
+/// A run's dispatch waits in the writer's queue behind the revocation of its
+/// order, and the caller that sent it has gone away. Whoever settles the run
+/// next sees a revoked order. It asks the writer first, which has by then
+/// handled the dispatch, and only then looks the run up. Otherwise the run
+/// would be dropped and then written.
 #[tokio::test]
 async fn a_run_its_caller_left_in_the_queue_is_looked_up_after_the_writer_handled_it() {
     on_both(async |backing| {
@@ -925,31 +967,36 @@ async fn a_run_its_caller_left_in_the_queue_is_looked_up_after_the_writer_handle
         let mut asked = Box::pin(run_now(o.s()));
         tokio::select! {
             done = &mut asked => return Err(format!("not held: {done:?}").into()),
-            () = o.store.held.notified() => {}
+            held = soon(o.store.held.notified()) => held?,
         }
-        // The pause reaches the writer first, which stops at writing it.
+        // The revocation reaches the writer first, which stops at writing it.
         *o.store.hold.lock().unwrap() = Some(At::Order);
-        let mut paused = Box::pin(o.set(OrderStateChange::Pause));
+        let mut revoked = Box::pin(o.set(OrderStateChange::Revoke));
         tokio::select! {
-            done = &mut paused => return Err(format!("not held: {done:?}").into()),
-            () = o.store.held.notified() => {}
+            done = &mut revoked => return Err(format!("not held: {done:?}").into()),
+            held = soon(o.store.held.notified()) => held?,
         }
         // The decision is stored, and its dispatch joins the queue.
         o.store.late.release.notify_one();
-        o.store.late.stored.notified().await;
+        soon(o.store.late.stored.notified()).await?;
         let sent = tokio::time::timeout(Duration::from_millis(100), &mut asked).await;
         assert!(sent.is_err(), "the dispatch did not wait: {sent:?}");
         drop(asked);
-        // The writer stores the pause, and stops at storing the dispatch.
+        // The writer stores the revocation, and stops at storing the dispatch.
         *o.store.hold.lock().unwrap() = Some(At::OrderRun);
         o.store.go_on.notify_one();
-        paused.await?;
-        o.store.held.notified().await;
+        soon(revoked).await??;
+        soon(o.store.held.notified()).await?;
 
+        // The look waits for the writer. If it did not, it has dropped the
+        // run by now.
         let mut tick = Box::pin(o.tick(Utc::now()));
-        let _ = tokio::time::timeout(Duration::from_millis(200), &mut tick).await;
+        let waits = tokio::time::timeout(Duration::from_millis(200), &mut tick).await;
         o.store.go_on.notify_one();
-        tick.await;
+        if waits.is_err() {
+            soon(&mut tick).await?;
+        }
+        drop(tick);
         o.tick(Utc::now()).await;
         o.holds(1).await?;
         o.stop().await
@@ -972,7 +1019,7 @@ async fn a_dispatch_that_lands_after_its_writer_died_is_held() {
         o.set(OrderStateChange::Revoke).await?;
         o.tick(Utc::now()).await;
         o.store.late.release.notify_one();
-        o.store.late.stored.notified().await;
+        soon(o.store.late.stored.notified()).await?;
         o.tick(Utc::now()).await;
         o.holds(1).await?;
         o.stop().await
