@@ -10,7 +10,10 @@ use chrono::{DateTime, TimeDelta, Utc};
 use host::ops::orders;
 use sins::{
     OrderRunOutcome,
-    api::{OrderIntakePayload, OrderTokenAdmin, ProposalAction, ResolveProposalRequest},
+    api::{
+        OrderIntakePayload, OrderStateChange, OrderTokenAdmin, ProposalAction,
+        ResolveProposalRequest,
+    },
     procedure::ResolveProposal,
     standing_order::OrderRunPayload,
 };
@@ -177,6 +180,119 @@ async fn a_dispatch_whose_caller_went_away_is_not_dispatched_again() -> Result {
         let (dispatched, _) = runs(&inner).await?;
         assert_eq!(dispatched.len(), 1, "one Run-Now: {dispatched:?}");
         assert_eq!(in_flight(&inner).await?.as_ref(), dispatched.first());
+        s.stop().await?;
+    }
+    Ok(())
+}
+
+/// The dispatch is stored and its reply is lost, and then the committee is
+/// archived. An archived committee takes no new threads, so the writer would
+/// refuse the same event again although the log holds it: a refusal does not
+/// say that nothing was written. Now: the run is in the log and nothing holds
+/// it.
+#[tokio::test]
+#[ignore = "known fault, fails until docs/design/order-runs.md is implemented"]
+async fn a_dispatch_stored_before_its_committee_was_archived_stays_in_flight() -> Result {
+    let dir = tempfile::tempdir()?;
+    for inner in stores(&dir).await? {
+        let (store, s) = enacted(&inner, serde_json::json!({})).await?;
+        store.next(1, Act::LoseReply, run_event);
+        assert!(run_now(&s).await.is_err());
+        assert!(store.spent());
+        // Only a committee without sessions can be archived.
+        for agent in AGENTS {
+            let owner = if agent == "bob-agent" { "bob" } else { "alice" };
+            s.heartbeat("ios", agent, owner, true).await?;
+        }
+        let change = SetCommitteeArchive {
+            archived: true,
+            id: EventId::new(),
+        };
+        let change = SetArchive(at("ios"), change);
+        Box::pin(invoke(&s.0.requests, &s.local(), None, change)).await?;
+        let _ = run_now(&s).await;
+        s.0.runtime.tick_standing_orders(Utc::now()).await;
+        let (dispatched, _) = runs(&inner).await?;
+        assert_eq!(dispatched.len(), 1, "one Run-Now: {dispatched:?}");
+        assert_eq!(in_flight(&inner).await?.as_ref(), dispatched.first());
+        s.stop().await?;
+    }
+    Ok(())
+}
+
+/// The dispatch is stored and its reply is lost, and then a person pauses or
+/// revokes the order. A run that the log holds is in flight all the same, as
+/// one dispatched a moment before the change is. Now: nothing holds it.
+#[tokio::test]
+#[ignore = "known fault, fails until docs/design/order-runs.md is implemented"]
+async fn a_dispatch_stored_before_its_order_was_stopped_stays_in_flight() -> Result {
+    for change in [OrderStateChange::Pause, OrderStateChange::Revoke] {
+        let dir = tempfile::tempdir()?;
+        for inner in stores(&dir).await? {
+            let (store, s) = enacted(&inner, serde_json::json!({})).await?;
+            store.next(1, Act::LoseReply, run_event);
+            assert!(run_now(&s).await.is_err());
+            assert!(store.spent());
+            let (alice, sweep) = (Name::new("alice")?, Name::new("sweep")?);
+            s.1.put_order_state(&alice, &at("ios"), &sweep, change)
+                .await?;
+            s.0.runtime.tick_standing_orders(Utc::now()).await;
+            let (dispatched, _) = runs(&inner).await?;
+            assert_eq!(dispatched.len(), 1, "one Run-Now: {dispatched:?}");
+            assert_eq!(in_flight(&inner).await?.as_ref(), dispatched.first());
+            s.stop().await?;
+        }
+    }
+    Ok(())
+}
+
+/// A server that starts looks at every order with no call to prompt it. The
+/// design relies on this to finish what a stop cut off. It holds today.
+#[tokio::test]
+async fn a_restart_looks_at_the_orders_without_being_asked() -> Result {
+    let dir = tempfile::tempdir()?;
+    for inner in stores(&dir).await? {
+        let (_, s) = enacted(&inner, serde_json::json!({})).await?;
+        s.stop().await?;
+        // A tick came due while it was stopped.
+        let mut stored = inner.registry_value(STATE).await?.ok_or("no state")?;
+        stored["next_tick"] = serde_json::json!(Utc::now() - TimeDelta::minutes(1));
+        inner.put_registry(STATE, Some(stored)).await?;
+
+        let s = Senate::open(inner.clone(), "alice").await?;
+        let started = std::time::Instant::now();
+        while runs(&inner).await?.0.is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(5), "no tick");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        s.stop().await?;
+    }
+    Ok(())
+}
+
+/// A tick that falls while its order is paused is still due when the order is
+/// resumed, and runs once. The design keeps this for a dispatch that it drops
+/// because the order was paused. It holds today.
+#[tokio::test]
+async fn a_tick_missed_while_paused_runs_once_on_resume() -> Result {
+    let dir = tempfile::tempdir()?;
+    for inner in stores(&dir).await? {
+        let (_, s) = enacted(&inner, serde_json::json!({})).await?;
+        let stored = inner.registry_value(STATE).await?.ok_or("no state")?;
+        let due: DateTime<Utc> = serde_json::from_value(stored["next_tick"].clone())?;
+        let now = due + TimeDelta::seconds(30);
+        let (alice, sweep) = (Name::new("alice")?, Name::new("sweep")?);
+        let set = async |change| {
+            s.1.put_order_state(&alice, &at("ios"), &sweep, change)
+                .await
+        };
+        set(OrderStateChange::Pause).await?;
+        s.0.runtime.tick_standing_orders(now).await;
+        assert!(runs(&inner).await?.0.is_empty());
+        set(OrderStateChange::Resume).await?;
+        s.0.runtime.tick_standing_orders(now).await;
+        s.0.runtime.tick_standing_orders(now).await;
+        assert_eq!(runs(&inner).await?.0.len(), 1);
         s.stop().await?;
     }
     Ok(())
