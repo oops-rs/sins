@@ -38,7 +38,7 @@ use crate::{
         AdjournConferenceRequest, ConferenceDetail, ConferenceInvitePayload, ConferenceList,
         ConferenceReportPayload, ConferenceRsvpAction, ConferenceSummary, CreateConferenceRequest,
         InviteDelivery, KeyedConference, KeyedOutcome, MAX_TOPIC_CHARS, PUSH_TARGETS,
-        PostConferenceEventRequest, PostConferenceEventResponse, SeatDelivery, Stance,
+        PostConferenceEventRequest, PostConferenceEventResponse, SeatDelivery, Stance, Unrecorded,
     },
     engine::{
         auth::{admit, consequence},
@@ -103,9 +103,15 @@ struct ConferenceRecord {
     origin: Option<CommitteeId>,
     #[serde(default)]
     deadline: Option<DateTime<Utc>>,
-    // Persist the publication intent with the close. Appending by event ID is idempotent.
+    /// The events the adjournment still owes, with their IDs, so that
+    /// appending one again stores it once. [`ServerHub::settle_room`] writes
+    /// them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     publications: Vec<NewEvent>,
+    /// Events of the adjournment that a committee refused. The server does
+    /// not try them again. A person who repeats `adjourn` does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    refused: Vec<Refused>,
     #[serde(default)]
     decision_record: Option<crate::conference::DecisionReference>,
     /// The room's first event, until it is known to be in the log.
@@ -119,6 +125,12 @@ struct ConferenceRecord {
     /// What a keyed creation asked for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     creation: Option<KeyedCreation>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Refused {
+    event: NewEvent,
+    reason: String,
 }
 
 /// A creation request as the convener meant it, before any default is derived.
@@ -239,7 +251,28 @@ impl ConferenceRecord {
             created_at: self.created_at,
             adjourned_at: self.adjourned_at,
             report: self.report.clone(),
+            owed: self.publications.iter().fold(vec![], |mut owed, event| {
+                if !owed.contains(&event.committee) {
+                    owed.push(event.committee.clone());
+                }
+                owed
+            }),
+            unrecorded: self
+                .refused
+                .iter()
+                .map(|refused| Unrecorded {
+                    committee: refused.event.committee.clone(),
+                    reason: refused.reason.clone(),
+                })
+                .collect(),
         }
+    }
+
+    /// Whether the server has something to finish here: records to write,
+    /// or the adjournment that every seat's approval decided.
+    #[cfg(feature = "host")]
+    fn owes(&self, now: DateTime<Utc>) -> bool {
+        !self.publications.is_empty() || self.approved_by_all(now)
     }
 }
 
@@ -401,24 +434,57 @@ impl ServerHub {
         std::sync::Arc::new(self.conference_gate.clone().lock_owned().await)
     }
 
-    /// Store what `gate` orders. The write keeps `gate` until it is done,
-    /// also when its caller goes away, so the next change reads this one.
+    /// Store what a call decided under `gate`. For registry-first
+    /// transitions this is the admission point. Once saved, completing the
+    /// transition belongs to the server: a record that will owe something is
+    /// marked for it before the write, which is why a lost answer or a caller
+    /// that goes away needs no restart.
     async fn save_conference(
         &self,
         gate: &DecisionGuard,
         record: &ConferenceRecord,
     ) -> Result<(), ConferenceError> {
-        let val = serde_json::to_value(record).map_err(|e| HubError::Other(Box::new(e)))?;
-        // For registry-first transitions this is the admission point. Once
-        // saved, completing the transition belongs to the server.
         admit(self).await?;
+        if record.owes(Utc::now()) {
+            self.mark_room(&record.id);
+        }
+        Ok(self.store_conference(gate, record).await?)
+    }
+
+    /// Store what `gate` orders. The write keeps `gate` until it is done,
+    /// also when its caller goes away, so the next change reads this one.
+    async fn store_conference(
+        &self,
+        gate: &DecisionGuard,
+        record: &ConferenceRecord,
+    ) -> Result<(), HubError> {
+        let val = serde_json::to_value(record).map_err(|e| HubError::Other(Box::new(e)))?;
         let (gate, store, key) = (gate.clone(), self.store.clone(), registry_key(&record.id));
         finish(async move {
             let _gate = gate;
             store.put_registry(&key, Some(val)).await
         })
-        .await?;
-        Ok(())
+        .await
+    }
+
+    /// The rooms that owe something, for the start of the server.
+    pub(super) async fn rooms_owing(&self) -> Result<Vec<ConferenceId>, HubError> {
+        let now = Utc::now();
+        let entries = self
+            .store
+            .registry(CONFERENCE_KEY_PREFIX)
+            .await
+            .map_err(log_error)?;
+        Ok(entries
+            .into_iter()
+            .filter_map(|(key, value)| match deserialize_record(value) {
+                Ok(record) => record.owes(now).then_some(record.id),
+                Err(error) => {
+                    tracing::warn!(%key, %error, "closings: a room's record is not readable");
+                    None
+                }
+            })
+            .collect())
     }
 
     async fn agent_connected_anywhere(&self, agent: &SenatorName) -> Result<bool, HubError> {
@@ -991,6 +1057,7 @@ impl ServerHub {
             deadline,
             origin: review.origin,
             publications: vec![],
+            refused: vec![],
             decision_record: None,
             id,
             topic: params.topic,
@@ -1282,9 +1349,6 @@ impl ServerHub {
         };
 
         if record.state == ConferenceState::Adjourned {
-            if !record.publications.is_empty() {
-                return self.resume_adjournment(&gate, &mut record).await;
-            }
             return Err(ConferenceError::Conflict(format!(
                 "conference {id} is already adjourned"
             )));
@@ -1436,7 +1500,7 @@ impl ServerHub {
         }
 
         self.settle_late_invites(&gate, &mut record).await;
-        consequence(self.maybe_auto_adjourn(&gate, &mut record, &roster)).await
+        self.conclude(gate, record).await
     }
 
     pub(crate) async fn start_conference(
@@ -1454,15 +1518,14 @@ impl ServerHub {
             )));
         }
         if record.state == ConferenceState::Adjourned {
-            if !record.publications.is_empty() {
-                return self.resume_adjournment(&gate, &mut record).await;
-            }
             return Err(ConferenceError::Conflict(format!(
                 "conference {id} is already adjourned"
             )));
         }
         if record.state == ConferenceState::InSession {
-            return self.maybe_auto_adjourn(&gate, &mut record, &roster).await;
+            // Nothing to store, so no save rechecks the bearer.
+            admit(self).await?;
+            return self.conclude(gate, record).await;
         }
         record.state = ConferenceState::InSession;
         self.save_conference(&gate, &record).await?;
@@ -1475,7 +1538,7 @@ impl ServerHub {
         self.commit_conference_state_note(&gate, &mut record, note, seated_targets)
             .await?;
         self.settle_late_invites(&gate, &mut record).await;
-        consequence(self.maybe_auto_adjourn(&gate, &mut record, &roster)).await
+        self.conclude(gate, record).await
     }
 
     pub(crate) async fn post_conference_event(
@@ -1604,39 +1667,67 @@ impl ServerHub {
             )));
         }
         if record.state == ConferenceState::Adjourned {
-            if !record.publications.is_empty() {
-                return self.resume_adjournment(&gate, &mut record).await;
+            if record.publications.is_empty() && record.refused.is_empty() {
+                return Err(ConferenceError::Conflict(format!(
+                    "conference {id} is already adjourned"
+                )));
             }
-            return Err(ConferenceError::Conflict(format!(
-                "conference {id} is already adjourned"
-            )));
+            // The stored adjournment stands. A person who asks again has
+            // what a committee refused tried once more, which the server
+            // does not do by itself. That needs fresh authority.
+            admit(self).await?;
+            if !record.refused.is_empty() {
+                let refused = std::mem::take(&mut record.refused);
+                record
+                    .publications
+                    .extend(refused.into_iter().map(|refused| refused.event));
+                self.save_conference(&gate, &record).await?;
+            }
+            return self.conclude(gate, record).await;
         }
 
         let actor = self.review_actor(person, request.from.take()).await?;
 
-        self.close_conference(&gate, &mut record, &actor, request, &roster)
-            .await
+        self.close_conference(&mut record, &actor, request, &roster)
+            .await?;
+        self.save_conference(&gate, &record).await?;
+        self.conclude(gate, record).await
     }
 
-    async fn resume_adjournment(
+    /// Let go of the gate, then finish what the room owes: the adjournment
+    /// that every seat's approval decided, and the records of an
+    /// adjournment. The answer is the room as stored after that.
+    async fn conclude(
         &self,
-        gate: &DecisionGuard,
-        record: &mut ConferenceRecord,
+        gate: DecisionGuard,
+        record: ConferenceRecord,
     ) -> Result<ConferenceSummary, ConferenceError> {
-        // A retry needs fresh authority to trigger replay. The saved close
-        // already determines every publication and its idempotency key.
-        admit(self).await?;
-        consequence(self.publish_adjournment(gate, record)).await
+        if !record.owes(Utc::now()) {
+            return Ok(record.summary());
+        }
+        // Never wait for the closings lock while holding a gate.
+        let turn = self.closings.take();
+        drop(gate);
+        let settled = self.settle_room(&record.id, turn).await;
+        if !matches!(settled, Ok((_, None))) {
+            // The task takes it from here.
+            self.mark_room(&record.id);
+        }
+        match settled? {
+            (summary, None) => Ok(summary),
+            (_, Some(unknown)) => Err(unknown.into()),
+        }
     }
 
+    /// Decide the adjournment in `record`: the end, the report, and every
+    /// event it owes. Nothing is stored or written here.
     async fn close_conference(
         &self,
-        gate: &DecisionGuard,
         record: &mut ConferenceRecord,
         actor: &Address,
         request: AdjournConferenceRequest,
         roster: &Roster,
-    ) -> Result<ConferenceSummary, ConferenceError> {
+    ) -> Result<(), ConferenceError> {
         // Closing ends the creation: an opening still owed goes out first
         // with the publications, and unsent invites are dropped.
         record.publications.extend(record.opening.take());
@@ -1755,7 +1846,6 @@ impl ServerHub {
             record.publications.push(note);
         }
 
-        self.save_conference(gate, record).await?;
-        consequence(self.publish_adjournment(gate, record)).await
+        Ok(())
     }
 }

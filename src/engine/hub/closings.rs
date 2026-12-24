@@ -23,10 +23,7 @@
 //! ([`Closings::take`]), and the task looks at a marked record under the gate
 //! before it asks for the lock. Whoever comes second finds nothing owed.
 
-#![expect(
-    dead_code,
-    reason = "rooms and mandates use the rest in the next two changes"
-)]
+#![expect(dead_code, reason = "mandates use the rest in the next change")]
 
 use std::{sync::Arc, time::Duration};
 
@@ -110,16 +107,27 @@ impl ServerHub {
 
     /// Mark every stored record that owes something.
     async fn find_owed(&self) -> Result<(), HubError> {
+        for room in self.rooms_owing().await? {
+            self.mark_room(&room);
+        }
         Ok(())
     }
 
     /// Look at each marked record. The ones to look at again: a result was
     /// unknown.
     async fn settle_marked(&self) -> Vec<(bool, CommitteeId)> {
-        // Nothing is marked yet.
-        self.closings.rooms.take();
+        let mut again = Vec::new();
+        for room in self.closings.rooms.take() {
+            // Only rooms are marked here.
+            if let Ok(id) = ConferenceId::new(room.as_str())
+                && self.look_at_room(&id).await
+            {
+                again.push((true, room));
+            }
+        }
+        // Mandates are not marked yet.
         self.closings.mandates.take();
-        Vec::new()
+        again
     }
 
     fn look_again(&self, records: Vec<(bool, CommitteeId)>) {

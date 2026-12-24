@@ -573,6 +573,15 @@ pub struct DecisionReference {
     pub memory_seq: Seq,
 }
 
+/// A committee that refused a record of an end, and why. The server does not
+/// try such a record again. The person who repeats the adjournment or the
+/// dissolution does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unrecorded {
+    pub committee: CommitteeId,
+    pub reason: String,
+}
+
 /// Summary view of a conference returned by list and mutation endpoints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConferenceSummary {
@@ -602,6 +611,13 @@ pub struct ConferenceSummary {
     pub adjourned_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<ConferenceReport>,
+    /// Committees whose log may not hold a record of the adjournment yet.
+    /// The server goes on writing it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owed: Vec<CommitteeId>,
+    /// Committees that refused a record of the adjournment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unrecorded: Vec<Unrecorded>,
 }
 
 /// `GET /v1/conferences` response payload.
