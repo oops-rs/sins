@@ -10,6 +10,13 @@
 //!
 //! One run at a time per order. Everything that reads and then writes an
 //! order's state holds `OrderEngine::gate`.
+//!
+//! A change that writes to the log is stored first: the state it leads to,
+//! and the events it decided, each with the id it keeps ([`Staged`]). The
+//! events are appended after that, and a third write clears them. The log
+//! stores a known id once, so whoever next holds the gate appends what an
+//! earlier change left staged, and a failure, a lost reply or a caller that
+//! went away between the writes repeats nothing.
 
 use chrono::{DateTime, TimeDelta, Timelike, Utc};
 use serde::{Deserialize, Serialize};
@@ -21,11 +28,12 @@ use crate::api::{
     ActiveOrderRun, CompleteOrderRunResponse, OrderView, OrdersPage, PendingMatterView,
     PendingMattersPage, RunOrderResponse,
 };
+use crate::engine::auth;
 use crate::standing_order::order_sender;
 use crate::{
-    Address, CommitteeId, EventId, HubError, Kind, Locale, Name, NewEvent, OrderRejectionNote,
-    OrderRunCompletion, OrderRunDispatch, OrderRunOutcome, OrderRunPayload, OrderScope, OrderState,
-    RunTrigger, Seq, StandingOrderRecord, meta,
+    Address, CommitteeId, Event, EventId, HubError, Kind, Locale, Name, NewEvent,
+    OrderRejectionNote, OrderRunCompletion, OrderRunDispatch, OrderRunOutcome, OrderRunPayload,
+    OrderScope, OrderState, RunTrigger, Seq, StandingOrderRecord, meta,
 };
 #[cfg(feature = "host")]
 use {
@@ -125,6 +133,31 @@ struct ActiveRun {
     claimed_by: Option<Name>,
 }
 
+/// What a change of an order's state decided to write to the log, stored
+/// with that state before any of it is appended. Each event keeps its id, so
+/// appending it again stores nothing new.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Staged {
+    /// The completion note of the run that ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<NewEvent>,
+    /// The dispatch of the run that starts. It is in flight once the log
+    /// holds this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dispatch: Option<NewEvent>,
+    /// The matters that run carries, with the generation each had.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    matters: Vec<(String, u64)>,
+}
+
+/// What [`OrderEngine::settle`] found in the log or appended.
+#[derive(Default)]
+struct Settled {
+    note: Option<Seq>,
+    /// Seq of the dispatch, or why its run did not start.
+    run: Option<Result<Seq, HubError>>,
+}
+
 /// An order's runtime state, in the registry.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Runtime {
@@ -145,9 +178,18 @@ struct Runtime {
     calendar: Option<String>,
     #[serde(default)]
     generation: u64,
+    /// Decided and not yet known to be in the log. Versions before this
+    /// field drop it when they store the entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    staged: Option<Staged>,
 }
 
 impl Runtime {
+    /// A run is in flight, or one was decided.
+    fn busy(&self) -> bool {
+        self.active.is_some() || self.staged.as_ref().is_some_and(|s| s.dispatch.is_some())
+    }
+
     /// Pending matters, least recently updated first.
     fn oldest(&self) -> Vec<(&String, &PendingMatter)> {
         let mut all: Vec<_> = self.pending.iter().collect();
@@ -301,6 +343,165 @@ impl OrderEngine {
         Ok(())
     }
 
+    /// The order's state with nothing left staged. Every change starts
+    /// here, holding the gate.
+    async fn settled(
+        &self,
+        gate: &super::DecisionGuard,
+        committee: &CommitteeId,
+        order: &Name,
+    ) -> Result<Runtime> {
+        let mut runtime = self.runtime(committee, order).await?;
+        self.settle(gate, committee, order, &mut runtime).await?;
+        Ok(runtime)
+    }
+
+    /// Store what the caller decided, then write what that staged to the
+    /// log. The caller's bearer is checked last here. After the first write
+    /// the change stands, whatever becomes of the caller.
+    async fn commit(
+        &self,
+        gate: &super::DecisionGuard,
+        committee: &CommitteeId,
+        order: &Name,
+        runtime: &mut Runtime,
+    ) -> Result<Settled> {
+        auth::admit(&self.hub).await?;
+        self.save(gate, committee, order, runtime).await?;
+        self.settle(gate, committee, order, runtime).await
+    }
+
+    /// Append what a change staged, and store that it is done: the run
+    /// whose dispatch the log holds is the one in flight. An error leaves
+    /// the entry staged for whoever holds the gate next, at the latest the
+    /// next tick.
+    async fn settle(
+        &self,
+        gate: &super::DecisionGuard,
+        committee: &CommitteeId,
+        name: &Name,
+        runtime: &mut Runtime,
+    ) -> Result<Settled> {
+        let Some(staged) = runtime.staged.clone() else {
+            return Ok(Settled::default());
+        };
+        let mut settled = Settled::default();
+        if let Some(note) = &staged.note {
+            match self.stored(committee, name, note, None).await? {
+                Ok(note) => settled.note = Some(note.seq),
+                Err(error) => {
+                    tracing::warn!(%committee, order = %name, %error, "a run's completion note was refused");
+                }
+            }
+        }
+        if let Some(event) = &staged.dispatch
+            && let Some(OrderRunPayload::Dispatched(run)) = OrderRunPayload::of_new(event)
+        {
+            match self
+                .stored(committee, name, event, Some(&run.trigger))
+                .await?
+            {
+                Ok(event) => {
+                    runtime.active = Some(ActiveRun {
+                        run_id: event.id,
+                        run_seq: event.seq,
+                        started_at: event.ts,
+                        order_rev: run.order_rev,
+                        matters: staged.matters,
+                        scope: run.scope,
+                        claimed_by: None,
+                    });
+                    runtime.last_run_at = Some(event.ts);
+                    settled.run = Some(Ok(event.seq));
+                    tracing::info!(%committee, order = %name, seq = %event.seq, "standing order run dispatched");
+                }
+                Err(error) => {
+                    // Its matters stay pending. A tick that did not run is
+                    // still due once its order may run again.
+                    if let RunTrigger::Schedule { at } = run.trigger {
+                        runtime.next_tick = Some(at);
+                    }
+                    tracing::warn!(%committee, order = %name, %error, "a decided run was not dispatched");
+                    settled.run = Some(Err(error));
+                }
+            }
+        }
+        runtime.staged = None;
+        self.save(gate, committee, name, runtime).await?;
+        Ok(settled)
+    }
+
+    /// The stored copy of a staged event, appended now unless the log holds
+    /// it, or else why the log does not take it. `trigger`: the event is a
+    /// dispatch. This is the server's own write, whoever is calling: the
+    /// change was admitted and stored before.
+    async fn stored(
+        &self,
+        committee: &CommitteeId,
+        name: &Name,
+        event: &NewEvent,
+        trigger: Option<&RunTrigger>,
+    ) -> Result<std::result::Result<Event, HubError>> {
+        auth::consequence(async {
+            let refusal = if let Some(trigger) = trigger
+                && !self.may_start(committee, name, trigger).await?
+            {
+                // Not appended again. Once the writer has answered this, it
+                // has handled every earlier attempt.
+                self.hub.is_archived(committee).await?;
+                HubError::Rejected(format!("standing order {name} may no longer start a run"))
+            } else {
+                match self.hub.commit_server(event.clone()).await {
+                    Ok(appended) => return Ok(Ok(appended.event)),
+                    // The writer refuses before it looks for the id, so this
+                    // says nothing of an earlier attempt.
+                    Err(refusal @ HubError::Rejected(_)) => refusal,
+                    Err(unknown) => return Err(unknown.into()),
+                }
+            };
+            let held = self.hub.store.get_by_id(committee, &event.id).await?;
+            Ok(held.ok_or(refusal))
+        })
+        .await
+    }
+
+    /// Whether the order may still start a run that `trigger` set off: an
+    /// active one, or a paused one at a person's Run-Now.
+    async fn may_start(
+        &self,
+        committee: &CommitteeId,
+        name: &Name,
+        trigger: &RunTrigger,
+    ) -> Result<bool> {
+        let state = self
+            .order(committee, name)
+            .await?
+            .map(|(o, _)| o.spec.state);
+        Ok(match state {
+            Some(OrderState::Active) => true,
+            Some(OrderState::Paused) => matches!(trigger, RunTrigger::Manual { .. }),
+            Some(OrderState::Revoked) | None => false,
+        })
+    }
+
+    /// Whether a run can start on the committee: an archived one takes no
+    /// new thread, so its writer would refuse the dispatch. Asked before a
+    /// run is decided, or a tick due there would be decided, refused and
+    /// dropped at every look.
+    async fn takes_runs(&self, committee: &CommitteeId) -> Result<bool> {
+        Ok(!self.hub.is_archived(committee).await?)
+    }
+
+    /// [`OrderEngine::takes_runs`], or the refusal in the writer's words.
+    async fn require_open(&self, committee: &CommitteeId) -> Result<()> {
+        if self.takes_runs(committee).await? {
+            return Ok(());
+        }
+        Err(OrderError::Hub(HubError::Rejected(format!(
+            "committee {committee} is archived; its Speaker can unarchive it"
+        ))))
+    }
+
     /// The order as enacted, and the rejections its next run carries.
     async fn order(
         &self,
@@ -385,9 +586,9 @@ impl OrderEngine {
         out
     }
 
-    /// Dispatch one run carrying `matters` (already chosen). The caller
-    /// holds the gate and saves `runtime`.
-    async fn dispatch(
+    /// Decide one run carrying `matters` (already chosen): its dispatch is
+    /// staged under the id it keeps. Nothing is written here.
+    fn dispatch(
         &self,
         committee: &CommitteeId,
         order: &StandingOrderRecord,
@@ -395,7 +596,7 @@ impl OrderEngine {
         runtime: &mut Runtime,
         trigger: RunTrigger,
         matters: Vec<String>,
-    ) -> Result<RunOrderResponse> {
+    ) {
         let carried: Vec<(String, PendingMatter)> = matters
             .iter()
             .filter_map(|m| runtime.pending.get(m).map(|p| (m.clone(), p.clone())))
@@ -424,29 +625,21 @@ impl OrderEngine {
             matters: carried.iter().map(|(m, _)| m.clone()).collect(),
             rejections,
         });
-        let event = event.with_meta(meta::ORDER_RUN, payload.value());
-        let run_id = event.id.clone();
-        let appended = self.hub.commit_server(event).await?;
-        let now = Utc::now();
-        runtime.active = Some(ActiveRun {
-            run_id: run_id.clone(),
-            run_seq: appended.event.seq,
-            started_at: now,
-            order_rev: order.revision,
-            matters: carried
-                .iter()
-                .map(|(m, p)| (m.clone(), p.generation))
-                .collect(),
-            scope: spec.scope.clone(),
-            claimed_by: None,
-        });
-        runtime.last_run_at = Some(now);
-        tracing::info!(%committee, order = %spec.name, seq = %appended.event.seq, "standing order run dispatched");
-        Ok(RunOrderResponse {
-            run_id,
-            run_seq: appended.event.seq,
-            matters: carried.into_iter().map(|(m, _)| m).collect(),
-        })
+        let staged = runtime.staged.get_or_insert_default();
+        staged.dispatch = Some(event.with_meta(meta::ORDER_RUN, payload.value()));
+        staged.matters = carried
+            .into_iter()
+            .map(|(m, p)| (m, p.generation))
+            .collect();
+    }
+
+    /// Matters wait with no run to carry them, on an order that runs them
+    /// as they come.
+    fn waiting(order: &StandingOrderRecord, runtime: &Runtime) -> bool {
+        order.spec.state == OrderState::Active
+            && order.spec.dispatches_on_intake()
+            && !runtime.busy()
+            && !runtime.pending.is_empty()
     }
 
     /// The oldest pending matters, up to the order's batch limit.
@@ -462,24 +655,19 @@ impl OrderEngine {
             .collect()
     }
 
-    /// End the active run: drop the matters it handled that did not change
-    /// since, record how it went, write its completion note (unless a
-    /// green run is silent), and set off a follow-up when matters wait.
-    async fn finish(
+    /// Decide the end of the run in flight: drop the matters it handled
+    /// that did not change since, record how it went and stage its
+    /// completion note (unless a green run is silent). Nothing is written
+    /// here. Returns whether the order recovered.
+    fn end(
         &self,
         committee: &CommitteeId,
         order: &StandingOrderRecord,
-        rejections: Vec<OrderRejectionNote>,
         runtime: &mut Runtime,
         completion: OrderRunCompletion,
-    ) -> Result<CompleteOrderRunResponse> {
+    ) -> bool {
         let Some(run) = runtime.active.take() else {
-            return Ok(CompleteOrderRunResponse {
-                pending: runtime.pending.len(),
-                recovered: false,
-                note_seq: None,
-                follow_up_seq: None,
-            });
+            return false;
         };
         if completion.outcome != OrderRunOutcome::Failed {
             for (matter, generation) in &run.matters {
@@ -508,71 +696,48 @@ impl OrderEngine {
         let silent = completion.outcome == OrderRunOutcome::Clear
             && !recovered
             && order.spec.silent_when_green();
-        let mut note_seq = None;
-        if !silent {
-            let l = self.locale();
-            let outcome = match (completion.outcome, l) {
-                (OrderRunOutcome::Clear, Locale::Zh) => "无异常",
-                (OrderRunOutcome::Finding, Locale::Zh) => "有发现",
-                (OrderRunOutcome::Failed, Locale::Zh) => "失败",
-                (OrderRunOutcome::Clear, Locale::En) => "clear",
-                (OrderRunOutcome::Finding, Locale::En) => "finding",
-                (OrderRunOutcome::Failed, Locale::En) => "failed",
-            };
-            let mut body = match l {
-                Locale::Zh => format!("常设令 `{}` 本次运行：{outcome}", order.spec.name),
-                Locale::En => format!("Standing order `{}` run: {outcome}", order.spec.name),
-            };
-            if recovered {
-                body.push_str(l.pick("（已恢复）", " (recovered)"));
-            }
-            for text in [&completion.summary, &completion.error]
-                .into_iter()
-                .flatten()
-            {
-                body.push_str("\n\n");
-                body.push_str(text);
-            }
-            if let Some(seq) = completion.proposal_seq {
-                body.push_str(&format!("\n\n{} #{seq}", l.pick("议案", "Proposal")));
-            }
-            let event = NewEvent::new(
-                committee.clone(),
-                Kind::Note,
-                order_sender(&order.spec.name),
-                body,
-            )
-            .in_thread(run.run_seq)
-            .with_meta(
-                meta::ORDER_RUN,
-                OrderRunPayload::Completed(completion).value(),
-            );
-            note_seq = Some(self.hub.commit_server(event).await?.event.seq);
+        if silent {
+            return recovered;
         }
-        let mut follow_up_seq = None;
-        if order.spec.state == OrderState::Active
-            && order.spec.dispatches_on_intake()
-            && !runtime.pending.is_empty()
+        let l = self.locale();
+        let outcome = match (completion.outcome, l) {
+            (OrderRunOutcome::Clear, Locale::Zh) => "无异常",
+            (OrderRunOutcome::Finding, Locale::Zh) => "有发现",
+            (OrderRunOutcome::Failed, Locale::Zh) => "失败",
+            (OrderRunOutcome::Clear, Locale::En) => "clear",
+            (OrderRunOutcome::Finding, Locale::En) => "finding",
+            (OrderRunOutcome::Failed, Locale::En) => "failed",
+        };
+        let mut body = match l {
+            Locale::Zh => format!("常设令 `{}` 本次运行：{outcome}", order.spec.name),
+            Locale::En => format!("Standing order `{}` run: {outcome}", order.spec.name),
+        };
+        if recovered {
+            body.push_str(l.pick("（已恢复）", " (recovered)"));
+        }
+        for text in [&completion.summary, &completion.error]
+            .into_iter()
+            .flatten()
         {
-            let matters = Self::batch(order, runtime);
-            let run = self
-                .dispatch(
-                    committee,
-                    order,
-                    rejections,
-                    runtime,
-                    RunTrigger::FollowUp,
-                    matters,
-                )
-                .await?;
-            follow_up_seq = Some(run.run_seq);
+            body.push_str("\n\n");
+            body.push_str(text);
         }
-        Ok(CompleteOrderRunResponse {
-            pending: runtime.pending.len(),
-            recovered,
-            note_seq,
-            follow_up_seq,
-        })
+        if let Some(seq) = completion.proposal_seq {
+            body.push_str(&format!("\n\n{} #{seq}", l.pick("议案", "Proposal")));
+        }
+        let note = NewEvent::new(
+            committee.clone(),
+            Kind::Note,
+            order_sender(&order.spec.name),
+            body,
+        )
+        .in_thread(run.run_seq)
+        .with_meta(
+            meta::ORDER_RUN,
+            OrderRunPayload::Completed(completion).value(),
+        );
+        runtime.staged.get_or_insert_default().note = Some(note);
+        recovered
     }
 
     // ---- the scheduler ----
@@ -632,46 +797,33 @@ impl OrderEngine {
         now: DateTime<Utc>,
     ) -> Result<()> {
         let gate = self.lock().await;
+        let mut runtime = self.settled(&gate, committee, name).await?;
         let Some((order, rejections)) = self.order(committee, name).await? else {
             return Ok(());
         };
-        let mut runtime = self.runtime(committee, name).await?;
         let mut changed = false;
         // A run nobody completed is given up.
-        if runtime
-            .active
-            .as_ref()
-            .is_some_and(|run| now - run.started_at > RUN_TIMEOUT)
+        if let Some(run) = &runtime.active
+            && now - run.started_at > RUN_TIMEOUT
         {
-            let run_id = runtime.active.as_ref().map(|r| r.run_id.clone());
-            self.finish(
-                committee,
-                &order,
-                rejections.clone(),
-                &mut runtime,
-                OrderRunCompletion {
-                    run_id: run_id.unwrap_or_default(),
-                    order: name.clone(),
-                    outcome: OrderRunOutcome::Failed,
-                    summary: None,
-                    proposal_seq: None,
-                    commit_sha: None,
-                    handled_matters: Vec::new(),
-                    error: Some("timed out: no completion was reported".into()),
-                    recovered: false,
-                    by: Name::new("senate").unwrap_or_else(|_| name.clone()),
-                },
-            )
-            .await?;
+            let completion = OrderRunCompletion {
+                run_id: run.run_id.clone(),
+                order: name.clone(),
+                outcome: OrderRunOutcome::Failed,
+                summary: None,
+                proposal_seq: None,
+                commit_sha: None,
+                handled_matters: Vec::new(),
+                error: Some("timed out: no completion was reported".into()),
+                recovered: false,
+                by: Name::new("senate").unwrap_or_else(|_| name.clone()),
+            };
+            self.end(committee, &order, &mut runtime, completion);
             changed = true;
         }
-        if order.spec.state != OrderState::Active {
-            if changed {
-                self.save(&gate, committee, name, &runtime).await?;
-            }
-            return Ok(());
-        }
-        if let Some(schedule) = &order.spec.schedule {
+        if order.spec.state == OrderState::Active
+            && let Some(schedule) = &order.spec.schedule
+        {
             let calendar = format!(
                 "{} {} rev {}",
                 schedule.cron,
@@ -688,47 +840,55 @@ impl OrderEngine {
                 changed = true;
             }
             if let Some(due) = runtime.next_tick.filter(|due| *due <= now) {
-                // A missed stretch counts as one tick.
-                runtime.next_tick = schedule.next_after(now);
-                changed = true;
-                if runtime.active.is_some() {
-                    tracing::debug!(%committee, order = %name, "tick coalesced into the run in flight");
-                } else if order.spec.is_backlog() && runtime.pending.is_empty() {
-                    tracing::debug!(%committee, order = %name, "backlog empty: tick skipped");
+                let runs =
+                    !runtime.busy() && !(order.spec.is_backlog() && runtime.pending.is_empty());
+                if runs && !self.takes_runs(committee).await? {
+                    tracing::warn!(%committee, order = %name, "the committee is archived: the tick stays due");
                 } else {
-                    let matters = Self::batch(&order, &runtime);
-                    self.dispatch(
-                        committee,
-                        &order,
-                        rejections.clone(),
-                        &mut runtime,
-                        RunTrigger::Schedule { at: due },
-                        matters,
-                    )
-                    .await?;
+                    // A missed stretch counts as one tick.
+                    runtime.next_tick = schedule.next_after(now);
+                    changed = true;
+                    if runs {
+                        let matters = Self::batch(&order, &runtime);
+                        let trigger = RunTrigger::Schedule { at: due };
+                        let rejections = rejections.clone();
+                        self.dispatch(
+                            committee,
+                            &order,
+                            rejections,
+                            &mut runtime,
+                            trigger,
+                            matters,
+                        );
+                    } else if runtime.busy() {
+                        tracing::debug!(%committee, order = %name, "tick coalesced into the run in flight");
+                    } else {
+                        tracing::debug!(%committee, order = %name, "backlog empty: tick skipped");
+                    }
                 }
             }
         }
         // Level-triggered: immediate intake that waits with no run in
-        // flight (a lost follow-up, a restart) is run now.
-        if runtime.active.is_none()
-            && order.spec.dispatches_on_intake()
-            && !runtime.pending.is_empty()
-        {
-            let matters = Self::batch(&order, &runtime);
-            self.dispatch(
-                committee,
-                &order,
-                rejections,
-                &mut runtime,
-                RunTrigger::FollowUp,
-                matters,
-            )
-            .await?;
-            changed = true;
+        // flight (after a timeout, a dropped follow-up) is run now.
+        if Self::waiting(&order, &runtime) {
+            if self.takes_runs(committee).await? {
+                let matters = Self::batch(&order, &runtime);
+                let trigger = RunTrigger::FollowUp;
+                self.dispatch(
+                    committee,
+                    &order,
+                    rejections,
+                    &mut runtime,
+                    trigger,
+                    matters,
+                );
+                changed = true;
+            } else {
+                tracing::warn!(%committee, order = %name, "the committee is archived: its matters wait");
+            }
         }
         if changed {
-            self.save(&gate, committee, name, &runtime).await?;
+            self.commit(&gate, committee, name, &mut runtime).await?;
         }
         Ok(())
     }
@@ -811,8 +971,8 @@ impl OrderEngine {
         matter: &str,
     ) -> Result<()> {
         let gate = self.lock().await;
+        let mut runtime = self.settled(&gate, committee, name).await?;
         self.known_order(committee, name).await?;
-        let mut runtime = self.runtime(committee, name).await?;
         if runtime.in_run(matter) {
             return Err(OrderError::Conflict(format!(
                 "matter {matter} is in the run in flight"
@@ -821,7 +981,8 @@ impl OrderEngine {
         if runtime.pending.remove(matter).is_none() {
             return Err(OrderError::NotFound(format!("no pending matter {matter}")));
         }
-        self.save(&gate, committee, name, &runtime).await
+        self.commit(&gate, committee, name, &mut runtime).await?;
+        Ok(())
     }
 
     /// A person's Run-Now: dispatched at once, whatever the intake mode.
@@ -833,13 +994,13 @@ impl OrderEngine {
         matters: Vec<String>,
     ) -> Result<RunOrderResponse> {
         let gate = self.lock().await;
+        let mut runtime = self.settled(&gate, committee, name).await?;
         let (order, rejections) = self.known_order(committee, name).await?;
         if order.spec.state == OrderState::Revoked {
             return Err(OrderError::Conflict(format!(
                 "standing order {name} is revoked"
             )));
         }
-        let mut runtime = self.runtime(committee, name).await?;
         if let Some(run) = &runtime.active {
             return Err(OrderError::Conflict(format!(
                 "standing order {name} has a run in flight (seq {})",
@@ -862,20 +1023,28 @@ impl OrderEngine {
             }
             matters
         };
-        let run = self
-            .dispatch(
-                committee,
-                &order,
-                rejections,
-                &mut runtime,
-                RunTrigger::Manual {
-                    person: person.clone(),
-                },
-                matters,
-            )
-            .await?;
-        self.save(&gate, committee, name, &runtime).await?;
-        Ok(run)
+        self.require_open(committee).await?;
+        let trigger = RunTrigger::Manual {
+            person: person.clone(),
+        };
+        self.dispatch(
+            committee,
+            &order,
+            rejections,
+            &mut runtime,
+            trigger,
+            matters,
+        );
+        let settled = self.commit(&gate, committee, name, &mut runtime).await?;
+        settled.run.transpose()?;
+        let run = runtime
+            .active
+            .ok_or_else(|| OrderError::Conflict(format!("standing order {name} started no run")))?;
+        Ok(RunOrderResponse {
+            run_id: run.run_id,
+            run_seq: run.run_seq,
+            matters: run.matters.into_iter().map(|(m, _)| m).collect(),
+        })
     }
 }
 
@@ -906,8 +1075,8 @@ impl OrderEngine {
             ));
         }
         let gate = self.lock().await;
+        let mut runtime = self.settled(&gate, committee, name).await?;
         let (order, rejections) = self.known_order(committee, name).await?;
-        let mut runtime = self.runtime(committee, name).await?;
         let Some(run) = runtime.active.as_ref().filter(|run| &run.run_id == run_id) else {
             return Err(OrderError::Conflict(format!(
                 "run {run_id} of {name} is not in flight"
@@ -921,28 +1090,39 @@ impl OrderEngine {
                 "run {run_id} was claimed by {claimant}"
             )));
         }
-        let done = self
-            .finish(
+        let completion = OrderRunCompletion {
+            run_id: run_id.clone(),
+            order: name.clone(),
+            outcome: request.outcome,
+            summary: request.summary,
+            proposal_seq: request.proposal_seq,
+            commit_sha: request.commit_sha,
+            handled_matters: request.handled_matters,
+            error: request.error,
+            recovered: false,
+            by: person.clone(),
+        };
+        let recovered = self.end(committee, &order, &mut runtime, completion);
+        // Matters that arrived during the run set off the next one.
+        if Self::waiting(&order, &runtime) && self.takes_runs(committee).await? {
+            let matters = Self::batch(&order, &runtime);
+            let trigger = RunTrigger::FollowUp;
+            self.dispatch(
                 committee,
                 &order,
                 rejections,
                 &mut runtime,
-                OrderRunCompletion {
-                    run_id: run_id.clone(),
-                    order: name.clone(),
-                    outcome: request.outcome,
-                    summary: request.summary,
-                    proposal_seq: request.proposal_seq,
-                    commit_sha: request.commit_sha,
-                    handled_matters: request.handled_matters,
-                    error: request.error,
-                    recovered: false,
-                    by: person.clone(),
-                },
-            )
-            .await?;
-        self.save(&gate, committee, name, &runtime).await?;
-        Ok(done)
+                trigger,
+                matters,
+            );
+        }
+        let settled = self.commit(&gate, committee, name, &mut runtime).await?;
+        Ok(CompleteOrderRunResponse {
+            pending: runtime.pending.len(),
+            recovered,
+            note_seq: settled.note,
+            follow_up_seq: settled.run.and_then(std::result::Result::ok),
+        })
     }
 
     /// Claim the oldest unclaimed worktree run for `machine` on a committee
@@ -964,9 +1144,13 @@ impl OrderEngine {
             let (Ok(committee), Ok(order)) = (CommitteeId::new(committee), Name::new(order)) else {
                 continue;
             };
-            let Ok(runtime) = serde_json::from_value::<Runtime>(value) else {
+            let Ok(mut runtime) = serde_json::from_value::<Runtime>(value) else {
                 continue;
             };
+            if let Err(error) = self.settle(&gate, &committee, &order, &mut runtime).await {
+                tracing::warn!(%committee, %order, ?error, "standing order claim: settling a staged run");
+                continue;
+            }
             if let Some(run) = &runtime.active
                 && run.claimed_by.is_none()
                 && matches!(&run.scope, OrderScope::Worktree { machine: m, .. } if m == machine)
@@ -997,7 +1181,7 @@ impl OrderEngine {
                 .iter()
                 .filter_map(|(m, _)| runtime.pending.get(m).map(|p| runtime.view(m, p)))
                 .collect();
-            self.save(&gate, &committee, &name, &runtime).await?;
+            self.commit(&gate, &committee, &name, &mut runtime).await?;
             return Ok(Some(ClaimedOrderRun {
                 committee,
                 order: name,
@@ -1125,6 +1309,7 @@ impl OrderEngine {
         let digest = sha256_hex(format!("{matter}\0{body}").as_bytes());
 
         let gate = self.lock().await;
+        let mut runtime = self.settled(&gate, committee, name).await?;
         let (order, rejections) = self.known_order(committee, name).await?;
         if order.spec.intake.is_none() {
             return Err(OrderError::NotFound(format!(
@@ -1136,7 +1321,6 @@ impl OrderEngine {
                 "standing order {name} is revoked"
             )));
         }
-        let mut runtime = self.runtime(committee, name).await?;
         let receipt = |duplicate, run_seq| OrderIntakeReceipt {
             id: payload.id.clone(),
             matter: matter.clone(),
@@ -1190,25 +1374,21 @@ impl OrderEngine {
         while runtime.deliveries.len() > MAX_DELIVERIES {
             runtime.deliveries.pop_front();
         }
-        let mut run_seq = None;
-        if order.spec.state == OrderState::Active
-            && order.spec.dispatches_on_intake()
-            && runtime.active.is_none()
-        {
+        if Self::waiting(&order, &runtime) {
+            self.require_open(committee).await?;
             let matters = Self::batch(&order, &runtime);
-            let run = self
-                .dispatch(
-                    committee,
-                    &order,
-                    rejections,
-                    &mut runtime,
-                    RunTrigger::Intake,
-                    matters,
-                )
-                .await?;
-            run_seq = Some(run.run_seq);
+            let trigger = RunTrigger::Intake;
+            self.dispatch(
+                committee,
+                &order,
+                rejections,
+                &mut runtime,
+                trigger,
+                matters,
+            );
         }
-        self.save(&gate, committee, name, &runtime).await?;
+        let settled = self.commit(&gate, committee, name, &mut runtime).await?;
+        let run_seq = settled.run.and_then(std::result::Result::ok);
         Ok((true, receipt(false, run_seq)))
     }
 
