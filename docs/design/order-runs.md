@@ -1,6 +1,6 @@
 # Standing-order runs: one dispatch and one completion per run
 
-Status: implemented in `src/engine/hub/orders.rs`, not released. Baseline `main@704c614` (0.6.2). Wendell decided the open points on 2026-12-24 (thread 442, seq 459). See [Decisions](#decisions).
+Status: implemented in `src/engine/hub/orders.rs`, not released. Baseline `main@704c614` (0.6.2). See [Decisions](#decisions).
 
 ## Conclusion
 
@@ -125,7 +125,7 @@ No request, response or error code changed.
 | `complete` | 409 "not in flight" once the run has ended. |
 | `claim` | Unchanged. See decision 3. |
 
-**Senate** (read at `b60b4a84`, pinned to `sins =0.6.1`) needs no code change. Its runner already treats 404 and 409 from `complete` as done, and Run-Now errors go to the person.
+**Senate** (code read, its tests not run) needs no code change. Its runner already treats 404 and 409 from `complete` as done, and Run-Now errors go to the person.
 
 ## Limits
 
@@ -171,7 +171,7 @@ Each rule was broken once in the code, the tests were run, and the code was rest
 | Rule broken | Tests that fail |
 | --- | --- |
 | The events are appended before the state is first stored | 18 |
-| A refused event is not looked up by id | 2: the dispatch stored before an archive, a pause or a revocation |
+| A refused event is not looked up by id | 3: the dispatch stored before an archive, before a pause or a revocation, and the one its caller left in the queue |
 | Staged events are appended with the caller's bearer | 1: `a_decided_run_is_dispatched_whatever_the_next_caller_may_do` |
 | The writer is not asked before the lookup | 1: `a_run_its_caller_left_in_the_queue_…` |
 | No `admit` before the first write | 5: the four `a_lapsed_bearer_*` and the one above them |
@@ -180,7 +180,7 @@ Each rule was broken once in the code, the tests were run, and the code was rest
 
 ## Decisions
 
-Decided by Wendell on 2026-12-24.
+Taken on 2026-12-24.
 
 1. Option A is implemented.
 2. A repeated `complete` stays 409. No field was added for its first answer.
