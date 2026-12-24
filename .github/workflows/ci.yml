@@ -89,7 +89,7 @@ jobs:
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C link-arg=/STACK:16777216
       - name: Exchange tasks with published kernels over stdio
         run: |
-          for version in 0.1.0 0.2.0 0.3.0 0.4.0 0.5.0 0.6.0 0.6.1; do
+          for version in 0.1.0 0.2.0 0.3.0 0.4.0 0.5.0 0.6.0 0.6.1 0.6.2; do
             suffix=""
             if [[ "$version" != 0.1.0 ]]; then suffix="-$version"; fi
             SINS_LEGACY_HOST="$RUNNER_TEMP/compat/published$suffix/target/debug/probe" \
