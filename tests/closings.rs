@@ -1839,3 +1839,210 @@ async fn a_call_and_the_task_write_each_record_once() {
     })
     .await;
 }
+
+// ---- D. The released 0.6.2 and this version on one SQLite file --------------
+
+/// One step each, run by `verification/compat/closings.sh` in turn by the
+/// two versions on the log that `CLOSINGS_DB` names. The same code runs on
+/// both: what differs is the server.
+mod versions {
+    use super::*;
+
+    async fn world() -> Result<World> {
+        let path = std::env::var("CLOSINGS_DB")?;
+        let log = storage::connect(&format!("sqlite:{path}")).await?;
+        Box::pin(World::on(log, tempfile::tempdir()?)).await
+    }
+
+    /// The one room in the log.
+    async fn the_room(w: &World) -> Result<ConferenceId> {
+        let rooms = w.log.registry("conference:").await?;
+        let (key, _) = rooms.first().ok_or("no room")?;
+        Ok(ConferenceId::new(key.trim_start_matches("conference:"))?)
+    }
+
+    /// The end is stored and the process ends before any record is written.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "a step of verification/compat/closings.sh"]
+    async fn leave_an_adjournment_owed() -> Result {
+        let w = world().await?;
+        let id = cut_after_the_end_is_stored(&w).await?;
+        assert!(records(&w, &id).await?.is_empty());
+        w.stop().await
+    }
+
+    /// The last approval is stored and the process ends before the room is
+    /// closed.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "a step of verification/compat/closings.sh"]
+    async fn leave_a_room_approved_and_in_session() -> Result {
+        let w = world().await?;
+        let id = Close::LastApproval.ready(&w).await?;
+        w.store.cut(0, true);
+        assert!(approve(&w, &id, SEATS[1]).await.is_err());
+        let left = ["approved by every seat and still in session"];
+        assert_eq!(room_faults(&w, &id).await?, left);
+        w.stop().await
+    }
+
+    /// A committee refused its record, and the room says so.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "a step of verification/compat/closings.sh"]
+    async fn leave_a_room_with_a_refused_record() -> Result {
+        let w = world().await?;
+        let id = room(&w).await?;
+        w.archive("ios", true).await?;
+        let answer = adjourn(&w, &id).await?;
+        assert_eq!(answer["unrecorded"][0]["committee"], "ios");
+        w.stop().await
+    }
+
+    /// One committee refused its record and another's log fails, so the room
+    /// holds a record set aside and one still owed.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "a step of verification/compat/closings.sh"]
+    async fn leave_a_room_with_a_record_refused_and_one_owed() -> Result {
+        let w = world().await?;
+        let id = room(&w).await?;
+        w.archive("ios", true).await?;
+        *w.store.down.lock().unwrap() = Some("web".parse()?);
+        assert!(adjourn(&w, &id).await.is_err());
+        let room = detail(&w, &id).await?;
+        assert_eq!(room["unrecorded"][0]["committee"], "ios");
+        assert_eq!(room["owed"], json!(["web"]));
+        w.stop().await
+    }
+
+    /// A repeated adjournment writes the record that is owed. The room is
+    /// stored without the record that was set aside, and no committee is
+    /// asked for it.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "a step of verification/compat/closings.sh"]
+    async fn finish_the_room_and_forget_the_refusal() -> Result {
+        let w = world().await?;
+        let id = the_room(&w).await?;
+        adjourn(&w, &id).await?;
+        let record = w.stored(&room_key(&id)).await?;
+        assert!(record["refused"].is_null() && record["publications"].is_null());
+        assert_eq!(room_faults(&w, &id).await?, ["owed: ios report"]);
+        w.stop().await
+    }
+
+    /// The room no longer says that a committee refused its record.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "a step of verification/compat/closings.sh"]
+    async fn find_the_refusal_forgotten() -> Result {
+        let w = world().await?;
+        let id = the_room(&w).await?;
+        w.turn().await;
+        let room = detail(&w, &id).await?;
+        assert!(room["owed"].is_null() && room["unrecorded"].is_null());
+        assert!(!records(&w, &id).await?.contains_key("ios report"));
+        w.stop().await
+    }
+
+    /// The server starts, nobody calls, and the room is finished.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "a step of verification/compat/closings.sh"]
+    async fn find_the_room_finished() -> Result {
+        let w = world().await?;
+        let id = the_room(&w).await?;
+        assert_eq!(room_faults_soon(&w, &id).await?, [""; 0]);
+        let room = detail(&w, &id).await?;
+        assert!(room["owed"].is_null() && room["unrecorded"].is_null());
+        w.stop().await
+    }
+
+    /// The room still says which committee refused its record.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "a step of verification/compat/closings.sh"]
+    async fn find_the_refused_record_listed() -> Result {
+        let w = world().await?;
+        let id = the_room(&w).await?;
+        w.turn().await;
+        let room = detail(&w, &id).await?;
+        assert_eq!(room["unrecorded"][0]["committee"], "ios");
+        assert!(!records(&w, &id).await?.contains_key("ios report"));
+        w.stop().await
+    }
+
+    /// The room that the other version adjourned reads as adjourned, the
+    /// repeat is told so, and the record is left as it was.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "a step of verification/compat/closings.sh"]
+    async fn read_a_finished_room_and_change_nothing() -> Result {
+        let w = world().await?;
+        let id = the_room(&w).await?;
+        let record = w.stored(&room_key(&id)).await?;
+        assert_eq!(detail(&w, &id).await?["state"], "adjourned");
+        assert_eq!(listed_room(&w).await?["state"], "adjourned");
+        assert_eq!(adjourn(&w, &id).await.unwrap_err().status(), 409);
+        assert_eq!(w.stored(&room_key(&id)).await?, record);
+        w.stop().await
+    }
+
+    /// A repeated adjournment writes what the other version left owed.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "a step of verification/compat/closings.sh"]
+    async fn finish_the_room_by_a_repeat() -> Result {
+        let w = world().await?;
+        let id = the_room(&w).await?;
+        adjourn(&w, &id).await?;
+        assert_eq!(room_faults(&w, &id).await?, [""; 0]);
+        w.stop().await
+    }
+
+    /// The mandate is dissolved and the note for `web` is not written.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "a step of verification/compat/closings.sh"]
+    async fn leave_a_dissolution_without_a_note() -> Result {
+        let w = world().await?;
+        open_mandate(&w, json!({})).await?;
+        *w.store.down.lock().unwrap() = Some("web".parse()?);
+        dissolve(&w).await?;
+        assert_eq!(mandate_faults(&w).await?, ["web: no note"]);
+        w.stop().await
+    }
+
+    /// The mandate reads as dissolved, whatever its record holds.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "a step of verification/compat/closings.sh"]
+    async fn read_the_mandate() -> Result {
+        let w = world().await?;
+        let record = w.stored("joint:migrate").await?;
+        assert_eq!(listed(&w).await?["status"], "dissolved");
+        assert_eq!(w.stored("joint:migrate").await?, record);
+        w.stop().await
+    }
+
+    /// The dissolution is repeated and answered.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "a step of verification/compat/closings.sh"]
+    async fn dissolve_again() -> Result {
+        let w = world().await?;
+        assert_eq!(dissolve(&w).await?["status"], "dissolved");
+        w.stop().await
+    }
+
+    /// The server starts, nobody calls, and each committee has its note.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "a step of verification/compat/closings.sh"]
+    async fn find_the_note_written() -> Result {
+        let w = world().await?;
+        assert_eq!(mandate_faults_soon(&w).await?, [""; 0]);
+        w.stop().await
+    }
+
+    /// The server starts and writes no note: the record does not say that
+    /// one is owed, nor how the mandate came out.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "a step of verification/compat/closings.sh"]
+    async fn find_the_note_lost_and_nothing_owed() -> Result {
+        let w = world().await?;
+        w.turn().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(mandate_faults(&w).await?, ["web: no note"]);
+        assert!(w.stored("joint:migrate").await?["owed"].is_null());
+        w.stop().await
+    }
+}
