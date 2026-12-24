@@ -110,6 +110,8 @@ enum At {
     Scope,
     /// Before writing a secretary's appointment to a log.
     Appointment,
+    /// Before writing a standing order's run to a log.
+    OrderRun,
 }
 
 impl Faulty {
@@ -191,6 +193,9 @@ impl LogStore for Faulty {
         }
         if event.meta.contains_key(meta::SECRETARY_APPOINTMENT) {
             self.pause(At::Appointment).await;
+        }
+        if event.meta.contains_key(meta::ORDER_RUN) {
+            self.pause(At::OrderRun).await;
         }
         let hit = (event.meta.contains_key(meta::SECRETARY_APPOINTMENT)
             || event.meta.contains_key(meta::ORIGIN))
@@ -2808,3 +2813,6 @@ mod tasks {
 
 #[path = "secretary/recovery.rs"]
 mod recovery;
+
+#[path = "secretary/order_runs.rs"]
+mod order_runs;
