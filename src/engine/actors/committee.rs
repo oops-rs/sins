@@ -3047,6 +3047,8 @@ impl Actor for CommitteeActor {
                 sender,
                 reply,
             } => {
+                // On a quiet committee no event finds out which are closed.
+                state.watchers.retain(|(_, _, open)| !open.is_closed());
                 state.watchers.push((conn, person, sender));
                 reply_or_log(reply, ());
             }

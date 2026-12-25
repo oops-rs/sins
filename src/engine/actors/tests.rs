@@ -15,8 +15,8 @@ use crate::api::Heartbeat;
 use crate::engine::seats::Seats;
 use crate::storage::{LogStore, MemoryStore};
 use crate::{
-    Address, CommitteeArchive, CommitteeId, EventId, Kind, Locale, Name, NewEvent, Principal,
-    Roster, SeatedAgent, SenatorName, Seq, meta,
+    Address, CommitteeArchive, CommitteeId, Event, EventId, Kind, Locale, Name, NewEvent,
+    Principal, Roster, SeatedAgent, SenatorName, Seq, meta,
 };
 
 struct Writer {
@@ -143,6 +143,31 @@ async fn only_a_live_lease_or_stream_keeps_a_committee_from_the_archive() {
     listening.presence.add(&ios(), &seat("lead"), 1, weak);
     a_while().await;
     listening.archive().await.unwrap_err();
+}
+
+#[tokio::test]
+async fn a_closed_stream_is_forgotten_when_the_next_one_opens() {
+    let writer = Writer::over(Arc::default(), HOUR).await;
+    let watch = async |conn| {
+        let (sender, events) = mpsc::channel::<Arc<Event>>(1);
+        let held = sender.downgrade();
+        writer
+            .ask(|reply| CommitteeMsg::Watch {
+                conn,
+                person: None,
+                sender,
+                reply,
+            })
+            .await;
+        (held, events)
+    };
+    let (closed, events) = watch(1).await;
+    let (open, _events) = watch(2).await;
+    assert!(closed.upgrade().is_some());
+    drop(events);
+    let _third = watch(3).await;
+    assert!(closed.upgrade().is_none());
+    assert!(open.upgrade().is_some());
 }
 
 /// The writer was busy while the people changed and changed back.
