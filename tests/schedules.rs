@@ -675,6 +675,8 @@ async fn a_run_started_in_the_future_is_given_up_after_six_hours() {
         let mut state = w.state().await?;
         state["active"]["started_at"] = json!(now + TimeDelta::days(3650));
         w.put(STATE, state).await?;
+        // The first look at it is by a clock that is still years ahead.
+        w.look(now + TimeDelta::days(3649)).await;
         w.look(now).await;
         w.look(now + HOUR * 5).await;
         assert!(in_flight().await?, "given up too early");

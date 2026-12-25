@@ -133,8 +133,8 @@ struct ActiveRun {
     scope: OrderScope,
     #[serde(default)]
     claimed_by: Option<Name>,
-    /// The first look at a run whose start is still to come, by a clock that
-    /// was wrong then or is wrong now. Until that start it counts instead.
+    /// The earliest look at a run whose start is still to come, by a clock
+    /// that was wrong then or is wrong now. Until that start it counts instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     seen_at: Option<DateTime<Utc>>,
 }
@@ -858,8 +858,9 @@ impl OrderEngine {
                 changed = run.seen_at.take().is_some();
                 return run.started_at;
             }
-            changed = run.seen_at.is_none();
-            *run.seen_at.get_or_insert(now)
+            let seen = run.seen_at.map_or(now, |at| at.min(now));
+            changed = run.seen_at.replace(seen) != Some(seen);
+            seen
         });
         if let Some(run) = &runtime.active
             && started_at.is_some_and(|at| now - at > RUN_TIMEOUT)
