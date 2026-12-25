@@ -443,3 +443,74 @@ async fn a_retry_after_the_deadline_returns_the_recorded_state_to_its_author() -
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn refusals_tell_the_service_why_and_tell_others_nothing() -> Out {
+    let log = &Log::each()?[0];
+    let (fixed, bound, old) = (live(), live(), past());
+    log.accept(&old, false).await?;
+    let senate = log
+        .start(&[&fixed, &old], &[&bound], &Calls::default())
+        .await?;
+    let c = senate.client();
+    c.join_as_chair(&who("ci"), "ios", "lead").await?;
+    let said = async |name: &str, id: &EventId, slot| {
+        let error = c.run_service_task(&who(name), id, slot).await.unwrap_err();
+        assert_eq!(error.status(), 403);
+        error.message().replace(&id.to_string(), "ID")
+    };
+    let unknown = said("ci", &EventId::new(), 0).await;
+    let mut reasons = vec![
+        unknown.clone(),
+        said("ci", &fixed.id, 3).await,
+        said("ci", &bound.id, 0).await,
+        said("ci", &old.id, 0).await,
+    ];
+    assert!(reasons[3].contains("expired"), "{}", reasons[3]);
+    reasons.sort();
+    reasons.dedup();
+    assert_eq!(reasons.len(), 4, "{reasons:?}");
+    for name in ["cd", "alice"] {
+        for id in [&fixed.id, &old.id, &EventId::new()] {
+            assert_eq!(said(name, id, 0).await, unknown);
+        }
+    }
+    senate.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_window_that_is_not_open_yet_is_not_called_expired() -> Out {
+    let ci = Credentials::generate()?;
+    let policy = live();
+    let schedule = BudgetSchedule {
+        starts_at: policy.expires_at - chrono::Duration::hours(2),
+        periods: 4,
+    };
+    let windows = schedule.windows(&policy)?;
+    let senate = Senate::charter("demo")
+        .service("ci", &ci)
+        .appoint_speaker("ci")
+        .agent("lead", "ci")
+        .agent("dev", "ci")
+        .authorize_dispatch("ios", "lead")
+        .scheduled_mandate(policy, schedule, ["dev".parse()?], |_| async {
+            Ok(String::new())
+        })
+        .convene()
+        .await?;
+    for (window, reason) in [(&windows[0], "expired at"), (&windows[3], "opens at")] {
+        let submit = SubmitBoundTask {
+            id: EventId::new(),
+            mandate: Mandate {
+                policy_id: window.policy_id.clone(),
+                slot: 0,
+            },
+        };
+        let error = senate.client().invoke(&ci, submit).await.unwrap_err();
+        assert_eq!(error.status(), 403);
+        assert!(error.message().contains(reason), "{error}");
+    }
+    senate.adjourn().await?;
+    Ok(())
+}

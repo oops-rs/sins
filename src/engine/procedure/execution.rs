@@ -130,6 +130,21 @@ pub(in crate::engine) fn outcome_id(id: &EventId) -> EventId {
     EventId::derived(id.timestamp_ms(), &format!("service-result:v1:{id}"))
 }
 
+fn check_window(executor: &ServiceExecutor) -> Result<(), ApiFailure> {
+    if executor.in_window() {
+        return Ok(());
+    }
+    let policy = &executor.policy;
+    let when = match &executor.window {
+        Some(window) if !executor.expired() => format!("opens at {}", window.starts_at),
+        _ => format!("expired at {}", policy.expires_at),
+    };
+    Err(ApiFailure::forbidden(format!(
+        "service policy {} {when}",
+        policy.id
+    )))
+}
+
 async fn authorize<'a>(
     ctx: &'a ops::Context,
     p: &ops::Person,
@@ -138,24 +153,39 @@ async fn authorize<'a>(
     bound: bool,
 ) -> Result<&'a ServiceExecutor, ApiFailure> {
     p.check(ctx)?;
-    let executor = ctx
-        .mandates
-        .executor(&mandate.policy_id)
-        .ok_or_else(denied)?;
+    let id = &mandate.policy_id;
+    // One answer for every caller who does not hold the policy, whether or not
+    // it exists. The reasons below are for its holder.
+    let unheld = || {
+        ApiFailure::forbidden(format!(
+            "no service policy {id} is installed for this caller"
+        ))
+    };
+    let executor = ctx.mandates.executor(id).ok_or_else(unheld)?;
     let policy = &executor.policy;
     let room = &policy.committee;
     let roster = ctx.hub.roster_now();
-    let service = crate::engine::service::named_service(&roster, &p.0).ok_or_else(denied)?;
-    if executor.task_bound() != bound
-        || mandate.policy_id != policy.id
-        || mandate.slot >= policy.max_runs
-        || !executor.in_window()
-        || roster.owner_of(&policy.chair) != Some(&p.0)
+    let service = crate::engine::service::named_service(&roster, &p.0).ok_or_else(unheld)?;
+    if roster.owner_of(&policy.chair) != Some(&p.0)
         || !ctx.permits_dispatch(&p.0, caller, room, &policy.chair)
         || !crate::engine::authority::office(&roster, &p.0, service)
     {
-        return Err(denied());
+        return Err(unheld());
     }
+    if executor.task_bound() != bound {
+        return Err(ApiFailure::forbidden(if bound {
+            format!("service policy {id} runs a fixed operation, not submitted tasks")
+        } else {
+            format!("service policy {id} runs submitted tasks, not a fixed operation")
+        }));
+    }
+    if mandate.slot >= policy.max_runs {
+        return Err(ApiFailure::forbidden(format!(
+            "service policy {id} has {} slots, counted from zero; there is no slot {}",
+            policy.max_runs, mandate.slot
+        )));
+    }
+    check_window(executor)?;
     ctx.require_committee_access(p, room, caller).await?;
     Ok(executor)
 }
@@ -408,9 +438,7 @@ async fn run(
     }
     // The claim is durable. Never hand it out again, including after a crash.
     p.check(ctx)?;
-    if !executor.in_window() {
-        return Err(denied());
-    }
+    check_window(executor)?;
     let work = ServiceWork {
         id: id.clone(),
         slot,
