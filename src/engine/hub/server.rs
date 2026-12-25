@@ -463,6 +463,7 @@ impl ServerBuilder {
             hub.resume_secretary_scopes().await;
             hub.catch_up_deterministic_triage().await;
             hub.catch_up_relays().await;
+            hub.resume_follow_ups().await?;
 
             let bound = bind.await?;
 

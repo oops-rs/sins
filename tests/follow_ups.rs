@@ -802,18 +802,50 @@ async fn an_unseat_that_was_never_stored_owes_nothing() {
         w.alias("codex-worker", "builder").await?;
         w.gate.fail(1, seat_change);
         assert!(w.change_seat(unseat("codex-worker", false)).await.is_err());
-        soon("the record", async || w.owed().await == 0).await;
-        assert_eq!(w.alias_of("codex-worker").await.as_deref(), Some("builder"));
-        let recorded =
-            |w: &Write<'_>| matches!(w, Write::Put(key, true) if key.starts_with("alias-release:"));
         w.cut(
             When::After,
-            recorded,
+            |w| record(w, true),
             w.change_seat(unseat("codex-worker", false)),
         )
         .await;
-        soon("the record", async || w.owed().await == 0).await;
+        w.restart().await?;
+        soon("the records", async || w.owed().await == 0).await;
         assert_eq!(w.alias_of("codex-worker").await.as_deref(), Some("builder"));
+        Ok(())
+    })
+    .await;
+}
+
+fn record(w: &Write<'_>, put: bool) -> bool {
+    matches!(w, Write::Put(key, is) if *is == put && key.starts_with("alias-release:"))
+}
+
+/// The first call stored nothing. Whatever the server does about that must not
+/// take the record from the repeat.
+#[tokio::test]
+async fn a_repeated_unseat_keeps_its_record() {
+    on_both(async |w| {
+        w.alias("codex-worker", "builder").await?;
+        w.gate.fail(1, seat_change);
+        *w.gate.hold.lock().unwrap() = Some((When::Before, Box::new(|w| record(w, false))));
+        let change = unseat("codex-worker", false);
+        assert!(w.change_seat(change.clone()).await.is_err());
+        let held = w.gate.held.notified();
+        let held = tokio::time::timeout(Duration::from_millis(200), held).await;
+
+        // The repeat is stored, and cannot free the alias.
+        w.gate.fail(usize::MAX, aliases);
+        assert!(w.change_seat(change).await.is_err());
+        *w.gate.hold.lock().unwrap() = None;
+        if held.is_ok() {
+            w.gate.go_on.notify_one();
+        }
+        w.restart().await?;
+        soon("the alias", async || {
+            w.alias_of("codex-worker").await.is_none()
+        })
+        .await;
+        soon("the record", async || w.owed().await == 0).await;
         Ok(())
     })
     .await;
