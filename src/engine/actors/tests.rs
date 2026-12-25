@@ -12,11 +12,11 @@ use super::committee::{CommitteeActor, CommitteeArgs, CommitteeMsg};
 use super::lease::LeaseTiming;
 use super::presence::Presence;
 use crate::api::Heartbeat;
-use crate::engine::seats::Seats;
+use crate::engine::{auth::GRANT_LAPSED, hub::AppendReceipt, seats::Seats};
 use crate::storage::{LogStore, MemoryStore};
 use crate::{
-    Address, CommitteeArchive, CommitteeId, Event, EventId, Kind, Locale, Name, NewEvent,
-    Principal, Roster, SeatedAgent, SenatorName, Seq, meta,
+    Address, CommitteeArchive, CommitteeId, CommitteeVisibility, Event, EventId, Kind, Locale,
+    Name, NewEvent, Principal, Roster, SeatedAgent, SenatorName, Seq, meta,
 };
 
 struct Writer {
@@ -201,5 +201,42 @@ async fn a_change_of_the_people_counts_although_it_was_undone_meanwhile() {
             .await
             .unwrap();
         assert_eq!(ends().await, expected);
+    }
+}
+
+/// It may read the committee when its request is let in and no longer when the
+/// writer gets to it.
+#[tokio::test]
+async fn a_service_that_may_no_longer_read_a_committee_learns_nothing_about_it() {
+    let (bob, carol) = (Name::new("bob").unwrap(), Name::new("carol").unwrap());
+    for (private, over, expected) in [
+        (false, false, "senator::lead does not chair ios"),
+        (false, true, "outside the time of its policy"),
+        (true, false, GRANT_LAPSED),
+        (true, true, GRANT_LAPSED),
+    ] {
+        let store = Arc::new(MemoryStore::new());
+        if private {
+            let change = CommitteeVisibility {
+                private: true,
+                owner: Some(carol.clone()),
+                members: vec![carol.clone()],
+                by: carol.clone(),
+            };
+            let change = change.event(ios(), EventId::new(), String::new());
+            store.append(change).await.unwrap();
+        }
+        let writer = Writer::over(store, HOUR).await;
+        let work = NewEvent::new(ios(), Kind::Note, Address::senior(&bob), "work");
+        let mut receipt = AppendReceipt::new(&bob, &work).unwrap();
+        receipt.service_dispatch = Some((bob.clone(), seat("lead")));
+        receipt.service_expiry = over.then(crate::storage::now);
+        let receipt = Some(Arc::new(receipt));
+        let refused = writer
+            .ask(|reply| CommitteeMsg::Append(Box::new(work), None, None, receipt, reply))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains(expected), "{expected}: {refused}");
     }
 }

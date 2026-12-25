@@ -520,19 +520,20 @@ impl CommitteeState {
         claim: &NewEvent,
     ) -> Result<(), LogError> {
         let lapsed = || LogError::Invalid(crate::engine::auth::GRANT_LAPSED.into());
+        let refused = |why: &str| self.service_refused(binding, why);
         // All changes to this committee, including revocations, serialize here.
         let store = &self.args.store;
         let room = &self.args.committee;
         if let Some(w) = &binding.window {
             let used = store.registry(&w.prefix()).await?;
             if !w.permits_history(&used) {
-                return Err(lapsed());
+                return Err(refused("a later window of its policy was already used"));
             }
         }
         if let Some(id) = &binding.revocation
             && store.get_by_id(room, id).await?.is_some()
         {
-            return Err(lapsed());
+            return Err(refused("its policy was revoked"));
         }
         let marker = claim
             .meta
@@ -544,14 +545,16 @@ impl CommitteeState {
                 || binding.service_expiry.is_none()
                 || &link.parent.committee != room
                 || link.parent.epoch != store.epoch().await?
-                || !parent_open(
-                    &store.thread(room, link.parent.root).await?,
-                    link,
-                    claim,
-                    marker,
-                )
             {
                 return Err(lapsed());
+            }
+            let history = store.thread(room, link.parent.root).await?;
+            if !parent_open(&history, link, claim, marker) {
+                return Err(if history.len() > 1 {
+                    refused("somebody wrote in the parent task's thread")
+                } else {
+                    lapsed()
+                });
             }
         } else if marker.is_some_and(|m| m.get("delegation").is_some()) {
             return Err(lapsed());
@@ -578,9 +581,55 @@ impl CommitteeState {
             .store
             .thread(&self.args.committee, task.root)
             .await?;
-        task_open_for_claim(&history, task, claim)
-            .then_some(())
-            .ok_or_else(lapsed)
+        if task_open_for_claim(&history, task, claim) {
+            Ok(())
+        } else if history.len() > 1 {
+            Err(refused("somebody wrote in the task's thread"))
+        } else {
+            Err(lapsed())
+        }
+    }
+
+    /// Refuse a service's work and say why. A service that may no longer read
+    /// this committee learns nothing about it.
+    fn service_refused(&self, binding: &AppendReceipt, why: &str) -> LogError {
+        let reads = binding
+            .service_dispatch
+            .as_ref()
+            .is_some_and(|(service, _)| self.views.visibility.allows_person(service));
+        LogError::Invalid(if reads {
+            format!("{}{why}", crate::engine::auth::SERVICE_REFUSED)
+        } else {
+            crate::engine::auth::GRANT_LAPSED.into()
+        })
+    }
+
+    /// What the last check of a service's work found missing. This only words
+    /// a refusal that was already decided.
+    fn service_missing(&self, binding: &AppendReceipt) -> LogError {
+        let Some((_, chair)) = &binding.service_dispatch else {
+            return LogError::Invalid(crate::engine::auth::GRANT_LAPSED.into());
+        };
+        let room = &self.args.committee;
+        let absent = |agent: &SenatorName| {
+            !self.joined.contains(agent) || self.views.seats.is_unseated(agent)
+        };
+        let worker = binding.delegation.as_ref().map(|link| &link.worker);
+        let now = crate::storage::now();
+        let why = if binding.service_expiry.is_some_and(|end| end <= now)
+            || binding.window.as_ref().is_some_and(|w| !w.contains(now))
+        {
+            "it is outside the time of its policy".into()
+        } else if self.views.chair.chair().map(|(sitting, _)| sitting) != Some(chair) {
+            format!("{} does not chair {room}", Address::senator(chair))
+        } else if absent(chair) {
+            format!("{} has not joined {room}", Address::senator(chair))
+        } else if let Some(worker) = worker.filter(|worker| absent(worker)) {
+            format!("{} has not joined {room}", Address::senator(worker))
+        } else {
+            "its policy no longer fits the people of this Senate".into()
+        };
+        self.service_refused(binding, &why)
     }
 
     /// Serialized with revocations and seat changes. Read the durable
@@ -2956,10 +3005,7 @@ impl Actor for CommitteeActor {
                                 )
                         })
                 {
-                    reply_or_log(
-                        reply,
-                        Err(LogError::Invalid(crate::engine::auth::GRANT_LAPSED.into())),
-                    );
+                    reply_or_log(reply, Err(state.service_missing(binding)));
                     return Ok(());
                 }
                 // An asynchronous verifier can consume the remainder of a lease.

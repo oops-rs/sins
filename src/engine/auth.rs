@@ -145,6 +145,9 @@ pub(crate) fn rely(grant: Grant) {
 
 pub(crate) const REVOKED: &str = "bearer no longer identifies the admitted principal";
 pub(crate) const GRANT_LAPSED: &str = "the grant this write relied on is no longer current";
+/// Before the reason why a committee's writer does not take a service's work.
+/// Refused like [`GRANT_LAPSED`], and said only to a service that may read there.
+pub(crate) const SERVICE_REFUSED: &str = "service work was not accepted: ";
 
 tokio::task_local! {
     static REQUEST: OnceLock<Arc<Proof>>;
