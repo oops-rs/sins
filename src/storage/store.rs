@@ -132,7 +132,9 @@ pub(crate) fn check_storable(event: &NewEvent) -> Result<(), LogError> {
 /// connections or a server must keep them in order there: a lock held by the
 /// caller's future is released when the caller goes, while the write goes on.
 /// The case `an_abandoned_write_never_lands_after_a_later_one` in
-/// `tests/conformance.rs` takes any `Arc<dyn LogStore>` and checks this.
+/// `tests/conformance.rs` takes any `Arc<dyn LogStore>` and checks this for
+/// dropped writes of every method above. It cannot make a store fail, so test
+/// failed writes, such as one that times out, in the store's own tests.
 #[async_trait]
 pub trait LogStore: Send + Sync + 'static {
     /// Opt into a stable organization ID for this log's lifetime. Requires

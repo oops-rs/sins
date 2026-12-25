@@ -1003,6 +1003,9 @@ async fn written(store: &dyn LogStore, f: &CommitteeId, caller: &str) -> Vec<Str
 /// same thing and waits for that one. From then on nothing may change: the
 /// abandoned write was stored before the later one, or it never is.
 ///
+/// The same must hold for a write that failed. No store can be made to fail
+/// from here, so a store whose writes can time out needs a test of its own.
+///
 /// A store that breaks this rule does so by chance, so many callers try many
 /// times. A store that keeps it always passes.
 async fn an_abandoned_write_never_lands_after_a_later_one(store: Arc<dyn LogStore>) {
@@ -1064,6 +1067,17 @@ async fn an_abandoned_write_never_lands_after_a_later_one(store: Arc<dyn LogStor
 
                     abandon(store.append(chat(&f, "older"))).await;
                     store.append(chat(&f, "newer")).await.unwrap();
+
+                    // Each binds a key of its own, so that a conflict cannot
+                    // hide a late one. A store may do without this method.
+                    let reserve = |value: &str| [(key(value), json!(value))];
+                    let (older, newer) = (reserve("bound older"), reserve("bound newer"));
+                    abandon(store.append_bound(chat(&f, "bound older"), &older)).await;
+                    match store.append_bound(chat(&f, "bound newer"), &newer).await {
+                        Ok(stored) => assert!(stored.is_some()),
+                        Err(LogError::Invalid(_)) => {}
+                        Err(error) => panic!("{error}"),
+                    }
 
                     let now = written(&*store, &f, &name).await;
                     for newer in [
