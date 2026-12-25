@@ -289,11 +289,13 @@ async fn a_private_committees_thread_is_linked_no_more_than_an_absent_ones() {
 }
 
 #[tokio::test]
-async fn a_room_does_not_write_into_another_room_by_a_link() {
+async fn a_room_does_not_write_into_another_room() {
     on_both(async |w: World| {
         let id = w.room("alice", &["open::senator::aide"], json!({})).await?;
-        let refused = w.create("bob", &[SCOUT], links(id.as_str())).await;
-        assert_eq!(refused.unwrap_err().status(), 400);
+        for reach in [links(id.as_str()), json!({"origin": id})] {
+            let refused = w.create("bob", &[SCOUT], reach).await;
+            assert_eq!(refused.unwrap_err().status(), 400);
+        }
         Ok(())
     })
     .await;
@@ -302,10 +304,28 @@ async fn a_room_does_not_write_into_another_room_by_a_link() {
 #[tokio::test]
 async fn a_private_committee_convenes_nothing_with_or_without_a_key() {
     on_both(async |w: World| {
+        // The seat is wrong too: the origin is refused before it.
+        for seat in [SCOUT, "open::speaker"] {
+            let mut answers = Vec::new();
+            for committee in ["payroll", "nowhere"] {
+                let origin = json!({"origin": committee});
+                for refused in [
+                    w.create("bob", &[seat], origin.clone()).await.err(),
+                    w.keyed("bob", &[seat], origin.clone()).await.err(),
+                ] {
+                    let refused = refused.ok_or("the room was made")?;
+                    let text = refused.to_string().replace(committee, "it");
+                    answers.push((refused.status(), text));
+                }
+            }
+            assert_eq!(answers[0].0, 400);
+            assert!(answers.iter().all(|a| a == &answers[0]), "{answers:?}");
+        }
+        // A member is told why.
         let origin = json!({"origin": "payroll"});
-        let plain = w.create("bob", &[SCOUT], origin.clone()).await;
+        let plain = w.create("alice", &[SCOUT], origin.clone()).await;
         assert_eq!(plain.unwrap_err().status(), 403);
-        let keyed = w.keyed("bob", &[SCOUT], origin).await;
+        let keyed = w.keyed("alice", &[SCOUT], origin).await;
         assert_eq!(keyed.unwrap_err().status(), 403);
         assert_eq!(w.rooms().await, 0);
         Ok(())
