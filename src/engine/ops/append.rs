@@ -48,15 +48,7 @@ pub(in crate::engine) async fn append_inner(
     #[cfg(feature = "federation")] treaty: Option<std::sync::Arc<crate::federation::Permit>>,
 ) -> Result<AppendResponse, ApiFailure> {
     person.check(state)?;
-    if event.meta.contains_key("mandate_revoked")
-        || event.meta.contains_key("service_task")
-        || event.meta.contains_key("service_run")
-        || event.meta.contains_key("service_result")
-    {
-        return Err(ApiFailure::forbidden(
-            "service execution receipts are issued by the kernel",
-        ));
-    }
+    reject_service_receipts(&event)?;
     super::require_committee(&committee)?;
     if state.mandates.reserved(&committee, &event.id) {
         return Err(ApiFailure::conflict(
@@ -111,31 +103,7 @@ pub(in crate::engine) async fn append_inner(
     // Speaker's office, naming who acts; or for a child Senate's office,
     // as its registered Speaker. Not as the committee, a guest, or
     // somebody else.
-    if [
-        meta::DELEGATION,
-        meta::DELEGATION_PENDING,
-        meta::DELEGATION_BUDGET,
-        meta::DELEGATION_USAGE,
-        meta::DELEGATION_REVOKED,
-        meta::EXECUTION_REFUSED,
-        meta::THREAD_FORWARD,
-        meta::THREAD_ASSIGNEE,
-    ]
-    .iter()
-    .any(|key| event.meta.contains_key(*key))
-    {
-        return Err(ApiFailure::forbidden(
-            "mailbox provenance is issued by the server",
-        ));
-    }
-    if let Some(key) = crate::engine::rules::GOVERNANCE_KEYS
-        .iter()
-        .find(|key| event.meta.contains_key(**key))
-    {
-        return Err(ApiFailure::forbidden(format!(
-            "meta.{key} is written by the server's governance endpoints"
-        )));
-    }
+    reject_issued_keys(&event)?;
     let mut event = event;
     let service_dispatch = service_dispatch(state, person, caller, &mut event)?;
     let sender = match &event.from {
@@ -223,7 +191,9 @@ pub(in crate::engine) async fn append_inner(
         receipt.service_dispatch = Some((service, chair));
     }
     let appended = receipt
-        .scope(routing::append_routed(state, &roster, sender, event))
+        .scope(routing::append_intended(
+            state, person, &roster, sender, event,
+        ))
         .await?;
     if action_outcome {
         // A verified terminal receipt: remember the outcome now. The order
@@ -240,6 +210,106 @@ pub(in crate::engine) async fn append_inner(
         event: appended.event,
         duplicate: appended.duplicate,
     })
+}
+
+/// What a post to a conference room may not claim. A room takes posts from
+/// senators only and routes none, so of an append's rules it needs those on
+/// what a sender may claim, without the ones that read the committee's chair
+/// or log. The answer does not depend on the room.
+#[cfg(feature = "host")]
+pub(crate) fn check_room_post(
+    state: &Context,
+    person: &Person,
+    room: &crate::ConferenceId,
+    post: &crate::conference::PostConferenceEventRequest,
+) -> Result<(), ApiFailure> {
+    let mut event = NewEvent::new(
+        room.as_committee_id(),
+        post.kind.clone().unwrap_or(Kind::Note),
+        post.from.clone(),
+        post.body.clone(),
+    );
+    event.to = post.to.clone();
+    event.meta = post.meta.clone();
+    let roster = state.hub.roster_now();
+    // They rest on the threads and seats of a committee. A room has none.
+    if let Some(key) = [
+        crate::api::ThreadOperation::META_KEY,
+        meta::SEAT_GRANT,
+        meta::SEAT_GRANT_REVOKE,
+        meta::BATCH_PLAN,
+        meta::BATCH_PLAN_REVOKE,
+        meta::BATCH_DISPATCH,
+        meta::BATCH_RECEIPT,
+        meta::ACTION_RECEIPT,
+    ]
+    .iter()
+    .find(|key| event.meta.contains_key(**key))
+    {
+        return Err(ApiFailure::forbidden(format!(
+            "meta.{key} belongs on a committee, not in a conference"
+        )));
+    }
+    reject_service_receipts(&event)?;
+    crate::engine::rules::check_bridge_origin(&event, person.machine_local())
+        .map_err(ApiFailure::forbidden)?;
+    reject_issued_keys(&event)?;
+    service_dispatch(state, person, None, &mut event)?;
+    reject_server_provenance(&event, false)?;
+    routing::reject_office_keys(&event, Sender::Senator)?;
+    reject_brief_top_and_agent_decisions(&roster, &event)?;
+    reject_speaker_keys(&event)?;
+    check_memory(&roster, Sender::Senator, &event)?;
+    check_checkpoint(&roster, &event)?;
+    check_companion(&roster, &event)
+}
+
+fn reject_service_receipts(event: &NewEvent) -> Result<(), ApiFailure> {
+    if [
+        "mandate_revoked",
+        "service_task",
+        "service_run",
+        "service_result",
+    ]
+    .iter()
+    .any(|key| event.meta.contains_key(*key))
+    {
+        return Err(ApiFailure::forbidden(
+            "service execution receipts are issued by the kernel",
+        ));
+    }
+    Ok(())
+}
+
+/// Keys of the server's own mailbox and governance operations, refused from
+/// everyone.
+fn reject_issued_keys(event: &NewEvent) -> Result<(), ApiFailure> {
+    if [
+        meta::DELEGATION,
+        meta::DELEGATION_PENDING,
+        meta::DELEGATION_BUDGET,
+        meta::DELEGATION_USAGE,
+        meta::DELEGATION_REVOKED,
+        meta::EXECUTION_REFUSED,
+        meta::THREAD_FORWARD,
+        meta::THREAD_ASSIGNEE,
+    ]
+    .iter()
+    .any(|key| event.meta.contains_key(*key))
+    {
+        return Err(ApiFailure::forbidden(
+            "mailbox provenance is issued by the server",
+        ));
+    }
+    if let Some(key) = crate::engine::rules::GOVERNANCE_KEYS
+        .iter()
+        .find(|key| event.meta.contains_key(**key))
+    {
+        return Err(ApiFailure::forbidden(format!(
+            "meta.{key} is written by the server's governance endpoints"
+        )));
+    }
+    Ok(())
 }
 
 /// Only a direct, local request addressed to a policy-pinned agent is

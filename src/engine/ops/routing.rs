@@ -152,22 +152,19 @@ fn child_named(state: &Context, path: &SenatePath, locator: &Locator) -> Option<
 ///   machine posts it to the Senate above.
 ///
 /// `meta.intended` is kept, completed to the qualified name it resolved to.
-pub(crate) async fn append_routed(
+///
+/// What is delivered directly needs `person`'s access to the other committee,
+/// as an append there does. What an agent asks of another committee's chair or
+/// of the desk does not: that side decides what becomes of it.
+pub(crate) async fn append_intended(
     state: &Context,
+    person: &Person,
     roster: &Roster,
     sender: Sender,
     mut event: NewEvent,
 ) -> Result<Appended, ApiFailure> {
     let Some(raw) = event.meta.get(meta::INTENDED) else {
-        if sender == Sender::Senator
-            && let Some(peer) = chair_discussion::reply_peer(&state.hub, &event).await?
-        {
-            state
-                .check_cross_committee_privacy(&event.committee, &peer.committee)
-                .await?;
-            return chair_discussion::reply(&state.hub, event, peer).await;
-        }
-        return append_local(state, roster, event).await;
+        return append_routed(state, roster, sender, event).await;
     };
     let intended: Locator = raw
         .as_str()
@@ -237,6 +234,7 @@ pub(crate) async fn append_routed(
                     .check_cross_committee_privacy(&event.committee, &committee)
                     .await?;
                 if direct {
+                    state.require_read_committee(person, &committee)?;
                     event.committee = committee;
                     // A thread is a root's on its own committee: on another
                     // one the message is a new root.
@@ -286,6 +284,26 @@ pub(crate) async fn append_routed(
         )),
         Resolved::Unknown { reason } => Err(ApiFailure::bad_request(reason)),
     }?;
+    append_local(state, roster, event).await
+}
+
+/// Append a message that names no [`meta::INTENDED`] seat: to its own
+/// committee, and for a reply in a discussion between two chairs also to the
+/// other one's.
+pub(crate) async fn append_routed(
+    state: &Context,
+    roster: &Roster,
+    sender: Sender,
+    event: NewEvent,
+) -> Result<Appended, ApiFailure> {
+    if sender == Sender::Senator
+        && let Some(peer) = chair_discussion::reply_peer(&state.hub, &event).await?
+    {
+        state
+            .check_cross_committee_privacy(&event.committee, &peer.committee)
+            .await?;
+        return chair_discussion::reply(&state.hub, event, peer).await;
+    }
     append_local(state, roster, event).await
 }
 

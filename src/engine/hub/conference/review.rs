@@ -7,7 +7,7 @@ use crate::{Address, Kind, Locale, Name, NewEvent, Roster, SenatorName, meta};
 use chrono::{DateTime, Utc};
 use serde_json::json;
 
-use super::{ConferenceError, ConferenceRecord, Refused, ServerHub};
+use super::{ConferenceError, ConferenceRecord, Refused, ServerHub, log_error};
 use crate::HubError;
 use crate::engine::auth::{admit, consequence};
 use crate::engine::hub::closings::{Outcome, Turn};
@@ -339,29 +339,28 @@ impl ServerHub {
         }
         let summary = record.summary();
         let roster = self.roster_now();
-        let committees = self.committees().await?;
         let mut notices = Vec::new();
+        let mut undeliverable = None;
         for (row, seat) in summary
             .signoffs
             .iter()
             .zip(&record.seats)
             .filter(|(row, _)| row.overdue)
         {
+            let committee = match seat.committee.as_ref().or(record.origin.as_ref()) {
+                Some(committee) if self.out_of_reach(&record, committee).await?.is_none() => {
+                    committee
+                }
+                // One seat out of reach does not hold up the others.
+                _ => {
+                    undeliverable.get_or_insert(&row.target);
+                    continue;
+                }
+            };
             let recipient = match &seat.status {
                 SeatStatus::Seated { participant, .. } => Some(participant.clone()),
                 _ => self.resolve_seat_holder(seat, &roster).await?,
             };
-            let committee = seat
-                .committee
-                .as_ref()
-                .or(record.origin.as_ref())
-                .filter(|c| committees.contains(c))
-                .ok_or_else(|| {
-                    ConferenceError::BadRequest(self.locale().pick(
-                        format!("席位 {} 没有可接收提醒的委员会", row.target),
-                        format!("no delivery committee for {}", row.target),
-                    ))
-                })?;
             let recipient = recipient.unwrap_or(Address::Chair);
             let event = NewEvent::new(
                 committee.clone(),
@@ -380,10 +379,25 @@ impl ServerHub {
                 &format!("{id}:overdue:{}", row.target),
             ))
             .with_meta(meta::CONFERENCE_ID, json!(id));
-            notices.push(event);
+            notices.push((&row.target, event));
         }
-        for notice in notices {
-            self.commit(notice).await?;
+        let mut sent = false;
+        for (target, notice) in notices {
+            match self.commit(notice).await {
+                Ok(_) => sent = true,
+                Err(HubError::Rejected(why)) if why != crate::engine::auth::REVOKED => {
+                    undeliverable.get_or_insert(target);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if let Some(target) = undeliverable
+            && !sent
+        {
+            return Err(ConferenceError::BadRequest(self.locale().pick(
+                format!("席位 {target} 没有可接收提醒的委员会"),
+                format!("no delivery committee for {target}"),
+            )));
         }
         Ok(summary)
     }
@@ -458,11 +472,33 @@ impl ServerHub {
         .await
     }
 
+    /// Append one event a room owes, if the room may still write there. That
+    /// is decided now and not when the room ended, so it also holds for an
+    /// end that an earlier version stored, and for a refused record that a
+    /// person has tried again.
+    async fn settle_within_reach(&self, record: &ConferenceRecord, event: &NewEvent) -> Outcome {
+        if event.committee != record.id.as_committee_id() {
+            let refusal = match self.out_of_reach(record, &event.committee).await {
+                Ok(refusal) => refusal,
+                Err(error) => return Outcome::Unknown(error),
+            };
+            if let Some(reason) = refusal {
+                match self.store.get_by_id(&event.committee, &event.id).await {
+                    Ok(None) => return Outcome::Refused(reason),
+                    // Written while it was allowed, and the answer was lost.
+                    Ok(Some(_)) => {}
+                    Err(error) => return Outcome::Unknown(log_error(error)),
+                }
+            }
+        }
+        self.settle_owed(event).await
+    }
+
     /// Append the events a room owes to one committee, in their order.
     async fn settle_log(&self, record: &ConferenceRecord, events: Vec<&NewEvent>) -> LogPass {
         let mut pass = LogPass::default();
         for event in events {
-            let mut outcome = self.settle_owed(event).await;
+            let mut outcome = self.settle_within_reach(record, event).await;
             // A decision record counts as written with its memory point.
             // Both have fixed IDs, so writing them again stores nothing new.
             if let Outcome::Stored(stored) = &outcome
@@ -490,7 +526,7 @@ impl ServerHub {
                 .with_meta(meta::CONFERENCE_ID, json!(record.id))
                 .with_meta(meta::CONFERENCE_DECISION, details.clone());
                 let record_seq = stored.seq;
-                outcome = self.settle_owed(&point).await;
+                outcome = self.settle_within_reach(record, &point).await;
                 if let Outcome::Stored(indexed) = &outcome {
                     pass.decision = Some(crate::conference::DecisionReference {
                         committee: event.committee.clone(),

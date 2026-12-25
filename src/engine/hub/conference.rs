@@ -42,7 +42,7 @@ use crate::{
     },
     engine::{
         auth::{admit, consequence},
-        rules::{SPEAKER_KEYS, check_may_change_state},
+        rules::check_may_change_state,
     },
     mention::Mention,
     meta,
@@ -756,7 +756,9 @@ impl ServerHub {
             return Ok(InviteDelivery::NotSent);
         }
         if let Some(committee) = &seat.committee
-            && self.is_committee_private(committee).await?
+            && (crate::is_conference_stream(committee)
+                || self.outside_scope(record, committee)
+                || self.is_committee_private(committee).await?)
         {
             return Ok(InviteDelivery::NotSent);
         }
@@ -799,6 +801,36 @@ impl ServerHub {
         self.commit(event).await?;
         self.mark_invited(record, idx);
         Ok(InviteDelivery::Written)
+    }
+
+    /// Whether the convener's person is limited to other committees than this
+    /// one. A room of an earlier version can name one all the same. A person
+    /// who left the roster has no limit to apply.
+    fn outside_scope(&self, record: &ConferenceRecord, committee: &CommitteeId) -> bool {
+        let roster = self.roster_now();
+        actor_senator(&record.convener).is_some_and(|convener| {
+            let person = roster.owner_of(convener).unwrap_or(convener.name());
+            roster.principal(person).is_some() && !roster.can_read_committee(person, committee)
+        })
+    }
+
+    /// Why the room may not write to `committee` now, if it may not. To a
+    /// room a private committee is one that does not exist, and so is
+    /// another room.
+    async fn out_of_reach(
+        &self,
+        record: &ConferenceRecord,
+        committee: &CommitteeId,
+    ) -> Result<Option<String>, HubError> {
+        if crate::is_conference_stream(committee)
+            || !self.committee_exists(committee).await?
+            || self.is_committee_private(committee).await?
+        {
+            return Ok(Some(format!("unknown committee {committee}")));
+        }
+        Ok(self
+            .outside_scope(record, committee)
+            .then(|| format!("the convener may not use committee {committee}")))
     }
 
     fn mark_invited(&self, record: &mut ConferenceRecord, idx: usize) {
@@ -985,6 +1017,32 @@ impl ServerHub {
                     .map_err(|e| ConferenceError::BadRequest(e.to_string()))?,
             ),
         };
+        let origin = request.review.origin;
+        // A room writes to the committees it names.
+        let roster = self.roster_now();
+        for committee in (request.seats.iter())
+            .filter_map(|seat| seat.target.committee())
+            .chain(request.linked_threads.iter().map(|link| &link.committee))
+            .chain(&origin)
+        {
+            if !roster.can_read_committee(person, committee) {
+                return Err(ConferenceError::Forbidden(format!(
+                    "{person} may not use committee {committee}"
+                )));
+            }
+        }
+        if let Some(origin) = &origin
+            && self.is_committee_private(origin).await?
+        {
+            return Err(ConferenceError::Forbidden(
+                self.locale
+                    .pick(
+                        "私密委员会不能发起跨委员会会议。",
+                        "Private committees cannot convene conferences.",
+                    )
+                    .to_string(),
+            ));
+        }
         let mut seen = BTreeSet::new();
         Ok(ConferenceParams {
             convener,
@@ -995,7 +1053,7 @@ impl ServerHub {
                 .map(|seat| seat.target)
                 .filter(|target| seen.insert(target.clone()))
                 .collect(),
-            origin: request.review.origin,
+            origin,
             linked_threads: request.linked_threads,
             profile: request.profile.filter(|profile| !profile.trim().is_empty()),
             sla_secs: request.review.sla_secs,
@@ -1016,6 +1074,14 @@ impl ServerHub {
         let committees = self.committees().await?;
         let mut seats = Vec::with_capacity(params.seats.len());
         for target in &params.seats {
+            // Another room is no committee, and its members are its own.
+            if let Some(committee) = target.committee()
+                && crate::is_conference_stream(committee)
+            {
+                return Err(ConferenceError::BadRequest(format!(
+                    "unknown seat committee {committee}"
+                )));
+            }
             let seat = self
                 .resolve_seat_initial(target, &params.convener, &roster, &committees)
                 .await?;
@@ -1051,6 +1117,14 @@ impl ServerHub {
             return Err(ConferenceError::BadRequest(format!(
                 "unknown convening committee {origin}"
             )));
+        }
+        for LinkedThread { committee, .. } in &params.linked_threads {
+            // One answer for both, so that it does not tell them apart.
+            if !committees.contains(committee) || self.is_committee_private(committee).await? {
+                return Err(ConferenceError::BadRequest(format!(
+                    "unknown linked committee {committee}"
+                )));
+            }
         }
         let mut record = ConferenceRecord {
             profile: params.profile,
@@ -1128,18 +1202,6 @@ impl ServerHub {
         let gate = self.conference_lock().await;
         // A retry has to prove the convening session again, like any caller.
         let params = self.conference_params(person, request).await?;
-        if let Some(origin) = &params.origin
-            && self.is_committee_private(origin).await?
-        {
-            return Err(ConferenceError::Forbidden(
-                self.locale
-                    .pick(
-                        "私密委员会不能发起跨委员会会议。",
-                        "Private committees cannot convene conferences.",
-                    )
-                    .to_string(),
-            ));
-        }
         let creation = KeyedCreation {
             person: person.clone(),
             key,
@@ -1417,11 +1479,15 @@ impl ServerHub {
                         }
                         addr
                     }
-                    None => holder.unwrap_or_else(|| {
-                        Address::Senator(
-                            SenatorName::new(person.clone()).expect("person Name is SenatorName"),
-                        )
-                    }),
+                    // The holder can be somebody else by now, such as a new chair.
+                    None => holder
+                        .filter(|holder| person_controls_address(&roster, person, holder))
+                        .unwrap_or_else(|| {
+                            Address::Senator(
+                                SenatorName::new(person.clone())
+                                    .expect("person Name is SenatorName"),
+                            )
+                        }),
                 };
                 record.seats[idx].status = SeatStatus::Seated {
                     participant: senator.clone(),
@@ -1431,6 +1497,13 @@ impl ServerHub {
 
                 // Scoped delegation context: only this seat's own committee brief, never unrelated logs.
                 let committee_context = match seat_committee.as_ref() {
+                    // Everyone in the room reads this.
+                    Some(c)
+                        if self.out_of_reach(&record, c).await?.is_some()
+                            || !roster.can_read_committee(person, c) =>
+                    {
+                        None
+                    }
                     Some(c) => match self.brief(c).await {
                         Ok(b) => Some(format!(
                             "committee `{}` brief: {} open questions, {} decisions",
@@ -1541,6 +1614,7 @@ impl ServerHub {
         self.conclude(gate, record).await
     }
 
+    /// `ops::conference::post_event` has checked what `request` claims.
     pub(crate) async fn post_conference_event(
         &self,
         person: &Name,
@@ -1609,24 +1683,7 @@ impl ServerHub {
             request.body,
         );
         new_event.to = request.to;
-        for (k, v) in request.meta {
-            if SPEAKER_KEYS.contains(&k.as_str())
-                || matches!(
-                    k.as_str(),
-                    meta::CONFERENCE_ID
-                        | meta::CONFERENCE_INVITE
-                        | meta::CONFERENCE_DECISION
-                        | meta::CONFERENCE_REPORT
-                        | meta::CONFERENCE_STATE
-                        | PUSH_TARGETS
-                )
-            {
-                return Err(ConferenceError::Forbidden(format!(
-                    "meta.{k} is reserved for the server"
-                )));
-            }
-            new_event.meta.insert(k, v);
-        }
+        new_event.meta = request.meta;
         new_event
             .meta
             .insert(meta::CONFERENCE_ID.to_owned(), json!(record.id));
