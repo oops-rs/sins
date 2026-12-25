@@ -97,6 +97,6 @@ A receiver refuses a destination that is not exported to the authenticated peer 
 
 `-32005` means that the receiver cannot tell, for example because it is stopping. The task may be stored. Resolve the request ID once the receiver is back.
 
-`-32602` always means that the document itself is wrong. SINS up to 0.7.0 also answered it when the receiver's own state refused a correct request, for example in an archived committee, or when it stopped just after it stored the task. After a `-32602` from such a receiver, resolve the request ID before giving it up.
+`-32602` always means that the document itself is wrong. SINS up to 0.7.1 also answered it when the receiver's own state refused a correct request, for example in an archived committee, or when it stopped just after it stored the task. After a `-32602` from such a receiver, resolve the request ID before giving it up.
 
 See the [compatibility plan](compatibility.md) and the verification hosts in the source repository: `verification/exchange` (SINS hosts, the shared host contract and the S6.3 and ablation suites) and `verification/peer` (an independent receiver).

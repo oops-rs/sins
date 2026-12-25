@@ -743,7 +743,7 @@ async fn a_step_back_makes_no_tick_due_again() {
     .await;
 }
 
-/// Version 0.7.0 and earlier gave their runs random ids, so the log does not show by
+/// Version 0.7.1 and earlier gave their runs random ids, so the log does not show by
 /// id that a tick ran. The state here is what such a version leaves.
 #[tokio::test]
 async fn a_step_back_repeats_no_run_of_an_older_version() {

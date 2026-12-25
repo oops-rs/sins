@@ -6,7 +6,7 @@ No event format changes since 0.7.1, and no migration is needed. The registry ho
 
 ### Security
 
-- Only the owner of an agent can grant a batch plan that runs on it. Anyone in a committee could write a plan that named somebody else's agent as the execution seat, and requests under it reached that agent as approved without its owner being asked. Writing such a plan now answers 403. One that an earlier version stored releases nothing: a request under it waits for a person, like one without a plan. The calling seat may still be anybody's agent. A request that was released before the upgrade and is not yet delivered is not held back.
+- Only the owner of an agent can grant a batch plan that runs on it. Anyone in a committee could write a plan that named somebody else's agent as the execution seat, and requests under it reached that agent as approved without its owner being asked. Writing such a plan now answers 403. One that an earlier version stored releases nothing: a request under it waits for a person, like one without a plan. The calling seat may still be anybody's agent. A receiver that checks a released request again before it delivers it, with `ReadBatchContext` and `delivery_check`, refuses it, also when the agent got another owner after the plan was written. One that does not check again still delivers what was released before.
 - What was revoked stays revoked. A batch plan came back when the person who revoked it left the roster, and a seat grant when the agent returned to the owner who made it.
 - A batch plan with a field this version does not know grants nothing. The field was dropped and the plan granted without it, although it may be a limit. A new plan with one answers 400.
 - A batch plan releases nothing to an agent that was removed from the committee, and `ReadBatchContext` no longer lists such agents.
@@ -17,11 +17,14 @@ No event format changes since 0.7.1, and no migration is needed. The registry ho
 - No message is stored under a joint mandate after its end. A dissolution waits for messages that are being stored. A request that is still on its way when appointed authority is switched on is not stored either.
 - A delegation that ended because the people changed stays ended, also when the log could not be read or written at that moment and the people changed back.
 - A child Senate's office (`<child>::<committee>::speaker`) may write in a thread only if the child opened it or an event in it was addressed to that same office. Anything else answers 403, also where the thread does not exist. The stricter rule for a `status` does not change. A child registered under a new name can go on in its old threads while the old name is still registered with the same Speaker and the committee is the same.
-- Resolving a name, writing to an intended seat, sending a thread on, naming an alias and naming the origin of a conference no longer reveal a private committee, its seats, aliases or agents to people outside it. The answer is the same as for a committee that does not exist. The suggestions for an unknown senator name people, and only the agents and aliases of the committee it was looked up on. The list of configured triggers leaves out private committees, a secretary's notice shows the message it points to only while its reader may access that committee, and a private office no longer lends its secretary to other committees.
+- Resolving a name, writing to an intended seat, sending a thread on, naming an alias and naming the origin of a conference no longer reveal a private committee, its seats, aliases or agents to people outside it. The answer is the same as for a committee that does not exist. The suggestions for an unknown senator name people, and only the agents and aliases of the committee it was looked up on. The list of configured triggers leaves out the triggers of a private committee for everybody who may not access it, a secretary's notice shows the message it points to only while its reader may access that committee, and a private office no longer lends its secretary to other committees.
 - An answer given while the committee it was asked on, or the asker's committee, is private is no longer relayed to the other one.
 - An alias on a committee can be set only by a person who may access that committee. An agent can no longer take the alias of an external bot seated there, and default aliases skip such names.
 - A second founder can no longer take over a private committee. A change of visibility is refused with 409 `state_changed` if the committee was opened or its visibility changed in the meantime.
-- Pausing, resuming and revoking a standing order, changing an agenda, managing intake tokens, registering a bot and ending a run that another person claimed check who may do it after waiting for their turn, not before. A delivery with an intake token is refused if the token was revoked while it waited.
+- Pausing, resuming and revoking a standing order, changing an agenda, managing intake tokens, registering a bot and ending a run that another person claimed check who may do it after waiting for their turn, not before. A delivery with an intake token is refused if the token was revoked while it waited. Joining, connecting, sending a heartbeat, using an agent's cursor, declaring a duty and setting an alias check access to the committee again in the same way.
+- A person limited by `Principal::committees` can no longer open a committee outside their limit, by writing its first message or by creating it as private. Both answer 403.
+- A worktree run that waits for a machine is not handed out once its order is revoked. If the order was approved again in the meantime, the run goes out with the title and prompt it was approved with, not with the new ones.
+- `meta.intended` no longer gets around the rules for a duty, which are those of the committee the note is written on, or the rule that only a chair may send a request to itself.
 
 ### Fixed
 
@@ -40,6 +43,8 @@ No event format changes since 0.7.1, and no migration is needed. The registry ho
 - Naming the sitting chair again writes nothing, so a service may call `join_as_chair` at every start.
 - Closed streams on a quiet committee no longer pile up in memory.
 - The directory of one committee no longer waits for the others, and no longer fails when another committee's writer does not answer.
+- Opening a SQLite log no longer fails when another connection closes it at the same moment.
+- A committee whose writer does not answer no longer holds up name lookups that depend on whether it is private, a secretary's reading of the office, the list of triggers, or, for more than one timeout, what the server still has to write in other committees.
 - The error about a service policy at startup names the policy, and a refused service run says why.
 
 ### Faster
@@ -64,14 +69,19 @@ No event format changes since 0.7.1, and no migration is needed. The registry ho
 - `SecretaryScope::pending` also lists, with `removal: true`, an appointment that the last change does not name. A repeat of that change ends it.
 - Resolving a name on a committee the person may not access, and writing to a seat there, answer as for an absent committee: 409 `elsewhere` or 400 instead of 404, and an agent's message goes to the Speaker's desk. A conference with such an origin answers 400 instead of 403.
 - Claiming, submitting or failing an unknown intelligent task answers 409 instead of 404. A cancelled one that nobody claimed is removed, and `include_closed` no longer lists it. A text that one memory digest repeats is stored as one point.
-- `deterministic_root_triage` needs the committee's agents for a batch dispatch too. An empty list refuses every dispatch. `BatchPlan` no longer deserializes with unknown fields.
+- `deterministic_root_triage` needs the agents of the Senate that are not removed from the committee for a batch dispatch too. `ReadBatchContext` lists them in `agents`. The list of `Admin::committee_agents`, which is right for any other request, can be shorter and then refuses dispatches that the server releases. An empty list refuses every dispatch. A host with service authority can call `Admin::triage_deterministic_root`, which chooses the right list. `BatchPlan` no longer deserializes with unknown fields.
+- `BatchPlanRevocation::verified`, `SeatGrantRevocation::verified` and `SeatGrantFold` take every revocation that the server stored. They no longer use the `people` passed to them.
+- `ReadBatchContext` leaves the plan's execution seat out of `agents` when it no longer belongs to the plan's author.
+- A repeated unseat can answer with an empty `removed_aliases` although the first call failed: the server has released the aliases by itself in the meantime.
+- A note with `meta.duty` whose `meta.intended` names a seat of another committee answers 400.
+- A worktree run whose order is revoked before a machine claims it ends as failed at once, not after six hours.
 
 ### Upgrading
 
 1. Look for code that matches 503 `internal` to notice a stopped Senate. It is now `stopped`.
 2. Plans for somebody else's agent stop working. Let the owner of the agent grant them.
 3. Compare the last list of committees you confirmed for each secretary with `SecretaryScope::committees`. Earlier versions could leave a complete change that names a committee where the secretary is not in office. The server cannot tell that from a seat that was removed on purpose, so nothing shows it.
-4. If you wrote your own `LogStore`: once a later write has answered, an earlier one whose caller left or that failed must be stored already or never be stored. `an_abandoned_write_never_lands_after_a_later_one` in `tests/conformance.rs` checks the dropped ones.
+4. If you wrote your own `LogStore`: once a later write has answered, an earlier one whose caller left or that failed must be stored already or never be stored. `an_abandoned_write_never_lands_after_a_later_one` in `tests/conformance.rs` checks the dropped ones. Its `epoch` must also stay the same while a server uses it. The server reads it at the start and no longer checks it again.
 
 ## 0.7.1 (2026-12-25)
 

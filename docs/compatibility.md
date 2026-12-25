@@ -242,16 +242,16 @@ unchanged, and an entry with nothing staged is what 0.6.2 stores.
 - Runs that an earlier release dispatched twice, or left in flight after their
   completion note was written, stay as they are.
 
-After 0.7.0 the entry can hold two more times, both for a clock that was wrong:
+After 0.7.1 the entry can hold two more times, both for a clock that was wrong:
 `seen_at` in `active`, the earliest look at a run whose start is still to
 come, and `counted`, the next tick as it was before a clock that had been ahead
-was corrected. Both are left out when empty. Releases up to 0.7.0 ignore them and
+was corrected. Both are left out when empty. Releases up to 0.7.1 ignore them and
 remove them with their next write of the entry. Then a run dispatched by a clock
 that was ahead ends six hours after the start it was given, and a next tick that
 was corrected by a clock that was itself behind is not taken back.
 
 The ID of a scheduled run now follows from its order and its tick. Releases up to
-0.7.0 draw a new one, and read these like any other. When this version finds the
+0.7.1 draw a new one, and read these like any other. When this version finds the
 run of a due tick in the log, it does not dispatch it again. It does not
 recognize a run that an earlier release dispatched for that tick.
 
@@ -303,6 +303,23 @@ Downgrade:
 
 `verification/compat/closings.sh` lets a published release, 0.6.2 or the one
 named, and this version take turns on one SQLite file for each of these cases.
+
+### Other registry entries
+
+After 0.7.1 the registry can also hold the following. No SQLite migration is
+needed.
+
+- `alias-release:<committee>:<event>`: an unseat that has yet to release the
+  agent's aliases on that committee. It is there only while the call runs, or
+  after it was cut off, and this version finishes it when it starts. Releases up
+  to 0.7.1 ignore it. There the alias stays taken until somebody repeats the
+  unseat or this version starts again.
+- `counted` in the status of a configured schedule (`trigger:schedule:<name>`):
+  the same as for a [standing order](#standing-order-runs). Releases up to 0.7.1
+  ignore it and remove it with their next write of the status.
+- `host:<name>:<key>`: checkpoints that a host keeps with
+  `Admin::save_checkpoint`. Releases up to 0.7.1 leave them as they are, but
+  refuse to read or write them.
 
 ### Older authorizations
 

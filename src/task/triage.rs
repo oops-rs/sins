@@ -221,8 +221,12 @@ fn request_triage(matched: Option<Vec<MatchedSeatGrant>>, locale: Locale) -> Tri
 /// when `event` is not a triage candidate or is a cross-principal
 /// [`Kind::Question`] that requires optional semantic judgment.
 ///
-/// `committee_agents` are the agents seated on the event's committee. Neither
-/// a seat grant nor a batch plan releases a request to any other.
+/// `committee_agents`: neither a seat grant nor a batch plan releases a request
+/// to any other agent. For a batch dispatch the server passes the agents of the
+/// Senate that are not removed from the committee, as in
+/// [`BatchContext::agents`](crate::BatchContext), and for any other request the
+/// agents seated on it, as `Admin::committee_agents` lists them.
+/// `Admin::triage_deterministic_root` chooses between them.
 pub fn deterministic_root_triage(
     event: &Event,
     roster: &Roster,
