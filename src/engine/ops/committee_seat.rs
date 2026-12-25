@@ -164,6 +164,8 @@ pub(in crate::engine) async fn change_seat(
     {
         crate::engine::ops::seat_duty::check_seat(
             state,
+            person,
+            caller,
             &committee,
             &change.senator,
             request.duty.as_deref(),

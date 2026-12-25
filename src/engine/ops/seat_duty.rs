@@ -33,7 +33,7 @@ use crate::{
     duty_dedup_key, normalize_duty, seat_duty_exempt,
 };
 
-use super::{ApiFailure, Context, SeatRemedy};
+use super::{ApiFailure, Context, Person, SeatRemedy};
 use crate::engine::hub::SeatGuard;
 
 /// Whether the policy leaves `senator` alone: anyone but an agent's
@@ -212,10 +212,15 @@ async fn enforce_duplicate_duty(
 /// 3. Duplicate-duty policy (`off` / `reject` / `replace_own`);
 /// 4. Per-owner seat cap (`max_seats_per_owner`).
 ///
+/// `person` asks for it from `caller`. They can lose their access while this
+/// waits for its turn, so it is checked again then.
+///
 /// Hold the guard until the seat is taken: the next caller must see it.
 #[must_use = "hold it until the seat is taken"]
 pub async fn check_seat(
     state: &Context,
+    person: &Person,
+    caller: Option<&CommitteeId>,
     committee: &CommitteeId,
     agent: &SenatorName,
     offered: Option<&str>,
@@ -224,6 +229,9 @@ pub async fn check_seat(
         return Ok(None);
     }
     let guard = state.hub.seat_lock(committee).await;
+    state
+        .require_committee_access(person, committee, caller)
+        .await?;
     let roster = state.hub.roster_now();
     let locale = state.hub.locale();
     let owner = roster.owner_of(agent);
@@ -352,9 +360,13 @@ fn refused_quality(locale: Locale, error: &crate::DutyQualityError) -> ApiFailur
 /// - Under `DuplicateDutyPolicy` (`reject` / `replace_own`), a non-empty duty
 ///   cannot collide with another active agent's duty on the same committee.
 ///
+/// `person` and `caller` are as in [`check_seat`].
+///
 /// Hold the guard until the note is stored: the next caller must see it.
 pub(crate) async fn check_note(
     state: &Context,
+    person: &Person,
+    caller: Option<&CommitteeId>,
     roster: &Roster,
     committee: &CommitteeId,
     payload: &DutyPayload,
@@ -363,6 +375,9 @@ pub(crate) async fn check_note(
         return Ok(None);
     }
     let guard = Some(state.hub.seat_lock(committee).await);
+    state
+        .require_committee_access(person, committee, caller)
+        .await?;
     let locale = state.hub.locale();
     let duty = normalize_duty(&payload.duty);
     let page = state.hub.presence(committee).await?;

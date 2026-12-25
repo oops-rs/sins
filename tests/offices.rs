@@ -1112,6 +1112,61 @@ impl World {
     }
 }
 
+/// Bob could read the committee when he called, and no longer when his turn
+/// came: another change of a seat or a name was stored first.
+#[tokio::test]
+async fn who_may_no_longer_read_a_committee_takes_nothing_there() {
+    async fn late(w: &World, held: &str, call: impl Future<Output = Reply<()>>) -> Result {
+        *w.log.hold_entry.lock().unwrap() = Some("committee-aliases");
+        let mut named = Box::pin(w.call("bob", alias(held, "first")));
+        let mut call = Box::pin(call);
+        tokio::select! {
+            biased;
+            _ = &mut named => panic!("answered"),
+            () = w.log.holds() => {}
+        }
+        let early = tokio::time::timeout(Duration::from_millis(100), &mut call).await;
+        assert!(early.is_err(), "it did not wait: {early:?}");
+        let hide = from_json(json!({"private": true, "members": [], "id": EventId::new()}));
+        w.call("alice", SetVisibility(at("ios"), hide)).await?;
+        w.log.go_on.notify_one();
+        let (named, late) = tokio::join!(named, call);
+        named?;
+        let why = late.expect_err("it was taken").to_string();
+        assert!(why.ends_with("unknown committee ios"), "{why}");
+        Ok(())
+    }
+    for way in [
+        Way::Join,
+        Way::Heartbeat,
+        Way::Stream,
+        Way::ReadCursor,
+        Way::PutCursor,
+    ] {
+        on_both(async |w| {
+            late(&w, "ios", w.take(way, "scout"))
+                .await
+                .map_err(|e| format!("{way:?}: {e}"))?;
+            w.stop().await
+        })
+        .await;
+    }
+    on_both(async |w| {
+        let duty = json!({"senator": "scout", "duty": "reviews"});
+        let duty = event("ios", Kind::Note, "scout", "mine").with_meta(meta::DUTY, duty);
+        late(&w, "ios", async { w.say(duty).await.map(|_| ()) }).await?;
+        w.stop().await
+    })
+    .await;
+    // Names wait for each other on every committee.
+    on_both(async |w| {
+        let name = async { w.call("bob", alias("ios", "second")).await.map(|_| ()) };
+        late(&w, "web", name).await?;
+        w.stop().await
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn an_owners_agents_take_one_place_at_once() {
     for way in [

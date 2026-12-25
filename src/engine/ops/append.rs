@@ -167,7 +167,7 @@ pub(in crate::engine) async fn append_inner(
     }
     check_self_request(state, &event).await?;
     check_memory(&roster, sender, &event)?;
-    let _seats = check_duty(state, &roster, sender, &event).await?;
+    let _seats = check_duty(state, person, caller, &roster, sender, &event).await?;
     check_batch_plan(state, &roster, sender, &event).await?;
     let action_outcome = check_action_receipt(state, sender, &event).await?;
     check_seat_grant(state, &roster, sender, &event).await?;
@@ -807,6 +807,8 @@ fn check_checkpoint(roster: &Roster, event: &NewEvent) -> Result<(), ApiFailure>
 /// Speaker's office, a child Senate and anyone else are refused.
 async fn check_duty(
     state: &Context,
+    person: &Person,
+    caller: Option<&CommitteeId>,
     roster: &Roster,
     sender: Sender,
     event: &NewEvent,
@@ -851,7 +853,7 @@ async fn check_duty(
             )));
         }
     }
-    seat_duty::check_note(state, roster, &event.committee, &payload).await
+    seat_duty::check_note(state, person, caller, roster, &event.committee, &payload).await
 }
 
 /// An action receipt ([`meta::ACTION_RECEIPT`], [`crate::action`]):

@@ -315,7 +315,9 @@ pub async fn get_cursor(
         owner
     } else {
         let owner = state.act_as_or_self(&person, params.senator).await?;
-        let _seat = seat_duty::check_seat(&state, &committee, &owner, None).await?;
+        let _seat =
+            seat_duty::check_seat(&state, &person, caller.as_ref(), &committee, &owner, None)
+                .await?;
         state.hub.take_seat(&committee, &owner).await;
         owner
     };
@@ -337,7 +339,8 @@ pub async fn put_cursor(
         .await?;
     let owner = state.act_as_or_self(&person, params?.senator).await?;
     let cursor = body?;
-    let seat = seat_duty::check_seat(&state, &committee, &owner, None).await?;
+    let seat =
+        seat_duty::check_seat(&state, &person, caller.as_ref(), &committee, &owner, None).await?;
     state.hub.take_seat(&committee, &owner).await;
     drop(seat);
     state
@@ -370,7 +373,8 @@ pub async fn heartbeat(
     let _seat = if beat.left {
         None
     } else {
-        seat_duty::check_seat(&state, &committee, &beat.agent, None).await?
+        let agent = &beat.agent;
+        seat_duty::check_seat(&state, &person, caller.as_ref(), &committee, agent, None).await?
     };
     state.hub.record_heartbeat(&committee, beat).await?;
     Ok(())

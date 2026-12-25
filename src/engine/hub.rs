@@ -895,8 +895,8 @@ impl ServerHub {
         }
     }
 
-    /// Give `primary` the alias `request.alias` on `committee`, which the
-    /// caller has checked `person` may access. `runs_it`:
+    /// Give `primary` the alias `request.alias` on `committee`, which
+    /// `person` must be able to access. `runs_it`:
     /// `person` may act as `primary`, and is recorded as its owner; without
     /// it the caller acts for the Speaker's office (checked by the caller),
     /// and the agent keeps its owner.
@@ -920,6 +920,10 @@ impl ServerHub {
             return Err(HubError::Rejected(format!(
                 "{person} cannot set an alias for {primary}"
             )));
+        }
+        // The caller asked before the two locks. That can be long ago.
+        if !self.can_access_committee(person, &committee, None).await? {
+            return Err(HubError::Rejected(format!("unknown committee {committee}")));
         }
         // Serialize this fence check with cleanup of an unacknowledged unseat.
         if self.is_explicitly_unseated(&committee, primary).await? {
