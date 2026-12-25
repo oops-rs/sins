@@ -243,7 +243,7 @@ fn past_deadline(entry: &ServiceExecutor) -> ConfigError {
     refused(
         entry.revocation_scope(),
         &format!(
-            "its deadline {} has passed. A new policy must expire in the future within {} days",
+            "its deadline {} has passed. Leave it out to start, or issue a new ID with a future deadline within {} days",
             entry.end(),
             crate::MAX_GRANT_DAYS
         ),

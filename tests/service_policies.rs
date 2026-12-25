@@ -479,6 +479,28 @@ async fn refusals_tell_the_service_why_and_tell_others_nothing() -> Out {
     Ok(())
 }
 
+/// This check runs before a store is asked, so it cannot tell a new policy from
+/// one that was accepted long ago. Its advice has to be right for both.
+#[tokio::test]
+async fn an_expired_policy_refused_without_a_store_is_not_called_new() -> Out {
+    let old = past();
+    let started = Senate::charter("demo")
+        .service("ci", &Credentials::generate()?)
+        .appoint_speaker("ci")
+        .agent("lead", "ci")
+        .authorize_dispatch("ios", "lead")
+        .service_executor(old.clone(), |_| async { Ok(String::new()) })
+        .convene()
+        .await;
+    let Err(error) = started else {
+        panic!("the Senate started")
+    };
+    let error = error.to_string();
+    assert!(error.contains(&old.id.to_string()), "{error}");
+    assert!(error.contains("Leave it out to start"), "{error}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_window_that_is_not_open_yet_is_not_called_expired() -> Out {
     let ci = Credentials::generate()?;
