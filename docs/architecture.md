@@ -321,8 +321,8 @@ cannot be mistaken for ones that honor a key.
 | Same key and parameters, including concurrent calls and after a restart | `Replayed` with the same room. A missing opening event and unsent invites are written |
 | Same, room adjourned | `Replayed`. Nothing is written |
 | Same key, other parameters | 409, without the room ID or its content |
-| The person may not act as the session, or a calling or origin committee is private | 403, on every call |
-| Invalid request | 400 |
+| The person may not act as the session or use a committee it names, or a calling or origin committee is private | 403, on every call |
+| Invalid request, or a linked thread's committee is absent or private | 400. An existing room is `Replayed` when a linked committee became private |
 | Timeout or 5xx | Unknown. Repeat with the same key only |
 
 Parameters are the trimmed topic, seats in order without repeats, linked
@@ -366,6 +366,28 @@ interruption, give the server builder a `LogStore` wrapper that fails a chosen
 write, as in [the conference tests](../tests/conference.rs). Fail with an error
 other than `LogError::Invalid`, which means the log refused the event.
 
+## What a conference may reach
+
+This holds with and without a key. A conference writes to the committees it
+names: an invite to a seat's, a decision to the origin, a report to a seat's
+and to a linked thread's. A person whose `Principal::committees` leaves one of
+them out cannot convene it and gets 403, whether or not that committee exists.
+A linked committee that is private answers like one that does not exist, also
+to its members.
+
+The server checks again before each write. When a committee has become private,
+or an earlier version stored a room that names one it may not, the room still
+adjourns and the other committees get their records. The missing ones are in
+`unrecorded`, where a private committee reads as an unknown one. Repeating
+`adjourn` tries them again. This also holds for what the server finishes by
+itself. A reminder to such a committee answers 400, and nothing is sent.
+The check comes before the append, outside the receiving committee's writer,
+so a change racing with that one append can still see the record written.
+
+A post may not claim what an append by the same senator may not: a decision by
+an agent, an event kind or a key that only the server or the Speaker writes, or
+a bridge's origin from anyone but the machine's own bridge.
+
 ## Late seats
 
 Reading a conference sends nothing. To invite the seats that came online after
@@ -378,7 +400,7 @@ rooms, needs no key, and has no HTTP route.
 | Open room | A missing opening event is written first, then one invite per eligible online seat that has none |
 | No opening, invite or mark is owed | Nothing is written |
 | Adjourned, or its origin committee is private | Nothing is written, not even a missing opening event |
-| A seat's committee is private or refuses the invite | That seat is `not_sent`. The other seats are still invited |
+| A seat's committee is private, outside the convener's committees, or refuses the invite | That seat is `not_sent`. The other seats are still invited |
 | The person has no part in the room | 403, or 404 for a keyed room, as when reading it |
 | Timeout or 5xx | Unknown. Repeat the call |
 
