@@ -593,6 +593,41 @@ async fn a_root_for_an_offline_child_is_noted_without_its_caller() {
     .await;
 }
 
+/// The note about the child Senate is not somebody dealing with the root.
+#[tokio::test]
+async fn a_root_for_an_offline_child_is_triaged_after_a_failure() {
+    on_both(async |w| {
+        let both = || {
+            let mut ask = request();
+            ask.to.push("lab::open::speaker".parse().unwrap());
+            ask
+        };
+        w.gate.fail(1, triage);
+        let sent = w.say(both()).await?;
+        soon("the next turn", async || w.triages(&sent.id).await == 1).await;
+        soon("the note", async || {
+            let replies = w.replies(&sent.id).await;
+            let mut replies = replies.iter();
+            replies.any(|e| e.meta.contains_key(meta::CHILD_OFFLINE))
+        })
+        .await;
+
+        w.gate.fail(2, triage);
+        let ask = both();
+        let sent = w.say(ask.clone()).await?;
+        soon("two failures", async || w.gate.to_fail() == 0).await;
+        w.say(ask).await?;
+        assert_eq!(w.triages(&sent.id).await, 1);
+
+        w.gate.fail(usize::MAX, triage);
+        let sent = w.say(both()).await?;
+        w.restart().await?;
+        assert_eq!(w.triages(&sent.id).await, 1);
+        Ok(())
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_trigger_run_whose_caller_left_is_triaged() {
     on_both(async |w| {

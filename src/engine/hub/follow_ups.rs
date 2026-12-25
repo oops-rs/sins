@@ -72,11 +72,11 @@ impl ServerHub {
         }
     }
 
-    /// Triage a root just stored, and note that its child Senate is offline.
+    /// Triage a root just stored, then note that its child Senate is offline.
+    /// In this order: a root with that note counts as dealt with.
     pub(super) async fn follow_root(&self, root: &Event) -> Result<(), HubError> {
-        let triaged = self.triage_for_office(root).await;
-        self.note_offline_child_hold(root).await?;
-        triaged
+        self.triage_for_office(root).await?;
+        self.note_offline_child_hold(root).await.map(drop)
     }
 
     /// Triage a root that a repeated call found stored. It writes no note: the
