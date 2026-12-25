@@ -179,6 +179,11 @@ struct Runtime {
     last_outcome: Option<OrderRunOutcome>,
     #[serde(default)]
     next_tick: Option<DateTime<Utc>>,
+    /// What `next_tick` was before [`correct_next`] cleared it, until a tick
+    /// runs: the ticks before it have run or were counted as missed, unless
+    /// the clock was ahead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    counted: Option<DateTime<Utc>>,
     /// What `next_tick` was computed from; a change recomputes it.
     #[serde(default)]
     calendar: Option<String>,
@@ -253,16 +258,38 @@ impl Grant {
     }
 }
 
-/// Whether a clock far ahead of `now` stored `next`: even after
-/// [`CLOCK_SLACK`], the calendar has an earlier time.
-pub(super) fn too_far(
-    next: Option<DateTime<Utc>>,
+/// Correct a `next` time that a clock ahead of `now` stored: the calendar has
+/// an earlier one, even after [`CLOCK_SLACK`]. `next` is cleared then, for the
+/// caller to compute it again, and kept in `counted`. If it was `now` that was
+/// wrong, `next` is taken back from there once the clock is right again. That
+/// is not before the `last` run, or a tick that a clock ahead counted as missed
+/// would be lost. Returns whether anything changed.
+pub(super) fn correct_next(
+    next: &mut Option<DateTime<Utc>>,
+    counted: &mut Option<DateTime<Utc>>,
+    last: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
     next_after: impl FnOnce(DateTime<Utc>) -> Option<DateTime<Utc>>,
 ) -> bool {
     // A clock that was never set reads a year long before this code. A time
     // stored by it would be overdue as soon as the clock is right.
-    now.year() >= 2026 && next_after(now + CLOCK_SLACK).is_some_and(|t| next > Some(t))
+    if now.year() < 2026 {
+        return false;
+    }
+    let now = now + CLOCK_SLACK;
+    let Some(latest) = next_after(now) else {
+        return false;
+    };
+    if last <= Some(now) && counted.is_some_and(|at| at <= latest) {
+        *next = counted.take();
+        return true;
+    }
+    if next.is_none_or(|at| at <= latest) {
+        return false;
+    }
+    *counted = counted.or(*next);
+    *next = None;
+    true
 }
 
 fn state_key(committee: &CommitteeId, order: &Name) -> String {
@@ -891,10 +918,18 @@ impl OrderEngine {
                 schedule.tz.as_deref().unwrap_or("UTC"),
                 order.revision
             );
-            if runtime.calendar.as_ref() != Some(&calendar)
-                || runtime.next_tick.is_none()
-                || too_far(runtime.next_tick, now, |t| schedule.next_after(t))
-            {
+            if runtime.calendar.as_ref() != Some(&calendar) {
+                runtime.next_tick = None;
+                runtime.counted = None;
+            }
+            changed |= correct_next(
+                &mut runtime.next_tick,
+                &mut runtime.counted,
+                runtime.last_run_at,
+                now,
+                |t| schedule.next_after(t),
+            );
+            if runtime.next_tick.is_none() {
                 let minute = now
                     .with_second(0)
                     .and_then(|t| t.with_nanosecond(0))
@@ -924,6 +959,7 @@ impl OrderEngine {
                     runtime.next_tick = schedule.next_after(now);
                     changed = true;
                     if runs {
+                        runtime.counted = None;
                         let matters = Self::batch(&order, &runtime);
                         let trigger = RunTrigger::Schedule { at: due };
                         let rejections = rejections.clone();

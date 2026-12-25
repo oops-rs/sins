@@ -626,23 +626,76 @@ async fn ticks_run_ahead_of_time_are_not_missed_ticks() {
     .await;
 }
 
-/// A missed stretch counts as one tick, also when the clock steps back over
-/// the last tick of that stretch right after it ran.
+/// A missed stretch counts as one tick, also when the clock steps back into it
+/// for one look after it ran.
 #[tokio::test]
-async fn a_small_step_back_makes_no_tick_due_again() {
+async fn a_step_back_makes_no_tick_due_again() {
     on_both(async |w| {
         let now = Utc::now();
         let last = minute(now);
         w.enact("open", hourly(last)).await?;
-        w.due(last - HOUR * 3).await?;
+        w.due(last - HOUR * 9).await?;
         w.look(now).await;
         w.complete().await?;
-        w.look(last - SECOND).await;
-        w.look(now).await;
-        assert_eq!(w.ticks().await?, [last - HOUR * 3]);
+        for behind in [last - SECOND, now - HOUR / 6, now - HOUR * 3] {
+            w.look(behind).await;
+            w.look(now).await;
+            assert_eq!(w.ticks().await?, [last - HOUR * 9], "looked at {behind}");
+        }
         Ok(())
     })
     .await;
+}
+
+/// Version 0.7.0 and earlier gave their runs random ids, so the log does not show by
+/// id that a tick ran. The state here is what such a version leaves.
+#[tokio::test]
+async fn a_step_back_repeats_no_run_of_an_older_version() {
+    on_both(async |w| {
+        let now = Utc::now();
+        let last = minute(now);
+        w.enact("open", hourly(last)).await?;
+        let mut state = w.state().await?;
+        state["next_tick"] = json!(last + HOUR);
+        state["last_run_at"] = json!(now);
+        w.put(STATE, state).await?;
+        w.look(now - HOUR / 6).await;
+        w.look(now).await;
+        assert!(w.ticks().await?.is_empty(), "run again");
+        w.look(last + HOUR + SECOND).await;
+        assert_eq!(w.ticks().await?, [last + HOUR]);
+        Ok(())
+    })
+    .await;
+}
+
+/// One look by a clock a few hours ahead runs the next tick and counts the
+/// ones after it as missed. By the corrected clock each of those still runs.
+#[tokio::test]
+async fn ticks_counted_as_missed_ahead_of_time_still_run() {
+    for skipped in [1, 2] {
+        on_both(async |w| {
+            let first = minute(Utc::now()) + HOUR / 2;
+            let ahead = first + HOUR * skipped + HOUR / 6;
+            w.enact("open", hourly(first)).await?;
+            w.look(ahead).await;
+            w.complete().await?;
+            let mut state = w.state().await?;
+            state["last_run_at"] = json!(ahead);
+            w.put(STATE, state).await?;
+            w.look(first - HOUR / 4).await;
+            let mut expected = vec![first];
+            w.look(first + SECOND).await;
+            for hours in 1..=skipped {
+                w.look(first + HOUR * hours + SECOND).await;
+                expected.push(first + HOUR * hours);
+                assert_eq!(w.ticks().await?, expected);
+                w.complete().await?;
+            }
+            Ok(())
+        })
+        .await;
+    }
 }
 
 /// A machine that starts without a clock reads 1970 until its time is set.
@@ -652,6 +705,7 @@ async fn a_clock_that_was_never_set_starts_no_run() {
         let now = Utc::now();
         w.enact("open", hourly(minute(now) + HOUR / 2)).await?;
         w.look(DateTime::UNIX_EPOCH + SECOND).await;
+        w.look(DateTime::UNIX_EPOCH + HOUR * 2).await;
         w.look(now).await;
         assert!(w.ticks().await?.is_empty());
         Ok(())
@@ -769,6 +823,101 @@ async fn a_trigger_recovers_from_a_clock_far_ahead() {
         };
         let run = w.ctx().manage_trigger(run, &w.who("alice")).await;
         assert_eq!(run?, "posted");
+        Ok(())
+    })
+    .await;
+}
+
+/// `state` with every time in it moved by `by`.
+fn moved(state: &Value, by: TimeDelta) -> Value {
+    let mut state = state.clone();
+    for value in state.as_object_mut().unwrap().values_mut() {
+        if let Ok(time) = serde_json::from_value::<DateTime<Utc>>(value.clone()) {
+            *value = json!(time + by);
+        }
+    }
+    state
+}
+
+/// A trigger looks at the real clock only, so its stored times are moved
+/// instead: three hours ahead they are what a clock three hours behind finds.
+#[tokio::test]
+async fn a_step_back_posts_no_missed_tick_of_a_trigger_again() {
+    on_both(async |w| {
+        let now = Utc::now();
+        let next = minute(now) + HOUR / 2;
+        w.triggers = json!({"schedules": [{"name": "nightly", "committee": "open",
+            "cron": format!("{} * * * *", next.minute()), "prompt": "look"}]});
+        let state = json!({"last": now, "success": now, "outcome": "posted", "next": next,
+            "calendar": format!("{} * * * * UTC open", next.minute())});
+        w.stop().await?;
+        w.put(TRIGGER, moved(&state, HOUR * 3)).await?;
+        w.start().await?;
+        w.stop().await?;
+        let behind = w.gate.inner.registry_value(TRIGGER).await?.unwrap();
+        assert_eq!(behind["next"], json!(next), "not computed again");
+        w.put(TRIGGER, moved(&behind, HOUR * -3)).await?;
+        w.start().await?;
+        let log = w.gate.inner.read(&at("open"), Seq::ZERO, 500).await?;
+        assert!(log.iter().all(|e| !e.meta.contains_key("trigger")));
+        let after = w.gate.inner.registry_value(TRIGGER).await?.unwrap();
+        assert_eq!(after["next"], state["next"]);
+        assert!(after.get("counted").is_none());
+        Ok(())
+    })
+    .await;
+}
+
+/// What a trigger had counted when its next time was computed again is kept
+/// until a tick posts something new, or the schedule changes.
+#[tokio::test]
+async fn a_trigger_forgets_what_it_counted_once_a_tick_posts() {
+    on_both(async |w| {
+        w.triggers = json!({"schedules": [{"name": "nightly", "committee": "open",
+            "cron": "0 0 1 1 *", "prompt": "look"}]});
+        let due = Utc::now() - HOUR;
+        let far = json!(Utc::now() + TimeDelta::days(3650));
+        let mut counted = Vec::new();
+        // The second look finds that the tick was posted already.
+        for calendar in ["0 0 1 1 * UTC open", "0 0 1 1 * UTC open", "before"] {
+            w.stop().await?;
+            let state = json!({"last": due, "success": due, "outcome": "posted", "next": due,
+                "counted": far, "calendar": calendar});
+            w.put(TRIGGER, state).await?;
+            w.start().await?;
+            let state = w.gate.inner.registry_value(TRIGGER).await?.unwrap();
+            counted.push(state.get("counted").cloned());
+        }
+        assert_eq!(counted, [None, Some(far.clone()), None]);
+        let mut state = w.gate.inner.registry_value(TRIGGER).await?.unwrap();
+        state["counted"] = far.clone();
+        w.put(TRIGGER, state).await?;
+        let run = Admin::Run {
+            name: "nightly".into(),
+        };
+        w.ctx().manage_trigger(run, &w.who("alice")).await?;
+        let state = w.gate.inner.registry_value(TRIGGER).await?.unwrap();
+        assert_eq!(state["counted"], far, "a manual run is no tick");
+        Ok(())
+    })
+    .await;
+}
+
+/// What an order had counted belongs to the schedule it had then.
+#[tokio::test]
+async fn an_amended_order_forgets_what_it_counted() {
+    on_both(async |w| {
+        let now = Utc::now();
+        let next = minute(now) + HOUR / 2;
+        w.enact("open", hourly(next)).await?;
+        let mut state = w.state().await?;
+        state["calendar"] = json!("before the amendment");
+        state["counted"] = json!(now + SECOND * 60);
+        w.put(STATE, state).await?;
+        w.look(now).await;
+        let state = w.state().await?;
+        assert_eq!(state["next_tick"], json!(next));
+        assert!(state.get("counted").is_none());
         Ok(())
     })
     .await;
