@@ -75,8 +75,10 @@ pub async fn create(
 /// deadline stays as first derived.
 ///
 /// Refusals: 400 for an invalid request, 401 or 403 when the person may not
-/// act as the session or a committee is private, and 409 when the key is bound
-/// to other parameters. A 409 says nothing about the existing room.
+/// act as the session or use a committee it names, or when a calling, origin
+/// or seat committee is private, and 409 when the key is bound to other
+/// parameters. A 409 says nothing about the existing room. A linked thread's
+/// committee that is private answers 400, like one that does not exist.
 ///
 /// `caller` is the committee the request came from, when the host knows it.
 /// A private one is refused. `None` skips that check and leaves only the

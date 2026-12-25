@@ -985,6 +985,32 @@ impl ServerHub {
                     .map_err(|e| ConferenceError::BadRequest(e.to_string()))?,
             ),
         };
+        let origin = request.review.origin;
+        // A room writes to the committees it names.
+        let roster = self.roster_now();
+        for committee in (request.seats.iter())
+            .filter_map(|seat| seat.target.committee())
+            .chain(request.linked_threads.iter().map(|link| &link.committee))
+            .chain(&origin)
+        {
+            if !roster.can_read_committee(person, committee) {
+                return Err(ConferenceError::Forbidden(format!(
+                    "{person} may not use committee {committee}"
+                )));
+            }
+        }
+        if let Some(origin) = &origin
+            && self.is_committee_private(origin).await?
+        {
+            return Err(ConferenceError::Forbidden(
+                self.locale
+                    .pick(
+                        "私密委员会不能发起跨委员会会议。",
+                        "Private committees cannot convene conferences.",
+                    )
+                    .to_string(),
+            ));
+        }
         let mut seen = BTreeSet::new();
         Ok(ConferenceParams {
             convener,
@@ -995,7 +1021,7 @@ impl ServerHub {
                 .map(|seat| seat.target)
                 .filter(|target| seen.insert(target.clone()))
                 .collect(),
-            origin: request.review.origin,
+            origin,
             linked_threads: request.linked_threads,
             profile: request.profile.filter(|profile| !profile.trim().is_empty()),
             sla_secs: request.review.sla_secs,
@@ -1051,6 +1077,14 @@ impl ServerHub {
             return Err(ConferenceError::BadRequest(format!(
                 "unknown convening committee {origin}"
             )));
+        }
+        for LinkedThread { committee, .. } in &params.linked_threads {
+            // One answer for both, so that it does not tell them apart.
+            if !committees.contains(committee) || self.is_committee_private(committee).await? {
+                return Err(ConferenceError::BadRequest(format!(
+                    "unknown linked committee {committee}"
+                )));
+            }
         }
         let mut record = ConferenceRecord {
             profile: params.profile,
@@ -1128,18 +1162,6 @@ impl ServerHub {
         let gate = self.conference_lock().await;
         // A retry has to prove the convening session again, like any caller.
         let params = self.conference_params(person, request).await?;
-        if let Some(origin) = &params.origin
-            && self.is_committee_private(origin).await?
-        {
-            return Err(ConferenceError::Forbidden(
-                self.locale
-                    .pick(
-                        "私密委员会不能发起跨委员会会议。",
-                        "Private committees cannot convene conferences.",
-                    )
-                    .to_string(),
-            ));
-        }
         let creation = KeyedCreation {
             person: person.clone(),
             key,
