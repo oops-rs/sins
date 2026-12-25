@@ -1,8 +1,9 @@
 #![cfg(feature = "host")]
-//! Standing orders and scheduled triggers: calls that wait for an order while
-//! their caller loses the right to make them, and who sees a schedule. Synthetic identities, an in-memory and a SQLite store.
+//! Standing orders and scheduled triggers when the clock is wrong for a while,
+//! and calls that wait for an order while their caller loses the right to make
+//! them. Synthetic identities, an in-memory and a SQLite store.
 use async_trait::async_trait;
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Timelike, Utc};
 use futures::FutureExt as _;
 use serde_json::{Value, json};
 use sins::{
@@ -19,6 +20,7 @@ use sins::{
         procedure::{AppendEvent, ResolveProposal, SetSeatPolicy, SetVisibility},
     },
     meta,
+    standing_order::{OrderRunPayload, RunTrigger},
     storage::{CursorOwner, HeartbeatRecord, LogError, LogStore},
     trigger::Admin,
 };
@@ -311,10 +313,27 @@ impl World {
         let state = self.gate.inner.registry_value(STATE).await?;
         Ok(state.ok_or("no state")?)
     }
+    async fn put(&self, key: &str, value: Value) -> Result {
+        Ok(self.gate.inner.put_registry(key, Some(value)).await?)
+    }
     async fn due(&self, next: DateTime<Utc>) -> Result {
         let mut state = self.state().await?;
         state["next_tick"] = json!(next);
-        Ok(self.gate.inner.put_registry(STATE, Some(state)).await?)
+        self.put(STATE, state).await
+    }
+
+    /// The ticks whose runs the log holds.
+    async fn ticks(&self) -> Result<Vec<DateTime<Utc>>> {
+        let log = self.gate.inner.read(&at("open"), Seq::ZERO, 500).await?;
+        let runs = log.iter().filter_map(OrderRunPayload::of);
+        let ticks = runs.filter_map(|run| match run {
+            OrderRunPayload::Dispatched(run) => match run.trigger {
+                RunTrigger::Schedule { at } => Some(at),
+                _ => None,
+            },
+            OrderRunPayload::Completed(_) => None,
+        });
+        Ok(ticks.collect())
     }
 
     async fn complete_as(&self, who: &str) -> Result<Reply<()>> {
@@ -324,6 +343,9 @@ impl World {
         let path = Ok(("open".into(), "sweep".into(), run));
         let done = orders::complete(self.ctx(), self.who(who), None, path, done);
         Ok(Box::pin(done).await.map(|_| ()))
+    }
+    async fn complete(&self) -> Result {
+        Ok(self.complete_as("alice").await??)
     }
 
     async fn tokens(&self, who: Person, ask: Value) -> Reply<Value> {
@@ -497,7 +519,7 @@ async fn who_stops_governing_a_committee_ends_no_run_of_another() {
         let issued = w.tokens(w.who("alice"), json!({"action": "issue"})).await;
         let issued = issued?;
         w.own("open", &["bob"]).await?;
-        w.due(Utc::now() - TimeDelta::seconds(1)).await?;
+        w.due(Utc::now() - SECOND).await?;
         w.look(Utc::now()).await;
         let machine = Ok(serde_json::from_value(json!({"machine": "mbp"}))?);
         let claimed = Box::pin(orders::claim(w.ctx(), w.who("alice"), machine)).await;
@@ -539,4 +561,167 @@ async fn an_outsider_sees_no_trigger_of_a_private_committee() {
         Ok(())
     })
     .await;
+}
+
+// ---- a wrong clock ----
+
+/// The start of the minute `now` is in.
+fn minute(now: DateTime<Utc>) -> DateTime<Utc> {
+    now.with_second(0).unwrap().with_nanosecond(0).unwrap()
+}
+
+/// Once an hour, at the minute of `at`.
+fn hourly(at: DateTime<Utc>) -> Value {
+    json!({"schedule": {"cron": format!("{} * * * *", at.minute())}})
+}
+
+const HOUR: TimeDelta = TimeDelta::hours(1);
+const SECOND: TimeDelta = TimeDelta::seconds(1);
+
+// The engine also looks at the orders by the real clock, at any moment. The
+// times below are chosen so that such a look changes no result.
+
+/// The clock reads ten years ahead for one look, which runs the next tick
+/// early. The order then goes on by the corrected clock, and that tick is not
+/// run again.
+#[tokio::test]
+async fn a_look_by_a_clock_far_ahead_delays_no_tick_and_repeats_none() {
+    on_both(async |w| {
+        let now = Utc::now();
+        let first = minute(now) + HOUR / 2;
+        w.enact("open", hourly(first)).await?;
+        w.look(now + TimeDelta::days(3650)).await;
+        assert_eq!(w.ticks().await?, [first], "run early");
+        w.complete().await?;
+        w.look(now).await;
+        w.stop().await?;
+        w.start().await?;
+        for after in [first, first + HOUR] {
+            w.look(after + SECOND).await;
+        }
+        assert_eq!(w.ticks().await?, [first, first + HOUR]);
+        Ok(())
+    })
+    .await;
+}
+
+/// The clock is an hour and a half ahead for long enough to run two ticks.
+/// Neither is run again, and the tick after them runs also when the server was
+/// down at its time.
+#[tokio::test]
+async fn ticks_run_ahead_of_time_are_not_missed_ticks() {
+    on_both(async |w| {
+        let first = minute(Utc::now()) + HOUR / 2;
+        w.enact("open", hourly(first)).await?;
+        for hours in [0, 1] {
+            w.look(first + HOUR * hours + SECOND).await;
+            w.complete().await?;
+        }
+        w.look(first - HOUR / 4).await;
+        w.look(first + HOUR * 3 + SECOND).await;
+        assert_eq!(w.ticks().await?, [first, first + HOUR, first + HOUR * 2]);
+        Ok(())
+    })
+    .await;
+}
+
+/// A missed stretch counts as one tick, also when the clock steps back over
+/// the last tick of that stretch right after it ran.
+#[tokio::test]
+async fn a_small_step_back_makes_no_tick_due_again() {
+    on_both(async |w| {
+        let now = Utc::now();
+        let last = minute(now);
+        w.enact("open", hourly(last)).await?;
+        w.due(last - HOUR * 3).await?;
+        w.look(now).await;
+        w.complete().await?;
+        w.look(last - SECOND).await;
+        w.look(now).await;
+        assert_eq!(w.ticks().await?, [last - HOUR * 3]);
+        Ok(())
+    })
+    .await;
+}
+
+/// A machine that starts without a clock reads 1970 until its time is set.
+#[tokio::test]
+async fn a_clock_that_was_never_set_starts_no_run() {
+    on_both(async |w| {
+        let now = Utc::now();
+        w.enact("open", hourly(minute(now) + HOUR / 2)).await?;
+        w.look(DateTime::UNIX_EPOCH + SECOND).await;
+        w.look(now).await;
+        assert!(w.ticks().await?.is_empty());
+        Ok(())
+    })
+    .await;
+}
+
+/// A run recorded as started in the future gets its six hours from the first
+/// look at it, and a look by a clock that is behind takes nothing from a run.
+#[tokio::test]
+async fn a_run_started_in_the_future_is_given_up_after_six_hours() {
+    on_both(async |w| {
+        let now = Utc::now();
+        w.enact("open", hourly(minute(now) + HOUR / 2)).await?;
+        w.due(now - SECOND).await?;
+        w.look(now).await;
+        let in_flight = async || -> Result<bool> { Ok(!w.state().await?["active"].is_null()) };
+        w.look(now - HOUR * 24).await;
+        w.look(now + HOUR * 5).await;
+        assert!(in_flight().await?, "given up for a clock that was behind");
+        let mut state = w.state().await?;
+        state["active"]["started_at"] = json!(now + TimeDelta::days(3650));
+        w.put(STATE, state).await?;
+        w.look(now).await;
+        w.look(now + HOUR * 5).await;
+        assert!(in_flight().await?, "given up too early");
+        w.look(now + HOUR * 7).await;
+        let log = w.gate.inner.read(&at("open"), Seq::ZERO, 500).await?;
+        let ended = log.iter().filter_map(OrderRunPayload::of);
+        let ended = ended.filter(|run| matches!(run, OrderRunPayload::Completed(_)));
+        assert_eq!(ended.count(), 1);
+        Ok(())
+    })
+    .await;
+}
+
+/// The id a tick's run gets, which everybody can work out.
+fn run_id(tick: DateTime<Utc>) -> EventId {
+    EventId::derived(tick.timestamp_millis() as u64, "order:open:sweep")
+}
+
+/// Somebody stores another event under the id of the next run, before the tick
+/// is decided or just after. The tick still runs once.
+#[tokio::test]
+async fn a_note_under_the_id_of_a_run_does_not_stop_it() {
+    on_both(async |w| {
+        let now = Utc::now();
+        w.enact("open", hourly(minute(now) + HOUR / 2)).await?;
+        let (one, two) = (now - SECOND * 3, now - SECOND * 2);
+        w.due(one).await?;
+        w.say("dana", dana("taken", run_id(one))).await?;
+        w.look(now).await;
+        assert_eq!(w.ticks().await?, [one]);
+        w.complete().await?;
+
+        w.due(two).await?;
+        w.gate.stop_at(|w| matches!(w, Write::Put(STATE)));
+        let look = async {
+            w.look(now).await;
+            Reply::Ok(())
+        };
+        let taken = async { w.say("dana", dana("taken", run_id(two))).await.map(|_| ()) };
+        w.behind(look, async {}, taken).await?;
+        w.look(now).await;
+        assert_eq!(w.ticks().await?, [one, two]);
+        Ok(())
+    })
+    .await;
+}
+
+fn dana(body: &str, id: EventId) -> NewEvent {
+    let from = Address::senior(&name("dana"));
+    NewEvent::new(at("open"), Kind::Note, from, body).with_id(id)
 }
