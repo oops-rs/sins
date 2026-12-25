@@ -908,3 +908,29 @@ async fn a_delegation_does_not_name_the_new_chair_of_a_private_committee() {
     })
     .await;
 }
+
+/// An archived committee takes no reminder. The others still get theirs.
+#[tokio::test]
+async fn a_reminder_an_archived_committee_refuses_does_not_hold_up_the_others() {
+    on_both(async |w: World| {
+        let seats = ["other::senator::aide", "third::senator::aide"];
+        let id = w.room("bob", &seats, json!({"sla_secs": 0})).await?;
+        let sent = w.written_to("third").await.len();
+        let archive = sins::api::SetCommitteeArchive {
+            archived: true,
+            id: EventId::new(),
+        };
+        let archive = sins::engine::procedure::SetArchive(at("other"), archive);
+        let who = w.who("alice");
+        Box::pin(invoke(&w.h().requests, &who, None, archive)).await?;
+        let from = body(json!({"from": "senator::bob"}));
+        let done = conference::escalate(w.ctx(), w.who("bob"), Ok(id.to_string()), from);
+        let done = Box::pin(done).await.map(|_| ()).map_err(|e| e.to_string());
+        assert_eq!(
+            (done, w.written_to("third").await.len()),
+            (Ok(()), sent + 1)
+        );
+        Ok(())
+    })
+    .await;
+}

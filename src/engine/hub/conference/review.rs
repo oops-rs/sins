@@ -379,18 +379,25 @@ impl ServerHub {
                 &format!("{id}:overdue:{}", row.target),
             ))
             .with_meta(meta::CONFERENCE_ID, json!(id));
-            notices.push(event);
+            notices.push((&row.target, event));
+        }
+        let mut sent = false;
+        for (target, notice) in notices {
+            match self.commit(notice).await {
+                Ok(_) => sent = true,
+                Err(HubError::Rejected(why)) if why != crate::engine::auth::REVOKED => {
+                    undeliverable.get_or_insert(target);
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
         if let Some(target) = undeliverable
-            && notices.is_empty()
+            && !sent
         {
             return Err(ConferenceError::BadRequest(self.locale().pick(
                 format!("席位 {target} 没有可接收提醒的委员会"),
                 format!("no delivery committee for {target}"),
             )));
-        }
-        for notice in notices {
-            self.commit(notice).await?;
         }
         Ok(summary)
     }
