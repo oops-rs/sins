@@ -36,9 +36,20 @@ enum Moment {
     Closing,
     /// The first look for a task comes just before a twin request stores it.
     Early(AtomicBool),
-    /// Once this is set, the answer to where a log ends comes late: it is
-    /// announced and then waits.
+    /// Once this is set, the next answer to where a log ends, or the next read
+    /// of one, comes late: it is announced and then waits.
     Late(Arc<(AtomicBool, Notify, Notify)>),
+}
+
+impl Unlucky {
+    async fn wait_if_late(&self) {
+        if let Moment::Late(late) = &self.1
+            && late.0.swap(false, SeqCst)
+        {
+            late.1.notify_one();
+            late.2.notified().await;
+        }
+    }
 }
 
 #[async_trait]
@@ -85,6 +96,7 @@ impl LogStore for Unlucky {
         self.0.registry(prefix).await
     }
     async fn read(&self, c: &CommitteeId, after: Seq, limit: usize) -> Stored<Vec<Event>> {
+        self.wait_if_late().await;
         self.0.read(c, after, limit).await
     }
     async fn get(&self, c: &CommitteeId, seq: Seq) -> Stored<Option<Event>> {
@@ -92,12 +104,7 @@ impl LogStore for Unlucky {
     }
     async fn head(&self, c: &CommitteeId) -> Stored<Seq> {
         let head = self.0.head(c).await;
-        if let Moment::Late(late) = &self.1
-            && late.0.swap(false, SeqCst)
-        {
-            late.1.notify_one();
-            late.2.notified().await;
-        }
+        self.wait_if_late().await;
         head
     }
     async fn committees(&self) -> Stored<Vec<CommitteeId>> {
@@ -338,7 +345,7 @@ async fn a_call_overtaken_by_the_stop_is_told_that_it_stopped() -> Result {
     for reads in [false, true] {
         let late = Arc::new((AtomicBool::new(false), Notify::new(), Notify::new()));
         let store = open(&dir.path().join("late.db")).await?;
-        let kernel = start(Arc::new(Unlucky(store, Moment::Late(late.clone())))).await?;
+        let kernel = start(Arc::new(Unlucky(store.clone(), Moment::Late(late.clone())))).await?;
         let client = kernel.client();
         let ci = Credentials::bearer("ci-token");
         client.join_as_chair(&ci, "ios", "lead").await?;
@@ -358,6 +365,7 @@ async fn a_call_overtaken_by_the_stop_is_told_that_it_stopped() -> Result {
         });
         late.1.notified().await;
         kernel.adjourn().await?;
+        store.close().await?;
         late.2.notify_one();
         let stopped = call.await?.unwrap();
         let told = (stopped.status(), stopped.code());

@@ -2,13 +2,10 @@
 //! A committee's writer decides on what its log holds when the change is
 //! stored, not on what the caller read before. Synthetic identities, an
 //! in-memory and a SQLite store.
-use async_trait::async_trait;
-use chrono::{DateTime, Utc};
-use serde_json::{Value, json};
+use serde_json::json;
 use sins::{
-    Address, Appended, CommitteeId, Event, EventId, Kind, MirrorRef, Name, NewEvent, Principal,
-    RosterConfig, SeatedAgent, SenatorName, Seq,
-    api::{CommitteeVisibilityInfo, Heartbeat, SetCommitteeVisibility, code},
+    Address, CommitteeId, EventId, Kind, Name, NewEvent, Principal, RosterConfig, SeatedAgent, Seq,
+    api::{CommitteeVisibilityInfo, SetCommitteeVisibility, code},
     engine::{
         ApiFailure, Server, ServerConfig, TokenConfig,
         host::{
@@ -19,123 +16,21 @@ use sins::{
         procedure::{AppendEvent, GetChair, Procedure, PutChair, ReadEvents, SetVisibility},
     },
     meta,
-    storage::{CursorOwner, HeartbeatRecord, LogError, LogStore},
+    storage::LogStore,
 };
 use std::{
     future::{Future, poll_fn},
     pin::pin,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
-    },
+    sync::{Arc, atomic::Ordering::SeqCst},
     task::Poll,
 };
-use tokio::sync::Notify;
+
+#[path = "support/gate.rs"]
+mod gate;
+use gate::Gate;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Reply<T> = std::result::Result<T, ApiFailure>;
-type Stored<T> = std::result::Result<T, LogError>;
-
-/// Forwards to a store. It can stop the next append until it is told to go on.
-struct Gate {
-    inner: Arc<dyn LogStore>,
-    hold: AtomicBool,
-    held: Notify,
-    go_on: Notify,
-    /// How often the head of a log was read.
-    heads: AtomicUsize,
-}
-
-#[async_trait]
-impl LogStore for Gate {
-    async fn append(&self, event: NewEvent) -> Stored<Appended> {
-        if self.hold.swap(false, SeqCst) {
-            self.held.notify_one();
-            self.go_on.notified().await;
-        }
-        self.inner.append(event).await
-    }
-    async fn head(&self, c: &CommitteeId) -> Stored<Seq> {
-        let head = self.inner.head(c).await;
-        self.heads.fetch_add(1, SeqCst);
-        head
-    }
-    async fn put_registry(&self, key: &str, value: Option<Value>) -> Stored<()> {
-        self.inner.put_registry(key, value).await
-    }
-    async fn append_bound(&self, e: NewEvent, b: &[(String, Value)]) -> Stored<Option<Appended>> {
-        self.inner.append_bound(e, b).await
-    }
-    async fn insert_registry(&self, key: &str, value: Value) -> Stored<bool> {
-        self.inner.insert_registry(key, value).await
-    }
-    async fn bind_registry(&self, entries: &[(String, Value)]) -> Stored<bool> {
-        self.inner.bind_registry(entries).await
-    }
-    async fn registry(&self, prefix: &str) -> Stored<Vec<(String, Value)>> {
-        self.inner.registry(prefix).await
-    }
-    async fn registry_value(&self, key: &str) -> Stored<Option<Value>> {
-        self.inner.registry_value(key).await
-    }
-    async fn read(&self, c: &CommitteeId, after: Seq, limit: usize) -> Stored<Vec<Event>> {
-        self.inner.read(c, after, limit).await
-    }
-    async fn get(&self, c: &CommitteeId, seq: Seq) -> Stored<Option<Event>> {
-        self.inner.get(c, seq).await
-    }
-    async fn get_by_id(&self, c: &CommitteeId, id: &EventId) -> Stored<Option<Event>> {
-        self.inner.get_by_id(c, id).await
-    }
-    async fn committees(&self) -> Stored<Vec<CommitteeId>> {
-        self.inner.committees().await
-    }
-    async fn cursor(&self, c: &CommitteeId, o: &CursorOwner, n: &str) -> Stored<Option<Seq>> {
-        self.inner.cursor(c, o, n).await
-    }
-    async fn set_cursor(&self, c: &CommitteeId, o: &CursorOwner, n: &str, s: Seq) -> Stored<()> {
-        self.inner.set_cursor(c, o, n, s).await
-    }
-    async fn epoch(&self) -> Stored<String> {
-        self.inner.epoch().await
-    }
-    async fn thread(&self, c: &CommitteeId, root: Seq) -> Stored<Vec<Event>> {
-        self.inner.thread(c, root).await
-    }
-    async fn bindings(&self) -> Stored<Vec<Event>> {
-        self.inner.bindings().await
-    }
-    async fn search(&self, c: &CommitteeId, query: &str, limit: usize) -> Stored<Vec<Event>> {
-        self.inner.search(c, query, limit).await
-    }
-    async fn put_mirror(&self, mirror: MirrorRef) -> Stored<()> {
-        self.inner.put_mirror(mirror).await
-    }
-    async fn mirrors_of_seq(&self, c: &CommitteeId, s: Seq, p: &str) -> Stored<Vec<MirrorRef>> {
-        self.inner.mirrors_of_seq(c, s, p).await
-    }
-    async fn mirror_of_message(&self, p: &str, id: &str) -> Stored<Option<MirrorRef>> {
-        self.inner.mirror_of_message(p, id).await
-    }
-    async fn record_heartbeat(
-        &self,
-        c: &CommitteeId,
-        b: Heartbeat,
-        at: DateTime<Utc>,
-    ) -> Stored<()> {
-        self.inner.record_heartbeat(c, b, at).await
-    }
-    async fn heartbeats(&self, c: &CommitteeId) -> Stored<Vec<HeartbeatRecord>> {
-        self.inner.heartbeats(c).await
-    }
-    async fn last_heartbeat(
-        &self,
-        c: &CommitteeId,
-        a: &SenatorName,
-    ) -> Stored<Option<HeartbeatRecord>> {
-        self.inner.last_heartbeat(c, a).await
-    }
-}
 
 fn at(committee: &str) -> CommitteeId {
     committee.parse().unwrap()
@@ -171,13 +66,7 @@ impl World {
         } else {
             "memory:".into()
         };
-        let gate = Arc::new(Gate {
-            inner: sins::storage::connect(&url).await?,
-            hold: false.into(),
-            held: Notify::new(),
-            go_on: Notify::new(),
-            heads: 0.into(),
-        });
+        let gate = Gate::on(sins::storage::connect(&url).await?);
         let roster = RosterConfig {
             principals: ["alice", "bob", "dana"]
                 .map(|p| Principal::new(name(p)))
@@ -244,11 +133,11 @@ impl World {
         let before = self.gate.heads.load(SeqCst);
         let mut second = pin!(second);
         let mut idle = 0;
-        // Each looks at the log twice, then waits for the writer.
+        // Each looks at the log once, then waits for the writer.
         while idle < 100 {
             let pending = poll_fn(|cx| Poll::Ready(second.as_mut().poll(cx).is_pending())).await;
             assert!(pending, "the second did not wait");
-            idle += usize::from(self.gate.heads.load(SeqCst) >= before + 2 * changes);
+            idle += usize::from(self.gate.heads.load(SeqCst) >= before + changes);
             tokio::task::yield_now().await;
         }
         self.gate.go_on.notify_one();

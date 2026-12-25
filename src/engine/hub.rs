@@ -2256,12 +2256,13 @@ impl ServerHub {
     }
 
     /// Current visibility of `committee`. Returns default public without
-    /// spawning an actor if the committee has no log yet.
+    /// spawning an actor if the committee has no log yet. A live writer knows
+    /// that by itself, so the store is not read for every frame of a stream.
     pub async fn committee_visibility(
         &self,
         committee: &CommitteeId,
     ) -> Result<crate::api::CommitteeVisibilityInfo, HubError> {
-        if !self.committee_exists(committee).await? {
+        if self.registry.get(committee).is_none() && !self.committee_exists(committee).await? {
             return Ok(crate::api::CommitteeVisibilityInfo {
                 committee: committee.clone(),
                 private: false,
@@ -3815,6 +3816,39 @@ mod tests {
         let found = hub.resolve(&name, Some(&from), sight).await?;
         assert!(matches!(found, Resolved::Here { committee, .. } if committee == quiet));
         assert!(!hub.committee_exists(&quiet).await?);
+        running.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_private_committee_without_a_writer_is_still_private()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let person = Name::new("alice")?;
+        let store = Arc::new(MemoryStore::new());
+        let config = ServerConfig::new(RosterConfig::default(), Vec::new());
+        let running = Server::builder(config, store).start_embedded().await?;
+        let hub = running.test_hub();
+        let (room, absent) = (CommitteeId::new("room")?, CommitteeId::new("absent")?);
+        let change = crate::CommitteeVisibility {
+            private: true,
+            members: Vec::new(),
+            owner: Some(person.clone()),
+            by: person,
+        };
+        let seen = VisibilitySeen {
+            exists: false,
+            changed_at: None,
+        };
+        hub.set_committee_visibility(&room, change, seen, EventId::new())
+            .await?;
+        let writer = hub.registry.get(&room).unwrap();
+        writer.stop_and_wait(None, None).await?;
+        assert!(hub.registry.get(&room).is_none());
+        assert!(hub.is_committee_private(&room).await?);
+        assert!(hub.registry.get(&room).is_some());
+        // A committee without a log is public, and gets no writer.
+        assert!(!hub.is_committee_private(&absent).await?);
+        assert!(hub.registry.get(&absent).is_none());
         running.shutdown().await?;
         Ok(())
     }
