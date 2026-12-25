@@ -832,6 +832,40 @@ async fn a_default_name_is_not_a_seated_bots() {
     .await;
 }
 
+/// A committee that is slow while it gives a default name does not hold up
+/// the names of all the others.
+#[tokio::test]
+async fn names_are_read_while_a_default_name_is_chosen() {
+    for looks in 0..8 {
+        on_both(async |w| {
+            w.policy("open", json!({"default_alias_template": "helper"}))
+                .await?;
+            *w.log.hold_look.lock().unwrap() = Some(looks);
+            let mut beat = Box::pin(w.beat("open", SESSION, "bob"));
+            let held = tokio::select! {
+                biased;
+                done = &mut beat => { done?; false }
+                () = w.log.holds() => true,
+            };
+            if held {
+                let read = w.call("bob", ListCommitteeAliases);
+                let read = tokio::time::timeout(Duration::from_secs(5), read).await;
+                w.log.go_on.notify_one();
+                beat.await?;
+                read.map_err(|_| format!("waits at look {looks}"))??;
+            } else {
+                drop(beat);
+                *w.log.hold_look.lock().unwrap() = None;
+            }
+            let aliases = w.call("bob", ListCommitteeAliases).await?;
+            let given = aliases.alias_of(&at("open"), &seat(SESSION));
+            assert_eq!(given, Some(&seat("helper")));
+            w.stop().await
+        })
+        .await;
+    }
+}
+
 /// Bob owned the committee when he called, and no longer when his turn came.
 #[tokio::test]
 async fn an_owner_removed_while_waiting_registers_no_bot() {
