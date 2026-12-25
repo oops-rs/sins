@@ -40,6 +40,7 @@ type Reply<T> = std::result::Result<T, ApiFailure>;
 type Stored<T> = std::result::Result<T, LogError>;
 
 const STATE: &str = "order-state:open:sweep";
+const TRIGGER: &str = "trigger:schedule:nightly";
 
 enum Write<'a> {
     Append(&'a NewEvent),
@@ -724,4 +725,46 @@ async fn a_note_under_the_id_of_a_run_does_not_stop_it() {
 fn dana(body: &str, id: EventId) -> NewEvent {
     let from = Address::senior(&name("dana"));
     NewEvent::new(at("open"), Kind::Note, from, body).with_id(id)
+}
+
+/// The same for a trigger of the configuration: its stored state is what a
+/// look by a clock ten years ahead leaves.
+#[tokio::test]
+async fn a_trigger_recovers_from_a_clock_far_ahead() {
+    on_both(async |w| {
+        w.triggers = json!({"schedules": [{"name": "nightly", "committee": "open",
+            "cron": "* * * * *", "prompt": "look"}, {"name": "yearly", "committee": "open",
+            "cron": "0 0 1 1 *", "prompt": "look", "dedupe_window_secs": 60}]});
+        let ahead = Utc::now() + TimeDelta::days(3650);
+        let left = |cron| {
+            json!({"last": ahead, "success": ahead, "outcome": "posted", "next": ahead,
+                "calendar": format!("{cron} UTC open")})
+        };
+        for _ in 0..3 {
+            w.stop().await?;
+            w.put(TRIGGER, left("* * * * *")).await?;
+            w.put("trigger:schedule:yearly", left("0 0 1 1 *")).await?;
+            w.start().await?;
+            let state = w.gate.inner.registry_value(TRIGGER).await?.unwrap();
+            let next: DateTime<Utc> = serde_json::from_value(state["next"].clone())?;
+            assert!(next < Utc::now() + HOUR, "next due {next}");
+        }
+        let log = w.gate.inner.read(&at("open"), Seq::ZERO, 500).await?;
+        let mut posted: Vec<_> = log
+            .iter()
+            .filter_map(|e| Some(e.meta.get("trigger")?["delivery_id"].to_string()))
+            .collect();
+        let all = posted.len();
+        posted.dedup();
+        assert!(all > 0, "nothing was posted");
+        assert_eq!(posted.len(), all, "posted twice: {posted:?}");
+        // The last success is years ahead, which is no recent one.
+        let run = Admin::Run {
+            name: "yearly".into(),
+        };
+        let run = w.ctx().manage_trigger(run, &w.who("alice")).await;
+        assert_eq!(run?, "posted");
+        Ok(())
+    })
+    .await;
 }

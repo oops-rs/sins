@@ -1,6 +1,6 @@
 //! A daemon-owned message source. The committee writer is the durable
 //! idempotency boundary; the registry holds only the last status per trigger.
-use super::ServerHub;
+use super::{ServerHub, orders::too_far};
 use crate::engine::config::ConfigError;
 use crate::{
     Address, EventId, NewEvent,
@@ -158,10 +158,10 @@ impl Triggers {
         manual: bool,
     ) -> anyhow::Result<&'static str> {
         let now = Utc::now();
-        if state
-            .success
-            .is_some_and(|last| now - last < TimeDelta::seconds(s.dedupe_window_secs.into()))
-        {
+        // A success far in the future was stored by a wrong clock.
+        if state.success.is_some_and(|last| {
+            (now - last).abs() < TimeDelta::seconds(s.dedupe_window_secs.into())
+        }) {
             state.last = Some(now);
             state.outcome = Some("cooldown".into());
             return Ok("cooldown");
@@ -199,7 +199,9 @@ impl Triggers {
         let name = &s.target.name;
         let mut status = self.status("schedule", name).await?;
         let calendar = format!("{} {} {}", s.cron, s.timezone, s.target.committee);
-        let reset = status.calendar.as_ref() != Some(&calendar) || status.next.is_none();
+        let reset = status.calendar.as_ref() != Some(&calendar)
+            || status.next.is_none()
+            || too_far(status.next, now, |t| cron.next(t, s.timezone));
         if reset {
             let minute = now
                 .with_second(0)
