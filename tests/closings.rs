@@ -131,6 +131,8 @@ struct Faulty {
     once: AtomicBool,
     /// A closing event for this committee is not stored.
     down: Mutex<Option<CommitteeId>>,
+    /// How many were not.
+    refused: AtomicU64,
     writes: AtomicU64,
     /// Closing writes to let through before one is held. Negative: none is.
     hold: AtomicI64,
@@ -167,6 +169,7 @@ impl Faulty {
             lose_reply: false.into(),
             once: false.into(),
             down: Mutex::default(),
+            refused: AtomicU64::new(0),
             writes: AtomicU64::new(0),
             hold: AtomicI64::new(-1),
             late: Arc::default(),
@@ -311,6 +314,7 @@ impl LogStore for Faulty {
             self.waiting.lock().unwrap().remove(&event.committee);
         }
         if ours && self.down.lock().unwrap().as_ref() == Some(&event.committee) {
+            self.refused.fetch_add(1, SeqCst);
             return injected();
         }
         if self.holds(ours) {
@@ -1349,11 +1353,13 @@ async fn the_task_tries_an_unknown_result_again_by_itself() {
         let id = room(&w).await?;
         *w.store.down.lock().unwrap() = Some("ios".parse()?);
         assert!(adjourn(&w, &id).await.is_err());
-        // The call tried, and the task right after it.
-        until("the task's first try", async || {
-            Ok(w.store.handed("ios") >= 2)
-        })
-        .await?;
+        // The call tries and the task may look twice right after it. Leave
+        // the log down until those are done: from then on there is only the
+        // task's own turn. It may not come sooner, or a log that is down
+        // would be asked all the time.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let tries = w.store.refused.load(SeqCst);
+        assert!((1..=4).contains(&tries), "tried {tries} times at once");
         w.store.heal();
         let started = tokio::time::Instant::now();
         while !room_faults(&w, &id).await?.is_empty() {
@@ -1363,7 +1369,6 @@ async fn the_task_tries_an_unknown_result_again_by_itself() {
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        assert!(started.elapsed() > Duration::from_secs(5), "tried at once");
         w.stop().await
     })
     .await;
