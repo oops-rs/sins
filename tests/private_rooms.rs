@@ -817,3 +817,60 @@ async fn a_refused_claim_says_nothing_about_the_room() {
     })
     .await;
 }
+
+/// A seat may not name another room, as a link may not.
+#[tokio::test]
+async fn a_room_does_not_write_into_another_room_by_a_seat() {
+    on_both(async |w: World| {
+        let room = w.room("alice", &["open::senator::aide"], json!({})).await?;
+        let post = json!({"from": "senator::alice", "body": "why?", "kind": "question"});
+        let done =
+            conference::post_event(w.ctx(), w.who("alice"), Ok(room.to_string()), body(post));
+        Box::pin(done).await?;
+        w.adjourn("alice", &room, json!({})).await?;
+        let before = w.events(room.as_str()).await.len();
+        let made = w
+            .create("bob", &[&format!("{room}::senator::alice")], json!({}))
+            .await;
+        let written = w.events(room.as_str()).await.len() - before;
+        assert_eq!((made.err().map(|e| e.status()), written), (Some(400), 0));
+
+        // A room that an earlier version stored.
+        let id = w.create("bob", &[SCOUT], json!({})).await?;
+        let seats: Vec<_> = ["alice", "bob"]
+            .map(|who| {
+                json!({"target": format!("{room}::senator::{who}"), "committee": room,
+                "status": {"state": "absent"}})
+            })
+            .into();
+        w.stored_as(&id, json!({"seats": seats})).await?;
+        let delegate = json!({"action": "delegate", "senator": "senator::scout",
+            "target": format!("{room}::senator::bob")});
+        w.rsvp("bob", &id, delegate).await?;
+        assert_eq!(w.events(room.as_str()).await.len(), before);
+        let said = w.events(id.as_str()).await;
+        assert!(!said.iter().any(|e| e.body.contains("open questions")));
+        Ok(())
+    })
+    .await;
+}
+
+/// Bob may read `other`. Carol, who convened the room, may not.
+#[tokio::test]
+async fn a_delegation_tells_a_limited_convener_nothing_of_another_committee() {
+    on_both(async |w: World| {
+        let id = w
+            .create("carol", &["open::senator::clerk"], json!({}))
+            .await?;
+        let seats = json!([{"target": "other::senator::bob", "committee": "other",
+            "status": {"state": "pending"}}]);
+        w.stored_as(&id, json!({"seats": seats})).await?;
+        let delegate = json!({"action": "delegate", "senator": "senator::scout"});
+        w.rsvp("bob", &id, delegate).await?;
+        let said = w.events(id.as_str()).await;
+        assert!(said.iter().any(|e| e.body.contains("delegated seat")));
+        assert!(!said.iter().any(|e| e.body.contains("open questions")));
+        Ok(())
+    })
+    .await;
+}
