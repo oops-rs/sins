@@ -1,8 +1,9 @@
 //! What a stored event still owes when its call did not finish.
 //!
 //! Some events are followed by more writes. A root is triaged and, if its
-//! child Senate is offline, noted as held. The call writes these itself once
-//! the event is stored. But its caller may go away between two writes, the
+//! child Senate is offline, noted as held. An unseat closes the questions to
+//! that seat and releases its aliases. The call writes these itself once the
+//! event is stored. But its caller may go away between two writes, the
 //! writer may answer too late, or a write may fail. What is left is then done
 //! as for closings (`super::closings`):
 //!
@@ -14,17 +15,24 @@
 //!   call left in its queue is stored or refused by then. An event that is
 //!   not there owes nothing. Every note has an ID derived from its event, so
 //!   the call, a retry and the task may all write it. A root that somebody
-//!   dealt with is left alone.
+//!   dealt with is left alone, and an unseat releases aliases only while it
+//!   is the current one.
 //! - **Restart.** Marks end with the process. The start finds roots without
-//!   triage in the logs ([`ServerHub::catch_up_deterministic_triage`]).
-//!   Nothing is known of a child Senate after a restart, so a missing note
-//!   that it is offline stays missing.
+//!   triage and questions to gone seats in the logs
+//!   ([`ServerHub::catch_up_deterministic_triage`]). No log says whether an
+//!   unseat keeps the aliases, so one that does not is recorded in the
+//!   registry before it is stored, until they are released. The task begins
+//!   with these records. Nothing is known of a child Senate after a restart,
+//!   so a missing note that it is offline stays missing.
 
 use std::{sync::Arc, time::Duration};
 
-use super::ServerHub;
-use crate::engine::{actors::committee::CommitteeMsg, maintenance::WorkSet};
-use crate::{CommitteeId, Event, EventId, HubError, TriagePayload};
+use super::{ServerHub, log_error};
+use crate::engine::{actors::committee::CommitteeMsg, maintenance::WorkSet, registry};
+use crate::{
+    CommitteeId, CommitteeSeatAction, CommitteeSeatChange, Event, EventId, HubError, SenatorName,
+    TriagePayload,
+};
 
 /// How long an event whose follow-up failed waits for its next turn.
 const TICK: Duration = Duration::from_secs(15);
@@ -96,25 +104,64 @@ impl ServerHub {
             .all(|e| e.seq == root.seq || TriagePayload::of(e).is_some() || e.id == park))
     }
 
+    /// Release the aliases an unseat did not keep, then forget its record.
+    pub(super) async fn release_aliases(
+        &self,
+        committee: &CommitteeId,
+        senator: &SenatorName,
+        unseat: &EventId,
+    ) -> Result<Vec<SenatorName>, HubError> {
+        let released = self
+            .remove_all_aliases_on_committee(committee, senator, unseat)
+            .await?;
+        registry::put_alias_release(self.store.as_ref(), committee, unseat, false)
+            .await
+            .map_err(log_error)?;
+        Ok(released)
+    }
+
     async fn follow_up(&self, (committee, id): &Item) -> Result<(), HubError> {
+        let store = self.store.as_ref();
         // Whatever the call left in the writer's queue is handled first.
         self.ask_writer(committee, CommitteeMsg::IsArchived).await?;
         let Some(event) = self.get_by_id(committee, id).await? else {
+            return registry::put_alias_release(store, committee, id, false)
+                .await
+                .map_err(log_error);
+        };
+        let Some(change) = CommitteeSeatChange::of(&event)
+            .filter(|change| change.action == CommitteeSeatAction::Unseat)
+        else {
+            if self.is_untouched(&event).await? {
+                self.follow_root(&event).await?;
+            }
             return Ok(());
         };
-        if self.is_untouched(&event).await? {
-            self.follow_root(&event).await?;
+        let closed = self.close_gone_seat_questions(committee).await;
+        if registry::owes_alias_release(store, committee, id)
+            .await
+            .map_err(log_error)?
+        {
+            self.release_aliases(committee, &change.senator, id).await?;
         }
-        Ok(())
+        closed.map(drop)
     }
 
-    /// Follow up what is marked, in the background: whenever something is
-    /// marked, and every [`TICK`] while a follow-up fails. With nothing
-    /// owed the task is parked.
+    /// Follow up what is marked, in the background: once at start, with what
+    /// the registry says is owed, then whenever something is marked, and every
+    /// [`TICK`] while a follow-up fails. With nothing owed the task is
+    /// parked.
     pub(super) fn start_follow_ups(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let hub = self.clone();
         tokio::spawn(async move {
             let marked = &hub.follow_ups.0;
+            loop {
+                match registry::alias_releases(hub.store.as_ref()).await {
+                    Ok(owed) => break owed.iter().for_each(|item| marked.mark(item)),
+                    Err(error) => tracing::warn!(%error, "reading which aliases to release"),
+                }
+                tokio::time::sleep(TICK).await;
+            }
             loop {
                 marked.ready().await;
                 let mut again = Vec::new();

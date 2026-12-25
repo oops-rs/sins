@@ -2545,6 +2545,14 @@ impl ServerHub {
         change: CommitteeSeatChange,
         request: crate::api::SetCommitteeSeat,
     ) -> Result<CommitteeSeatInfo, HubError> {
+        let unseat = request.action == crate::CommitteeSeatAction::Unseat;
+        let release = unseat && !request.keep_alias;
+        let owed = unseat.then(|| self.owed(committee, &request.id));
+        if release && self.new_seat_request(committee, &change, &request).await? {
+            registry::put_alias_release(self.store.as_ref(), committee, &request.id, true)
+                .await
+                .map_err(log_error)?;
+        }
         let (mut info, fresh) = self
             .ask_writer(committee, |reply| CommitteeMsg::SetSeat {
                 change: change.clone(),
@@ -2554,21 +2562,26 @@ impl ServerHub {
             })
             .await?
             .map_err(log_error)?;
-        if !info.duplicate {
-            if info.action == crate::CommitteeSeatAction::Join {
-                self.name_session(committee, &info.senator, None).await;
-                if fresh {
-                    let _ = self.joins.send((committee.clone(), info.senator.clone()));
-                }
-            } else if let Err(error) = self.close_gone_seat_questions(committee).await {
-                tracing::warn!(%committee, %error, "closing gone seat questions on unseat failed");
+        if !info.duplicate && !unseat {
+            self.name_session(committee, &info.senator, None).await;
+            if fresh {
+                let _ = self.joins.send((committee.clone(), info.senator.clone()));
             }
         }
-        // A lost commit acknowledgement can leave the original cleanup pending.
-        if request.action == crate::CommitteeSeatAction::Unseat && !request.keep_alias {
-            info.removed_aliases = self
-                .remove_all_aliases_on_committee(committee, &info.senator, &request.id)
-                .await?;
+        // Also for a repeat: the first call may have stopped here.
+        if let Some(owed) = owed {
+            let closed = self.close_gone_seat_questions(committee).await;
+            if release {
+                info.removed_aliases = self
+                    .release_aliases(committee, &info.senator, &request.id)
+                    .await?;
+            }
+            match closed {
+                Ok(_) => owed.settled(),
+                Err(error) => {
+                    tracing::warn!(%committee, %error, "closing gone seat questions on unseat failed");
+                }
+            }
         }
         Ok(info)
     }

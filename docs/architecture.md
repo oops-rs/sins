@@ -47,12 +47,14 @@ has not seen, in order. So every later answer counts the event, and open streams
 get it. While the log cannot be read, requests to that committee's writer fail
 with 503. Its streams stay open.
 
-Some events are followed by more writes. A root is triaged. The call does this itself.
+Some events are followed by more writes. A root is triaged, and an unseat closes
+the questions to that seat and releases its aliases. The call does this itself.
 If its caller goes away, the writer times out or a write fails, one server task
 does the rest, and tries again every 15 seconds while it fails. A repeat of the
 call with the same event ID does it too, before it answers. Every note has an ID
 derived from its event, so it is stored once. After a restart the logs show
-which roots have no triage. See
+which roots have no triage and which questions went to a gone seat. An unseat
+that releases aliases is recorded in the registry until it has. See
 [follow-ups](../src/engine/hub/follow_ups.rs).
 
 ## Trust boundary

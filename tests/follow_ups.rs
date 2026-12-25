@@ -1,18 +1,21 @@
 #![cfg(feature = "host")]
 //! What must follow a stored event when its caller goes away or a write fails:
-//! a root is triaged. While the server runs, on a repeat and after a restart.
+//! a root is triaged, and an unseat closes the questions to the seat and frees
+//! its aliases. While the server runs, on a repeat and after a restart.
 //! Synthetic identities, an in-memory and a SQLite store.
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Value, json};
 use sins::{
-    Address, Appended, CommitteeId, Event, EventId, Kind, MirrorRef, Name, NewEvent, Principal,
-    RosterConfig, SeatedAgent, SenatorName, Seq, TriagePayload,
-    api::Heartbeat,
+    Address, Appended, CommitteeId, CommitteeSeatAction, Event, EventId, Kind, MirrorRef, Name,
+    NewEvent, Principal, RosterConfig, SeatedAgent, SenatorName, Seq, TriagePayload,
+    api::{Heartbeat, SetCommitteeSeat},
     engine::{
         ApiFailure, Server, ServerConfig, TokenConfig,
         host::{self, procedure::invoke},
-        procedure::{AppendEvent, Procedure, SendHeartbeat},
+        procedure::{
+            AppendEvent, AssignAlias, ListCommitteeAliases, Procedure, SendHeartbeat, SetSeat,
+        },
     },
     meta,
     storage::{CursorOwner, HeartbeatRecord, LogError, LogStore},
@@ -31,7 +34,7 @@ type Stored<T> = std::result::Result<T, LogError>;
 
 enum Write<'a> {
     Append(&'a NewEvent),
-    Put,
+    Put(&'a str, bool),
 }
 type Hit = Box<dyn Fn(&Write<'_>) -> bool + Send>;
 
@@ -101,7 +104,7 @@ impl LogStore for Gate {
         done
     }
     async fn put_registry(&self, key: &str, value: Option<Value>) -> Stored<()> {
-        let stop = self.check(&Write::Put)?;
+        let stop = self.check(&Write::Put(key, value.is_some()))?;
         self.pass(When::Before, stop).await;
         let done = self.inner.put_registry(key, value).await;
         self.pass(When::After, stop).await;
@@ -209,6 +212,10 @@ fn triage(w: &Write<'_>) -> bool {
 fn park(w: &Write<'_>) -> bool {
     matches!(w, Write::Append(e) if e.kind == Kind::Status)
 }
+fn aliases(w: &Write<'_>) -> bool {
+    matches!(w, Write::Put("committee-aliases", _))
+}
+
 /// Alice is the Speaker and runs `codex-worker` and `codex-next`. Bob runs `helper`.
 struct World {
     host: Option<Host>,
@@ -348,6 +355,51 @@ impl World {
     async fn triages(&self, id: &EventId) -> usize {
         let replies = self.replies(id).await;
         replies.iter().filter_map(TriagePayload::of).count()
+    }
+
+    async fn alias(&self, agent: &str, alias: &str) -> Reply<SenatorName> {
+        let set = json!({"alias": alias, "committee": "open"});
+        let set = serde_json::from_value(set).unwrap();
+        self.call("alice", AssignAlias(seat(agent), set)).await
+    }
+
+    async fn alias_of(&self, agent: &str) -> Option<String> {
+        let all = self.call("alice", ListCommitteeAliases).await.unwrap();
+        all.alias_of(&at("open"), &seat(agent))
+            .map(|a| a.to_string())
+    }
+
+    async fn change_seat(&self, change: SetCommitteeSeat) -> Reply<Vec<SenatorName>> {
+        let done = self.call("alice", SetSeat(at("open"), change)).await?;
+        Ok(done.removed_aliases)
+    }
+
+    /// What the registry says is owed.
+    async fn owed(&self) -> usize {
+        self.gate
+            .inner
+            .registry("alias-release:")
+            .await
+            .unwrap()
+            .len()
+    }
+}
+
+fn unseat(agent: &str, keep_alias: bool) -> SetCommitteeSeat {
+    SetCommitteeSeat {
+        id: EventId::new(),
+        senator: seat(agent),
+        action: CommitteeSeatAction::Unseat,
+        acted_by: None,
+        duty: None,
+        keep_alias,
+    }
+}
+
+fn join(agent: &str) -> SetCommitteeSeat {
+    SetCommitteeSeat {
+        action: CommitteeSeatAction::Join,
+        ..unseat(agent, false)
     }
 }
 
@@ -508,7 +560,7 @@ async fn a_root_for_an_offline_child_is_noted_without_its_caller() {
                 move |w: &Write<'_>| match w {
                     Write::Append(_) if last => park(w),
                     Write::Append(e) => e.id == id,
-                    Write::Put => false,
+                    Write::Put(..) => false,
                 }
             };
             w.cut(When::After, stored, w.say(ask.clone())).await;
@@ -540,6 +592,173 @@ async fn a_trigger_run_whose_caller_left_is_triaged() {
         let log = w.log().await;
         let root = log.iter().find(|e| e.meta.contains_key("trigger")).unwrap();
         soon("the triage", async || w.triages(&root.id).await == 1).await;
+        Ok(())
+    })
+    .await;
+}
+
+// ---- Unseats ----------------------------------------------------------------
+
+fn seat_change(w: &Write<'_>) -> bool {
+    matches!(w, Write::Append(e) if e.meta.contains_key(meta::COMMITTEE_SEAT))
+}
+
+fn seat_removed(w: &Write<'_>) -> bool {
+    matches!(w, Write::Append(e) if e.from == Address::Speaker && e.thread.is_some())
+}
+
+#[tokio::test]
+async fn an_unseat_whose_caller_left_frees_the_alias_and_closes_questions() {
+    on_both(async |w| {
+        w.alias("codex-worker", "builder").await?;
+        let asked = w
+            .say(event(Kind::Question, "helper", "codex-worker"))
+            .await?;
+        let before = w.replies(&asked.id).await.len();
+        let change = unseat("codex-worker", false);
+        w.cut(When::After, seat_change, w.change_seat(change.clone()))
+            .await;
+        soon("the alias", async || {
+            w.alias_of("codex-worker").await.is_none()
+        })
+        .await;
+        soon("the question", async || {
+            w.replies(&asked.id).await.len() > before
+        })
+        .await;
+        soon("the record", async || w.owed().await == 0).await;
+        w.alias("codex-next", "builder").await?;
+        // A repeat takes it from nobody.
+        assert!(w.change_seat(change).await?.is_empty());
+        assert_eq!(w.alias_of("codex-next").await.as_deref(), Some("builder"));
+        assert_eq!(w.owed().await, 0);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_repeated_unseat_closes_the_questions_the_first_did_not() {
+    on_both(async |w| {
+        let asked = w
+            .say(event(Kind::Question, "helper", "codex-worker"))
+            .await?;
+        let before = w.replies(&asked.id).await.len();
+        w.gate.fail(2, seat_removed);
+        let change = unseat("codex-worker", false);
+        w.change_seat(change.clone()).await?;
+        soon("two failures", async || w.gate.to_fail() == 0).await;
+        assert_eq!(w.replies(&asked.id).await.len(), before);
+        w.change_seat(change).await?;
+        assert_eq!(w.replies(&asked.id).await.len(), before + 1);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_alias_an_unseat_owes_is_free_after_a_restart() {
+    on_both(async |w| {
+        w.alias("codex-worker", "builder").await?;
+        w.gate.fail(usize::MAX, aliases);
+        assert!(w.change_seat(unseat("codex-worker", false)).await.is_err());
+        assert_eq!(w.alias_of("codex-worker").await.as_deref(), Some("builder"));
+        w.restart().await?;
+        soon("the alias", async || {
+            w.alias_of("codex-worker").await.is_none()
+        })
+        .await;
+        soon("the record", async || w.owed().await == 0).await;
+        w.alias("codex-next", "builder").await?;
+
+        // An alias it is given when it is back is not owed.
+        w.change_seat(join("codex-worker")).await?;
+        w.alias("codex-worker", "returning").await?;
+        w.restart().await?;
+        w.gate.fail(1, triage);
+        let sent = w.say(request().to(senator("codex-next"))).await?;
+        soon("the task's turn", async || w.triages(&sent.id).await == 1).await;
+        assert_eq!(
+            w.alias_of("codex-worker").await.as_deref(),
+            Some("returning")
+        );
+        assert_eq!(w.alias_of("codex-next").await.as_deref(), Some("builder"));
+        Ok(())
+    })
+    .await;
+}
+
+/// An unseat stored by an earlier version has no record either.
+#[tokio::test]
+async fn an_unseat_that_keeps_the_alias_keeps_it() {
+    on_both(async |w| {
+        w.alias("codex-worker", "builder").await?;
+        w.cut(
+            When::After,
+            seat_change,
+            w.change_seat(unseat("codex-worker", true)),
+        )
+        .await;
+        for _ in 0..2 {
+            w.gate.fail(1, triage);
+            let sent = w.say(request().to(senator("codex-next"))).await?;
+            soon("the task's turn", async || w.triages(&sent.id).await == 1).await;
+            assert_eq!(w.alias_of("codex-worker").await.as_deref(), Some("builder"));
+            w.restart().await?;
+        }
+        Ok(())
+    })
+    .await;
+}
+
+/// The seat is taken again before the task's turn, and perhaps given up once
+/// more, with the alias kept.
+async fn an_unseat_undone(again: bool) {
+    on_both(async |w| {
+        w.alias("codex-worker", "builder").await?;
+        w.gate.fail(usize::MAX, aliases);
+        assert!(w.change_seat(unseat("codex-worker", false)).await.is_err());
+        w.change_seat(join("codex-worker")).await?;
+        if again {
+            w.change_seat(unseat("codex-worker", true)).await?;
+        }
+        w.restart().await?;
+        soon("the record", async || w.owed().await == 0).await;
+        assert_eq!(w.alias_of("codex-worker").await.as_deref(), Some("builder"));
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_unseat_undone_since_takes_no_alias() {
+    an_unseat_undone(false).await;
+}
+
+#[tokio::test]
+async fn an_unseat_takes_no_alias_that_a_later_one_keeps() {
+    an_unseat_undone(true).await;
+}
+
+/// The record comes first, so a caller can leave with no unseat stored.
+#[tokio::test]
+async fn an_unseat_that_was_never_stored_owes_nothing() {
+    on_both(async |w| {
+        w.alias("codex-worker", "builder").await?;
+        w.gate.fail(1, seat_change);
+        assert!(w.change_seat(unseat("codex-worker", false)).await.is_err());
+        soon("the record", async || w.owed().await == 0).await;
+        assert_eq!(w.alias_of("codex-worker").await.as_deref(), Some("builder"));
+        let recorded =
+            |w: &Write<'_>| matches!(w, Write::Put(key, true) if key.starts_with("alias-release:"));
+        w.cut(
+            When::After,
+            recorded,
+            w.change_seat(unseat("codex-worker", false)),
+        )
+        .await;
+        soon("the record", async || w.owed().await == 0).await;
+        assert_eq!(w.alias_of("codex-worker").await.as_deref(), Some("builder"));
         Ok(())
     })
     .await;

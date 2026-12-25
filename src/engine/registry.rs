@@ -83,6 +83,7 @@ pub(crate) const APPEND_RECEIPT: &str = "append-receipt:";
 const INTELLIGENT_GRANT: &str = "intelligent-grant:";
 const APPOINTED_AUTHORITY: &str = "appointed-authority";
 const SECRETARY_SCOPE: &str = "secretary-scope:";
+const ALIAS_RELEASE: &str = "alias-release:";
 
 /// These records are written through the server's checked operations. A
 /// component's generic Hub storage must not grant or revoke authority.
@@ -100,6 +101,7 @@ pub(crate) fn is_privileged(key: &str) -> bool {
         "sins:federation:",
         INTELLIGENT_GRANT,
         SECRETARY_SCOPE,
+        ALIAS_RELEASE,
         "order-intake-grant:",
         "personal-id:",
         "personal-grants:",
@@ -191,6 +193,47 @@ pub(crate) async fn put_appointed_authority(
     store
         .put_registry(APPOINTED_AUTHORITY, Some(Value::Bool(on)))
         .await
+}
+
+fn alias_release(committee: &CommitteeId, unseat: &EventId) -> String {
+    format!("{ALIAS_RELEASE}{committee}:{unseat}")
+}
+
+/// Record that the event `unseat`, once stored, releases the aliases of the
+/// agent it unseats, or that this is done.
+pub(crate) async fn put_alias_release(
+    store: &dyn LogStore,
+    committee: &CommitteeId,
+    unseat: &EventId,
+    owed: bool,
+) -> Result<(), LogError> {
+    let value = owed.then(|| serde_json::json!([committee, unseat]));
+    store
+        .put_registry(&alias_release(committee, unseat), value)
+        .await
+}
+
+pub(crate) async fn owes_alias_release(
+    store: &dyn LogStore,
+    committee: &CommitteeId,
+    unseat: &EventId,
+) -> Result<bool, LogError> {
+    let key = alias_release(committee, unseat);
+    Ok(store.registry_value(&key).await?.is_some())
+}
+
+/// Every unseat that may still owe a release.
+pub(crate) async fn alias_releases(
+    store: &dyn LogStore,
+) -> Result<Vec<(CommitteeId, EventId)>, LogError> {
+    let stored = store.registry(ALIAS_RELEASE).await?.into_iter();
+    Ok(stored
+        .filter_map(|(key, value)| {
+            serde_json::from_value(value)
+                .inspect_err(|e| tracing::warn!(%key, "registry entry does not decode: {e}"))
+                .ok()
+        })
+        .collect())
 }
 
 /// The latest change of the committees one secretary covers, kept so that an
