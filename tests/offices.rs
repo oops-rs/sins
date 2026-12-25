@@ -44,6 +44,7 @@ type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Reply<T> = std::result::Result<T, ApiFailure>;
 type Stored<T> = std::result::Result<T, LogError>;
 type Hits = Box<dyn Fn(&NewEvent) -> bool + Send>;
+type Looks = Mutex<Option<usize>>;
 
 /// Forwards to a log. The next event that matches `hold` waits in the store,
 /// as with a slow disk, and is stored once told to go on. The committee's
@@ -51,8 +52,14 @@ type Hits = Box<dyn Fn(&NewEvent) -> bool + Send>;
 struct Slow {
     inner: Arc<dyn LogStore>,
     hold: Mutex<Option<Hits>>,
+    /// The last event it held.
+    written: Mutex<Option<NewEvent>>,
     /// Hold a look at the head of a log, after letting this many pass.
-    hold_look: Mutex<Option<usize>>,
+    hold_look: Looks,
+    /// The same for a look at the list of committees.
+    hold_list: Looks,
+    /// Hold the write of this registry entry.
+    hold_entry: Mutex<Option<&'static str>>,
     held: Notify,
     go_on: Notify,
 }
@@ -65,6 +72,17 @@ impl Slow {
     async fn holds(&self) {
         let held = tokio::time::timeout(Duration::from_secs(10), self.held.notified());
         held.await.expect("no such event came");
+    }
+    async fn wait(&self) {
+        self.held.notify_one();
+        self.go_on.notified().await;
+    }
+    async fn look(&self, hold: &Looks) {
+        let last = |left: &mut usize| left.checked_sub(1).map(|n| *left = n).is_none();
+        let hit = hold.lock().unwrap().take_if(last);
+        if hit.is_some() {
+            self.wait().await;
+        }
     }
 }
 
@@ -79,8 +97,8 @@ impl LogStore for Slow {
     async fn append(&self, event: NewEvent) -> Stored<Appended> {
         let hit = self.hold.lock().unwrap().take_if(|hits| hits(&event));
         if hit.is_some() {
-            self.held.notify_one();
-            self.go_on.notified().await;
+            *self.written.lock().unwrap() = Some(event.clone());
+            self.wait().await;
         }
         self.inner.append(event).await
     }
@@ -101,15 +119,11 @@ impl LogStore for Slow {
         self.inner.get_by_id(c, id).await
     }
     async fn head(&self, c: &CommitteeId) -> Stored<Seq> {
-        let last = |left: &mut usize| left.checked_sub(1).map(|n| *left = n).is_none();
-        let hit = self.hold_look.lock().unwrap().take_if(last);
-        if hit.is_some() {
-            self.held.notify_one();
-            self.go_on.notified().await;
-        }
+        self.look(&self.hold_look).await;
         self.inner.head(c).await
     }
     async fn committees(&self) -> Stored<Vec<CommitteeId>> {
+        self.look(&self.hold_list).await;
         self.inner.committees().await
     }
     async fn cursor(&self, c: &CommitteeId, o: &CursorOwner, n: &str) -> Stored<Option<Seq>> {
@@ -173,6 +187,10 @@ impl LogStore for Slow {
         self.inner.bind_registry(entries).await
     }
     async fn put_registry(&self, key: &str, value: Option<Value>) -> Stored<()> {
+        let hit = self.hold_entry.lock().unwrap().take_if(|held| *held == key);
+        if hit.is_some() {
+            self.wait().await;
+        }
         self.inner.put_registry(key, value).await
     }
 }
@@ -239,9 +257,12 @@ impl World {
         let log = Arc::new(Slow {
             inner,
             hold: Mutex::default(),
+            written: Mutex::default(),
             held: Notify::new(),
             go_on: Notify::new(),
             hold_look: Mutex::default(),
+            hold_list: Mutex::default(),
+            hold_entry: Mutex::default(),
         });
         let people = [name("alice"), name("bob")];
         let agents = AGENTS.map(|(agent, owner)| SeatedAgent::new(seat(agent), name(owner)));
@@ -346,18 +367,34 @@ impl World {
     }
 }
 
+/// Two calls came at once and the store got the other one's write first.
+/// Nothing decides which, so the case starts again.
+#[derive(Debug, thiserror::Error)]
+#[error("the second call was first")]
+struct WrongWayRound;
+
+async fn on_one(sqlite: bool, case: &impl AsyncFn(World) -> Result) -> Result {
+    for _ in 0..50 {
+        let world = World::new(sqlite).await?;
+        // The cases are deep: keep them off the test thread's stack.
+        let case = AssertUnwindSafe(Box::pin(case(world))).catch_unwind();
+        // A minute of it can pass on a stopped clock.
+        match tokio::time::timeout(Duration::from_secs(120), case).await {
+            Ok(Ok(Err(error))) if error.is::<WrongWayRound>() => {}
+            Ok(Ok(done)) => return done,
+            Err(_) => return Err("does not end".into()),
+            Ok(Err(_)) => return Err("panicked, see above".into()),
+        }
+    }
+    Err(WrongWayRound.into())
+}
+
 /// Run `case` on both kinds of store.
 async fn on_both(case: impl AsyncFn(World) -> Result) {
     let mut failed = Vec::new();
     for sqlite in [false, true] {
-        let world = World::new(sqlite).await.unwrap();
-        // The cases are deep: keep them off the test thread's stack.
-        let case = AssertUnwindSafe(Box::pin(case(world))).catch_unwind();
-        match tokio::time::timeout(Duration::from_secs(60), case).await {
-            Ok(Ok(Ok(()))) => {}
-            Ok(Ok(Err(error))) => failed.push(format!("sqlite={sqlite}: {error}")),
-            Err(_) => failed.push(format!("sqlite={sqlite}: does not end")),
-            Ok(Err(_)) => failed.push(format!("sqlite={sqlite}: panicked, see above")),
+        if let Err(error) = on_one(sqlite, &case).await {
+            failed.push(format!("sqlite={sqlite}: {error}"));
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
@@ -372,48 +409,55 @@ enum First {
 }
 
 /// The write of `first` is held by the store when its call ends. `second`
-/// came with it, so it may be past some checks by then, or comes right after
-/// (`later`). The write is stored once `second` has had time to go wrong.
+/// came with it, so it may be past some checks by then, and `with` tells the
+/// write of the first, or it comes right after (`None`). The write is stored
+/// once `second` has had time to go wrong.
 async fn overtaken<A, B>(
     w: &World,
     ends: First,
-    later: bool,
+    with: Option<fn(&NewEvent) -> bool>,
     first: impl Future<Output = A>,
     second: impl Future<Output = B>,
-) -> B {
+) -> Result<B> {
     let (mut first, mut second) = (Box::pin(first), Box::pin(second));
     tokio::select! {
         biased;
         _ = &mut first => panic!("the first call was answered"),
-        _ = &mut second, if !later => panic!("the second call was answered"),
+        _ = &mut second, if with.is_some() => panic!("the second call was answered"),
         () = w.log.holds() => {}
+    }
+    let written = w.log.written.lock().unwrap().take().unwrap();
+    if with.is_some_and(|firsts| !firsts(&written)) {
+        w.log.go_on.notify_one();
+        return Err(WrongWayRound.into());
     }
     if ends == First::TimesOut {
         tokio::time::pause();
         tokio::select! {
             _ = &mut first => {}
-            _ = &mut second, if !later => panic!("the second call was answered"),
+            _ = &mut second, if with.is_some() => panic!("the second call was answered"),
         }
         tokio::time::resume();
     }
     drop(first);
     let early = tokio::time::timeout(Duration::from_millis(100), &mut second).await;
     w.log.go_on.notify_one();
-    match early {
+    Ok(match early {
         Ok(answer) => answer,
         Err(_) => second.await,
-    }
+    })
 }
 
 /// Run `second` while `first` is held at one of its looks at the store, or
 /// after it if it looks less often.
 async fn between_looks<A, B>(
     w: &World,
+    hold: &Looks,
     looks: usize,
     first: impl Future<Output = A>,
     second: impl Future<Output = B>,
 ) -> (A, B) {
-    *w.log.hold_look.lock().unwrap() = Some(looks);
+    *hold.lock().unwrap() = Some(looks);
     let (mut first, mut second) = (Box::pin(first), Box::pin(second));
     let done = tokio::select! {
         biased;
@@ -421,7 +465,7 @@ async fn between_looks<A, B>(
         () = w.log.holds() => None,
     };
     if let Some(done) = done {
-        *w.log.hold_look.lock().unwrap() = None;
+        *hold.lock().unwrap() = None;
         return (done, second.await);
     }
     let early = tokio::time::timeout(Duration::from_millis(30), &mut second).await;
@@ -812,8 +856,8 @@ async fn an_agent_and_a_bot_do_not_get_one_name_at_once() {
         for looks in 0..8 {
             let name = format!("name-{looks}");
             let register = w.call("alice", bot(&name, &name));
-            let (bot, agent) =
-                between_looks(&w, looks, register, w.call("bob", alias("open", &name))).await;
+            let take = w.call("bob", alias("open", &name));
+            let (bot, agent) = between_looks(&w, &w.log.hold_look, looks, register, take).await;
             assert!(bot.is_ok() != agent.is_ok(), "{looks}: {bot:?} {agent:?}");
         }
         w.stop().await
@@ -830,11 +874,11 @@ async fn a_bot_whose_caller_left_keeps_its_name() {
         let taken = overtaken(
             &w,
             First::Leaves,
-            true,
+            None,
             register,
             w.call("bob", alias("open", "helper")),
         )
-        .await;
+        .await?;
         assert!(taken.is_err(), "the bot has that name");
         w.stop().await
     })
@@ -928,7 +972,7 @@ async fn nobody_gets_in_while_a_stream_is_opened() {
         on_both(async |w| {
             w.policy("ios", json!({"max_seats_per_owner": 1})).await?;
             let (one, two) = (w.take(Way::Stream, "scout"), w.take(Way::Stream, "ranger"));
-            let (one, two) = between_looks(&w, looks, one, two).await;
+            let (one, two) = between_looks(&w, &w.log.hold_look, looks, one, two).await;
             assert!(one.is_ok() != two.is_ok(), "{looks}: {one:?} {two:?}");
             w.stop().await
         })
@@ -943,10 +987,9 @@ async fn a_seat_that_is_still_being_stored_takes_its_place() {
         w.policy("ios", json!({"max_seats_per_owner": 1})).await?;
         w.log.hold(|e| e.meta.contains_key(meta::COMMITTEE_SEAT));
         let (one, two) = (w.take(Way::Join, "scout"), w.take(Way::Join, "ranger"));
-        assert_eq!(
-            status(overtaken(&w, First::Leaves, false, one, two).await),
-            Some(409)
-        );
+        let scouts = |e: &NewEvent| tells(e, meta::COMMITTEE_SEAT, "\"scout\"");
+        let two = overtaken(&w, First::Leaves, Some(scouts), one, two).await?;
+        assert_eq!(status(two), Some(409));
         w.stop().await
     })
     .await;
@@ -1029,6 +1072,12 @@ impl World {
     }
 }
 
+/// Whether the entry `key` of an event contains `what`, as JSON.
+fn tells(event: &NewEvent, key: &str, what: &str) -> bool {
+    let entry = event.meta.get(key);
+    entry.is_some_and(|entry| entry.to_string().contains(what))
+}
+
 fn an_order(event: &NewEvent) -> bool {
     event.meta.contains_key(meta::STANDING_ORDER)
 }
@@ -1049,7 +1098,8 @@ async fn a_revoked_order_stays_revoked(w: World, ends: First) -> Result {
         w.log.hold(an_order);
         let revoke = w.order(embedded, OrderStateChange::Revoke);
         let pause = w.order(embedded, OrderStateChange::Pause);
-        let paused = overtaken(&w, ends, false, revoke, pause).await;
+        let revokes = |e: &NewEvent| tells(e, meta::STANDING_ORDER, "\"revoked\"");
+        let paused = overtaken(&w, ends, Some(revokes), revoke, pause).await?;
         assert!(paused.is_err(), "embedded: {embedded}");
         assert!(w.order(embedded, OrderStateChange::Resume).await.is_err());
     }
@@ -1066,8 +1116,8 @@ async fn a_revoked_order_stays_revoked_when_its_caller_left() {
 /// In memory alone: the clock is stopped, which a file does not wait for.
 #[tokio::test]
 async fn a_revoked_order_stays_revoked_when_its_call_timed_out() -> Result {
-    let w = World::new(false).await?;
-    Box::pin(a_revoked_order_stays_revoked(w, First::TimesOut)).await
+    let case = async |w| a_revoked_order_stays_revoked(w, First::TimesOut).await;
+    on_one(false, &case).await
 }
 
 #[tokio::test]
@@ -1075,7 +1125,9 @@ async fn two_approvals_give_an_order_two_revisions() {
     on_both(async |w| {
         let (one, two) = (w.propose("one").await?, w.propose("two").await?);
         w.log.hold(an_order);
-        overtaken(&w, First::Leaves, false, w.accept(&one), w.accept(&two)).await?;
+        let ones = |e: &NewEvent| tells(e, meta::STANDING_ORDER, "\"prompt\":\"one\"");
+        let (one, two) = (w.accept(&one), w.accept(&two));
+        overtaken(&w, First::Leaves, Some(ones), one, two).await??;
         let expected = states(&[(1, "Active"), (2, "Active")]);
         assert_eq!(w.stored_orders().await?, expected);
         w.stop().await
@@ -1091,7 +1143,9 @@ async fn a_revocation_ends_the_revision_that_was_on_its_way() {
         let two = w.propose("two").await?;
         w.log.hold(an_order);
         let revoke = w.order(false, OrderStateChange::Revoke);
-        let revoked = overtaken(&w, First::Leaves, false, w.accept(&two), revoke).await?;
+        let twos = |e: &NewEvent| tells(e, meta::STANDING_ORDER, "\"prompt\":\"two\"");
+        let accept = w.accept(&two);
+        let revoked = overtaken(&w, First::Leaves, Some(twos), accept, revoke).await??;
         assert_eq!(revoked.revision, 2);
         let last = w.admin.orders(&at("ios")).await?;
         let last = serde_json::to_value(&last)?;
@@ -1204,7 +1258,7 @@ impl World {
 async fn a_delivery_comes_before_the_end(w: World, ends: First) -> Result {
     w.mandate().await?;
     w.log.hold(|e| e.meta.contains_key(meta::EXECUTION_AUTH));
-    let dissolved = overtaken(&w, ends, true, w.across(Kind::Request), w.dissolve()).await?;
+    let dissolved = overtaken(&w, ends, None, w.across(Kind::Request), w.dissolve()).await??;
     assert_eq!(dissolved["status"], "dissolved");
     assert_eq!(dissolved.get("owed"), None);
     let (delivered, ended) = (w.delivered().await?, w.ended().await?.unwrap());
