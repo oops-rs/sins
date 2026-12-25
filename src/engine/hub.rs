@@ -2331,23 +2331,25 @@ impl ServerHub {
         committee: &CommitteeId,
         caller_committee: Option<&CommitteeId>,
     ) -> Result<bool, HubError> {
+        let seen = self.visibility_to(person, committee, caller_committee);
+        Ok(seen.await?.is_some())
+    }
+
+    /// The visibility of `committee` that lets `person` read it, or nothing.
+    pub(crate) async fn visibility_to(
+        &self,
+        person: &Name,
+        committee: &CommitteeId,
+        caller_committee: Option<&CommitteeId>,
+    ) -> Result<Option<crate::api::CommitteeVisibilityInfo>, HubError> {
         if !self.roster_now().can_read_committee(person, committee) {
-            return Ok(false);
+            return Ok(None);
         }
         let vis = self.committee_visibility(committee).await?;
-        if !vis.private {
-            return Ok(true);
-        }
-        let person_allowed = vis.members.contains(person) || vis.owner.as_ref() == Some(person);
-        if !person_allowed {
-            return Ok(false);
-        }
-        if let Some(caller) = caller_committee
-            && caller != committee
-        {
-            return Ok(false);
-        }
-        Ok(true)
+        let allowed = !vis.private
+            || (vis.members.contains(person) || vis.owner.as_ref() == Some(person))
+                && caller_committee.is_none_or(|caller| caller == committee);
+        Ok(allowed.then_some(vis))
     }
 
     /// Current seat admission & duplicate-duty policy for `committee`, combining
