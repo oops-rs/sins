@@ -97,6 +97,9 @@ async fn decided_by(
 /// with the same ID to resume; the server also resumes when it starts. Once a
 /// later change is stored, an earlier ID is refused.
 ///
+/// A change that names a committee whose writer does not answer is refused
+/// with 503, and nothing is stored. Send it again with the same ID.
+///
 /// With [`SetSecretaryScope::expected`], a change decided on a state that is gone
 /// is refused when it first arrives, and nothing is written.
 ///

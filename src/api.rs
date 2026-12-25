@@ -361,8 +361,10 @@ pub struct SecretaryScope {
     /// The latest change asked for.
     pub change: crate::EventId,
     pub committees: Vec<(CommitteeId, crate::SecretaryAppointment)>,
-    /// Committees that have not recorded that change yet. Until one that
-    /// loses the secretary leaves this list, it still acts there.
+    /// Committees that have not recorded that change yet, or have not
+    /// answered. Until one that loses the secretary leaves this list, the
+    /// secretary may still act there. A completed change can list a removal:
+    /// an appointment that it does not name. Repeat the change to end it.
     pub pending: Vec<PendingScope>,
     /// Chairs it appointed on committees it no longer covers. They stay in
     /// office until the Speaker or another secretary replaces them.

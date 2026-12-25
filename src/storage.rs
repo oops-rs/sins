@@ -71,6 +71,8 @@
 //!   [`LogStore::search`] return exactly what the scanning defaults of the
 //!   same-named `Admin` methods return; stores answer them from
 //!   an index instead of a scan.
+//! - **Order.** Once a later write has answered, a write whose caller left or
+//!   that failed is stored already or never will be. See [`LogStore`].
 //! - **Heartbeats** keep only the latest per `(committee, agent)`, the agent
 //!   by its full [`crate::SenatorName`].
 
