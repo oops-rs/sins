@@ -140,10 +140,10 @@ const UNKNOWN: Fault = Fault {
 impl From<ApiFailure> for Fault {
     fn from(e: ApiFailure) -> Self {
         match e.status() {
-            // A 400 is about this receiver too, such as an archived committee.
-            // Bad parameters never get this far: they are INVALID directly.
-            400 | 401 | 403 | 404 => DENIED,
+            401 | 403 | 404 => DENIED,
             409 => CONFLICT,
+            // Includes a 400. Bad parameters are INVALID before they get here.
+            // What is left is a store that stops, before or after a commit.
             _ => UNKNOWN,
         }
     }
@@ -366,14 +366,17 @@ impl Call {
                     self.endpoint.permit.clone(),
                 )
                 .await;
-                if let Err(e) = result
-                    && e.status() != 409
-                {
-                    return Err(e.into());
-                }
-                // A simultaneous submission may have won. Recover its ID only
-                // after comparing the immutable route and original request.
+                // A simultaneous submission may have won, or this one failed
+                // after its commit. Recover its ID only after comparing the
+                // immutable route and original request.
                 saved = get().await?;
+                match result {
+                    // Nothing is stored: this receiver refused, for example
+                    // because the committee is archived.
+                    Err(e) if e.status() == 400 && saved.is_none() => return Err(DENIED),
+                    Err(e) if !matches!(e.status(), 400 | 409) => return Err(e.into()),
+                    _ => {}
+                }
             }
             Some((req.request_id, intent))
         } else {
