@@ -621,3 +621,34 @@ async fn an_open_room_invites_nobody_outside_its_conveners_committees() {
     })
     .await;
 }
+
+// ---- Routed messages --------------------------------------------------------
+
+#[tokio::test]
+async fn an_intended_seat_does_not_take_a_person_out_of_their_committees() {
+    on_both(async |w: World| {
+        let direct = w.say("carol", note("other", "carol", "direct")).await;
+        assert_eq!(direct.unwrap_err().status(), 403);
+        let routed = |from: &str, to: &str, kind: Kind| {
+            let mut event = note("open", from, "ROUTED");
+            event.kind = kind;
+            event.with_meta(meta::INTENDED, json!(to))
+        };
+        let before = w.events("other").await.len();
+        for kind in [Kind::Note, Kind::Decision] {
+            let refused = w.say("carol", routed("carol", "other::chair", kind)).await;
+            assert_eq!(refused.unwrap_err().status(), 403);
+        }
+        assert_eq!(w.events("other").await.len(), before);
+        // A private committee is still one nobody knows.
+        let hidden = routed("carol", "payroll::chair", Kind::Note);
+        assert_eq!(w.say("carol", hidden).await.unwrap_err().status(), 404);
+
+        let here = routed("carol", "open::chair", Kind::Note);
+        assert_eq!(w.say("carol", here).await?.committee, at("open"));
+        let there = routed("bob", "other::chair", Kind::Note);
+        assert_eq!(w.say("bob", there).await?.committee, at("other"));
+        Ok(())
+    })
+    .await;
+}

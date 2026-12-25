@@ -223,7 +223,9 @@ pub(in crate::engine) async fn append_inner(
         receipt.service_dispatch = Some((service, chair));
     }
     let appended = receipt
-        .scope(routing::append_routed(state, &roster, sender, event))
+        .scope(routing::append_intended(
+            state, person, &roster, sender, event,
+        ))
         .await?;
     if action_outcome {
         // A verified terminal receipt: remember the outcome now. The order
