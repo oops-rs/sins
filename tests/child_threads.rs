@@ -528,6 +528,9 @@ async fn a_private_committee_writes_to_no_child() {
         let north = office("north", "ledger");
         let before = event(Kind::Question, person("alice"), "how far is it?").to(north.clone());
         let first = w.append("alice", before.clone()).await?;
+        let meant = event(Kind::Question, person("alice"), "and there?")
+            .with_meta(meta::INTENDED, json!("north::ledger::speaker"));
+        let meant_first = w.append("alice", meant.clone()).await?;
         let set = async |private| {
             let change = SetCommitteeVisibility {
                 private,
@@ -557,9 +560,11 @@ async fn a_private_committee_writes_to_no_child() {
             );
         }
         // Whoever lost the reply from before still gets it.
-        let again = w.append("alice", before).await?;
-        assert!(again.duplicate);
-        assert_eq!(again.event, first.event);
+        for (sent, first) in [(before, &first), (meant, &meant_first)] {
+            let again = w.append("alice", sent).await?;
+            assert!(again.duplicate);
+            assert_eq!(again.event, first.event);
+        }
         // Its members go on among themselves, and a child after it is public.
         let own = event(Kind::Note, person("alice"), "for us").in_thread(first.event.seq);
         w.say("alice", own.to(person("bob"))).await?;

@@ -124,20 +124,27 @@ pub(crate) async fn check_children_addressed(
         }
         addressed = true;
     }
-    if addressed && state.hub.is_committee_private(&event.committee).await? {
-        // One stored before may be a retry: the append judges it.
-        let stored = state.hub.get_by_id(&event.committee, &event.id).await?;
-        if stored.is_none() {
-            return Err(private_to_child());
-        }
+    if addressed {
+        check_child_reach(state, event).await?;
     }
     Ok(())
 }
 
-fn private_to_child() -> ApiFailure {
-    ApiFailure::forbidden(
-        "private committees cannot communicate with other committees or child Senates",
-    )
+/// Nothing said on a private committee goes to a child Senate. A message
+/// stored before may be a retry: the append judges it.
+async fn check_child_reach(state: &Context, event: &NewEvent) -> Result<(), ApiFailure> {
+    if state.hub.is_committee_private(&event.committee).await?
+        && state
+            .hub
+            .get_by_id(&event.committee, &event.id)
+            .await?
+            .is_none()
+    {
+        return Err(ApiFailure::forbidden(
+            "private committees cannot communicate with other committees or child Senates",
+        ));
+    }
+    Ok(())
 }
 
 /// The child Senate registered here that `locator` names, if any:
@@ -219,9 +226,7 @@ pub(crate) async fn append_intended(
     };
 
     if let Some(child) = child_named(state, &path, &intended) {
-        if state.hub.is_committee_private(&event.committee).await? {
-            return Err(private_to_child());
-        }
+        check_child_reach(state, &event).await?;
         let committee = intended
             .committee()
             .cloned()
@@ -365,11 +370,12 @@ async fn append_local(
     let event = put_to_pick(state, roster, event).await?;
     if event.kind == Kind::Request {
         // Again: `meta.intended`, an alias or `senator::*` may stand for the
-        // sender. A secretary that its own text mentions is not meant.
-        let named = NewEvent {
-            body: String::new(),
-            ..event.clone()
-        };
+        // sender. A secretary that its own text mentions is not meant, unless
+        // the request goes to nobody else.
+        let mut named = event.clone();
+        if !named.to.is_empty() {
+            named.body.clear();
+        }
         // Boxed: every append would carry its size otherwise.
         let to = Box::pin(state.hub.stored_recipients(named)).await?;
         super::append::check_self_request(state, &event, &to).await?;

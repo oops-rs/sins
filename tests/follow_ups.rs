@@ -14,13 +14,17 @@ use sins::{
     api::{Heartbeat, SetCommitteeSeat},
     engine::{
         ApiFailure, Server, ServerConfig, TokenConfig,
-        host::{self, procedure::invoke},
+        host::{self, ops::secretary_work, procedure::invoke},
         procedure::{
             AppendEvent, AssignAlias, ListCommitteeAliases, Procedure, PutChair, ReadEvents,
             ReplaceSecretaries, ResolveName, SendHeartbeat, SetSeat, SetVisibility,
         },
     },
     meta,
+    secretary_work::{
+        IntelligentTaskKind, IntelligentTaskSubmission, SecretaryWorkOp, SecretaryWorkReply,
+        SecretaryWorkRequest,
+    },
     storage::{CursorOwner, HeartbeatRecord, LogError, LogStore},
     trigger::Admin,
 };
@@ -40,6 +44,12 @@ enum Write<'a> {
     Put(&'a str, bool),
     Read(&'a CommitteeId),
 }
+/// What becomes of the writer whose event was stored without an answer.
+#[derive(Clone, Copy, PartialEq)]
+enum Lost {
+    Error,
+    Panic,
+}
 type Hit = Box<dyn Fn(&Write<'_>) -> bool + Send>;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -56,7 +66,7 @@ struct Gate {
     held: Notify,
     go_on: Notify,
     fail: Mutex<Option<(usize, Hit)>>,
-    lose: Mutex<Option<Hit>>,
+    lose: Mutex<Option<(Lost, Hit)>>,
 }
 
 impl Gate {
@@ -75,8 +85,8 @@ impl Gate {
     }
     /// The next event that matches is stored, but its answer is an error. From
     /// then on its log cannot be read, until `fail` is taken back.
-    fn lose(&self, hit: impl Fn(&Write<'_>) -> bool + Send + 'static) {
-        *self.lose.lock().unwrap() = Some(Box::new(hit));
+    fn lose(&self, how: Lost, hit: impl Fn(&Write<'_>) -> bool + Send + 'static) {
+        *self.lose.lock().unwrap() = Some((how, Box::new(hit)));
     }
     /// How many of the writes to fail have not come yet.
     fn to_fail(&self) -> usize {
@@ -109,18 +119,19 @@ impl Gate {
 impl LogStore for Gate {
     async fn append(&self, event: NewEvent) -> Stored<Appended> {
         let stop = self.check(&Write::Append(&event))?;
-        let lose = |hit: &mut Hit| hit(&Write::Append(&event));
-        let lost = self.lose.lock().unwrap().take_if(lose).is_some();
+        let lose = |(_, hit): &mut (Lost, Hit)| hit(&Write::Append(&event));
+        let lost = self.lose.lock().unwrap().take_if(lose).map(|(how, _)| how);
         self.pass(When::Before, stop).await;
         let committee = event.committee.clone();
         let done = self.inner.append(event).await;
         self.pass(When::After, stop).await;
-        if lost {
+        if let Some(how) = lost {
             done?;
             self.fail(
                 usize::MAX,
                 move |w| matches!(w, Write::Read(c) if **c == committee),
             );
+            assert!(how != Lost::Panic, "injected");
             return Err(LogError::Task("injected".into()));
         }
         done
@@ -293,6 +304,8 @@ impl World {
         config.owners = vec![name("alice")];
         config.triggers = serde_json::from_value(json!({"schedules": [{"name": "sweep",
             "committee": "open", "to": "senator::codex-worker", "kind": "request",
+            "prompt": "look", "cron": "0 0 1 1 *", "timezone": "UTC"}, {"name": "tidy",
+            "committee": "web", "to": "senator::codex-worker", "kind": "request",
             "prompt": "look", "cron": "0 0 1 1 *", "timezone": "UTC"}]}))?;
         let host = host::launch(
             Server::builder(config, self.gate.clone()),
@@ -1021,6 +1034,37 @@ async fn a_message_does_not_wait_for_the_office() {
     .await;
 }
 
+/// The office's log cannot be read. Only a message that calls the secretary
+/// needs it, under any name.
+#[tokio::test]
+async fn a_message_is_stored_while_the_office_cannot_be_read() {
+    on_both(async |w| {
+        w.with_secretary().await?;
+        w.gate.lose(
+            Lost::Error,
+            |w| matches!(w, Write::Append(e) if e.committee == at("office")),
+        );
+        assert!(w.say(noted("office", "lost")).await.is_err());
+        w.say(noted("open", "hi")).await?;
+        w.say(event(Kind::Question, "bob", "codex-next")).await?;
+        let mut direct = noted("open", "to its own name");
+        direct.to = vec![senator("codex-worker")];
+        let mention = noted("open", "@secretary help");
+        for ask in [&direct, &mention] {
+            let failed = w.say(ask.clone()).await.unwrap_err();
+            assert_eq!(failed.status(), 503, "{failed:?}");
+        }
+        *w.gate.fail.lock().unwrap() = None;
+        for ask in [direct, mention] {
+            let stored = w.say(ask).await?;
+            assert_eq!(stored.to, [senator("codex-worker")]);
+            assert!(w.office().await.contains(&stored.body), "{stored:?}");
+        }
+        Ok(())
+    })
+    .await;
+}
+
 /// The secretary was called from `other` and from `open`, and `other` is busy.
 #[tokio::test]
 async fn the_office_log_does_not_wait_for_where_the_secretary_was_called() {
@@ -1055,42 +1099,113 @@ async fn the_list_of_triggers_waits_for_no_committee() {
 }
 
 /// Alice's change was stored, but neither she nor the committee's writer could
-/// learn of it. Until the writer has read its log, nobody is told what it said
-/// before.
+/// learn of it, also when that writer failed. Until the log has been read,
+/// nobody is told what the writer said before.
 #[tokio::test]
 async fn a_committee_whose_writer_missed_a_change_is_not_taken_for_public() {
-    on_both(async |w| {
-        w.say(noted("open", "hello")).await?;
-        let h = w.host.as_ref().unwrap();
-        let bob = h.managed[&name("bob")].identify(&h.requests)?;
-        let seen = async || {
-            let rows = h.requests.clone().manage_trigger(Admin::List, &bob).await?;
-            Reply::Ok(rows.as_array().unwrap().len())
-        };
-        assert_eq!(seen().await?, 1);
+    for how in [Lost::Error, Lost::Panic] {
+        on_both(async |w| {
+            w.say(noted("open", "hello")).await?;
+            let h = w.host.as_ref().unwrap();
+            let bob = h.managed[&name("bob")].identify(&h.requests)?;
+            let seen = async || {
+                let rows = h.requests.clone().manage_trigger(Admin::List, &bob).await?;
+                let rows = rows.as_array().unwrap().iter();
+                Reply::Ok(rows.map(|r| r["name"].clone()).collect::<Vec<_>>())
+            };
+            assert_eq!(seen().await?, ["sweep", "tidy"]);
 
-        w.gate.lose(
-            |w| matches!(w, Write::Append(e) if e.meta.contains_key(meta::COMMITTEE_VISIBILITY)),
-        );
-        let hide = json!({"private": true, "members": [], "id": EventId::new()});
-        let hide = SetVisibility(at("open"), serde_json::from_value(hide)?);
-        assert!(w.call("alice", hide).await.is_err());
-        let unknown = seen().await;
-        assert!(unknown.is_err(), "{unknown:?}");
-        *w.gate.fail.lock().unwrap() = None;
-        assert_eq!(seen().await?, 0);
+            w.gate.lose(
+                how,
+                |w| matches!(w, Write::Append(e) if e.meta.contains_key(meta::COMMITTEE_VISIBILITY)),
+            );
+            let hide = json!({"private": true, "members": [], "id": EventId::new()});
+            let hide = SetVisibility(at("open"), serde_json::from_value(hide)?);
+            assert!(w.call("alice", hide).await.is_err());
+            // Nobody can say who may see that one.
+            assert_eq!(seen().await?, ["tidy"]);
+            *w.gate.fail.lock().unwrap() = None;
+            assert_eq!(seen().await?, ["tidy"]);
+            let page = json!({"after": 0});
+            let page = ReadEvents(at("open"), serde_json::from_value(page)?);
+            assert_eq!(w.call("bob", page).await.unwrap_err().status(), 404);
 
-        // The writer has said it again: nobody waits for it.
-        let slow = slow("slow");
-        let say = event(Kind::Note, "alice", "alice");
-        let say = w.say(NewEvent {
-            body: "slow".into(),
-            ..say
-        });
-        assert_eq!(w.during(slow, say, seen()).await?, 0);
-        Ok(())
-    })
-    .await;
+            // The writer has said it again: nobody waits for it.
+            let say = event(Kind::Note, "alice", "alice");
+            let say = w.say(NewEvent {
+                body: "slow".into(),
+                ..say
+            });
+            assert_eq!(w.during(slow("slow"), say, seen()).await?, ["tidy"]);
+            Ok(())
+        })
+        .await;
+    }
+}
+
+// ---- A child Senate that is offline -----------------------------------------
+
+/// The office answers for it. On a committee that is private by then, the
+/// answer is for the person who asked, and does not go to the child.
+#[tokio::test]
+async fn an_answer_for_an_offline_child_stays_on_a_private_committee() {
+    for private in [false, true] {
+        on_both(async |w| {
+            let lab: Address = "lab::open::speaker".parse()?;
+            let mut ask = event(Kind::Question, "bob", "bob");
+            ask.to = vec![lab.clone()];
+            let asked = w.say(ask).await?.seq;
+            let set =
+                json!({"private": private, "members": ["alice", "bob"], "id": EventId::new()});
+            let set = SetVisibility(at("open"), serde_json::from_value(set)?);
+            if private {
+                w.call("alice", set).await?;
+            }
+            let work = async |operation| {
+                let h = w.host.as_ref().unwrap();
+                let alice = h.local.as_ref().unwrap().identify(&h.requests).unwrap();
+                let request = SecretaryWorkRequest {
+                    actor: seat("alice"),
+                    principal: None,
+                    operation,
+                };
+                Box::pin(secretary_work::work(h.requests.clone(), alice, Ok(request))).await
+            };
+            let list = SecretaryWorkOp::ListIntelligentTasks {
+                committee: Some(at("open")),
+                kind: Some(IntelligentTaskKind::OfflineCover),
+                include_closed: false,
+            };
+            let SecretaryWorkReply::IntelligentTasks { tasks } = work(list).await? else {
+                panic!("no list");
+            };
+            let offered = tasks.iter().find(|t| t.thread == Some(asked)).unwrap();
+            let claim = SecretaryWorkOp::ClaimIntelligentTask {
+                task: offered.id.clone(),
+                id: EventId::new(),
+                lease_secs: None,
+            };
+            let SecretaryWorkReply::IntelligentTaskSaved { task, .. } = work(claim).await? else {
+                panic!("no claim");
+            };
+            let submit = SecretaryWorkOp::SubmitIntelligentTask {
+                task: task.id.clone(),
+                id: EventId::new(),
+                attempt: task.attempts,
+                submission: IntelligentTaskSubmission::OfflineCover {
+                    answer: Some("tomorrow".into()),
+                },
+            };
+            work(submit).await?;
+            let log = w.log().await;
+            let answer = log.iter().find(|e| e.kind == Kind::Answer).unwrap();
+            let to = [vec![senator("bob")], vec![senator("bob"), lab]];
+            assert_eq!(answer.to, to[usize::from(!private)]);
+            assert!(answer.body.contains("tomorrow"));
+            Ok(())
+        })
+        .await;
+    }
 }
 
 // ---- A request to oneself ---------------------------------------------------
@@ -1120,6 +1235,14 @@ async fn a_request_to_oneself_is_refused_by_any_name() {
             let sent = w.say(ask).await.map(|e| e.to);
             let why = sent.expect_err("it was stored").to_string();
             assert!(why.contains("a request to itself"), "{to:?}: {why}");
+        }
+        // Not by a mention alone either.
+        for body in ["@secretary do it", "@office::secretary do it"] {
+            let mut ask = event(Kind::Request, "codex-worker", "helper");
+            (ask.to, ask.body) = (vec![], body.into());
+            let sent = w.say(ask).await.map(|e| e.to);
+            let why = sent.expect_err("it was stored").to_string();
+            assert!(why.contains("a request to itself"), "{body}: {why}");
         }
         for (from, to) in [("helper", "deputy"), ("codex-next", "buddy")] {
             w.say(event(Kind::Request, from, to)).await?;

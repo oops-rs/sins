@@ -1636,7 +1636,11 @@ impl ServerHub {
                     if *asker != Address::Speaker {
                         answer = answer.to(asker.clone());
                     }
-                    return commit(answer.on_behalf_of(desk.clone()).to(desk)).await;
+                    // Nothing said on a private committee goes to a child.
+                    if !self.is_committee_private(&item.committee).await? {
+                        answer = answer.to(desk.clone());
+                    }
+                    return commit(answer.on_behalf_of(desk)).await;
                 }
                 let provisional =
                     NewEvent::new(item.committee.clone(), Kind::Answer, Address::Speaker, text)

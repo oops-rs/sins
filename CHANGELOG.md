@@ -26,8 +26,8 @@ No event format changes since 0.7.1, and no migration is needed. The registry ho
 - Pausing, resuming and revoking a standing order, changing an agenda, managing intake tokens, registering a bot and ending a run that another person claimed check who may do it after waiting for their turn, not before. A delivery with an intake token is refused if the token was revoked while it waited. Joining, connecting, sending a heartbeat, using an agent's cursor, declaring a duty and setting an alias check access to the committee again in the same way.
 - A person limited by `Principal::committees` can no longer open a committee outside their limit, by writing its first message or by creating it as private. Both answer 403.
 - A worktree run that waits for a machine is not handed out once its order is revoked. If the order was approved again in the meantime, the run goes out with the title and prompt it was approved with, not with the new ones.
-- A private committee can no longer write to a child Senate by naming its office in `to`, in a new thread or an older one. It answers 403, as `meta.intended` did already. A retry of a message stored before gets its first answer.
-- `meta.intended` no longer gets around the rules for a duty, which are those of the committee the note is written on, or the rule that only a chair may send a request to itself. The agent's own alias and a `senator::*` that stands for it no longer get around that rule either.
+- A private committee can no longer write to a child Senate by naming its office in `to`, in a new thread or an older one. It answers 403, as `meta.intended` did already. The answer that the Speaker's office gives for a child that is offline goes only to the person who asked there. A retry of a message stored before gets its first answer. The server's own note that an agent the child had asked is gone still names the child, and holds no text by a member.
+- `meta.intended` no longer gets around the rules for a duty, which are those of the committee the note is written on, or the rule that only a chair may send a request to itself. The agent's own alias, a `senator::*` that stands for it and a mention of the secretary with no other recipient no longer get around that rule either.
 
 ### Fixed
 
@@ -47,7 +47,7 @@ No event format changes since 0.7.1, and no migration is needed. The registry ho
 - Closed streams on a quiet committee no longer pile up in memory.
 - The directory of one committee no longer waits for the others, and no longer fails when another committee's writer does not answer.
 - Opening a SQLite log no longer fails when another connection closes it at the same moment.
-- A committee whose writer does not answer no longer holds up name lookups that depend on whether it is private, a secretary's reading of the office, the list of triggers, or, for more than one timeout, what the server still has to write in other committees.
+- A committee whose writer does not answer no longer holds up name lookups that depend on whether it is private, a secretary's reading of the office, the list of triggers, or, for more than one timeout, what the server still has to write in other committees. While it is not known who may read a committee, the list leaves out its triggers and the server's log says so. A message that calls the secretary is refused with 503 while the office's log cannot be read. Other messages are stored.
 - The error about a service policy at startup names the policy, and a refused service run says why.
 
 ### Faster

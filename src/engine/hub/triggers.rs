@@ -324,8 +324,15 @@ impl Triggers {
                         )
                     }))
                 {
-                    if !self.hub.may_see(person, &t.committee, None).await? {
-                        continue;
+                    match self.hub.may_see(person, &t.committee, None).await {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        // One committee that cannot say who may read it does
+                        // not hide the triggers of the others.
+                        Err(error) => {
+                            tracing::warn!(trigger = %t.name, committee = %t.committee, %error, "trigger left out of the list");
+                            continue;
+                        }
                     }
                     let state = self.status(source, &t.name).await?;
                     rows.push(Row {

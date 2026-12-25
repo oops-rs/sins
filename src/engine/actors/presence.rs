@@ -176,8 +176,9 @@ impl Presence {
         self.lock().visibility.insert(info.committee.clone(), info);
     }
 
-    /// The writer missed events and cannot read them. Who wants to know has
-    /// to ask it, and it tries again first.
+    /// The writer failed, or missed events and got an error when it read them.
+    /// Who wants to know has to ask it, and it tries again first. While a store
+    /// does not answer at all, what the writer said last still counts.
     pub(crate) fn forget_visibility(&self, committee: &CommitteeId) {
         self.lock().visibility.remove(committee);
     }

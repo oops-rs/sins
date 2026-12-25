@@ -122,7 +122,23 @@ impl ServerHub {
         if [&event.committee, &office].map(|c| aliases.get(c, &alias)) == [None; 2] {
             return Ok(());
         }
+        let direct = default_secretary(&aliases, &self.roster_now())
+            .is_some_and(|worker| event.to.contains(&Address::senator(&worker)));
         drop(aliases);
+        let address = Address::senator(&alias);
+        let mut bare = event.to.contains(&address) || at_mention(&event.body, "@secretary");
+        let mut qualified = at_mention(&event.body, "@office::secretary");
+        for found in Mention::scan(&event.body) {
+            let loc = found.mention.locator();
+            if loc.senate().is_none() && loc.address() == &address {
+                bare |= loc.committee().is_none();
+                qualified |= loc.committee().is_some_and(|c| c.as_str() == OFFICE);
+            }
+        }
+        // Other messages must not depend on whether the office answers.
+        if !(bare || qualified || direct) {
+            return Ok(());
+        }
         if self.known_visibility(&event.committee).await?.private {
             return Ok(());
         }
@@ -136,16 +152,6 @@ impl ServerHub {
         let default = default_secretary(&aliases, &roster).filter(|_| office);
         if local.is_none() && default.is_none() {
             return Ok(());
-        }
-        let address = Address::senator(&alias);
-        let mut bare = event.to.contains(&address) || at_mention(&event.body, "@secretary");
-        let mut qualified = at_mention(&event.body, "@office::secretary");
-        for found in Mention::scan(&event.body) {
-            let loc = found.mention.locator();
-            if loc.senate().is_none() && loc.address() == &address {
-                bare |= loc.committee().is_none();
-                qualified |= loc.committee().is_some_and(|c| c.as_str() == OFFICE);
-            }
         }
         if bare && let Some(target) = local.or(default.as_ref()) {
             let recipient = Address::senator(target);
