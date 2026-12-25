@@ -1,0 +1,546 @@
+#![cfg(feature = "host")]
+//! What must follow a stored event when its caller goes away or a write fails:
+//! a root is triaged. While the server runs, on a repeat and after a restart.
+//! Synthetic identities, an in-memory and a SQLite store.
+use async_trait::async_trait;
+use chrono::{DateTime, TimeDelta, Utc};
+use serde_json::{Value, json};
+use sins::{
+    Address, Appended, CommitteeId, Event, EventId, Kind, MirrorRef, Name, NewEvent, Principal,
+    RosterConfig, SeatedAgent, SenatorName, Seq, TriagePayload,
+    api::Heartbeat,
+    engine::{
+        ApiFailure, Server, ServerConfig, TokenConfig,
+        host::{self, procedure::invoke},
+        procedure::{AppendEvent, Procedure, SendHeartbeat},
+    },
+    meta,
+    storage::{CursorOwner, HeartbeatRecord, LogError, LogStore},
+    trigger::Admin,
+};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::Notify;
+
+type Host = host::Hosted<(), ()>;
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+type Reply<T> = std::result::Result<T, ApiFailure>;
+type Stored<T> = std::result::Result<T, LogError>;
+
+enum Write<'a> {
+    Append(&'a NewEvent),
+    Put,
+}
+type Hit = Box<dyn Fn(&Write<'_>) -> bool + Send>;
+
+#[derive(Clone, Copy, PartialEq)]
+enum When {
+    Before,
+    After,
+}
+
+/// Forwards to a store. It can stop once, before or after a chosen write, and
+/// fail the next writes of a kind.
+struct Gate {
+    inner: Arc<dyn LogStore>,
+    hold: Mutex<Option<(When, Hit)>>,
+    held: Notify,
+    go_on: Notify,
+    fail: Mutex<Option<(usize, Hit)>>,
+}
+
+impl Gate {
+    fn over(inner: Arc<dyn LogStore>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            hold: Mutex::default(),
+            held: Notify::new(),
+            go_on: Notify::new(),
+            fail: Mutex::default(),
+        })
+    }
+    fn fail(&self, times: usize, hit: impl Fn(&Write<'_>) -> bool + Send + 'static) {
+        *self.fail.lock().unwrap() = Some((times, Box::new(hit)));
+    }
+    /// How many of the writes to fail have not come yet.
+    fn to_fail(&self) -> usize {
+        self.fail.lock().unwrap().as_ref().map_or(0, |(n, _)| *n)
+    }
+    fn check(&self, write: &Write<'_>) -> Stored<Option<When>> {
+        if let Some((left, hit)) = self.fail.lock().unwrap().as_mut()
+            && *left > 0
+            && hit(write)
+        {
+            *left -= 1;
+            return Err(LogError::Task("injected".into()));
+        }
+        Ok(self
+            .hold
+            .lock()
+            .unwrap()
+            .take_if(|(_, hit)| hit(write))
+            .map(|(when, _)| when))
+    }
+    async fn pass(&self, now: When, stop: Option<When>) {
+        if stop == Some(now) {
+            self.held.notify_one();
+            self.go_on.notified().await;
+        }
+    }
+}
+
+#[async_trait]
+impl LogStore for Gate {
+    async fn append(&self, event: NewEvent) -> Stored<Appended> {
+        let stop = self.check(&Write::Append(&event))?;
+        self.pass(When::Before, stop).await;
+        let done = self.inner.append(event).await;
+        self.pass(When::After, stop).await;
+        done
+    }
+    async fn put_registry(&self, key: &str, value: Option<Value>) -> Stored<()> {
+        let stop = self.check(&Write::Put)?;
+        self.pass(When::Before, stop).await;
+        let done = self.inner.put_registry(key, value).await;
+        self.pass(When::After, stop).await;
+        done
+    }
+    async fn append_bound(&self, e: NewEvent, b: &[(String, Value)]) -> Stored<Option<Appended>> {
+        self.inner.append_bound(e, b).await
+    }
+    async fn insert_registry(&self, key: &str, value: Value) -> Stored<bool> {
+        self.inner.insert_registry(key, value).await
+    }
+    async fn bind_registry(&self, entries: &[(String, Value)]) -> Stored<bool> {
+        self.inner.bind_registry(entries).await
+    }
+    async fn registry(&self, prefix: &str) -> Stored<Vec<(String, Value)>> {
+        self.inner.registry(prefix).await
+    }
+    async fn registry_value(&self, key: &str) -> Stored<Option<Value>> {
+        self.inner.registry_value(key).await
+    }
+    async fn read(&self, c: &CommitteeId, after: Seq, limit: usize) -> Stored<Vec<Event>> {
+        self.inner.read(c, after, limit).await
+    }
+    async fn get(&self, c: &CommitteeId, seq: Seq) -> Stored<Option<Event>> {
+        self.inner.get(c, seq).await
+    }
+    async fn get_by_id(&self, c: &CommitteeId, id: &EventId) -> Stored<Option<Event>> {
+        self.inner.get_by_id(c, id).await
+    }
+    async fn head(&self, c: &CommitteeId) -> Stored<Seq> {
+        self.inner.head(c).await
+    }
+    async fn committees(&self) -> Stored<Vec<CommitteeId>> {
+        self.inner.committees().await
+    }
+    async fn cursor(&self, c: &CommitteeId, o: &CursorOwner, n: &str) -> Stored<Option<Seq>> {
+        self.inner.cursor(c, o, n).await
+    }
+    async fn set_cursor(&self, c: &CommitteeId, o: &CursorOwner, n: &str, s: Seq) -> Stored<()> {
+        self.inner.set_cursor(c, o, n, s).await
+    }
+    async fn epoch(&self) -> Stored<String> {
+        self.inner.epoch().await
+    }
+    async fn thread(&self, c: &CommitteeId, root: Seq) -> Stored<Vec<Event>> {
+        self.inner.thread(c, root).await
+    }
+    async fn bindings(&self) -> Stored<Vec<Event>> {
+        self.inner.bindings().await
+    }
+    async fn search(&self, c: &CommitteeId, query: &str, limit: usize) -> Stored<Vec<Event>> {
+        self.inner.search(c, query, limit).await
+    }
+    async fn put_mirror(&self, mirror: MirrorRef) -> Stored<()> {
+        self.inner.put_mirror(mirror).await
+    }
+    async fn mirrors_of_seq(&self, c: &CommitteeId, s: Seq, p: &str) -> Stored<Vec<MirrorRef>> {
+        self.inner.mirrors_of_seq(c, s, p).await
+    }
+    async fn mirror_of_message(&self, p: &str, id: &str) -> Stored<Option<MirrorRef>> {
+        self.inner.mirror_of_message(p, id).await
+    }
+    async fn record_heartbeat(
+        &self,
+        c: &CommitteeId,
+        b: Heartbeat,
+        at: DateTime<Utc>,
+    ) -> Stored<()> {
+        self.inner.record_heartbeat(c, b, at).await
+    }
+    async fn heartbeats(&self, c: &CommitteeId) -> Stored<Vec<HeartbeatRecord>> {
+        self.inner.heartbeats(c).await
+    }
+    async fn last_heartbeat(
+        &self,
+        c: &CommitteeId,
+        a: &SenatorName,
+    ) -> Stored<Option<HeartbeatRecord>> {
+        self.inner.last_heartbeat(c, a).await
+    }
+}
+
+fn at(committee: &str) -> CommitteeId {
+    CommitteeId::new(committee).unwrap()
+}
+fn name(n: &str) -> Name {
+    Name::new(n).unwrap()
+}
+fn seat(n: &str) -> SenatorName {
+    n.parse().unwrap()
+}
+fn senator(n: &str) -> Address {
+    Address::senator(&seat(n))
+}
+fn event(kind: Kind, from: &str, to: &str) -> NewEvent {
+    NewEvent::new(at("open"), kind, senator(from), "please").to(senator(to))
+}
+/// Bob's agent asks alice's for work: a person decides.
+fn request() -> NewEvent {
+    event(Kind::Request, "helper", "codex-worker")
+}
+fn triage(w: &Write<'_>) -> bool {
+    matches!(w, Write::Append(e) if e.meta.contains_key(meta::TRIAGE))
+}
+fn park(w: &Write<'_>) -> bool {
+    matches!(w, Write::Append(e) if e.kind == Kind::Status)
+}
+/// Alice is the Speaker and runs `codex-worker` and `codex-next`. Bob runs `helper`.
+struct World {
+    host: Option<Host>,
+    gate: Arc<Gate>,
+    _dir: tempfile::TempDir,
+}
+
+impl World {
+    async fn on(sqlite: bool) -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let url = match sqlite {
+            true => format!("sqlite:{}", dir.path().join("log.db").display()),
+            false => "memory:".into(),
+        };
+        let gate = Gate::over(sins::storage::connect(&url).await?);
+        // A child Senate that was here long ago.
+        let seen = Utc::now() - TimeDelta::days(1);
+        let child = json!({"name": "lab", "speaker": "bob", "last_seen": seen});
+        gate.put_registry("child:lab", Some(child)).await?;
+        let mut w = Self {
+            host: None,
+            gate,
+            _dir: dir,
+        };
+        w.start().await?;
+        for (who, agent) in [
+            ("alice", "codex-worker"),
+            ("alice", "codex-next"),
+            ("bob", "helper"),
+        ] {
+            w.arrive(who, agent).await?;
+        }
+        Ok(w)
+    }
+
+    async fn start(&mut self) -> Result {
+        let agents = [
+            ("codex-worker", "alice"),
+            ("codex-next", "alice"),
+            ("helper", "bob"),
+        ];
+        let roster = RosterConfig {
+            principals: ["alice", "bob"].map(|p| Principal::new(name(p))).into(),
+            agents: agents
+                .map(|(agent, owner)| SeatedAgent::new(seat(agent), name(owner)))
+                .into(),
+            speaker: Some("senator::alice".parse()?),
+            ..Default::default()
+        };
+        let token = TokenConfig::with_token(name("alice"), "alice-token");
+        let mut config = ServerConfig::new(roster, vec![token]);
+        config.owners = vec![name("alice")];
+        config.triggers = serde_json::from_value(json!({"schedules": [{"name": "sweep",
+            "committee": "open", "to": "senator::codex-worker", "kind": "request",
+            "prompt": "look", "cron": "0 0 1 1 *", "timezone": "UTC"}]}))?;
+        let host = host::launch(
+            Server::builder(config, self.gate.clone()),
+            Some(name("alice")),
+            [name("bob")].into(),
+            |_| Ok(()),
+            async { Ok(()) },
+        );
+        self.host = Some(Box::pin(host).await?);
+        Ok(())
+    }
+
+    async fn stop(&mut self) -> Result {
+        Ok(self.host.take().unwrap().runtime.shutdown().await?)
+    }
+
+    async fn restart(&mut self) -> Result {
+        self.stop().await?;
+        *self.gate.fail.lock().unwrap() = None;
+        self.start().await
+    }
+
+    async fn call<P: Procedure>(&self, who: &str, call: P) -> Reply<P::Output> {
+        let h = self.host.as_ref().unwrap();
+        let id = match who {
+            "alice" => h.local.as_ref().unwrap(),
+            _ => &h.managed[&name(who)],
+        };
+        let person = id.identify(&h.requests).unwrap();
+        Box::pin(invoke(&h.requests, &person, None, call)).await
+    }
+
+    async fn arrive(&self, who: &str, agent: &str) -> Result {
+        let beat = json!({"agent": agent, "sessions": 1, "cursor": 0});
+        let beat = SendHeartbeat(at("open"), serde_json::from_value(beat)?);
+        self.call(who, beat).await?;
+        self.say(event(Kind::Note, agent, agent)).await?;
+        Ok(())
+    }
+
+    /// Its person says it.
+    async fn say(&self, event: NewEvent) -> Reply<Event> {
+        let who = match event.from.as_senator().unwrap().as_str() {
+            "helper" | "bob" => "bob",
+            _ => "alice",
+        };
+        Ok(self.call(who, AppendEvent(event)).await?.event)
+    }
+
+    /// Give `call` up at a write that matches.
+    async fn cut<T>(
+        &self,
+        when: When,
+        write: impl Fn(&Write<'_>) -> bool + Send + 'static,
+        call: impl Future<Output = T>,
+    ) {
+        *self.gate.hold.lock().unwrap() = Some((when, Box::new(write)));
+        {
+            let mut call = Box::pin(call);
+            tokio::select! {
+                _ = &mut call => panic!("the call ended first"),
+                () = self.gate.held.notified() => {}
+            }
+        }
+        self.gate.go_on.notify_one();
+    }
+
+    async fn log(&self) -> Vec<Event> {
+        let log = self.gate.inner.read(&at("open"), Seq::ZERO, 500).await;
+        log.unwrap()
+    }
+
+    /// The replies to the event `id`, none while it is not stored.
+    async fn replies(&self, id: &EventId) -> Vec<Event> {
+        let log = self.log().await;
+        let root = log.iter().find(|e| e.id == *id).map(|e| e.seq);
+        let replies = log
+            .into_iter()
+            .filter(|e| root.is_some() && e.thread == root);
+        replies.collect()
+    }
+
+    async fn triages(&self, id: &EventId) -> usize {
+        let replies = self.replies(id).await;
+        replies.iter().filter_map(TriagePayload::of).count()
+    }
+}
+
+/// Wait for what the server does on its own.
+async fn soon(what: &str, done: impl AsyncFn() -> bool) {
+    let waited = async {
+        while !done().await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let waited = tokio::time::timeout(Duration::from_secs(10), waited).await;
+    waited.unwrap_or_else(|_| panic!("not in time: {what}"));
+}
+
+async fn on_both(case: impl AsyncFn(&mut World) -> Result) {
+    for sqlite in [false, true] {
+        let mut w = World::on(sqlite).await.unwrap();
+        let done = Box::pin(case(&mut w)).await;
+        done.unwrap_or_else(|e| panic!("sqlite={sqlite}: {e}"));
+        w.stop().await.unwrap();
+    }
+}
+
+// ---- Roots ------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_root_whose_caller_left_is_triaged() {
+    on_both(async |w| {
+        let whole = w.say(request()).await?;
+        // Before: the root is stored only after its caller has left.
+        for when in [When::Before, When::After] {
+            let ask = request();
+            let stored = |w: &Write<'_>| matches!(w, Write::Append(e) if e.kind == Kind::Request);
+            w.cut(when, stored, w.say(ask.clone())).await;
+            soon("the triage", async || w.replies(&ask.id).await.len() == 2).await;
+            w.say(ask.clone()).await?;
+            let mut said = Vec::new();
+            for id in [&ask.id, &whole.id] {
+                let replies = w.replies(id).await.into_iter();
+                said.push(replies.map(|e| (e.kind, e.body)).collect::<Vec<_>>());
+            }
+            assert_eq!(said[0], said[1]);
+        }
+        Ok(())
+    })
+    .await;
+}
+
+/// The triage is stored, and the status that parks the thread on its owner
+/// is not.
+#[tokio::test]
+async fn a_repeat_parks_a_root_that_was_only_triaged() {
+    on_both(async |w| {
+        w.gate.fail(2, park);
+        let ask = request();
+        let sent = w.say(ask.clone()).await?;
+        soon("two failures", async || w.gate.to_fail() == 0).await;
+        assert_eq!(w.replies(&sent.id).await.len(), 1);
+        w.say(ask).await?;
+        assert_eq!(w.replies(&sent.id).await.len(), 2);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_failed_triage_is_written_later() {
+    on_both(async |w| {
+        w.gate.fail(1, triage);
+        let sent = w.say(request()).await?;
+        soon("the next turn", async || w.triages(&sent.id).await == 1).await;
+        // It fails for the task too. Other work wakes it up before its time.
+        w.gate.fail(2, triage);
+        let sent = w.say(request()).await?;
+        soon("two failures", async || w.gate.to_fail() == 0).await;
+        w.gate.fail(1, triage);
+        let other = w.say(request()).await?;
+        for id in [&sent.id, &other.id] {
+            soon("all of them", async || w.triages(id).await == 1).await;
+        }
+        Ok(())
+    })
+    .await;
+}
+
+/// The task has failed and waits, so only the repeat can have done it.
+#[tokio::test]
+async fn a_repeat_answers_after_the_triage() {
+    on_both(async |w| {
+        w.gate.fail(2, triage);
+        let ask = request();
+        let sent = w.say(ask.clone()).await?;
+        soon("two failures", async || w.gate.to_fail() == 0).await;
+        assert_eq!(w.triages(&sent.id).await, 0);
+        assert_eq!(w.say(ask.clone()).await?, sent);
+        assert_eq!(w.triages(&sent.id).await, 1);
+        w.say(ask).await?;
+        assert_eq!(w.triages(&sent.id).await, 1);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_root_that_somebody_took_up_is_left_alone() {
+    on_both(async |w| {
+        w.gate.fail(2, triage);
+        let ask = request();
+        let sent = w.say(ask.clone()).await?;
+        soon("two failures", async || w.gate.to_fail() == 0).await;
+        let word = event(Kind::Note, "codex-worker", "helper").in_thread(sent.seq);
+        w.say(word).await?;
+        w.say(ask).await?;
+        // This wakes the task, which looks at both.
+        w.gate.fail(1, triage);
+        let other = w.say(request()).await?;
+        soon("the other", async || w.triages(&other.id).await == 1).await;
+        let last = w.say(request()).await?;
+        assert_eq!(w.triages(&last.id).await, 1);
+        assert_eq!(w.triages(&sent.id).await, 0);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_root_is_triaged_once_after_a_restart() {
+    on_both(async |w| {
+        w.gate.fail(usize::MAX, triage);
+        let sent = w.say(request()).await?;
+        w.restart().await?;
+        assert_eq!(w.triages(&sent.id).await, 1);
+        w.restart().await?;
+        assert_eq!(w.triages(&sent.id).await, 1);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_root_for_an_offline_child_is_noted_without_its_caller() {
+    on_both(async |w| {
+        let child: Address = "lab::open::speaker".parse()?;
+        let mut note = event(Kind::Note, "bob", "bob");
+        note.to = vec![child.clone()];
+        // The other is triaged first, and its call stops after that.
+        let mut both = request();
+        both.to.push(child);
+        for (ask, last) in [(note, false), (both, true)] {
+            let id = ask.id.clone();
+            let held = async || {
+                let replies = w.replies(&id).await;
+                let held = |e: &&Event| e.meta.contains_key(meta::CHILD_OFFLINE);
+                replies.iter().filter(held).count()
+            };
+            let stored = {
+                let id = id.clone();
+                move |w: &Write<'_>| match w {
+                    Write::Append(_) if last => park(w),
+                    Write::Append(e) => e.id == id,
+                    Write::Put => false,
+                }
+            };
+            w.cut(When::After, stored, w.say(ask.clone())).await;
+            soon("the note", async || held().await == 1).await;
+            w.say(ask).await?;
+            assert_eq!(held().await, 1);
+        }
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_trigger_run_whose_caller_left_is_triaged() {
+    on_both(async |w| {
+        let run = Admin::Run {
+            name: "sweep".into(),
+        };
+        let h = w.host.as_ref().unwrap();
+        let alice = h.local.as_ref().unwrap().identify(&h.requests)?;
+        let posted =
+            |w: &Write<'_>| matches!(w, Write::Append(e) if e.meta.contains_key("trigger"));
+        w.cut(
+            When::After,
+            posted,
+            h.requests.clone().manage_trigger(run, &alice),
+        )
+        .await;
+        let log = w.log().await;
+        let root = log.iter().find(|e| e.meta.contains_key("trigger")).unwrap();
+        soon("the triage", async || w.triages(&root.id).await == 1).await;
+        Ok(())
+    })
+    .await;
+}

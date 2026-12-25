@@ -414,6 +414,7 @@ impl ServerBuilder {
             conference_gate: Arc::default(),
             #[cfg(feature = "host")]
             closings: Default::default(),
+            follow_ups: Default::default(),
             conference_changes: tokio::sync::watch::channel(()).0,
             secretary_updates: Arc::default(),
             secretary_gate: Arc::default(),
@@ -487,6 +488,7 @@ impl ServerBuilder {
         let closings = Some(hub.start_closings());
         #[cfg(not(feature = "host"))]
         let closings = None;
+        let follow_ups = Some(hub.start_follow_ups());
         let watchdog =
             crate::engine::watchdog::Watchdog::new(hub.clone(), config.watchdog.clone()).start();
         let managed = crate::managed::Health::default();
@@ -499,6 +501,7 @@ impl ServerBuilder {
                 scheduler,
                 order_scheduler: Some(order_scheduler),
                 closings,
+                follow_ups,
                 #[cfg(feature = "host")]
                 hub: hub.clone(),
                 #[cfg(feature = "host")]
@@ -558,6 +561,9 @@ pub(in crate::engine) struct Core {
     /// The task that writes what stored ends owe
     /// ([`crate::engine::hub::closings`]).
     closings: Option<JoinHandle<()>>,
+    /// The task that does what an unfinished call left
+    /// ([`crate::engine::hub::follow_ups`]).
+    follow_ups: Option<JoinHandle<()>>,
     #[cfg(feature = "host")]
     hub: Arc<ServerHub>,
     /// For the transport's orders intake and its test clock.
@@ -590,6 +596,7 @@ impl Core {
             self.scheduler.take(),
             self.order_scheduler.take(),
             self.closings.take(),
+            self.follow_ups.take(),
             self.watchdog.take(),
         ]
         .into_iter()
@@ -636,6 +643,7 @@ impl Drop for Core {
             self.scheduler.take(),
             self.order_scheduler.take(),
             self.closings.take(),
+            self.follow_ups.take(),
             self.watchdog.take(),
         ]
         .into_iter()

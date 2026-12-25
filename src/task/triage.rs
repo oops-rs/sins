@@ -332,6 +332,11 @@ pub fn triage_note_event(
     note
 }
 
+/// The ID of [`park_on_owner_event`]'s status for a root.
+pub(crate) fn owner_park_id(committee: &crate::CommitteeId, root: crate::Seq) -> crate::EventId {
+    derived_event_id(&["needs-human", committee.as_str(), &root.to_string()])
+}
+
 /// Construct the idempotent Speaker `status` (`Suspended`, `escalated_to` the
 /// first unapproved addressed agent's human owner) when `triage.verdict == NeedsHuman`.
 pub fn park_on_owner_event(
@@ -384,11 +389,7 @@ pub fn park_on_owner_event(
         Address::Speaker,
         reason,
     )
-    .with_id(derived_event_id(&[
-        "needs-human",
-        root.committee.as_str(),
-        &root.seq.to_string(),
-    ]))
+    .with_id(owner_park_id(&root.committee, root.seq))
     .in_thread(root.seq)
     .with_meta(meta::STATUS, status.value());
     if let Some(actor) = acted_by {

@@ -61,6 +61,7 @@ mod actions;
 #[cfg(feature = "host")]
 mod closings;
 mod conference;
+mod follow_ups;
 mod governance;
 #[cfg(feature = "host")]
 pub mod intelligent_work;
@@ -164,6 +165,7 @@ pub struct ServerHub {
     /// What stored ends still owe to committee logs.
     #[cfg(feature = "host")]
     closings: closings::Closings,
+    follow_ups: follow_ups::FollowUps,
     conference_changes: tokio::sync::watch::Sender<()>,
     secretary_updates: Arc<tokio::sync::Mutex<()>>,
     secretary_gate: Arc<tokio::sync::Mutex<()>>,
@@ -3381,10 +3383,19 @@ impl ServerHub {
         }
         check_may_change_state(&event).map_err(HubError::Rejected)?;
         let receipt = APPEND_RECEIPT.try_with(Arc::clone).ok();
-        let appended = self.commit_scoped(event, receipt).await?;
+        let owed = (event.thread.is_none()).then(|| self.owed(&event.committee, &event.id));
+        let appended = match self.commit_scoped(event, receipt).await {
+            Ok(appended) => appended,
+            Err(error) => {
+                if let (HubError::Rejected(_), Some(owed)) = (&error, owed) {
+                    owed.settled();
+                }
+                return Err(error);
+            }
+        };
         // Everything below is the server's own follow-up to a durable,
         // admitted event. It runs without the caller's bearer: revoking it
-        // now must not strand them: a retry skips most of them.
+        // now must not strand them.
         crate::engine::auth::consequence(async {
             if !appended.duplicate
                 && let Some(agent) = appended.event.from.as_senator()
@@ -3392,26 +3403,23 @@ impl ServerHub {
                 self.name_session(&appended.event.committee, agent, None)
                     .await;
             }
-            self.deliver_secretary_summon(&appended.event).await?;
-            if !appended.duplicate {
-                if self.office().is_some()
-                    && let Err(e) = self.triage_deterministic_root(&appended.event).await
-                {
-                    tracing::warn!(
+            // A repeat does what the first call could not.
+            if let Some(owed) = owed {
+                let followed = if appended.duplicate {
+                    self.follow_root_again(&appended.event).await
+                } else {
+                    self.follow_root(&appended.event).await
+                };
+                match followed {
+                    Ok(()) => owed.settled(),
+                    Err(e) => tracing::warn!(
                         committee = %appended.event.committee,
                         seq = %appended.event.seq,
-                        "deterministic root triage on append failed: {e}"
-                    );
-                }
-                if let Err(e) = self.note_offline_child_hold(&appended.event).await {
-                    tracing::warn!(
-                        committee = %appended.event.committee,
-                        seq = %appended.event.seq,
-                        "offline child hold notice on append failed: {e}"
-                    );
+                        "following up on a root failed: {e}"
+                    ),
                 }
             }
-            // A repeat relays what the first call could not.
+            self.deliver_secretary_summon(&appended.event).await?;
             if let Err(e) = self.relay_answer(&appended.event).await {
                 tracing::warn!(
                     committee = %appended.event.committee,

@@ -142,9 +142,11 @@ impl Triggers {
         .with_id(id)
         .to(recipient)
         .with_meta("trigger", stamp);
+        let owed = self.hub.owed(&event.committee, &event.id);
         let appended = self.hub.commit(event).await?;
         self.hub.triage_deterministic_root(&appended.event).await?;
         self.hub.note_offline_child_hold(&appended.event).await?;
+        owed.settled();
         Ok(appended)
     }
 

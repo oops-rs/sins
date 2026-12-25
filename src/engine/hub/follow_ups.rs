@@ -1,0 +1,163 @@
+//! What a stored event still owes when its call did not finish.
+//!
+//! Some events are followed by more writes. A root is triaged and, if its
+//! child Senate is offline, noted as held. The call writes these itself once
+//! the event is stored. But its caller may go away between two writes, the
+//! writer may answer too late, or a write may fail. What is left is then done
+//! as for closings (`super::closings`):
+//!
+//! - **Who.** Before it asks the writer, the call takes an [`Owed`] for the
+//!   event. Dropped before [`Owed::settled`], it marks the event, and one
+//!   server task does the rest. A call that finishes marks nothing.
+//! - **Repeats.** The task goes by what is stored. It first asks the
+//!   committee's writer something: a writer answers in order, so an event the
+//!   call left in its queue is stored or refused by then. An event that is
+//!   not there owes nothing. Every note has an ID derived from its event, so
+//!   the call, a retry and the task may all write it. A root that somebody
+//!   dealt with is left alone.
+//! - **Restart.** Marks end with the process. The start finds roots without
+//!   triage in the logs ([`ServerHub::catch_up_deterministic_triage`]).
+//!   Nothing is known of a child Senate after a restart, so a missing note
+//!   that it is offline stays missing.
+
+use std::{sync::Arc, time::Duration};
+
+use super::ServerHub;
+use crate::engine::{actors::committee::CommitteeMsg, maintenance::WorkSet};
+use crate::{CommitteeId, Event, EventId, HubError, TriagePayload};
+
+/// How long an event whose follow-up failed waits for its next turn.
+const TICK: Duration = Duration::from_secs(15);
+
+type Item = (CommitteeId, EventId);
+
+#[derive(Default)]
+pub(super) struct FollowUps(WorkSet<Item>);
+
+/// The event may owe something from here on.
+#[must_use]
+pub(super) struct Owed<'a> {
+    set: &'a WorkSet<Item>,
+    item: Option<Item>,
+}
+
+impl Owed<'_> {
+    /// Nothing is owed: all of it is written, or the event was refused.
+    pub(super) fn settled(mut self) {
+        self.item = None;
+    }
+}
+
+impl Drop for Owed<'_> {
+    fn drop(&mut self) {
+        if let Some(item) = &self.item {
+            self.set.mark(item);
+        }
+    }
+}
+
+impl ServerHub {
+    pub(super) fn owed(&self, committee: &CommitteeId, id: &EventId) -> Owed<'_> {
+        Owed {
+            set: &self.follow_ups.0,
+            item: Some((committee.clone(), id.clone())),
+        }
+    }
+
+    /// Triage a root just stored, and note that its child Senate is offline.
+    pub(super) async fn follow_root(&self, root: &Event) -> Result<(), HubError> {
+        let triaged = self.triage_for_office(root).await;
+        self.note_offline_child_hold(root).await?;
+        triaged
+    }
+
+    /// Triage a root that a repeated call found stored. It writes no note: the
+    /// root may have reached the child Senate long ago.
+    pub(super) async fn follow_root_again(&self, root: &Event) -> Result<(), HubError> {
+        if self.is_untouched(root).await? {
+            self.triage_for_office(root).await?;
+        }
+        Ok(())
+    }
+
+    async fn triage_for_office(&self, root: &Event) -> Result<(), HubError> {
+        if self.office().is_some() {
+            self.triage_deterministic_root(root).await?;
+        }
+        Ok(())
+    }
+
+    /// Whether the thread holds nothing but the root and its triage.
+    async fn is_untouched(&self, root: &Event) -> Result<bool, HubError> {
+        let park = crate::triage::owner_park_id(&root.committee, root.seq);
+        let thread = self.thread(&root.committee, root.seq).await?;
+        Ok(thread
+            .iter()
+            .all(|e| e.seq == root.seq || TriagePayload::of(e).is_some() || e.id == park))
+    }
+
+    async fn follow_up(&self, (committee, id): &Item) -> Result<(), HubError> {
+        // Whatever the call left in the writer's queue is handled first.
+        self.ask_writer(committee, CommitteeMsg::IsArchived).await?;
+        let Some(event) = self.get_by_id(committee, id).await? else {
+            return Ok(());
+        };
+        if self.is_untouched(&event).await? {
+            self.follow_root(&event).await?;
+        }
+        Ok(())
+    }
+
+    /// Follow up what is marked, in the background: whenever something is
+    /// marked, and every [`TICK`] while a follow-up fails. With nothing
+    /// owed the task is parked.
+    pub(super) fn start_follow_ups(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let hub = self.clone();
+        tokio::spawn(async move {
+            let marked = &hub.follow_ups.0;
+            loop {
+                marked.ready().await;
+                let mut again = Vec::new();
+                for item in marked.take() {
+                    match hub.follow_up(&item).await {
+                        Ok(()) => {}
+                        // The committee does not take it, now or later.
+                        Err(HubError::Rejected(reason)) => {
+                            tracing::warn!(committee = %item.0, event = %item.1, reason, "follow-up refused");
+                        }
+                        Err(error) => {
+                            tracing::warn!(committee = %item.0, event = %item.1, %error, "follow-up failed");
+                            again.push(item);
+                        }
+                    }
+                }
+                if !again.is_empty() {
+                    tokio::select! {
+                        () = tokio::time::sleep(TICK) => {}
+                        () = marked.ready() => {}
+                    }
+                    again.iter().for_each(|item| marked.mark(item));
+                }
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_unfinished_call_leaves_a_mark() {
+        let set = WorkSet::default();
+        let item: Item = ("open".parse().unwrap(), EventId::new());
+        let owed = || Owed {
+            set: &set,
+            item: Some(item.clone()),
+        };
+        owed().settled();
+        assert!(set.take().is_empty());
+        drop(owed());
+        assert!(set.take().contains(&item));
+    }
+}
