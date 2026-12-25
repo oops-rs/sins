@@ -1,6 +1,10 @@
 //! SQLite implementation of the log operations.
 use super::*;
 
+/// How many events a search reads before other calls get their turn. A page
+/// takes well under a millisecond with ordinary events.
+const SEARCH_PAGE: usize = 1_000;
+
 #[async_trait]
 impl LogStore for SqliteStore {
     #[cfg(feature = "memory")]
@@ -30,7 +34,7 @@ impl LogStore for SqliteStore {
             return Err(engine_busy());
         };
         let slot = slot.clone().try_lock_owned().map_err(|_| engine_busy())?;
-        let conn = self.conn.clone();
+        let queue = self.queue.clone();
         tokio::task::spawn_blocking(move || {
             let file = slot.as_ref().map(SqliteFile::lock_engine).transpose()?;
             let (release, released) = oneshot::channel();
@@ -41,7 +45,7 @@ impl LogStore for SqliteStore {
             });
             Ok(Some(EngineLease {
                 store: Arc::new(SqliteStore {
-                    conn,
+                    queue,
                     access: Access::Engine(Arc::downgrade(&owner)),
                 }),
                 owner,
@@ -58,22 +62,19 @@ impl LogStore for SqliteStore {
                 "only the original SQLite store can close its connection".into(),
             ));
         }
-        // Aborting a caller cannot stop its spawn_blocking job. Serialize
-        // the final SQLite close with those jobs, even when actors retain
-        // handles. A queued job that acquires the mutex later sees None.
-        let conn = self.conn.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut guard = conn.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(db) = guard.take()
+        // Closing takes its turn: earlier calls finish first, also those
+        // whose caller has gone, and later ones see None, even when actors
+        // retain handles.
+        self.enqueue(|slot| {
+            if let Some(db) = slot.take()
                 && let Err((db, error)) = db.close()
             {
-                *guard = Some(db);
+                *slot = Some(db);
                 return Err(LogError::from(error));
             }
             Ok(())
         })
         .await
-        .map_err(task_failed)?
     }
 
     async fn append(&self, event: NewEvent) -> Result<Appended, LogError> {
@@ -280,25 +281,43 @@ impl LogStore for SqliteStore {
         if terms.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let committee = committee.as_str().to_string();
-        self.run(move |conn| {
-            // Newest first; only a hit's envelope is decoded.
-            let mut stmt = conn.prepare_cached(
-                "SELECT body, envelope FROM events WHERE committee = ?1 ORDER BY seq DESC",
-            )?;
-            let mut rows = stmt.query([committee])?;
-            let mut hits = Vec::new();
-            while let Some(row) = rows.next()? {
-                if matches_terms(&row.get::<_, String>(0)?, &terms) {
-                    hits.push(decode_event(&row.get::<_, String>(1)?)?);
-                    if hits.len() == limit {
-                        break;
+        let terms = Arc::new(terms);
+        let mut hits = Vec::new();
+        let mut before = i64::MAX;
+        // Newest first, one page at a time. A stored event never changes and
+        // a new one gets a higher seq, so the pages add up to the log as it
+        // was at the first one.
+        loop {
+            let (committee, terms) = (committee.as_str().to_string(), terms.clone());
+            let wanted = limit - hits.len();
+            let (found, next) = self
+                .run(move |conn| {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT seq, body, envelope FROM events \
+                         WHERE committee = ?1 AND seq < ?2 ORDER BY seq DESC LIMIT ?3",
+                    )?;
+                    let mut rows =
+                        stmt.query(params![committee, before, limit_to_db(SEARCH_PAGE)])?;
+                    let (mut found, mut read, mut last) = (Vec::new(), 0, before);
+                    while let Some(row) = rows.next()? {
+                        (read, last) = (read + 1, row.get(0)?);
+                        // Only a hit's envelope is decoded.
+                        if matches_terms(&row.get::<_, String>(1)?, &terms) {
+                            found.push(decode_event(&row.get::<_, String>(2)?)?);
+                            if found.len() == wanted {
+                                return Ok((found, None));
+                            }
+                        }
                     }
-                }
+                    Ok((found, (read == SEARCH_PAGE).then_some(last)))
+                })
+                .await?;
+            hits.extend(found);
+            match next {
+                Some(last) => before = last,
+                None => return Ok(hits),
             }
-            Ok(hits)
-        })
-        .await
+        }
     }
 
     async fn put_mirror(&self, mirror: MirrorRef) -> Result<(), LogError> {
@@ -700,6 +719,11 @@ mod tests {
     use super::*;
     use crate::{Address, Kind};
 
+    async fn poll_once<F: Future + Unpin>(call: &mut F) -> std::task::Poll<F::Output> {
+        std::future::poll_fn(|cx| std::task::Poll::Ready(std::pin::Pin::new(&mut *call).poll(cx)))
+            .await
+    }
+
     #[tokio::test]
     async fn registry_slots_only_decode_exact_in_range_keys() -> Result<(), LogError> {
         let dir = tempfile::tempdir()?;
@@ -718,6 +742,117 @@ mod tests {
             db.registry_slots("組_%:", 12).await,
             Err(LogError::Corrupt(_))
         ));
+        Ok(())
+    }
+
+    /// A call whose own task cannot start is run by the next one, here from
+    /// another runtime. If it panics, only its own caller learns of it.
+    #[test]
+    fn a_call_does_not_depend_on_its_own_task() -> Result<(), Box<dyn std::error::Error>> {
+        let next = tokio::runtime::Runtime::new()?;
+        let db = next.block_on(SqliteStore::open(":memory:"))?;
+        let gone = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()?;
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        // The only blocking thread is taken.
+        gone.spawn_blocking(move || held.recv());
+        let mut older = db.put_registry("record", Some("older".into()));
+        let mut broken = Box::pin(db.run(|_| -> Result<(), LogError> { panic!("synthetic") }));
+        gone.block_on(async {
+            assert!(poll_once(&mut older).await.is_pending());
+            assert!(poll_once(&mut broken).await.is_pending());
+        });
+        gone.shutdown_background();
+        next.block_on(async {
+            assert!(!db.insert_registry("record", "newer".into()).await?);
+            assert_eq!(db.registry_value("record").await?, Some("older".into()));
+            drop(release);
+            older.await?;
+            assert!(matches!(broken.await, Err(LogError::Task(_))));
+            Ok::<_, LogError>(())
+        })?;
+        Ok(())
+    }
+
+    /// The newest call's task runs the two older ones first. Their callers must
+    /// get the answers while the newest still runs, whether their own tasks
+    /// start late or are waiting already.
+    #[test]
+    fn an_answer_does_not_wait_for_a_later_call() -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::mpsc::RecvTimeoutError;
+        const STUCK: Duration = Duration::from_secs(10);
+        for waiting in [false, true] {
+            let main = tokio::runtime::Runtime::new()?;
+            let db = main.block_on(SqliteStore::open(":memory:"))?;
+            let late = tokio::runtime::Builder::new_current_thread()
+                .max_blocking_threads(2)
+                .build()?;
+            // Both blocking threads are taken until `start` is dropped.
+            let (start, held) = std::sync::mpsc::channel::<()>();
+            let held = Arc::new(std::sync::Mutex::new(held));
+            for _ in 0..2 {
+                let held = held.clone();
+                late.spawn_blocking(move || held.lock().map(|held| held.recv()).is_ok());
+            }
+            // A call that runs until its second channel is dropped, and says
+            // whether that happened in time.
+            let long = || {
+                let (running, begun) = oneshot::channel::<()>();
+                let (finish, end) = std::sync::mpsc::channel::<()>();
+                let call = db.run(move |_| {
+                    let _ = running.send(());
+                    Ok(end.recv_timeout(STUCK) == Err(RecvTimeoutError::Disconnected))
+                });
+                (Box::pin(call), begun, finish)
+            };
+            let (mut first, first_begun, finish_first) = long();
+            let mut second = db.put_registry("record", Some("value".into()));
+            let (mut newest, newest_begun, finish_newest) = long();
+            late.block_on(async {
+                assert!(poll_once(&mut first).await.is_pending());
+                assert!(poll_once(&mut second).await.is_pending());
+            });
+            main.block_on(async {
+                assert!(poll_once(&mut newest).await.is_pending());
+                first_begun.await?;
+                if waiting {
+                    drop(start);
+                    while db.queue.lock().map_or(0, |queue| queue.waiting.len()) < 2 {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    drop(finish_first);
+                    newest_begun.await?;
+                } else {
+                    drop(finish_first);
+                    newest_begun.await?;
+                    drop(start);
+                }
+                assert!(first.await?);
+                second.await?;
+                drop(finish_newest);
+                assert!(newest.await?, "held back, waiting: {waiting}");
+                Ok::<_, Box<dyn std::error::Error>>(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_call_made_during_a_long_search_runs_before_its_end() -> Result<(), LogError> {
+        let db = SqliteStore::open(":memory:").await?;
+        let room = CommitteeId::new("lab").unwrap();
+        for _ in 0..=SEARCH_PAGE {
+            let note = NewEvent::new(room.clone(), Kind::Note, Address::Committee, "hay");
+            db.append(note).await?;
+        }
+        let mut search = db.search(&room, "needle", 1);
+        assert!(poll_once(&mut search).await.is_pending());
+        // The search reads newest first, so the oldest event is on its last
+        // page. Only a call that runs before that page can change what it finds.
+        db.run(|conn| Ok(conn.execute("UPDATE events SET body = 'needle' WHERE seq = 1", [])?))
+            .await?;
+        assert_eq!(search.await?.len(), 1);
         Ok(())
     }
 

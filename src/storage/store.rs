@@ -99,6 +99,42 @@ pub(crate) fn check_storable(event: &NewEvent) -> Result<(), LogError> {
 /// The log's storage seam. Object safe: the server holds `Arc<dyn LogStore>`.
 ///
 /// See the crate docs for the semantics every implementation keeps.
+///
+/// # Abandoned and failed writes
+///
+/// A caller may drop the future of a write before it has answered, and a
+/// write may answer with an error. Either way the caller does not know
+/// whether it was stored, and the store may still be working on it. Its fate
+/// must be settled by the time a later write answers:
+///
+/// - Let `A` be a write that was dropped or that failed. Let `B` be any write
+///   that was first polled after that, through any handle of the same store,
+///   and that answered `Ok`.
+/// - When `B` answers, `A` is either stored already, and took effect before
+///   `B`, or it is never stored.
+///
+/// So a later write is never undone by an earlier one, and what a caller
+/// reads after `B` no longer changes because of `A`. The server depends on
+/// this: once a caller has gone, the next one reads the record and saves it
+/// again. While no later write has answered, `A` may land at any time.
+///
+/// This covers every method that changes the store: [`append`](Self::append),
+/// [`append_bound`](Self::append_bound), [`set_cursor`](Self::set_cursor),
+/// [`put_mirror`](Self::put_mirror),
+/// [`record_heartbeat`](Self::record_heartbeat),
+/// [`insert_registry`](Self::insert_registry),
+/// [`bind_registry`](Self::bind_registry) and
+/// [`put_registry`](Self::put_registry). Two writes that are in progress at
+/// the same time, both still wanted, may take effect in either order.
+///
+/// A store that writes before its future first yields, as [`MemoryStore`]
+/// does, keeps this rule. One that hands writes to a thread, a pool of
+/// connections or a server must keep them in order there: a lock held by the
+/// caller's future is released when the caller goes, while the write goes on.
+/// The case `an_abandoned_write_never_lands_after_a_later_one` in
+/// `tests/conformance.rs` takes any `Arc<dyn LogStore>` and checks this for
+/// dropped writes of every method above. It cannot make a store fail, so test
+/// failed writes, such as one that times out, in the store's own tests.
 #[async_trait]
 pub trait LogStore: Send + Sync + 'static {
     /// Opt into a stable organization ID for this log's lifetime. Requires
