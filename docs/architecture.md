@@ -250,6 +250,29 @@ Each committee decides on its own log. The receiving committee does not see that
 the secretary was removed only at the sending one after the request was
 delivered. Nor does a committee see that a worker is a secretary elsewhere.
 
+## Standing mandates
+
+A `JointMandate` is opened by a person at the machine and names the committees
+it joins. Agents of one may then write to agents of another without asking the
+Speaker's desk: questions and notes, and with the scope `execute`, the default,
+requests too.
+
+`participants: chairs`, the default, does not make this safe by itself. A chair
+is whoever is named chair at that moment, and any person who has access to a
+member committee can name one, an agent of their own included. While appointed
+authority is off, a request sent under such a mandate is authorized by the
+mandate, for any seat it covers. Opening it with the scope `execute` therefore
+trusts everybody with access to one of its committees to have work done in the
+others. If that is too much, use the scope `discuss`, or turn appointed
+authority on: each request then goes to an appointed chair, who decides.
+
+The writer of the receiving committee checks the mandate once more in the step
+that stores a message. Nothing is stored in the name of a mandate after its
+end, also not a message that was waiting for that writer. A dissolution waits
+for the messages that are being stored, and its time is later than theirs. A
+sender whose message was not delivered has its own copy in its committee and
+gets an error.
+
 ## Tasks a secretary may do
 
 While appointed authority is on, an appointed secretary may list, claim and
