@@ -907,6 +907,50 @@ async fn stored_plan(
     Ok(note.filter(|e| e.thread == Some(root) && e.meta.contains_key(meta::BATCH_PLAN)))
 }
 
+/// A batch has one id. A dispatch that its plan can never grant is refused
+/// here, because once stored it would use that id up. What can change, and a
+/// batch or an action that is not on the plan, is left to the Speaker's check.
+async fn check_dispatch_scope(
+    state: &Context,
+    roster: &Roster,
+    event: &NewEvent,
+    dispatch: &crate::BatchDispatch,
+) -> Result<(), ApiFailure> {
+    use crate::BatchRefusal;
+    let refused = |why: String| {
+        Err(ApiFailure::bad_request(format!(
+            "meta.{}: {why}",
+            meta::BATCH_DISPATCH
+        )))
+    };
+    let (id, root) = (&dispatch.plan_id, dispatch.parent_root);
+    let Some(plan) = stored_plan(state, &event.committee, root, id).await? else {
+        return refused(format!("no batch plan {id} exists in thread {root}"));
+    };
+    let now = chrono::Utc::now();
+    let mut judged = event.clone().into_event(crate::Seq::ZERO, now);
+    // An alias stands for its agent, as when the event is stored.
+    let aliases = state.hub.aliases().await;
+    for to in &mut judged.to {
+        if let Address::Senator(name) = to
+            && let Ok(primary) = aliases
+                .resolve_bare(name, Some(&event.committee))
+                .non_interactive(name)
+        {
+            *name = primary;
+        }
+    }
+    match crate::authorize_dispatch(&judged, [&plan], &roster.human_people(), |_| true, now) {
+        Err(
+            why @ (BatchRefusal::WrongCaller { .. }
+            | BatchRefusal::WrongSeat { .. }
+            | BatchRefusal::WrongRepo { .. }
+            | BatchRefusal::StaleBase { .. }),
+        ) => refused(why.reason(crate::Locale::En)),
+        _ => Ok(()),
+    }
+}
+
 /// Person-scoped batch authorization ([`crate::batch_plan`]).
 ///
 /// - A plan ([`meta::BATCH_PLAN`]) and its revocation
@@ -918,7 +962,8 @@ async fn stored_plan(
 ///   names a plan of its own thread.
 /// - A dispatch ([`meta::BATCH_DISPATCH`]) is a claim, not a grant: a root
 ///   `request` with the id derived from (plan, batch, action), so a retry
-///   is stored once. Only the Speaker's scope check grants it.
+///   is stored once. It must name a plan and fit its seats, repo and base
+///   commit. Only the Speaker's scope check grants it.
 async fn check_batch_plan(
     state: &Context,
     roster: &Roster,
@@ -1045,6 +1090,7 @@ async fn check_batch_plan(
                 dispatch.event_id()
             )));
         }
+        check_dispatch_scope(state, roster, event, &dispatch).await?;
     }
     if event.meta.contains_key(meta::BATCH_RECEIPT) {
         let receipt = crate::BatchReceipt::of_new(event).ok_or_else(|| {

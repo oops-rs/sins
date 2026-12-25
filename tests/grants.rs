@@ -10,11 +10,13 @@ use sins::{
     BatchPlanRevocation, BatchRefusal, CommitteeId, CommitteeSeatAction, DeliveryCheck, Event,
     EventId, Kind, Name, NewEvent, Principal, RosterConfig, SeatGrant, SeatGrantRevocation,
     SeatGrantsPage, SeatedAgent, SenatorName, Seq, TriagePayload, TriageVerdict,
-    api::{AppendResponse, Heartbeat, SetCommitteeSeat},
+    api::{AppendResponse, Heartbeat, SetAlias, SetCommitteeSeat},
     engine::{
         ApiFailure, Server, ServerConfig, TokenConfig, assembly,
         host::{self, procedure::invoke},
-        procedure::{AppendEvent, ListSeatGrants, ReadBatchContext, SendHeartbeat, SetSeat},
+        procedure::{
+            AppendEvent, AssignAlias, ListSeatGrants, ReadBatchContext, SendHeartbeat, SetSeat,
+        },
     },
     meta,
     storage::{self, LogStore, MemoryStore},
@@ -542,6 +544,82 @@ async fn a_plan_releases_nothing_to_a_removed_seat() -> Result {
             DeliveryCheck::Deliver(_)
         ));
         assert_eq!(s.judge(dispatch(&plan, "c")).await?, TriageVerdict::Agent);
+    }
+    Ok(())
+}
+
+/// A batch can be dispatched under one id only. A dispatch the plan can never
+/// grant is refused before it takes that id.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mistaken_dispatch_does_not_use_up_its_batch() -> Result {
+    let (_dir, stores) = stores().await?;
+    for store in stores {
+        let s = Senate::open(store).await?;
+        let plan = s.plan().await?;
+        let good = payload(&plan, "a");
+        let wrong = |change: fn(&mut BatchDispatch)| {
+            let mut d = good.clone();
+            change(&mut d);
+            dispatch_of("lead", "runner", &d)
+        };
+        for event in [
+            dispatch_of("bob-agent", "runner", &good),
+            dispatch_of("lead", "other", &good),
+            dispatch_of("lead", "runner", &good).to(addr("other")),
+            wrong(|d| d.repo = "acme/other".into()),
+            wrong(|d| d.base_sha = "b".repeat(40)),
+            wrong(|d| d.parent_root = Seq(1)),
+        ] {
+            assert_eq!(status(s.send(event).await), 400);
+        }
+        let sent = s.append(dispatch(&plan, "a")).await?;
+        assert_eq!(s.verdict(sent.event.seq).await, TriageVerdict::Agent);
+        assert!(s.append(dispatch(&plan, "a")).await?.duplicate);
+        // A batch the plan does not list still goes to a person.
+        assert_eq!(
+            s.judge(dispatch(&plan, "z")).await?,
+            TriageVerdict::NeedsHuman
+        );
+        // So does one under a plan that has ended, and it can be repeated.
+        s.send(plan_revocation("alice", &plan.plan_id, plan.parent_root))
+            .await?;
+        assert_eq!(
+            s.judge(dispatch(&plan, "c")).await?,
+            TriageVerdict::NeedsHuman
+        );
+        assert!(s.append(dispatch(&plan, "c")).await?.duplicate);
+    }
+    Ok(())
+}
+
+/// The committee's alias of an agent stands for it in a dispatch too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dispatch_may_name_its_agent_by_alias() -> Result {
+    const SESSION: &str = "codex-builder-1";
+    let mut owners = Vec::from(AGENTS);
+    owners.push((SESSION, "alice"));
+    let (_dir, stores) = stores().await?;
+    for store in stores {
+        let s = Senate::open_as(store, &PEOPLE, owners.clone()).await?;
+        let alias = SetAlias {
+            alias: seat("builder"),
+            initial: false,
+            committee: Some(ios()),
+            acted_by: None,
+        };
+        let who = s.person("alice");
+        let assign = AssignAlias(seat(SESSION), alias);
+        Box::pin(invoke(&s.host.requests, &who, None, assign)).await?;
+
+        let root = s.send(note("alice")).await?.seq;
+        let (plan, event) = plan_for(SESSION, root);
+        s.send(event).await?;
+        let by_alias = |batch| dispatch_of("lead", "builder", &payload(&plan, batch));
+        assert_eq!(s.judge(by_alias("a")).await?, TriageVerdict::Agent);
+        // The alias of another agent does not stand for this one.
+        let plan = s.plan().await?;
+        let other = dispatch_of("lead", "builder", &payload(&plan, "a"));
+        assert_eq!(status(s.send(other).await), 400);
     }
     Ok(())
 }

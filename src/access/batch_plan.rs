@@ -20,6 +20,10 @@
 //!   batch, which action, against which repo and base commit. Its id is
 //!   derived from (plan, batch, action) ([`BatchDispatch::event_id`]), so a
 //!   retry or a restart appends the same event, which the log stores once.
+//!   A dispatch with another caller, recipient, repo or base commit than the
+//!   plan's is therefore refused before it is stored. Somebody on the committee
+//!   who means to block a batch can still give its id to another event. That
+//!   batch then needs a new plan.
 //!
 //! [`authorize_dispatch`] is the only thing that turns a dispatch into a
 //! grant. Free text (the body, a goal), thread membership and aliases never
