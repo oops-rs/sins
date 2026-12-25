@@ -70,6 +70,8 @@ enum Fault {
     Before,
     /// The write is durable and only its acknowledgement is lost.
     After,
+    /// The writer that asks for the operation fails with it.
+    Panic,
     /// Stop just before the operation until released.
     Pause(oneshot::Sender<()>, oneshot::Receiver<()>),
 }
@@ -79,6 +81,8 @@ struct Probe {
     inner: Arc<dyn LogStore>,
     faults: Mutex<Vec<(String, Fault)>>,
     done: Mutex<Vec<String>>,
+    /// While set, the events of this committee cannot be read.
+    unreadable: Mutex<Option<CommitteeId>>,
 }
 
 struct Paused {
@@ -92,6 +96,7 @@ impl Probe {
             inner,
             faults: Mutex::default(),
             done: Mutex::default(),
+            unreadable: Mutex::default(),
         })
     }
 
@@ -127,6 +132,7 @@ impl Probe {
         let lost = || LogError::Task("injected".into());
         match fault {
             Some(Fault::Before) => return Err(lost()),
+            Some(Fault::Panic) => panic!("injected"),
             Some(Fault::After) => {
                 op.await?;
                 self.done.lock().unwrap().push(label);
@@ -180,6 +186,9 @@ impl LogStore for Probe {
             .await
     }
     async fn read(&self, c: &CommitteeId, after: Seq, limit: usize) -> Stored<Vec<Event>> {
+        if self.unreadable.lock().unwrap().as_ref() == Some(c) {
+            return Err(LogError::Task("unreadable".into()));
+        }
         self.inner.read(c, after, limit).await
     }
     async fn get(&self, c: &CommitteeId, seq: Seq) -> Stored<Option<Event>> {

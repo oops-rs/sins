@@ -2023,10 +2023,16 @@ impl ServerHub {
             hub.seats
                 .replace_principals(principals)
                 .map_err(|e| HubError::Rejected(e.to_string()))?;
-            let roster = &Arc::new(next_roster);
+            // Noted first: a writer that cannot be asked now must still learn
+            // of this change after the next one.
+            for committee in &committees {
+                let people = next_roster.clone();
+                hub.seats.owed(committee, |owed| owed.check(people));
+            }
             let recheck = committees.iter().map(|committee| async {
-                let ask = |reply| CommitteeMsg::RecheckOwners(roster.clone(), reply);
-                hub.ask_writer(committee, ask).await?.map_err(log_error)
+                hub.ask_writer(committee, CommitteeMsg::RecheckOwners)
+                    .await?
+                    .map_err(log_error)
             });
             let done = futures::future::join_all(recheck).await;
             done.into_iter().collect()

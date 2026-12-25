@@ -50,8 +50,10 @@ the writer goes on answering reads.
 
 When the people of a Senate change, each committee records which older
 delegations that ended. A delegation whose end could not be stored grants
-nothing, also if the people change back, and its writer tries again until the
-log has it. Only that record outlasts a restart, so a host repeats
+nothing, also if the people change back. Its writer tries again until the log
+has it. A change that came while the log could not be read is applied before the
+writer answers anything, also if a new writer had to be started. Only the record
+in the log outlasts a restart of the Senate, so a host repeats
 `Admin::set_principals` until it succeeds.
 
 A committee is not archived while an agent has an open stream on it or sent a

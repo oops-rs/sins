@@ -287,3 +287,79 @@ async fn an_end_is_recorded_later_on_a_committee_without_leases() -> Result {
     }
     Ok(())
 }
+
+/// Carol writes on `ios` while its store fails so, and its events cannot be
+/// read from then on.
+async fn lose(d: &Desk, probe: &Probe, fault: Fault) -> Result {
+    *probe.unreadable.lock().unwrap() = Some(ios());
+    probe.fail("append other", fault);
+    let carol = d.0.managed[&Name::new("carol")?].identify(&d.0.requests)?;
+    let note = NewEvent::new(
+        ios(),
+        Kind::Note,
+        Address::senior(&Name::new("carol")?),
+        "x",
+    );
+    let written = Box::pin(invoke(&d.0.requests, &carol, None, AppendEvent(note))).await;
+    assert!(written.is_err());
+    Ok(())
+}
+
+/// The log of `ios` cannot be read either while bob is a service. Its writer
+/// is there and has not seen all of the log, or it cannot even start.
+#[tokio::test]
+async fn a_change_counts_although_no_writer_could_read_the_log_during_it() -> Result {
+    for fault in [Fault::Before, Fault::Panic] {
+        let disk = two_committees();
+        let probe = Probe::new(disk.store().await?);
+        let d = open(probe.clone(), true).await?;
+        assert_eq!(permits(&d).await?, [true; 2]);
+        lose(&d, &probe, fault).await?;
+        let service = d.1.set_principals(people(Some(PrincipalKind::Service)));
+        assert!(service.await.is_err());
+        assert_eq!(disk.ended()?, [0, 4]);
+
+        *probe.unreadable.lock().unwrap() = None;
+        let back = d.1.set_principals(people(Some(PrincipalKind::Person)));
+        back.await?;
+        assert_eq!(disk.ended()?, ALL, "success means that every end is stored");
+        assert_eq!(permits(&d).await?, [false; 2]);
+        d.close().await?;
+    }
+    Ok(())
+}
+
+/// Its writer fails while it still owes the log an end, and bob is back.
+#[tokio::test]
+async fn an_end_that_is_owed_outlives_the_writer() -> Result {
+    let disk = two_committees();
+    let probe = Probe::new(disk.store().await?);
+    let d = open(probe.clone(), true).await?;
+    disk.fill()?;
+    for kind in [PrincipalKind::Service, PrincipalKind::Person] {
+        assert!(d.1.set_principals(people(Some(kind))).await.is_err());
+    }
+    let started = d.0.runtime.writers();
+    lose(&d, &probe, Fault::Panic).await?;
+    *probe.unreadable.lock().unwrap() = None;
+    assert_eq!(permits(&d).await?, [false; 2]);
+    assert_ne!(d.0.runtime.writers(), started, "the writer did not fail");
+    disk.free_space()?;
+    disk.until_ended(ALL).await?;
+    d.close().await
+}
+
+/// Nobody has a lease and nobody asks again.
+#[tokio::test]
+async fn a_writer_records_an_end_once_it_can_read_its_log_again() -> Result {
+    let disk = two_committees();
+    disk.side.execute_batch("DELETE FROM heartbeats;")?;
+    let probe = Probe::new(disk.store().await?);
+    let d = open(probe.clone(), true).await?;
+    lose(&d, &probe, Fault::Before).await?;
+    assert!(d.1.set_principals(people(None)).await.is_err());
+    assert_eq!(disk.ended()?, [0, 4]);
+    *probe.unreadable.lock().unwrap() = None;
+    disk.until_ended(ALL).await?;
+    d.close().await
+}

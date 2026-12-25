@@ -60,7 +60,7 @@ use super::presence::{ConnId, Presence};
 use super::proxy::{AgentProxy, ProxyArgs, ProxyMsg};
 use crate::engine::hub::AppendReceipt;
 use crate::engine::personal;
-use crate::engine::seats::Seats;
+use crate::engine::seats::{OwedEnds, Seats};
 use crate::procedure::{DelegationLink, TaskRef};
 
 /// What a change of visibility was decided on.
@@ -253,9 +253,9 @@ pub(crate) enum CommitteeMsg {
     Relays(RpcReplyPort<crate::engine::hub::relay::Relays>),
     /// Whether the committee is archived: the seq it was archived at.
     IsArchived(RpcReplyPort<Option<Seq>>),
-    /// The people changed to these: end the delegations that relied on others.
-    /// By the time this is handled they may have changed back.
-    RecheckOwners(Arc<crate::Roster>, RpcReplyPort<Result<(), LogError>>),
+    /// The people changed: write which delegations that ended. [`Seats::owed`]
+    /// has what they changed to, since they may have changed back by now.
+    RecheckOwners(RpcReplyPort<Result<(), LogError>>),
     #[cfg(feature = "host")]
     /// Read behind any pending append, even if its RPC caller was cancelled.
     ReadEffect(Seq, RpcReplyPort<Result<Option<Event>, LogError>>),
@@ -377,10 +377,6 @@ pub(crate) struct CommitteeState {
     leases: Leases,
     /// What the log says about seats, chair, delegations and policy.
     views: CommitteeViews,
-    /// Delegations that a change of the people ended, by grant and with the
-    /// thread of each, until the log says so. None of them grants anything,
-    /// whoever the people are by then.
-    ended: BTreeMap<EventId, Seq>,
     /// Restored from durable heartbeats and explicit seats, independent of leases.
     joined: BTreeSet<SenatorName>,
     ticker: Option<JoinHandle<()>>,
@@ -1458,23 +1454,31 @@ impl CommitteeState {
         self.views
             .delegations
             .get(grant)
-            .filter(|_| !self.ended.contains_key(grant))
+            .filter(|_| !self.owed(|owed| owed.ended.contains_key(grant)))
     }
 
-    /// A change of roster is outside the committee log. Persist its effect
-    /// so re-adding the person cannot revive their old assignments.
-    async fn recheck_owners(&mut self, roster: &crate::Roster) -> Result<(), LogError> {
-        let changes = self.views.delegations.changed_owners(roster);
-        self.ended
-            .extend(changes.into_iter().map(|(parent, id)| (id, parent)));
-        self.record_ended().await
+    fn owed<T>(&self, look: impl FnOnce(&mut OwedEnds) -> T) -> T {
+        self.args.seats.owed(&self.args.committee, look)
+    }
+
+    /// A change of roster is outside the committee log. Find what it ended,
+    /// so re-adding the person cannot revive their old assignments. The views
+    /// must hold the whole log, and nothing may be granted before.
+    fn check_owners(&self) {
+        self.owed(|owed| {
+            for people in std::mem::take(&mut owed.unchecked) {
+                let changes = self.views.delegations.changed_owners(&people);
+                let changes = changes.into_iter().map(|(parent, id)| (id, parent));
+                owed.ended.extend(changes);
+            }
+        });
     }
 
     /// Write the ends the log does not have. What fails stays owed, and the
     /// next tick tries it again.
     async fn record_ended(&mut self) -> Result<(), LogError> {
         let mut result = Ok(());
-        for (id, parent) in self.ended.clone() {
+        for (id, parent) in self.owed(|owed| owed.ended.clone()) {
             if self.views.delegations.get(&id).is_some() {
                 let note = NewEvent::new(
                     self.args.committee.clone(),
@@ -1497,7 +1501,7 @@ impl CommitteeState {
                     continue;
                 }
             }
-            self.ended.remove(&id);
+            self.owed(|owed| owed.ended.remove(&id));
         }
         result
     }
@@ -2576,7 +2580,7 @@ impl CommitteeState {
     }
 
     fn sync_ticker(&mut self, myself: &ActorRef<CommitteeMsg>) {
-        if self.leases.needs_tick(!self.proxies.is_empty()) || !self.ended.is_empty() {
+        if self.leases.needs_tick(!self.proxies.is_empty()) || !self.owed(|owed| owed.is_empty()) {
             self.ticker.get_or_insert_with(|| {
                 myself.send_interval(self.leases.timing().tick(), || CommitteeMsg::PresenceTick)
             });
@@ -2710,7 +2714,6 @@ impl Actor for CommitteeActor {
             watchers: Vec::new(),
             leases,
             views,
-            ended: BTreeMap::new(),
             ticker: None,
             seat_logged,
         })
@@ -2724,7 +2727,10 @@ impl Actor for CommitteeActor {
         // What the downtime made due is written now, not a tick later. A log
         // that takes no writes is no reason to stop: it can still be read, and
         // the next writer would find the same.
-        let _ = state.recheck_owners(&state.args.seats.snapshot()).await;
+        let people = state.args.seats.snapshot();
+        state.owed(|owed| owed.check(people));
+        state.check_owners();
+        let _ = state.record_ended().await;
         state.check_leases().await;
         state.sync_ticker(&myself);
         Ok(())
@@ -2753,8 +2759,10 @@ impl Actor for CommitteeActor {
             // Dropping the message tells its caller that nothing is known.
             // Answering would rest on views that miss an event.
             tracing::warn!(committee = %state.args.committee, %error, "the log cannot be read; a request is dropped");
+            state.sync_ticker(&myself);
             return Ok(());
         }
+        state.check_owners();
         let message = if let CommitteeMsg::Guarded(proof, denied, inner) = message {
             if let Err(reason) = proof.check(|| state.args.seats.snapshot()).await {
                 // Signal before dropping the inner reply port.
@@ -3161,8 +3169,8 @@ impl Actor for CommitteeActor {
                 seats.truncate(12);
                 reply_or_log(reply, seats);
             }
-            CommitteeMsg::RecheckOwners(roster, reply) => {
-                reply_or_log(reply, state.recheck_owners(&roster).await);
+            CommitteeMsg::RecheckOwners(reply) => {
+                reply_or_log(reply, state.record_ended().await);
             }
             CommitteeMsg::Delegation(seq, owner, reply) => {
                 reply_or_log(reply, state.delegation(seq, &owner).await);

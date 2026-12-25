@@ -23,6 +23,7 @@ struct Writer {
     actor: ActorRef<CommitteeMsg>,
     store: Arc<MemoryStore>,
     presence: Arc<Presence>,
+    seats: Arc<Seats>,
 }
 
 fn ios() -> CommitteeId {
@@ -50,6 +51,7 @@ fn roster(bob: bool) -> Roster {
 impl Writer {
     async fn over(store: Arc<MemoryStore>, lease: Duration) -> Self {
         let presence = Arc::new(Presence::new(Duration::from_millis(1)));
+        let seats = Arc::new(Seats::new(roster(true)));
         let args = CommitteeArgs {
             maintenance: Default::default(),
             committee: ios(),
@@ -60,13 +62,14 @@ impl Writer {
                 disconnected: Duration::from_millis(1),
                 lease,
             },
-            seats: Arc::new(Seats::new(roster(true))),
+            seats: seats.clone(),
         };
         let (actor, _) = Actor::spawn(None, CommitteeActor, args).await.unwrap();
         Self {
             actor,
             store,
             presence,
+            seats,
         }
     }
 
@@ -195,11 +198,8 @@ async fn a_change_of_the_people_counts_although_it_was_undone_meanwhile() {
         ends.count()
     };
     for (bob, expected) in [(true, 0), (false, 1), (false, 1)] {
-        let people = Arc::new(roster(bob));
-        writer
-            .ask(|reply| CommitteeMsg::RecheckOwners(people, reply))
-            .await
-            .unwrap();
+        writer.seats.owed(&ios(), |owed| owed.check(roster(bob)));
+        writer.ask(CommitteeMsg::RecheckOwners).await.unwrap();
         assert_eq!(ends().await, expected);
     }
 }
