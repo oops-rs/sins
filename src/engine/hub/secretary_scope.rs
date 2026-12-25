@@ -1,11 +1,19 @@
 //! Which committees a secretary covers.
 //!
 //! Each committee's log is the record. One change can touch several logs, so
-//! it is stored first and applied one committee at a time: removals, then
-//! additions. If it is interrupted, startup or a retry with the same ID
-//! resumes it. A later change replaces it.
+//! it is stored first and then applied: all removals, then all additions. If it
+//! is interrupted, startup or a retry with the same ID resumes it. A later
+//! change replaces it.
+//!
+//! A committee's writer can answer after its caller stopped waiting, and then
+//! still write what it was asked. So a later change does not go by the log of
+//! such a committee until its writer has answered: one that names the committee
+//! is refused, and one that leaves it out ends the appointment there again and
+//! stays pending. See `docs/design/late-appointments.md`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+use futures::future::join_all;
 
 use super::{ServerHub, log_error};
 #[cfg(feature = "host")]
@@ -15,23 +23,36 @@ use crate::engine::actors::committee::{CommitteeMsg, SecretaryChange};
 use crate::engine::registry::{self, ScopeRecord};
 use crate::{AppointmentBasis, CommitteeId, HubError, SecretaryAppointment, SenatorName};
 
+/// By secretary, the committees whose writers were asked for a part of a change
+/// and have not answered since. A writer handles its messages in order, so any
+/// answer settles all it was asked before. In memory only: a new server has new
+/// writers and finds in the logs what became of the old requests.
+pub(super) type Unanswered = BTreeMap<SenatorName, BTreeSet<CommitteeId>>;
+
 /// The committees whose logs do not say what `record` asks for yet, and
-/// whether it asks to remove the secretary there. An ended appointment is
-/// final, so an addition that has ended since is settled, whether this change
-/// made the appointment or kept it.
+/// whether it asks to remove the secretary there. One that is `unanswered` may
+/// still record an appointment that `record` leaves out. An ended appointment
+/// is final, so an addition that has ended since is settled, whether this
+/// change made the appointment or kept it.
+///
+/// A completed change adds nothing more. An appointment that it leaves out can
+/// only be one that an earlier change made late: every change is stored before
+/// anybody is appointed under it, and nothing else appoints a secretary.
 fn outstanding<'a>(
     secretary: &SenatorName,
     record: &'a ScopeRecord,
     seen: &'a BTreeMap<CommitteeId, ChairInfo>,
+    unanswered: &BTreeSet<CommitteeId>,
 ) -> Vec<(&'a CommitteeId, bool)> {
-    if record.done {
-        return Vec::new();
-    }
     let gone = seen
         .iter()
-        .filter(|(c, info)| !record.committees.contains(*c) && info.secretary(secretary).is_some())
+        .filter(|(c, info)| {
+            !record.committees.contains(*c)
+                && (info.secretary(secretary).is_some() || unanswered.contains(*c))
+        })
         .map(|(c, _)| (c, true));
-    let missing = record.committees.iter().filter(|c| {
+    let added = record.committees.iter().filter(|_| !record.done);
+    let missing = added.filter(|c| {
         seen.get(*c)
             .is_none_or(|info| match info.secretary(secretary) {
                 Some(held) => held.by != record.by,
@@ -79,20 +100,26 @@ impl ServerHub {
     ///
     /// Meanwhile an appointment in `seen` can end, but only a change makes one.
     /// So `seen` stays good enough to decide what to ask for: the writer has
-    /// nothing to do for one that has ended. Afterwards only the committees
-    /// that are listed or had the secretary in office are read again.
+    /// nothing to do for one that has ended. What an earlier change made late
+    /// may be missing, so an `unanswered` committee that is left out is asked
+    /// all the same. Afterwards only the committees that are listed, had the
+    /// secretary in office or had not answered are read again.
     async fn apply_scope(
         &self,
         secretary: &SenatorName,
         record: &mut ScopeRecord,
         seen: &mut BTreeMap<CommitteeId, ChairInfo>,
+        unanswered: &mut BTreeSet<CommitteeId>,
     ) -> Result<SecretaryScope, HubError> {
+        let mut touched = &record.committees | unanswered;
+        touched.extend(in_force(secretary, seen).map(|(c, _)| c.clone()));
         let mut failed = BTreeMap::new();
         for removing in [true, false] {
             if !failed.is_empty() {
                 break;
             }
-            for (committee, _) in outstanding(secretary, record, seen)
+            let mut parts = Vec::new();
+            for (committee, _) in outstanding(secretary, record, seen, unanswered)
                 .into_iter()
                 .filter(|(_, removal)| *removal == removing)
             {
@@ -115,38 +142,45 @@ impl ServerHub {
                         unverified: record.unverified,
                     }
                 };
-                let result = self
-                    .ask_writer(committee, |reply| CommitteeMsg::SetSecretary {
-                        change: change.clone(),
-                        locale: self.locale,
-                        reply,
-                    })
-                    .await
-                    .and_then(|done| done.map_err(log_error));
-                if let Err(error) = result {
-                    failed.insert(committee.clone(), error.to_string());
+                parts.push((committee.clone(), change));
+            }
+            unanswered.extend(parts.iter().map(|(committee, _)| committee.clone()));
+            // All at once: committees that do not answer cost one timeout,
+            // however many there are.
+            let answers = join_all(parts.iter().map(|(committee, change)| {
+                self.ask_writer(committee, |reply| CommitteeMsg::SetSecretary {
+                    change: change.clone(),
+                    locale: self.locale,
+                    reply,
+                })
+            }))
+            .await;
+            for ((committee, _), answer) in parts.into_iter().zip(answers) {
+                if answer.is_ok() {
+                    unanswered.remove(&committee);
+                }
+                if let Err(error) = answer.and_then(|done| done.map_err(log_error)) {
+                    failed.insert(committee, error.to_string());
                 }
             }
         }
-        let mut touched = record.committees.clone();
-        touched.extend(in_force(secretary, seen).map(|(c, _)| c.clone()));
         for committee in touched {
             let info = self.chair(&committee).await?;
             seen.insert(committee, info);
         }
-        if !record.done && outstanding(secretary, record, seen).is_empty() {
+        if !record.done && outstanding(secretary, record, seen, unanswered).is_empty() {
             record.done = true;
             registry::put_scope(self.store.as_ref(), secretary, record)
                 .await
                 .map_err(log_error)?;
         }
-        Ok(scope(secretary, record, seen, failed))
+        Ok(scope(secretary, record, seen, unanswered, failed))
     }
 
     /// Finish the changes a stop interrupted. One that still cannot finish
     /// stays pending and is listed; it does not keep the Senate from starting.
     pub(super) async fn resume_secretary_scopes(&self) {
-        let _gate = self.scope_gate.lock().await;
+        let mut gate = self.scope_gate.lock().await;
         let mut records = match registry::scopes(self.store.as_ref()).await {
             Ok(records) => records,
             Err(error) => {
@@ -167,7 +201,11 @@ impl ServerHub {
             }
         };
         for (secretary, mut record) in records {
-            match self.apply_scope(&secretary, &mut record, &mut seen).await {
+            let unanswered = gate.entry(secretary.clone()).or_default();
+            match self
+                .apply_scope(&secretary, &mut record, &mut seen, unanswered)
+                .await
+            {
                 Ok(scope) if scope.pending.is_empty() => {
                     tracing::info!(%secretary, change = %record.id, "resumed a secretary change");
                 }
@@ -184,9 +222,10 @@ fn scope(
     secretary: &SenatorName,
     record: &ScopeRecord,
     seen: &BTreeMap<CommitteeId, ChairInfo>,
+    unanswered: &BTreeSet<CommitteeId>,
     mut failed: BTreeMap<CommitteeId, String>,
 ) -> SecretaryScope {
-    let pending = outstanding(secretary, record, seen);
+    let pending = outstanding(secretary, record, seen, unanswered);
     SecretaryScope {
         secretary: secretary.clone(),
         change: record.id.clone(),
@@ -225,7 +264,18 @@ impl ServerHub {
         mut record: ScopeRecord,
         expected: Option<ScopeState>,
     ) -> Result<SecretaryScope, HubError> {
-        let gate = self.scope_gate.clone().lock_owned().await;
+        let mut gate = self.scope_gate.clone().lock_owned().await;
+        let unanswered = gate.entry(secretary.clone()).or_default();
+        // The logs must say what became of earlier requests before this change
+        // is decided on them. The caller has asked each writer already, but it
+        // may have fallen silent while this change waited for the gate. Ask
+        // again, and refuse as the caller does: nothing is stored.
+        for committee in &record.committees {
+            if unanswered.contains(committee) {
+                self.ask_writer(committee, CommitteeMsg::IsArchived).await?;
+                unanswered.remove(committee);
+            }
+        }
         let prior = registry::scope(self.store.as_ref(), &secretary)
             .await
             .map_err(log_error)?;
@@ -242,7 +292,7 @@ impl ServerHub {
             && let Some(expected) = expected
         {
             let now = prior.as_ref().map_or_else(ScopeState::default, |prior| {
-                scope(&secretary, prior, &seen, BTreeMap::new()).state()
+                scope(&secretary, prior, &seen, unanswered, BTreeMap::new()).state()
             });
             if now != expected {
                 return stale();
@@ -272,7 +322,7 @@ impl ServerHub {
         }
         // Refused before it is stored: otherwise switching the rule on later
         // would complete it. Removals are always possible.
-        let adds = outstanding(&secretary, &record, &seen)
+        let adds = outstanding(&secretary, &record, &seen, unanswered)
             .iter()
             .any(|(_, removal)| !removal);
         if adds && !self.appointed_authority() {
@@ -283,26 +333,30 @@ impl ServerHub {
         let hub = self.clone();
         // A caller that leaves must not leave the change half made.
         tokio::spawn(async move {
-            let _gate = gate;
+            let unanswered = gate.entry(secretary.clone()).or_default();
             if !record.done {
                 registry::put_scope(hub.store.as_ref(), &secretary, &record)
                     .await
                     .map_err(log_error)?;
             }
-            hub.apply_scope(&secretary, &mut record, &mut seen).await
+            hub.apply_scope(&secretary, &mut record, &mut seen, unanswered)
+                .await
         })
         .await
         .map_err(|e| HubError::Unavailable(e.to_string()))?
     }
 
     pub(super) async fn secretary_scopes(&self) -> Result<Vec<SecretaryScope>, HubError> {
-        let _gate = self.scope_gate.lock().await;
+        let mut gate = self.scope_gate.lock().await;
         let seen = self.chairs_everywhere().await?;
         Ok(registry::scopes(self.store.as_ref())
             .await
             .map_err(log_error)?
             .iter()
-            .map(|(secretary, record)| scope(secretary, record, &seen, BTreeMap::new()))
+            .map(|(secretary, record)| {
+                let unanswered = gate.entry(secretary.clone()).or_default();
+                scope(secretary, record, &seen, unanswered, BTreeMap::new())
+            })
             .collect())
     }
 }
