@@ -565,6 +565,37 @@ async fn a_plan_releases_nothing_to_a_removed_seat() -> Result {
     Ok(())
 }
 
+/// What a note may set as a duty is judged on the note's own committee, and a
+/// request to oneself by where it goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_intended_seat_passes_no_rule_by() -> Result {
+    let (_dir, stores) = stores().await?;
+    for store in stores {
+        let s = Senate::open(store).await?;
+        let mut lab = note("alice");
+        lab.committee = CommitteeId::new("lab")?;
+        s.send(lab).await?;
+        let to = |event: NewEvent, seat: &str| event.with_meta(meta::INTENDED, seat.into());
+        let duty = |from| {
+            let duty = serde_json::json!({"senator": "bob-agent", "duty": "reviews"});
+            note(from).with_meta(meta::DUTY, duty)
+        };
+        assert_eq!(status(s.send(to(duty("bob"), "lab::chair")).await), 400);
+        s.send(to(duty("bob"), "ios::senator::runner")).await?;
+
+        // The chair is `lead`.
+        let mut own = request("bob-agent", "bob-agent");
+        assert_eq!(status(s.send(own.clone()).await), 403);
+        own.id = EventId::new();
+        own.to.clear();
+        assert_eq!(
+            status(s.send(to(own, "ios::senator::bob-agent")).await),
+            403
+        );
+    }
+    Ok(())
+}
+
 /// A batch can be dispatched under one id only. A dispatch the plan can never
 /// grant is refused before it takes that id.
 #[tokio::test(flavor = "multi_thread")]

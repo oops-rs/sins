@@ -1613,7 +1613,10 @@ async fn written_by_chair(state: &Context, event: &NewEvent) -> Result<bool, Api
 
 /// A request to oneself is only a chair's delegation mandate: one new
 /// request, to the chair alone, while it still chairs the committee.
-async fn check_self_request(state: &Context, event: &NewEvent) -> Result<(), ApiFailure> {
+pub(super) async fn check_self_request(
+    state: &Context,
+    event: &NewEvent,
+) -> Result<(), ApiFailure> {
     if !crate::delegation::is_self_request(&event.kind, &event.from, &event.to) {
         return Ok(());
     }
