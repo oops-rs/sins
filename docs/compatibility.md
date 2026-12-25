@@ -242,10 +242,25 @@ unchanged, and an entry with nothing staged is what 0.6.2 stores.
 - Runs that an earlier release dispatched twice, or left in flight after their
   completion note was written, stay as they are.
 
-`verification/compat/order_runs.sh` lets the published 0.6.2 and this version
-take turns on one SQLite file: a run that 0.6.2 dispatched is completed here,
-0.6.2 starts a run over a staged entry and removes the field, and a staged
-entry that 0.6.2 only read is finished here and its run completed by 0.6.2.
+After 0.7.0 the entry can hold two more times, both for a clock that was wrong:
+`seen_at` in `active`, the earliest look at a run whose start is still to
+come, and `counted`, the next tick as it was before a clock that had been ahead
+was corrected. Both are left out when empty. Releases up to 0.7.0 ignore them and
+remove them with their next write of the entry. Then a run dispatched by a clock
+that was ahead ends six hours after the start it was given, and a next tick that
+was corrected by a clock that was itself behind is not taken back.
+
+The ID of a scheduled run now follows from its order and its tick. Releases up to
+0.7.0 draw a new one, and read these like any other. When this version finds the
+run of a due tick in the log, it does not dispatch it again. It does not
+recognize a run that an earlier release dispatched for that tick.
+
+`verification/compat/order_runs.sh` lets a published release and this version
+take turns on one SQLite file. With 0.6.2, the default: a run that 0.6.2
+dispatched is completed here, 0.6.2 starts a run over a staged entry and removes
+the field, and a staged entry that 0.6.2 only read is finished here and its run
+completed by 0.6.2. With 0.7.0, each version dispatches the run that the other
+left staged, and the other completes it.
 
 ### Closing records
 
