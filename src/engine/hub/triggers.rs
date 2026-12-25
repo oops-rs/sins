@@ -324,11 +324,7 @@ impl Triggers {
                         )
                     }))
                 {
-                    if !self
-                        .hub
-                        .can_access_committee(person, &t.committee, None)
-                        .await?
-                    {
+                    if !self.hub.may_see(person, &t.committee, None).await? {
                         continue;
                     }
                     let state = self.status(source, &t.name).await?;

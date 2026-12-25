@@ -1737,6 +1737,10 @@ impl CommitteeState {
         if let Some(change) = self.views.observe(event) {
             self.seat_changed(event, &change);
         }
+        if event.meta.contains_key(crate::meta::COMMITTEE_VISIBILITY) {
+            let info = self.views.visibility.info(event.committee.clone());
+            self.args.presence.set_visibility(info);
+        }
         self.fanned = event.seq;
         self.fan_out(event);
     }
@@ -2693,6 +2697,8 @@ impl Actor for CommitteeActor {
             restore_views(args.store.as_ref(), &args.committee, &args.seats).await?;
         let head = views.chair.head();
         let seats = views.seats.clone();
+        args.presence
+            .set_visibility(views.visibility.info(args.committee.clone()));
         let active = board.agents();
         for agent in seats.unseated() {
             args.presence.set_unseated(&args.committee, agent, true);

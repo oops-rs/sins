@@ -197,8 +197,8 @@ fn note(committee: &str, body: &str) -> NewEvent {
     )
 }
 
-/// Alice is the Speaker. Bob and dana are people with no office, and `aide` is
-/// alice's agent.
+/// Alice is the Speaker. Bob, dana and carl are people with no office, and
+/// `aide` is alice's agent. Carl may read `open` alone.
 struct World {
     host: Option<Host>,
     gate: Arc<Gate>,
@@ -227,9 +227,11 @@ impl World {
     }
 
     async fn start(&mut self) -> Result {
-        let people = ["alice", "bob", "dana"].map(name);
+        let people = ["alice", "bob", "dana", "carl"].map(name);
+        let mut principals = people.clone().map(Principal::new);
+        principals[3].committees = Some([at("open")].into());
         let roster = RosterConfig {
-            principals: people.clone().map(Principal::new).into(),
+            principals: principals.into(),
             agents: vec![SeatedAgent::new("aide".parse()?, name("alice"))],
             speaker: Some("senator::alice".parse()?),
             ..Default::default()
@@ -544,6 +546,14 @@ async fn an_outsider_sees_no_trigger_of_a_private_committee() {
             "cron": "0 0 1 1 *", "prompt": "run"}, {"name": "nightly", "committee": "open",
             "cron": "0 0 1 1 *", "prompt": "run"}]});
         w.start().await?;
+        let seen = async |w: &World, who| -> Result<Vec<String>> {
+            let rows = w.ctx().manage_trigger(Admin::List, &w.who(who)).await;
+            let rows = rows?;
+            let rows = rows.as_array().unwrap().iter();
+            Ok(rows.map(|r| r["name"].as_str().unwrap().into()).collect())
+        };
+        assert_eq!(seen(w, "dana").await?, ["payday", "nightly"]);
+        assert_eq!(seen(w, "carl").await?, ["nightly"]);
         let hide = SetCommitteeVisibility {
             private: true,
             members: Some(vec![name("bob")]),
@@ -551,14 +561,17 @@ async fn an_outsider_sees_no_trigger_of_a_private_committee() {
         };
         let hide = SetVisibility(at("payroll"), hide);
         Box::pin(invoke(&w.h().requests, &w.who("alice"), None, hide)).await?;
-        let seen = async |who| -> Result<Vec<String>> {
-            let rows = w.ctx().manage_trigger(Admin::List, &w.who(who)).await;
-            let rows = rows?;
-            let rows = rows.as_array().unwrap().iter();
-            Ok(rows.map(|r| r["name"].as_str().unwrap().into()).collect())
-        };
-        assert_eq!(seen("bob").await?, ["payday", "nightly"]);
-        assert_eq!(seen("dana").await?, ["nightly"]);
+        for restarted in [false, true] {
+            if restarted {
+                w.stop().await?;
+                w.start().await?;
+            }
+            // The first look can start the committee's writer.
+            for _ in 0..2 {
+                assert_eq!(seen(w, "bob").await?, ["payday", "nightly"]);
+                assert_eq!(seen(w, "dana").await?, ["nightly"]);
+            }
+        }
         Ok(())
     })
     .await;

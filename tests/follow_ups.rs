@@ -2,7 +2,8 @@
 //! What must follow a stored event when its caller goes away or a write fails:
 //! a root is triaged, and an unseat closes the questions to the seat and frees
 //! its aliases. While the server runs, on a repeat and after a restart.
-//! And what must not wait: a name is looked up while another committee is busy.
+//! And what must not wait while another committee is busy: a name, a message, a
+//! secretary's notice, the list of triggers and what other roots are owed.
 //! Synthetic identities, an in-memory and a SQLite store.
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -15,8 +16,8 @@ use sins::{
         ApiFailure, Server, ServerConfig, TokenConfig,
         host::{self, procedure::invoke},
         procedure::{
-            AppendEvent, AssignAlias, ListCommitteeAliases, Procedure, ResolveName, SendHeartbeat,
-            SetSeat,
+            AppendEvent, AssignAlias, ListCommitteeAliases, Procedure, ReadEvents,
+            ReplaceSecretaries, ResolveName, SendHeartbeat, SetSeat,
         },
     },
     meta,
@@ -896,6 +897,108 @@ async fn a_name_does_not_wait_for_another_committee() {
             let found = w.during(slow, w.say(there("slow")), find(name)).await;
             assert!(found.contains(says), "{name}: {found}");
         }
+        Ok(())
+    })
+    .await;
+}
+
+// ---- The secretary ----------------------------------------------------------
+
+fn noted(committee: &str, body: &str) -> NewEvent {
+    NewEvent::new(at(committee), Kind::Note, senator("bob"), body)
+}
+
+/// The next write of the note `body` does not end by itself.
+fn slow(body: &'static str) -> impl Fn(&Write<'_>) -> bool + Send + 'static {
+    move |w| matches!(w, Write::Append(e) if e.body == body)
+}
+
+impl World {
+    /// `codex-worker` is the office's secretary. `other` has a log too.
+    async fn with_secretary(&self) -> Result {
+        let set = serde_json::from_value(json!({"secretaries": ["codex-worker"]}))?;
+        self.call("alice", ReplaceSecretaries(seat("alice"), set))
+            .await?;
+        let set = serde_json::from_value(json!({"alias": "secretary", "committee": "office"}))?;
+        self.call("alice", AssignAlias(seat("codex-worker"), set))
+            .await?;
+        for committee in ["office", "other"] {
+            self.say(noted(committee, "hello")).await?;
+        }
+        Ok(())
+    }
+
+    /// The office's log as its secretary's person reads it.
+    async fn office(&self) -> Vec<String> {
+        let read = serde_json::from_value(json!({"after": 0})).unwrap();
+        let page = self.call("alice", ReadEvents(at("office"), read)).await;
+        let page = page.unwrap().events.into_iter();
+        page.map(|e| e.body).collect()
+    }
+}
+
+/// Nor does one that calls the secretary change by it: the call comes later.
+#[tokio::test]
+async fn a_message_does_not_wait_for_the_office() {
+    on_both(async |w| {
+        w.with_secretary().await?;
+        let busy = || w.say(noted("office", "slow"));
+        let plain = w.during(slow("slow"), busy(), w.say(noted("open", "hi")));
+        assert!(plain.await?.to.is_empty());
+
+        let ask = noted("open", "@secretary help");
+        let id = ask.id.clone();
+        let stored = async || w.log().await.into_iter().find(|e| e.id == id);
+        let asked = async {
+            // It ends with the notice in the office, which has to wait.
+            let sent = w.say(ask.clone());
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), sent)
+                    .await
+                    .is_err()
+            );
+            stored().await.map(|e| e.to)
+        };
+        let to = w.during(slow("slow"), busy(), asked).await;
+        assert_eq!(to, Some(vec![senator("codex-worker")]));
+        assert_eq!(Some(w.say(ask.clone()).await?), stored().await);
+        assert_eq!(
+            w.office().await,
+            ["hello", "slow", "slow", ask.body.as_str()]
+        );
+        Ok(())
+    })
+    .await;
+}
+
+/// The secretary was called from `other` and from `open`, and `other` is busy.
+#[tokio::test]
+async fn the_office_log_does_not_wait_for_where_the_secretary_was_called() {
+    on_both(async |w| {
+        w.with_secretary().await?;
+        for committee in ["other", "open"] {
+            w.say(noted(committee, &format!("@secretary from {committee}")))
+                .await?;
+        }
+        let read = w.during(slow("slow"), w.say(noted("other", "slow")), w.office());
+        let all = ["hello", "@secretary from other", "@secretary from open"];
+        assert_eq!(read.await, all);
+        Ok(())
+    })
+    .await;
+}
+
+// ---- Triggers ---------------------------------------------------------------
+
+#[tokio::test]
+async fn the_list_of_triggers_waits_for_no_committee() {
+    on_both(async |w| {
+        let h = w.host.as_ref().unwrap();
+        let alice = h.local.as_ref().unwrap().identify(&h.requests)?;
+        let requests = h.requests.clone();
+        let list = requests.manage_trigger(Admin::List, &alice);
+        let rows = w.during(slow("slow"), w.say(noted("open", "slow")), list);
+        assert_eq!(rows.await?[0]["name"], "sweep");
         Ok(())
     })
     .await;

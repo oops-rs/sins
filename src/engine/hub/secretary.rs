@@ -102,40 +102,40 @@ impl ServerHub {
         Ok(default_secretary(&aliases, &self.roster_now()).map(|worker| Address::senator(&worker)))
     }
 
-    pub(super) async fn add_secretary_summon(&self, event: &mut NewEvent) {
+    /// An error means that nobody could say whether the secretary is called.
+    /// The message must then not be stored: a repeat would no longer be the
+    /// same message.
+    pub(super) async fn add_secretary_summon(&self, event: &mut NewEvent) -> Result<(), HubError> {
         // Never turn text from an external bot into an implicit office summons.
         if event.source.as_ref().is_some_and(|s| s.sender_is_bot) {
-            return;
+            return Ok(());
         }
         if !message(&event.kind) || event.from == Address::Committee {
-            return;
+            return Ok(());
         }
-        let Ok(alias) = ALIAS.parse() else { return };
+        let Ok(alias) = ALIAS.parse() else {
+            return Ok(());
+        };
         let office = office_committee();
         // Most often nobody has the alias. Then no committee is asked.
         let aliases = self.aliases.read().await;
         if [&event.committee, &office].map(|c| aliases.get(c, &alias)) == [None; 2] {
-            return;
+            return Ok(());
         }
         drop(aliases);
-        if self
-            .is_committee_private(&event.committee)
-            .await
-            .unwrap_or(true)
-        {
-            return;
+        if self.known_visibility(&event.committee).await?.private {
+            return Ok(());
         }
         // A private office takes no message from another committee.
         let office = self
             .sees(Sight::On(&event.committee, None), &office)
-            .await
-            .unwrap_or(false);
+            .await?;
         let roster = self.roster_now();
         let aliases = self.aliases.read().await;
         let local = aliases.get(&event.committee, &alias);
         let default = default_secretary(&aliases, &roster).filter(|_| office);
         if local.is_none() && default.is_none() {
-            return;
+            return Ok(());
         }
         let address = Address::senator(&alias);
         let mut bare = event.to.contains(&address) || at_mention(&event.body, "@secretary");
@@ -172,6 +172,7 @@ impl ServerHub {
             event.meta.insert(SUMMON.into(), serde_json::json!(worker));
             event.meta.insert(DELIVERY.into(), serde_json::json!(human));
         }
+        Ok(())
     }
 
     /// A copy of the notification uses a deterministic ID. A retry of the
@@ -239,11 +240,7 @@ impl ServerHub {
         else {
             return Ok(());
         };
-        if !can_deliver(&roster, worker, &source.committee)
-            || !self
-                .can_access_committee(person, &source.committee, None)
-                .await?
-        {
+        if !can_deliver(&roster, worker, &source.committee) {
             return Ok(());
         }
         let Some(source_event) = self.get(&source.committee, source.seq).await? else {
@@ -254,11 +251,9 @@ impl ServerHub {
         {
             return Ok(());
         }
-        // Recheck current authorization after the log and registry awaits.
-        if !self
-            .can_access_committee(person, &source.committee, None)
-            .await?
-        {
+        // Recheck current authorization after the log and registry awaits. The
+        // rest of the office's log must not wait for the source's writer.
+        if !self.may_see(person, &source.committee, None).await? {
             return Ok(());
         }
         let roster = self.roster_now();

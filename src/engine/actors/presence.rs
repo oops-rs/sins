@@ -26,6 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::api::CommitteeVisibilityInfo;
 use crate::{CommitteeId, Event, SenatorName, Seq};
 
 use tokio::sync::mpsc::WeakSender;
@@ -54,6 +55,7 @@ struct State {
     /// delivered cursor it reported.
     heartbeats: HashMap<Key, (Instant, Seq)>,
     unseated: HashSet<Key>,
+    visibility: HashMap<CommitteeId, CommitteeVisibilityInfo>,
 }
 
 pub(crate) struct Presence {
@@ -166,6 +168,17 @@ impl Presence {
         self.lock()
             .unseated
             .contains(&(committee.clone(), agent.clone()))
+    }
+
+    /// The committee's writer says who may read it: when it starts, and
+    /// before it answers a change.
+    pub(crate) fn set_visibility(&self, info: CommitteeVisibilityInfo) {
+        self.lock().visibility.insert(info.committee.clone(), info);
+    }
+
+    /// What its writer said last. `None`: it had none since the start.
+    pub(crate) fn visibility(&self, committee: &CommitteeId) -> Option<CommitteeVisibilityInfo> {
+        self.lock().visibility.get(committee).cloned()
     }
 
     /// The later of the agent's last heartbeat and the opening of its

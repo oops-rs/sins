@@ -394,6 +394,18 @@ impl LinkedPage {
     }
 }
 
+/// Whether a committee of this visibility lets `person` read it, from the
+/// committee their session sits on.
+fn admits(
+    vis: &crate::api::CommitteeVisibilityInfo,
+    person: &Name,
+    caller: Option<&CommitteeId>,
+) -> bool {
+    !vis.private
+        || (vis.members.contains(person) || vis.owner.as_ref() == Some(person))
+            && caller.is_none_or(|caller| *caller == vis.committee)
+}
+
 /// A registered live stream: every event the committee commits after
 /// registration arrives on `events`, in commit order. The channel closes when
 /// the server drops the connection (slow client, writer restart, shutdown).
@@ -802,25 +814,21 @@ impl ServerHub {
 
     async fn sees(&self, sight: Sight<'_>, committee: &CommitteeId) -> Result<bool, HubError> {
         match sight {
-            Sight::Of(Viewer { person, caller }) => {
-                self.can_access_committee(person, committee, caller).await
-            }
+            Sight::Of(Viewer { person, caller }) => self.may_see(person, committee, caller).await,
             Sight::On(here, writer) => {
-                if here == committee || !self.is_committee_private(committee).await? {
+                if here == committee || !self.known_visibility(committee).await?.private {
                     return Ok(true);
                 }
                 let Some(Viewer { person, caller }) = writer else {
                     return Ok(false);
                 };
-                self.can_access_committee(person, committee, caller).await
+                self.may_see(person, committee, caller).await
             }
         }
     }
 
     /// [`CommitteeAliases::resolve`] among the aliases in `sight`. One the
-    /// writer's own committee has is that one, whoever has it elsewhere. Only
-    /// the committees that can change the answer are asked: any of them may be
-    /// slow.
+    /// writer's own committee has is that one, whoever has it elsewhere.
     async fn alias_match(
         &self,
         name: &AliasName,
@@ -2349,10 +2357,32 @@ impl ServerHub {
             return Ok(None);
         }
         let vis = self.committee_visibility(committee).await?;
-        let allowed = !vis.private
-            || (vis.members.contains(person) || vis.owner.as_ref() == Some(person))
-                && caller_committee.is_none_or(|caller| caller == committee);
-        Ok(allowed.then_some(vis))
+        Ok(admits(&vis, person, caller_committee).then_some(vis))
+    }
+
+    /// Who may read `committee`, as its writer said last. Not for a decision
+    /// that must see a change still on its way: this does not wait for the
+    /// writer, so one slow committee holds up no other.
+    async fn known_visibility(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<crate::api::CommitteeVisibilityInfo, HubError> {
+        match self.presence.visibility(committee) {
+            Some(known) => Ok(known),
+            None => self.committee_visibility(committee).await,
+        }
+    }
+
+    /// [`Self::can_access_committee`] by [`Self::known_visibility`].
+    async fn may_see(
+        &self,
+        person: &Name,
+        committee: &CommitteeId,
+        caller_committee: Option<&CommitteeId>,
+    ) -> Result<bool, HubError> {
+        let vis = self.known_visibility(committee).await?;
+        Ok(self.roster_now().can_read_committee(person, committee)
+            && admits(&vis, person, caller_committee))
     }
 
     /// Current seat admission & duplicate-duty policy for `committee`, combining
@@ -3446,7 +3476,7 @@ impl ServerHub {
     /// Add a secretary the text calls, and put each agent in place of its
     /// alias, once.
     async fn settle_recipients(&self, event: &mut NewEvent) -> Result<(), HubError> {
-        self.add_secretary_summon(event).await;
+        self.add_secretary_summon(event).await?;
         {
             // An alias stands for its agent, resolved from the committee the
             // event is written on; one several agents have, none of them
