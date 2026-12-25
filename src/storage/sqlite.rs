@@ -149,12 +149,37 @@ fn reserve(path: &Path) -> std::io::Result<bool> {
     }
 }
 
+/// A sidecar in a state that ends by itself while another connection opens or
+/// closes the database. [`settled`] starts the check again for this one only.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct Moving(&'static str);
+
+fn moving(what: &'static str) -> io::Error {
+    io::Error::other(Moving(what))
+}
+
+/// Run a check of the files again while it finds a sidecar [`Moving`]. One
+/// that stays that way is refused with the same error, after 45 ms of pauses.
+fn settled<T>(mut check: impl FnMut(bool) -> Result<T, LogError>) -> Result<T, LogError> {
+    const ATTEMPTS: u64 = 10;
+    for attempt in 1..ATTEMPTS {
+        match check(attempt > 1) {
+            Err(LogError::Io(e)) if e.get_ref().is_some_and(|e| e.is::<Moving>()) => {
+                thread::sleep(Duration::from_millis(attempt));
+            }
+            result => return result,
+        }
+    }
+    check(true)
+}
+
 // SQLite owns process-wide POSIX locks on the database and shared memory.
 // Even closing an unrelated descriptor for either inode loses those locks.
 // Inspect and tighten by path only, including when another store is live.
 #[cfg(unix)]
 #[allow(unsafe_code)]
-fn validate_owner(meta: &fs::Metadata) -> io::Result<()> {
+fn validate_owner(meta: &fs::Metadata, sidecar: bool) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     // SAFETY: geteuid has no preconditions.
     if meta.uid() != unsafe { libc::geteuid() } {
@@ -163,13 +188,15 @@ fn validate_owner(meta: &fs::Metadata) -> io::Result<()> {
             "SQLite file has a different owner",
         ));
     }
-    if meta.nlink() != 1 {
-        return Err(io::Error::other("expected one link to SQLite file"));
+    match meta.nlink() {
+        1 => Ok(()),
+        // The last connection to close is just deleting it.
+        0 if sidecar => Err(moving("expected one link to SQLite file")),
+        _ => Err(io::Error::other("expected one link to SQLite file")),
     }
-    Ok(())
 }
 
-fn checked_metadata(path: &Path) -> io::Result<fs::Metadata> {
+fn checked_metadata(path: &Path, sidecar: bool) -> io::Result<fs::Metadata> {
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_file() {
         return Err(io::Error::new(
@@ -178,13 +205,17 @@ fn checked_metadata(path: &Path) -> io::Result<fs::Metadata> {
         ));
     }
     #[cfg(unix)]
-    validate_owner(&meta)?;
+    validate_owner(&meta, sidecar)?;
+    #[cfg(not(unix))]
+    let _ = sidecar;
     Ok(meta)
 }
 
 struct SqliteFile {
     path: std::path::PathBuf,
     before: Option<fs::Metadata>,
+    /// `-wal` or `-shm`: SQLite deletes it on the last close.
+    sidecar: bool,
 }
 
 fn check_files(path: &Path) -> io::Result<Vec<SqliteFile>> {
@@ -193,12 +224,17 @@ fn check_files(path: &Path) -> io::Result<Vec<SqliteFile>> {
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);
         let path = std::path::PathBuf::from(name);
-        let before = match checked_metadata(&path) {
+        let sidecar = !suffix.is_empty();
+        let before = match checked_metadata(&path, sidecar) {
             Ok(meta) => Some(meta),
-            Err(e) if !suffix.is_empty() && e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) if sidecar && e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        files.push(SqliteFile { path, before });
+        files.push(SqliteFile {
+            path,
+            before,
+            sidecar,
+        });
     }
     Ok(files)
 }
@@ -218,7 +254,7 @@ impl SqliteFile {
         name.push(".senate-engine.lock");
         let path = Path::new(&name);
         reserve(path)?;
-        let before = checked_metadata(path)?;
+        let before = checked_metadata(path, false)?;
         if before.len() != 0 {
             return Err(io::Error::other("expected empty SQLite engine lock file").into());
         }
@@ -238,7 +274,7 @@ impl SqliteFile {
         }
         #[cfg(unix)]
         if identity(&before) != identity(&file.metadata()?)
-            || identity(&before) != identity(&checked_metadata(path)?)
+            || identity(&before) != identity(&checked_metadata(path, false)?)
         {
             return Err(io::Error::other("SQLite engine lock file replaced").into());
         }
@@ -246,20 +282,33 @@ impl SqliteFile {
         Ok(file)
     }
 
-    #[cfg(unix)]
     fn same_file(&self, other: &Self) -> bool {
-        self.before.as_ref().map(identity) == other.before.as_ref().map(identity)
+        #[cfg(unix)]
+        let same = self.before.as_ref().map(identity) == other.before.as_ref().map(identity);
+        #[cfg(not(unix))]
+        let same = self.before.is_some() == other.before.is_some();
+        same
     }
 
     fn verify(&self) -> io::Result<Option<fs::Metadata>> {
-        let meta = match checked_metadata(&self.path) {
+        const REPLACED: &str = "SQLite file replaced during open";
+        let meta = match checked_metadata(&self.path, self.sidecar) {
             Ok(meta) => Some(meta),
-            Err(e) if self.before.is_none() && e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) if self.sidecar && e.kind() == io::ErrorKind::NotFound => {
+                if self.before.is_some() {
+                    return Err(moving(REPLACED));
+                }
+                None
+            }
             Err(e) => return Err(e),
         };
         #[cfg(unix)]
         if self.before.as_ref().map(identity) != meta.as_ref().map(identity) {
-            return Err(io::Error::other("SQLite file replaced during open"));
+            return Err(if self.sidecar {
+                moving(REPLACED)
+            } else {
+                io::Error::other(REPLACED)
+            });
         }
         Ok(meta)
     }
@@ -284,7 +333,7 @@ impl SqliteFile {
             use std::os::unix::fs::MetadataExt;
             if meta.mode() & 0o077 != 0 {
                 chmod_private(&self.path)?;
-                let after = checked_metadata(&self.path)?;
+                let after = checked_metadata(&self.path, self.sidecar)?;
                 if identity(&after) != identity(&meta) || after.mode() & 0o777 != 0o600 {
                     return Err(io::Error::other(
                         "SQLite file changed during permission repair",
@@ -356,9 +405,9 @@ fn verify_new_wal(file: &SqliteFile, expected: &fs::Metadata) -> io::Result<()> 
         Err(e) => return Err(e),
     };
     let meta = wal.metadata()?;
-    validate_owner(&meta)?;
+    validate_owner(&meta, true)?;
     if !meta.is_file() || identity(&meta) != identity(expected) {
-        return Err(io::Error::other("SQLite WAL changed before inspection"));
+        return Err(moving("SQLite WAL changed before inspection"));
     }
     SqliteFile::require_private(Some(&meta))?;
     // SQLite WAL format, walIndexRecover and walChecksumBytes. The low
@@ -429,9 +478,7 @@ fn recognize(
                 && let Some(meta) = &now.before
             {
                 if old.before.is_some() || (meta.len() != 0 && (!pair || meta.len() < minimum)) {
-                    return Err(
-                        io::Error::other("unexpected SQLite sidecar before first read").into(),
-                    );
+                    return Err(moving("unexpected SQLite sidecar before first read").into());
                 }
                 SqliteFile::require_private(Some(meta))?;
                 if minimum == WAL_HEADER && meta.len() != 0 {
@@ -459,7 +506,7 @@ fn recognize(
     {
         let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
         if mode != "wal" || pinned[1..].iter().any(|f| f.before.is_none()) {
-            return Err(io::Error::other("unexpected SQLite sidecar change").into());
+            return Err(moving("unexpected SQLite sidecar change").into());
         }
     }
     Ok((conn, pinned))
@@ -505,6 +552,30 @@ fn open_reserved(file: &Path, original: &[SqliteFile]) -> Result<Connection, Log
     Ok(conn)
 }
 
+/// The files as they are before SQLite touches any of them.
+fn preflight(file: &Path) -> Result<Vec<SqliteFile>, LogError> {
+    settled(|_| Ok(check_files(file)?))
+}
+
+/// [`open_reserved`], again while a sidecar is [`Moving`]. The primary stays
+/// the one in `original`. A sidecar that is no longer the one in `original`
+/// counts as new from then on, so it must pass what [`recognize`] asks of a
+/// new one: starting again never makes a substituted file a known one.
+fn open_settled(file: &Path, original: &mut [SqliteFile]) -> Result<Connection, LogError> {
+    settled(|again| {
+        if again {
+            original[0].verify()?;
+            let current = check_files(file)?;
+            for (old, now) in original[1..].iter_mut().zip(&current[1..]) {
+                if !old.same_file(now) {
+                    old.before = None;
+                }
+            }
+        }
+        open_reserved(file, original)
+    })
+}
+
 impl SqliteStore {
     /// Open (creating it when missing) the database at `path` and apply the
     /// embedded migrations. `":memory:"` gives a private in-memory database.
@@ -534,9 +605,9 @@ impl SqliteStore {
     pub(crate) async fn upgrade(path: &Path) -> Result<(), LogError> {
         let file = path.to_owned();
         tokio::task::spawn_blocking(move || {
-            let original = check_files(&file)?;
+            let mut original = preflight(&file)?;
             let _owner = original[0].lock_engine()?;
-            let mut conn = open_reserved(&file, &original)?;
+            let mut conn = open_settled(&file, &mut original)?;
             migrate(&mut conn, Some(&file))
         })
         .await
@@ -551,8 +622,8 @@ impl SqliteStore {
                 if !existing {
                     reserve(file)?;
                 }
-                let mut files = check_files(file)?;
-                let conn = open_reserved(file, &files)?;
+                let mut files = preflight(file)?;
+                let conn = open_settled(file, &mut files)?;
                 let mut db = files.remove(0);
                 db.path = std::path::absolute(&db.path)?;
                 primary = Some(db);
@@ -589,14 +660,14 @@ impl SqliteStore {
 
     /// What the file at `path` is, reading only ([`crate::storage::inspect`]).
     pub(crate) async fn inspect_path(path: &Path) -> Result<crate::storage::Inspection, LogError> {
-        match check_files(path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Ok(crate::storage::Inspection::Missing);
-            }
-            result => result?,
-        };
         let path = path.to_path_buf();
         tokio::task::spawn_blocking(move || -> Result<crate::storage::Inspection, LogError> {
+            match preflight(&path) {
+                Err(LogError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
+                    return Ok(crate::storage::Inspection::Missing);
+                }
+                result => result?,
+            };
             let conn = Connection::open_with_flags(
                 &path,
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY

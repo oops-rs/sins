@@ -217,6 +217,36 @@ async fn last_close_between_snapshot_and_read_recreates_private_wal() -> Result<
     Ok(())
 }
 
+// The last connection deletes both sidecars as it closes, and the next one
+// makes new ones. Neither is a reason to refuse the file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opens_while_another_store_closes() -> Result<(), LogError> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("log");
+    SqliteStore::open(&path).await?.close().await?;
+    let tasks: Vec<_> = (0..2)
+        .map(|_| {
+            let path = path.clone();
+            tokio::spawn(async move {
+                let mut refused = Vec::new();
+                for _ in 0..400 {
+                    match SqliteStore::open(&path).await {
+                        Ok(store) => store.close().await.unwrap(),
+                        Err(e) => refused.push(e.to_string()),
+                    }
+                    let found = SqliteStore::inspect_path(&path).await;
+                    refused.extend(found.err().map(|e| e.to_string()));
+                }
+                refused
+            })
+        })
+        .collect();
+    for task in tasks {
+        assert_eq!(task.await.unwrap(), Vec::<String>::new());
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn legacy_last_close_preserves_epoch_and_private_sidecars() -> Result<(), LogError> {
     let dir = tempfile::tempdir()?;
@@ -245,13 +275,13 @@ fn reserved_database_is_never_recreated_or_redirected() -> Result<(), LogError> 
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("log");
     reserve(&path)?;
-    let original = check_files(&path)?;
+    let mut original = check_files(&path)?;
     fs::rename(&path, dir.path().join("moved"))?;
-    assert!(open_reserved(&path, &original).is_err());
+    assert!(open_settled(&path, &mut original).is_err());
     assert!(!path.try_exists()?);
     reserve(&path)?;
     assert!(matches!(
-        open_reserved(&path, &original),
+        open_settled(&path, &mut original),
         Err(LogError::Io(_))
     ));
     Ok(())
@@ -284,14 +314,14 @@ async fn never_repairs_new_or_substituted_sidecars() -> Result<(), LogError> {
             if existed {
                 reserve(&sidecar)?;
             }
-            let original = check_files(&path)?;
+            let mut original = check_files(&path)?;
             if existed {
                 fs::rename(&sidecar, dir.path().join("old"))?;
             }
             fs::write(&sidecar, b"unrelated")?;
             fs::set_permissions(&sidecar, fs::Permissions::from_mode(mode))?;
             assert!(matches!(
-                open_reserved(&path, &original),
+                open_settled(&path, &mut original),
                 Err(LogError::Io(_))
             ));
             assert_eq!(fs::read(&sidecar)?, b"unrelated");
@@ -314,7 +344,7 @@ async fn distinguish_new_peer_sidecars_from_invalid_private_files() -> Result<()
     peer.close().await?;
     drop(concurrent);
     for (wal, shm) in [(9, 9), (9, 32768), (32, 9), (32, 32768)] {
-        let original = check_files(&path)?;
+        let mut original = check_files(&path)?;
         let files = [
             (dir.path().join("log-wal"), wal),
             (dir.path().join("log-shm"), shm),
@@ -324,7 +354,7 @@ async fn distinguish_new_peer_sidecars_from_invalid_private_files() -> Result<()
             fs::write(file, vec![b'x'; *size])?;
         }
         assert!(matches!(
-            open_reserved(&path, &original),
+            open_settled(&path, &mut original),
             Err(LogError::Io(_))
         ));
         for (file, size) in files {
@@ -336,17 +366,55 @@ async fn distinguish_new_peer_sidecars_from_invalid_private_files() -> Result<()
     Ok(())
 }
 
+// Starting the check again does not turn a substituted pair into a known one.
+#[tokio::test]
+async fn a_replaced_pair_must_be_the_one_of_another_connection() -> Result<(), LogError> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("log");
+    let sidecars = ["log-wal", "log-shm"].map(|name| dir.path().join(name));
+    // A filesystem may give a new file the inode of one just deleted.
+    let occupy =
+        |name: &str| (0..4).try_for_each(|n| fs::write(dir.path().join(format!("{name}{n}")), b""));
+    let first = SqliteStore::open(&path).await?;
+    let mut original = check_files(&path)?;
+    first.close().await?;
+    occupy("a")?;
+    let peer = SqliteStore::open(&path).await?;
+    peer.put_registry("peer", Some(serde_json::json!(1)))
+        .await?;
+    assert!(matches!(
+        open_reserved(&path, &original),
+        Err(LogError::Io(_))
+    ));
+    drop(open_settled(&path, &mut original)?);
+    let mut original = check_files(&path)?;
+    peer.close().await?;
+    occupy("b")?;
+
+    let garbage = vec![b'x'; 32768];
+    for file in &sidecars {
+        assert!(reserve(file)?);
+        fs::write(file, &garbage)?;
+    }
+    let refused = open_settled(&path, &mut original).unwrap_err();
+    assert!(matches!(refused, LogError::Io(_)), "{refused}");
+    for file in &sidecars {
+        assert_eq!(fs::read(file)?, garbage);
+    }
+    Ok(())
+}
+
 #[test]
 fn private_pair_needs_an_actual_wal() -> Result<(), LogError> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("log");
     reserve(&path)?;
-    let original = check_files(&path)?;
+    let mut original = check_files(&path)?;
     for name in ["log-wal", "log-shm"] {
         reserve(&dir.path().join(name))?;
     }
     assert!(matches!(
-        open_reserved(&path, &original),
+        open_settled(&path, &mut original),
         Err(LogError::Io(_))
     ));
     Ok(())
