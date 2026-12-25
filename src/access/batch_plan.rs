@@ -8,7 +8,8 @@
 //!   for (its `parent_root`), carrying [`meta::BATCH_PLAN`]. The note's own
 //!   id is the plan's id. Only a person writes one, as themselves, and
 //!   `authorized_by` must name them: never a model, an agent, a secretary or
-//!   the Speaker. Its scope is exact: one committee, one repo at one base
+//!   the Speaker. They must own the execution seat, because the plan stands in
+//!   for their consent to each run. The calling seat may be anybody's. Its scope is exact: one committee, one repo at one base
 //!   commit, one calling seat, one execution seat (both primary
 //!   [`SenatorName`]s, never an alias), an allowlist of batch ids, an
 //!   allowlist of typed [`BatchAction`]s, and a hard expiry.
