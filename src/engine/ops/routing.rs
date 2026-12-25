@@ -349,8 +349,17 @@ async fn append_local(
         Box::pin(super::append::check_child_thread(state, &event)).await?;
     }
     let event = put_to_pick(state, roster, event).await?;
-    // Again: `meta.intended` may name the sender.
-    super::append::check_self_request(state, &event).await?;
+    if event.kind == Kind::Request {
+        // Again: `meta.intended`, an alias or `senator::*` may stand for the
+        // sender. A secretary that its own text mentions is not meant.
+        let named = NewEvent {
+            body: String::new(),
+            ..event.clone()
+        };
+        // Boxed: every append would carry its size otherwise.
+        let to = Box::pin(state.hub.stored_recipients(named)).await?;
+        super::append::check_self_request(state, &event, &to).await?;
+    }
     if let Some(dispatch) = crate::BatchDispatch::of_new(&event) {
         // Boxed: every append would carry its size otherwise.
         Box::pin(super::append::check_dispatch_scope(

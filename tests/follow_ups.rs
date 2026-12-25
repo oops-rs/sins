@@ -16,7 +16,7 @@ use sins::{
         ApiFailure, Server, ServerConfig, TokenConfig,
         host::{self, procedure::invoke},
         procedure::{
-            AppendEvent, AssignAlias, ListCommitteeAliases, Procedure, ReadEvents,
+            AppendEvent, AssignAlias, ListCommitteeAliases, Procedure, PutChair, ReadEvents,
             ReplaceSecretaries, ResolveName, SendHeartbeat, SetSeat, SetVisibility,
         },
     },
@@ -1088,6 +1088,62 @@ async fn a_committee_whose_writer_missed_a_change_is_not_taken_for_public() {
             ..say
         });
         assert_eq!(w.during(slow, say, seen()).await?, 0);
+        Ok(())
+    })
+    .await;
+}
+
+// ---- A request to oneself ---------------------------------------------------
+
+/// Only a chair may send one. An alias or `senator::*` stands for its agent, and
+/// a mention is no recipient.
+#[tokio::test]
+async fn a_request_to_oneself_is_refused_by_any_name() {
+    on_both(async |w| {
+        w.with_secretary().await?;
+        w.alias("codex-worker", "deputy").await?;
+        w.alias("codex-next", "buddy").await?;
+        let chair = PutChair {
+            committee: at("open"),
+            senator: seat("codex-next"),
+            acted_by: None,
+        };
+        w.call("alice", chair).await?;
+        for to in [
+            vec!["codex-worker"],
+            vec!["deputy"],
+            vec!["secretary"],
+            vec!["helper", "deputy"],
+        ] {
+            let mut ask = event(Kind::Request, "codex-worker", to[0]);
+            ask.to = to.iter().map(|to| senator(to)).collect();
+            let sent = w.say(ask).await.map(|e| e.to);
+            let why = sent.expect_err("it was stored").to_string();
+            assert!(why.contains("a request to itself"), "{to:?}: {why}");
+        }
+        for (from, to) in [("helper", "deputy"), ("codex-next", "buddy")] {
+            w.say(event(Kind::Request, from, to)).await?;
+        }
+        // `senator::*` is the only agent there.
+        let beat = json!({"agent": "codex-worker", "sessions": 1, "cursor": 0});
+        let beat = SendHeartbeat(at("web"), serde_json::from_value(beat)?);
+        w.call("alice", beat).await?;
+        let chair = PutChair {
+            committee: at("web"),
+            senator: seat("alice"),
+            acted_by: None,
+        };
+        w.call("alice", chair).await?;
+        let mut alone = event(Kind::Request, "codex-worker", "helper");
+        alone.committee = at("web");
+        alone.to = vec![Address::AnyAgent];
+        let sent = w.say(alone).await.map(|e| e.to);
+        let why = sent.expect_err("it was stored").to_string();
+        assert!(why.contains("a request to itself"), "{why}");
+        // The secretary may say who it is.
+        let mut ask = event(Kind::Request, "codex-worker", "helper");
+        ask.body = "please answer @secretary".into();
+        w.say(ask).await?;
         Ok(())
     })
     .await;

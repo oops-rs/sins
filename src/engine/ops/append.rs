@@ -165,7 +165,7 @@ pub(in crate::engine) async fn append_inner(
             reject_speaker_keys(&event)?;
         }
     }
-    check_self_request(state, &event).await?;
+    check_self_request(state, &event, &event.to).await?;
     check_memory(&roster, sender, &event)?;
     let _seats = check_duty(state, person, caller, &roster, sender, &event).await?;
     check_batch_plan(state, &roster, sender, &event).await?;
@@ -1612,15 +1612,17 @@ async fn written_by_chair(state: &Context, event: &NewEvent) -> Result<bool, Api
 }
 
 /// A request to oneself is only a chair's delegation mandate: one new
-/// request, to the chair alone, while it still chairs the committee.
+/// request, to the chair alone, while it still chairs the committee. `to` are
+/// the recipients of `event`, as written or as they would be stored.
 pub(super) async fn check_self_request(
     state: &Context,
     event: &NewEvent,
+    to: &[Address],
 ) -> Result<(), ApiFailure> {
-    if !crate::delegation::is_self_request(&event.kind, &event.from, &event.to) {
+    if !crate::delegation::is_self_request(&event.kind, &event.from, to) {
         return Ok(());
     }
-    if event.to.len() != 1
+    if to.len() != 1
         || event.thread.is_some()
         || event.on_behalf_of.is_some()
         || !is_current_chair(state, &event.committee, &event.from).await?
