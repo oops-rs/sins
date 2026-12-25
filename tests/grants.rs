@@ -716,3 +716,38 @@ fn the_receiver_takes_for_a_person_only_whom_the_server_does() -> Result {
     }
     Ok(())
 }
+
+/// A plan with a restriction this version does not know grants nothing,
+/// whether it is new or a later version stored it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_with_an_unknown_restriction_grants_nothing() -> Result {
+    let (_dir, stores) = stores().await?;
+    for store in stores {
+        let limited = |(plan, mut event): (BatchPlan, NewEvent)| {
+            event.meta.get_mut(meta::BATCH_PLAN).unwrap()["max_dispatches"] = 1.into();
+            (plan, event)
+        };
+        let root = store.append(note("alice")).await?.event.seq;
+        let (stored, event) = limited(plan_for("runner", root));
+        store.append(event).await?;
+
+        let s = Senate::open(store).await?;
+        assert_eq!(
+            status(s.send(limited(plan_for("runner", root)).1).await),
+            400
+        );
+        let sent = s.send(dispatch(&stored, "a")).await?;
+        assert_eq!(s.verdict(sent.seq).await, TriageVerdict::NeedsHuman);
+        assert!(matches!(
+            s.recheck(&stored, &sent).await,
+            DeliveryCheck::Refused(_)
+        ));
+        // It is served as it was written, and can be revoked.
+        let context = s.context(root, sent.seq).await;
+        let served = context.plan_thread.iter().find(|e| e.id == stored.plan_id);
+        assert_eq!(served.unwrap().meta[meta::BATCH_PLAN]["max_dispatches"], 1);
+        s.send(plan_revocation("alice", &stored.plan_id, root))
+            .await?;
+    }
+    Ok(())
+}

@@ -104,7 +104,11 @@ impl BatchAction {
 }
 
 /// `meta["batch_plan"]`: a person's typed, scoped grant ([module docs](self)).
+///
+/// One with a field this version does not know does not parse and grants
+/// nothing: the field may limit the plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BatchPlan {
     /// The id of the `note` that carries the plan.
     pub plan_id: EventId,
