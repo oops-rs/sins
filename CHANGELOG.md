@@ -24,6 +24,7 @@ No event format changes since 0.7.1, and no migration is needed. The registry ho
 - Pausing, resuming and revoking a standing order, changing an agenda, managing intake tokens, registering a bot and ending a run that another person claimed check who may do it after waiting for their turn, not before. A delivery with an intake token is refused if the token was revoked while it waited. Joining, connecting, sending a heartbeat, using an agent's cursor, declaring a duty and setting an alias check access to the committee again in the same way.
 - A person limited by `Principal::committees` can no longer open a committee outside their limit, by writing its first message or by creating it as private. Both answer 403.
 - A worktree run that waits for a machine is not handed out once its order is revoked. If the order was approved again in the meantime, the run goes out with the title and prompt it was approved with, not with the new ones.
+- A private committee can no longer write to a child Senate by naming its office in `to`, in a new thread or an older one. It answers 403, as `meta.intended` did already. A retry of a message stored before gets its first answer.
 - `meta.intended` no longer gets around the rules for a duty, which are those of the committee the note is written on, or the rule that only a chair may send a request to itself. The agent's own alias and a `senator::*` that stands for it no longer get around that rule either.
 
 ### Fixed

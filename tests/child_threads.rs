@@ -520,6 +520,57 @@ async fn a_private_committee_answers_as_if_it_did_not_exist() {
     .await;
 }
 
+/// A private committee keeps to itself: what is said on it goes to no child
+/// Senate, named in `to` or in `meta.intended`, in a new thread or an old one.
+#[tokio::test]
+async fn a_private_committee_writes_to_no_child() {
+    on_both(async |w| {
+        let north = office("north", "ledger");
+        let before = event(Kind::Question, person("alice"), "how far is it?").to(north.clone());
+        let first = w.append("alice", before.clone()).await?;
+        let set = async |private| {
+            let change = SetCommitteeVisibility {
+                private,
+                members: private.then(|| vec![name("alice"), name("bob")]),
+                id: EventId::new(),
+            };
+            let change = SetVisibility(at("plans"), change);
+            Box::pin(invoke(&w.h().requests, &w.who("alice"), None, change)).await
+        };
+        set(true).await?;
+        let to_child = |kind| event(kind, person("alice"), "PLANTED").to(north.clone());
+        let intended = event(Kind::Note, person("alice"), "PLANTED")
+            .with_meta(meta::INTENDED, json!("north::ledger::speaker"));
+        for said in [
+            to_child(Kind::Question),
+            to_child(Kind::Note).in_thread(first.event.seq),
+            to_child(Kind::Note).to(person("bob")),
+            intended,
+        ] {
+            let error = w.say("alice", said).await.unwrap_err();
+            assert_eq!(
+                (error.status(), error.message()),
+                (
+                    403,
+                    "private committees cannot communicate with other committees or child Senates"
+                )
+            );
+        }
+        // Whoever lost the reply from before still gets it.
+        let again = w.append("alice", before).await?;
+        assert!(again.duplicate);
+        assert_eq!(again.event, first.event);
+        // Its members go on among themselves, and a child after it is public.
+        let own = event(Kind::Note, person("alice"), "for us").in_thread(first.event.seq);
+        w.say("alice", own.to(person("bob"))).await?;
+        assert!(w.stored("plans").await.iter().all(|e| e.body != "PLANTED"));
+        set(false).await?;
+        w.say("alice", to_child(Kind::Question)).await?;
+        Ok(())
+    })
+    .await;
+}
+
 /// The rule for a status is as it was: the root must be put to that office.
 #[tokio::test]
 async fn a_status_still_needs_a_task_of_that_office() {

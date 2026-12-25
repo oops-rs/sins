@@ -129,7 +129,7 @@ pub(in crate::engine) async fn append_inner(
             )));
         }
     };
-    routing::check_children_addressed(state, &event)?;
+    routing::check_children_addressed(state, &event).await?;
     // A secretary answers on its principal's behalf: `from` itself (which
     // the caller may act as), `on_behalf_of` a senator it is registered as
     // a secretary of.

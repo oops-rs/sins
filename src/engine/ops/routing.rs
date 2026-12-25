@@ -107,21 +107,37 @@ pub(crate) fn check_child_write(event: &NewEvent) -> Result<(), ApiFailure> {
 }
 
 /// `to: <child>::<committee>::speaker` reaches only a child Senate
-/// registered here.
-pub(crate) fn check_children_addressed(
+/// registered here, and nothing said on a private committee goes to one.
+pub(crate) async fn check_children_addressed(
     state: &Context,
     event: &NewEvent,
 ) -> Result<(), ApiFailure> {
+    let mut addressed = false;
     for address in &event.to {
-        if let Some((senate, _)) = address.as_child()
-            && state.hub.child(senate).is_none()
-        {
+        let Some((senate, _)) = address.as_child() else {
+            continue;
+        };
+        if state.hub.child(senate).is_none() {
             return Err(ApiFailure::bad_request(format!(
                 "{address}: {senate} is not a child Senate registered here"
             )));
         }
+        addressed = true;
+    }
+    if addressed && state.hub.is_committee_private(&event.committee).await? {
+        // One stored before may be a retry: the append judges it.
+        let stored = state.hub.get_by_id(&event.committee, &event.id).await?;
+        if stored.is_none() {
+            return Err(private_to_child());
+        }
     }
     Ok(())
+}
+
+fn private_to_child() -> ApiFailure {
+    ApiFailure::forbidden(
+        "private committees cannot communicate with other committees or child Senates",
+    )
 }
 
 /// The child Senate registered here that `locator` names, if any:
@@ -204,9 +220,7 @@ pub(crate) async fn append_intended(
 
     if let Some(child) = child_named(state, &path, &intended) {
         if state.hub.is_committee_private(&event.committee).await? {
-            return Err(ApiFailure::forbidden(
-                "private committees cannot communicate with other committees or child Senates",
-            ));
+            return Err(private_to_child());
         }
         let committee = intended
             .committee()
