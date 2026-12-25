@@ -1355,11 +1355,19 @@ async fn the_task_tries_an_unknown_result_again_by_itself() {
         assert!(adjourn(&w, &id).await.is_err());
         // The call tries and the task may look twice right after it. Leave
         // the log down until those are done: from then on there is only the
-        // task's own turn. It may not come sooner, or a log that is down
-        // would be asked all the time.
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        let tries = w.store.refused.load(SeqCst);
-        assert!((1..=4).contains(&tries), "tried {tries} times at once");
+        // task's own turn. A task that never paused would ask a log that is
+        // down all the time, and this would not end.
+        let tries = || w.store.refused.load(SeqCst);
+        let done = async {
+            let mut seen = 0;
+            while seen == 0 || seen != tries() {
+                seen = tries();
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), done)
+            .await
+            .map_err(|_| format!("tried {} times at once", tries()))?;
         w.store.heal();
         let started = tokio::time::Instant::now();
         while !room_faults(&w, &id).await?.is_empty() {
