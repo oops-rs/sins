@@ -3,6 +3,8 @@
 ## Unreleased
 
 - Security: only the owner of an agent can grant a batch plan that runs on it. Anyone in a committee could write a plan that named somebody else's agent as the execution seat, and requests under it reached that agent as approved without its owner being asked. Writing such a plan now answers 403. One that an earlier version stored releases nothing: a request under it waits for a person, like one without a plan. The calling seat may still be anybody's agent. A request that was released before the upgrade and is not yet delivered is not held back.
+- A child Senate's office (`<child>::<committee>::speaker`) may write in a thread only if the child opened it or an event in it was addressed to that same office. Anything else answers 403, also where the thread does not exist. The stricter rule for a `status` does not change. A child registered under a new name can go on in its old threads while the old name is still registered with the same Speaker and the committee is the same.
+- `Admin::checkpoint` reads only the key it is asked for, not every key that starts with it.
 
 ## 0.7.1 (2026-12-25)
 
