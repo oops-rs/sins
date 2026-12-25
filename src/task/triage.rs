@@ -256,6 +256,14 @@ pub fn deterministic_root_triage(
                 |seat| roster.is_agent(seat),
                 now,
             ) {
+                // Earlier versions stored plans for somebody else's agent, and
+                // an agent can change hands. The request then waits for its
+                // person like one without a plan.
+                Ok(grant)
+                    if roster.owner_of(&grant.execution_seat) != Some(&grant.authorized_by) =>
+                {
+                    request_triage(None, locale)
+                }
                 Ok(grant) => grant.triage(locale),
                 Err(refusal) => refusal.triage(locale),
             },

@@ -977,6 +977,13 @@ async fn check_batch_plan(
                     ));
                 }
             }
+            // The plan stands in for the consent of the agent's own person.
+            if roster.owner_of(&plan.execution_seat) != Some(person) {
+                return Err(ApiFailure::forbidden(format!(
+                    "only the owner of {} may grant a batch plan for it",
+                    Address::senator(&plan.execution_seat)
+                )));
+            }
             if state.hub.get(&event.committee, root).await?.is_none() {
                 return refused(format!("thread {root} does not exist"));
             }
