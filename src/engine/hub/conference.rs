@@ -756,7 +756,8 @@ impl ServerHub {
             return Ok(InviteDelivery::NotSent);
         }
         if let Some(committee) = &seat.committee
-            && self.is_committee_private(committee).await?
+            && (self.outside_scope(record, committee)
+                || self.is_committee_private(committee).await?)
         {
             return Ok(InviteDelivery::NotSent);
         }
@@ -1483,6 +1484,13 @@ impl ServerHub {
 
                 // Scoped delegation context: only this seat's own committee brief, never unrelated logs.
                 let committee_context = match seat_committee.as_ref() {
+                    // Everyone in the room reads this.
+                    Some(c)
+                        if self.is_committee_private(c).await?
+                            || !roster.can_read_committee(person, c) =>
+                    {
+                        None
+                    }
                     Some(c) => match self.brief(c).await {
                         Ok(b) => Some(format!(
                             "committee `{}` brief: {} open questions, {} decisions",

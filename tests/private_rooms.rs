@@ -548,3 +548,76 @@ async fn a_record_written_before_its_committee_became_private_counts_as_written(
     })
     .await;
 }
+
+#[tokio::test]
+async fn an_open_room_sends_no_reminder_to_a_committee_it_may_not_reach() {
+    on_both(async |w: World| {
+        let id = w
+            .room("bob", &["other::senator::aide"], json!({"sla_secs": 0}))
+            .await?;
+        let remind = async || {
+            let from = body(json!({"from": "senator::bob"}));
+            let done = conference::escalate(w.ctx(), w.who("bob"), Ok(id.to_string()), from);
+            Box::pin(done).await
+        };
+        let before = w.written_to("other").await.len();
+        w.hide("other", true).await?;
+        assert_eq!(remind().await.unwrap_err().status(), 400);
+        assert_eq!(w.written_to("other").await.len(), before);
+        w.hide("other", false).await?;
+        remind().await?;
+        assert_eq!(w.written_to("other").await.len(), before + 1);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_delegation_tells_the_room_nothing_of_a_private_committee() {
+    on_both(async |w: World| {
+        let seats = [SCOUT, "other::senator::bob"];
+        let id = w.room("bob", &seats, json!({})).await?;
+        let delegate = json!({
+            "action": "delegate", "target": seats[1], "senator": "senator::scout"
+        });
+        w.rsvp("bob", &id, delegate.clone()).await?;
+        w.hide("other", true).await?;
+        w.rsvp("bob", &id, delegate).await?;
+        let said = w.events(id.as_str()).await;
+        let said = said.iter().filter(|e| e.body.contains("delegated seat"));
+        let told: Vec<_> = said.map(|e| e.body.contains("open questions")).collect();
+        assert_eq!(told, [true, false]);
+
+        // Nor does it tell carol, who takes a seat for `third`, about it.
+        let seats = ["third::senator::carol"];
+        let id = w.room("alice", &seats, json!({})).await?;
+        let delegate = json!({"action": "delegate", "senator": "senator::clerk"});
+        w.rsvp("carol", &id, delegate).await?;
+        let said = w.events(id.as_str()).await;
+        assert!(said.iter().any(|e| e.body.contains("delegated seat")));
+        assert!(!said.iter().any(|e| e.body.contains("open questions")));
+        Ok(())
+    })
+    .await;
+}
+
+/// A seat outside the convener's committees, in a room of an earlier version.
+#[tokio::test]
+async fn an_open_room_invites_nobody_outside_its_conveners_committees() {
+    on_both(async |w: World| {
+        let id = w
+            .create("carol", &["open::senator::clerk"], json!({}))
+            .await?;
+        let mut seats = w.record(&id).await["seats"].clone();
+        let late = json!({"target": "other::senator::bob", "committee": "other",
+            "status": {"state": "absent"}});
+        seats.as_array_mut().unwrap().push(late);
+        w.stored_as(&id, json!({"seats": seats})).await?;
+        let sent = conference::settle_invites(w.ctx(), w.who("carol"), id.clone());
+        let sent = serde_json::to_value(Box::pin(sent).await?)?;
+        assert_eq!(sent[1]["invite"], "not_sent");
+        assert_eq!(w.written_to("other").await.len(), 0);
+        Ok(())
+    })
+    .await;
+}

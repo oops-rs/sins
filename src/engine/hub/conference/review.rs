@@ -339,7 +339,6 @@ impl ServerHub {
         }
         let summary = record.summary();
         let roster = self.roster_now();
-        let committees = self.committees().await?;
         let mut notices = Vec::new();
         for (row, seat) in summary
             .signoffs
@@ -351,17 +350,17 @@ impl ServerHub {
                 SeatStatus::Seated { participant, .. } => Some(participant.clone()),
                 _ => self.resolve_seat_holder(seat, &roster).await?,
             };
-            let committee = seat
-                .committee
-                .as_ref()
-                .or(record.origin.as_ref())
-                .filter(|c| committees.contains(c))
-                .ok_or_else(|| {
-                    ConferenceError::BadRequest(self.locale().pick(
+            let committee = match seat.committee.as_ref().or(record.origin.as_ref()) {
+                Some(committee) if self.out_of_reach(&record, committee).await?.is_none() => {
+                    committee
+                }
+                _ => {
+                    return Err(ConferenceError::BadRequest(self.locale().pick(
                         format!("席位 {} 没有可接收提醒的委员会", row.target),
                         format!("no delivery committee for {}", row.target),
-                    ))
-                })?;
+                    )));
+                }
+            };
             let recipient = recipient.unwrap_or(Address::Chair);
             let event = NewEvent::new(
                 committee.clone(),
