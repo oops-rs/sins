@@ -256,7 +256,8 @@ pub(crate) enum CommitteeMsg {
         RpcReplyPort<Result<Option<crate::DelegationPermit>, LogError>>,
     ),
     /// Archive or unarchive the committee (the Speaker in person, checked
-    /// by the caller). Refused while an agent is connected to it.
+    /// by the caller). Refused while an agent is connected to it or its
+    /// lease holds.
     SetArchive {
         change: CommitteeArchive,
         id: EventId,
@@ -1749,7 +1750,7 @@ impl CommitteeState {
 
     /// Archive or unarchive: one event from the server, unless the
     /// committee already is so. Archiving is refused while any agent is
-    /// connected to it (a stream or a recent heartbeat), naming them.
+    /// connected to it (a stream or a heartbeat within its lease), naming them.
     async fn set_archive(
         &mut self,
         change: CommitteeArchive,
@@ -1778,9 +1779,8 @@ impl CommitteeState {
             });
         }
         if change.archived {
-            let mut connected = self.args.presence.agents_on(&committee);
-            connected.sort();
-            connected.dedup();
+            let lease = self.leases.timing().lease;
+            let connected = self.args.presence.active_on(&committee, lease);
             if !connected.is_empty() {
                 let list = connected
                     .iter()
@@ -1788,7 +1788,9 @@ impl CommitteeState {
                     .collect::<Vec<_>>()
                     .join(", ");
                 return Err(LogError::Invalid(format!(
-                    "committee {committee} still has agents connected ({list}); stop their sessions first"
+                    "committee {committee} still has agents connected ({list}); stop their sessions first. \
+                     One that was killed counts until {} s after its last heartbeat",
+                    lease.as_secs()
                 )));
             }
         }

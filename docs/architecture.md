@@ -54,6 +54,10 @@ nothing, also if the people change back, and its writer tries again until the
 log has it. Only that record outlasts a restart, so a host repeats
 `Admin::set_principals` until it succeeds.
 
+A committee is not archived while an agent has an open stream on it or sent a
+heartbeat within its lease. An agent that is slow keeps this protection. One
+that was killed loses it when its lease runs out.
+
 Some events are followed by more writes. A root is triaged, and an unseat closes
 the questions to that seat and releases its aliases. The call does this itself.
 If its caller goes away, the writer times out or a write fails, one server task
