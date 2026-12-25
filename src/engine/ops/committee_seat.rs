@@ -79,10 +79,7 @@ pub(in crate::engine) async fn read_seat(
     params: Result<SeatQuery, ApiFailure>,
 ) -> Result<CommitteeSeatStatus, ApiFailure> {
     let committee = path.access(state, person, caller).await?;
-    let senator = state
-        .hub
-        .primary_name(&params?.senator, Some(&committee))
-        .await?;
+    let senator = state.hub.primary_name(&params?.senator, &committee).await?;
     let unseated = state
         .hub
         .is_explicitly_unseated(&committee, &senator)
@@ -102,10 +99,7 @@ pub(in crate::engine) async fn change_seat(
     let committee = path.access(state, person, caller).await?;
     let mut request = body?;
     let action = request.action;
-    let mut senator = state
-        .hub
-        .primary_name(&request.senator, Some(&committee))
-        .await?;
+    let mut senator = state.hub.primary_name(&request.senator, &committee).await?;
     let roster = state.hub.roster_now();
     // An unseat by alias releases that alias on the first call. If the client
     // retries with the same `id` and alias name, recover the primary senator

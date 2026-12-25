@@ -77,7 +77,7 @@ async fn decided_by(
             .map(|p| p.path())
             .ok_or_else(|| ApiFailure::forbidden("a person of this Senate is required"));
     };
-    let session = ctx.hub.primary_name(session, None).await?;
+    let session = ctx.hub.primary_name_for(session, &person.0).await?;
     if !roster.is_agent(&session) || roster.owner_of(&session) != Some(&person.0) {
         return Err(ApiFailure::forbidden(format!(
             "{session} is not an agent {} runs",
@@ -111,7 +111,10 @@ pub async fn set_secretary_scope(
 ) -> Result<crate::api::SecretaryScope, ApiFailure> {
     only_a_person(change.unverified, change.acted_by.as_ref())?;
     let by = speaker_here(ctx, person, change.acted_by.as_ref()).await?;
-    let secretary = ctx.hub.primary_name(&change.secretary, None).await?;
+    let secretary = ctx
+        .hub
+        .primary_name_for(&change.secretary, &person.0)
+        .await?;
     if !change.committees.is_empty()
         && (!ctx.hub.roster_now().is_agent(&secretary) || ctx.hub.built_in() == Some(&secretary))
     {

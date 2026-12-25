@@ -335,6 +335,19 @@ pub(crate) struct Viewer<'a> {
     pub caller: Option<&'a CommitteeId>,
 }
 
+/// Whose view of the Senate a name is read with. A private committee outside
+/// it is as one that does not exist: it is neither found nor suggested, and
+/// neither are its aliases and the agents seated only there.
+#[derive(Clone, Copy)]
+pub(crate) enum Sight<'a> {
+    /// What this person may access.
+    Of(Viewer<'a>),
+    /// What a message on this committee may name: a private committee deals
+    /// with no other one. A person who writes it themselves still sees the
+    /// ones they may access, and is told that it cannot go there.
+    On(&'a CommitteeId, Option<Viewer<'a>>),
+}
+
 /// Threads copied from a board, and which of them were delivered to which
 /// thread of another committee, by their place in the page.
 struct LinkedPage {
@@ -737,22 +750,71 @@ impl ServerHub {
         self.aliases.read().await.clone()
     }
 
-    /// The agent `name` stands for, written from `committee` (the writer's
-    /// own, when there is one): the rule for callers that cannot ask a
-    /// person ([`AliasMatch::non_interactive`]). A name that is no alias
-    /// stands for itself; an alias several agents have, none of them on
-    /// `committee`, is refused with the qualified candidates.
+    /// The agent `name` stands for, written on `committee`: the rule for
+    /// callers that cannot ask a person ([`AliasMatch::non_interactive`]). A
+    /// name that is no alias stands for itself; an alias several agents have,
+    /// none of them on `committee`, is refused with the qualified candidates.
     pub(crate) async fn primary_name(
         &self,
         name: &SenatorName,
-        committee: Option<&CommitteeId>,
+        committee: &CommitteeId,
     ) -> Result<SenatorName, HubError> {
-        self.aliases
-            .read()
-            .await
-            .resolve_bare(name, committee)
+        let written = AliasName::bare(name.clone());
+        self.alias_match(&written, Some(committee), Sight::On(committee, None))
+            .await?
             .non_interactive(name)
             .map_err(|e| HubError::Rejected(e.to_string()))
+    }
+
+    /// The same for a name `person` gives outside any committee.
+    pub(crate) async fn primary_name_for(
+        &self,
+        name: &SenatorName,
+        person: &Name,
+    ) -> Result<SenatorName, HubError> {
+        let viewer = Viewer {
+            person,
+            caller: None,
+        };
+        self.alias_match(&AliasName::bare(name.clone()), None, Sight::Of(viewer))
+            .await?
+            .non_interactive(name)
+            .map_err(|e| HubError::Rejected(e.to_string()))
+    }
+
+    async fn sees(&self, sight: Sight<'_>, committee: &CommitteeId) -> Result<bool, HubError> {
+        match sight {
+            Sight::Of(Viewer { person, caller }) => {
+                self.can_access_committee(person, committee, caller).await
+            }
+            Sight::On(here, writer) => {
+                if here == committee || !self.is_committee_private(committee).await? {
+                    return Ok(true);
+                }
+                let Some(Viewer { person, caller }) = writer else {
+                    return Ok(false);
+                };
+                self.can_access_committee(person, committee, caller).await
+            }
+        }
+    }
+
+    /// [`CommitteeAliases::resolve`] among the aliases in `sight`.
+    async fn alias_match(
+        &self,
+        name: &AliasName,
+        writer: Option<&CommitteeId>,
+        sight: Sight<'_>,
+    ) -> Result<AliasMatch, HubError> {
+        let found = self.aliases.read().await.matches(&name.alias);
+        let mut seen = CommitteeAliases::new();
+        for q in found {
+            if self.sees(sight, &q.committee).await? {
+                seen.set(&q.committee, q.alias, q.primary)
+                    .map_err(|e| HubError::Rejected(e.to_string()))?;
+            }
+        }
+        Ok(seen.resolve(name, writer))
     }
 
     /// The committees `agent` sits in (`Admin::committee_agents`: seen
@@ -770,9 +832,31 @@ impl ServerHub {
         Ok(sits)
     }
 
-    /// Give `primary` the alias `request.alias` on a committee. An older
-    /// bridge names no committee: the agent's only committee is used, and
-    /// one that sits in several (or none) is told to upgrade. `runs_it`:
+    /// The committee an older bridge, which names none, sets an alias of
+    /// `primary` on: the only one it sits in that `person` may access. An
+    /// agent that sits in several (or none) is told to upgrade.
+    pub(crate) async fn only_committee_of(
+        &self,
+        primary: &SenatorName,
+        person: &Name,
+    ) -> Result<CommitteeId, HubError> {
+        let mut sits = Vec::new();
+        for committee in self.committees_of(primary).await? {
+            if self.can_access_committee(person, &committee, None).await? {
+                sits.push(committee);
+            }
+        }
+        match sits.as_slice() {
+            [only] => Ok(only.clone()),
+            _ => Err(HubError::Rejected(format!(
+                "aliases are now per committee and {primary} does not sit in exactly \
+                 one; upgrade this bridge so it names the committee"
+            ))),
+        }
+    }
+
+    /// Give `primary` the alias `request.alias` on `committee`, which the
+    /// caller has checked `person` may access. `runs_it`:
     /// `person` may act as `primary`, and is recorded as its owner; without
     /// it the caller acts for the Speaker's office (checked by the caller),
     /// and the agent keeps its owner.
@@ -780,21 +864,10 @@ impl ServerHub {
         &self,
         person: &Name,
         primary: &SenatorName,
+        committee: CommitteeId,
         request: crate::api::SetAlias,
         runs_it: bool,
     ) -> Result<QualifiedAlias, HubError> {
-        let committee = match request.committee {
-            Some(committee) => committee,
-            None => match self.committees_of(primary).await?.as_slice() {
-                [only] => only.clone(),
-                _ => {
-                    return Err(HubError::Rejected(format!(
-                        "aliases are now per committee and {primary} does not sit in exactly \
-                         one; upgrade this bridge so it names the committee"
-                    )));
-                }
-            },
-        };
         let aliases = self.aliases.clone().write_owned().await;
         let roster = self.seats.snapshot();
         if (runs_it && roster.may_act_as(person, primary).is_err())
@@ -1223,7 +1296,7 @@ impl ServerHub {
         by: Address,
         appoint: Option<Appoint>,
     ) -> Result<Seq, HubError> {
-        let senator = self.primary_name(&senator, Some(committee)).await?;
+        let senator = self.primary_name(&senator, committee).await?;
         if !self.seats.snapshot().knows(&senator) {
             return Err(HubError::Rejected(format!(
                 "{} is not a senator of this Senate",
@@ -1297,10 +1370,12 @@ impl ServerHub {
     ///   Senate or an agent seated in it.
     /// - A default-secretary address resolved from a committee keeps that
     ///   committee as its origin.
-    pub async fn resolve(
+    /// - What is out of `sight` is answered as if it did not exist.
+    pub(crate) async fn resolve(
         &self,
         name: &Locator,
         committee: Option<&CommitteeId>,
+        sight: Sight<'_>,
     ) -> Result<Resolved, HubError> {
         let path = self.senate_path();
         let named_here = match name.senate() {
@@ -1314,7 +1389,7 @@ impl ServerHub {
             });
         };
         if let Some(origin) = committee
-            && let Some(address) = self.resolve_secretary_summon(name, origin).await
+            && let Some(address) = self.resolve_secretary_summon(name, origin, sight).await?
         {
             return Ok(Resolved::Here {
                 locator: Locator::at(path, origin.clone(), address.clone()),
@@ -1324,8 +1399,9 @@ impl ServerHub {
         }
         // A committee exists here once it has an event, or a seat: an agent
         // connected to it before anything was said.
+        let seen = self.sees(sight, &target).await?;
         let logged =
-            !crate::is_conference_stream(&target) && self.committee_exists(&target).await?;
+            seen && !crate::is_conference_stream(&target) && self.committee_exists(&target).await?;
         if logged && self.is_archived(&target).await? {
             return Ok(Resolved::Unknown {
                 reason: format!(
@@ -1334,12 +1410,18 @@ impl ServerHub {
                 ),
             });
         }
-        let exists =
-            Some(&target) == committee || logged || !self.presence.agents_on(&target).is_empty();
+        let exists = Some(&target) == committee
+            || logged
+            || (seen && !self.presence.agents_on(&target).is_empty());
         if !exists {
             return Ok(if named_here {
                 // Only this answer names other committees.
-                let (open, _) = self.committees_by_archive().await?;
+                let mut open = Vec::new();
+                for known in self.committees_by_archive().await?.0 {
+                    if self.sees(sight, &known).await? {
+                        open.push(known);
+                    }
+                }
                 Resolved::Unknown {
                     reason: crate::ids::no_committee(&path, &target, &open),
                 }
@@ -1356,10 +1438,8 @@ impl ServerHub {
                 alias: senator.clone(),
             };
             *senator = self
-                .aliases
-                .read()
-                .await
-                .resolve(&written, committee)
+                .alias_match(&written, committee, sight)
+                .await?
                 .non_interactive(senator)
                 .map_err(|e| HubError::Rejected(e.to_string()))?;
         }
@@ -1372,7 +1452,7 @@ impl ServerHub {
                     .read()
                     .await
                     .iter()
-                    .filter(|q| q.committee == target)
+                    .filter(|q| seen && q.committee == target)
                     .map(|q| q.alias)
                     .collect();
                 let written = senator.as_str().to_lowercase();
@@ -1385,8 +1465,14 @@ impl ServerHub {
                     }))
                     .cloned()
                     .collect();
-                for name in roster.named_like(senator.as_str(), 5) {
-                    if !like.contains(&name) {
+                // Another agent's name would tell that it sits elsewhere.
+                let seated = self.seated_in_sight(sight).await?;
+                for name in roster.named_like(senator.as_str(), usize::MAX) {
+                    if like.len() >= 5 {
+                        break;
+                    }
+                    if !like.contains(&name) && (!roster.is_agent(&name) || seated.contains(&name))
+                    {
                         like.push(name);
                     }
                 }
@@ -1420,6 +1506,17 @@ impl ServerHub {
             committee: target,
             address,
         })
+    }
+
+    /// The agents that sit on a committee in `sight`.
+    async fn seated_in_sight(&self, sight: Sight<'_>) -> Result<BTreeSet<SenatorName>, HubError> {
+        let mut seated = BTreeSet::new();
+        for committee in self.committees().await? {
+            if self.sees(sight, &committee).await? {
+                seated.extend(self.committee_agents(&committee).await?);
+            }
+        }
+        Ok(seated)
     }
 
     /// The roster as it is now, without the async `Admin::roster`.
@@ -2362,10 +2459,9 @@ impl ServerHub {
             let senator_named = alias.as_ref().is_some_and(|alias| roster.knows(alias));
             let alias_taken = match &alias {
                 Some(alias) => {
-                    self.aliases
-                        .read()
-                        .await
-                        .resolve_bare(alias, Some(committee))
+                    let written = AliasName::bare(alias.clone());
+                    self.alias_match(&written, Some(committee), Sight::On(committee, None))
+                        .await?
                         != AliasMatch::NotAlias
                 }
                 None => false,
@@ -3265,17 +3361,12 @@ impl ServerHub {
             // An alias stands for its agent, resolved from the committee the
             // event is written on; one several agents have, none of them
             // here, is refused with its candidates.
-            let aliases = self.aliases.read().await;
             let mut changed = false;
             for recipient in &mut event.to {
                 if let Address::Senator(name) = recipient {
-                    let resolved = aliases.resolve_bare(name, Some(&event.committee));
-                    if resolved != AliasMatch::NotAlias {
-                        *name = resolved
-                            .non_interactive(name)
-                            .map_err(|e| HubError::Rejected(e.to_string()))?;
-                        changed = true;
-                    }
+                    let primary = self.primary_name(name, &event.committee).await?;
+                    changed |= primary != *name;
+                    *name = primary;
                 }
             }
             if changed || event.meta.contains_key(secretary::SUMMON) {
@@ -3653,10 +3744,14 @@ mod tests {
         let hub = running.test_hub();
         let (from, quiet) = (CommitteeId::new("ios")?, CommitteeId::new("quiet")?);
         let name: Locator = "quiet::senator::worker".parse()?;
-        assert_eq!(hub.resolve(&name, Some(&from)).await?, Resolved::Elsewhere);
+        let sight = Sight::On(&from, None);
+        assert_eq!(
+            hub.resolve(&name, Some(&from), sight).await?,
+            Resolved::Elsewhere
+        );
         let (sender, _stream) = mpsc::channel(1);
         hub.presence.add(&quiet, &agent, 1, sender.downgrade());
-        let found = hub.resolve(&name, Some(&from)).await?;
+        let found = hub.resolve(&name, Some(&from), sight).await?;
         assert!(matches!(found, Resolved::Here { committee, .. } if committee == quiet));
         assert!(!hub.committee_exists(&quiet).await?);
         running.shutdown().await?;

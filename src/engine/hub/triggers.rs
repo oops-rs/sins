@@ -128,14 +128,9 @@ impl Triggers {
         id: EventId,
     ) -> anyhow::Result<crate::Appended> {
         let recipient = match &t.to {
-            Address::Senator(name) => Address::Senator(
-                self.hub
-                    .aliases
-                    .read()
-                    .await
-                    .resolve_bare(name, Some(&t.committee))
-                    .non_interactive(name)?,
-            ),
+            Address::Senator(name) => {
+                Address::Senator(self.hub.primary_name(name, &t.committee).await?)
+            }
             addr => addr.clone(),
         };
         let event = NewEvent::new(

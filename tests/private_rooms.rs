@@ -682,9 +682,14 @@ async fn an_intended_seat_does_not_take_a_person_out_of_their_committees() {
             assert_eq!(refused.unwrap_err().status(), 403);
         }
         assert_eq!(w.events("other").await.len(), before);
-        // A private committee is still one nobody knows.
-        let hidden = routed("carol", "payroll::chair", Kind::Note);
-        assert_eq!(w.say("carol", hidden).await.unwrap_err().status(), 404);
+        // A private committee is one that does not exist.
+        let mut refused = Vec::new();
+        for committee in ["payroll", "nowhere"] {
+            let hidden = routed("carol", &format!("{committee}::chair"), Kind::Note);
+            let hidden = w.say("carol", hidden).await.unwrap_err();
+            refused.push((hidden.code(), hidden.to_string().replace(committee, "it")));
+        }
+        assert_eq!(refused[0], refused[1]);
 
         let here = routed("carol", "open::chair", Kind::Note);
         assert_eq!(w.say("carol", here).await?.committee, at("open"));

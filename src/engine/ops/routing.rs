@@ -4,11 +4,12 @@
 
 use crate::api::{ChildSenate, Resolved};
 use crate::{
-    Address, Appended, Kind, Locator, Name, NewEvent, PickPayload, ResolveError, Roster,
-    SenatePath, meta,
+    Address, Appended, CommitteeId, Kind, Locator, Name, NewEvent, PickPayload, ResolveError,
+    Roster, SenatePath, meta,
 };
 
 use super::{ApiFailure, Context, Person, Sender, chair_discussion};
+use crate::engine::hub::{Sight, Viewer};
 
 /// Keys only the Speaker's office (or a child's) writes: who acted for it,
 /// where a forwarded message started, where it was forwarded, who answered
@@ -159,6 +160,7 @@ fn child_named(state: &Context, path: &SenatePath, locator: &Locator) -> Option<
 pub(crate) async fn append_intended(
     state: &Context,
     person: &Person,
+    caller: Option<&CommitteeId>,
     roster: &Roster,
     sender: Sender,
     mut event: NewEvent,
@@ -219,7 +221,19 @@ pub(crate) async fn append_intended(
         return append_local(state, roster, event).await;
     }
 
-    let event = match state.hub.resolve(&intended, Some(&event.committee)).await? {
+    let writer = direct.then_some(Viewer {
+        person: &person.0,
+        caller,
+    });
+    let event = match state
+        .hub
+        .resolve(
+            &intended,
+            Some(&event.committee),
+            Sight::On(&event.committee, writer),
+        )
+        .await?
+    {
         Resolved::Here {
             locator,
             committee,
