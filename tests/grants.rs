@@ -424,3 +424,38 @@ async fn a_seat_grant_follows_the_roster_without_a_restart() -> Result {
     }
     Ok(())
 }
+
+/// A revocation the server takes ends a plan. One that names no plan of its
+/// thread is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_revocation_that_would_end_nothing_is_refused() -> Result {
+    let (_dir, stores) = stores().await?;
+    for store in stores {
+        let s = Senate::open(store).await?;
+        let plan = s.plan().await?;
+        let (id, root) = (&plan.plan_id, plan.parent_root);
+        let sent = s.send(dispatch(&plan, "a")).await?;
+        let plain = s.send(note("alice").in_thread(root)).await?;
+        for (id, thread) in [
+            (id, sent.seq),
+            (id, Seq(999)),
+            (&EventId::new(), root),
+            // An event of the thread, but no plan.
+            (&plain.id, root),
+        ] {
+            let reply = s.send(plan_revocation("alice", id, thread)).await;
+            assert_eq!(status(reply), 400);
+        }
+        assert_eq!(s.judge(dispatch(&plan, "b")).await?, TriageVerdict::Agent);
+
+        // The right one is taken, also twice, and ends it.
+        let revoke = plan_revocation("alice", id, root);
+        assert!(!s.append(revoke.clone()).await?.duplicate);
+        assert!(s.append(revoke).await?.duplicate);
+        assert_eq!(
+            s.judge(dispatch(&plan, "c")).await?,
+            TriageVerdict::NeedsHuman
+        );
+    }
+    Ok(())
+}

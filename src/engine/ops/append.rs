@@ -895,6 +895,18 @@ async fn check_action_receipt(
     Ok(receipt.phase.is_terminal())
 }
 
+/// The note that carries the batch plan `id` in the thread `root`, whether or
+/// not the plan still grants anything.
+async fn stored_plan(
+    state: &Context,
+    committee: &CommitteeId,
+    root: crate::Seq,
+    id: &crate::EventId,
+) -> Result<Option<crate::Event>, ApiFailure> {
+    let note = state.hub.get_by_id(committee, id).await?;
+    Ok(note.filter(|e| e.thread == Some(root) && e.meta.contains_key(meta::BATCH_PLAN)))
+}
+
 /// Person-scoped batch authorization ([`crate::batch_plan`]).
 ///
 /// - A plan ([`meta::BATCH_PLAN`]) and its revocation
@@ -902,7 +914,8 @@ async fn check_action_receipt(
 ///   themselves in the plan's thread: never an agent's, a team's, a
 ///   secretary's or the Speaker's office's. A plan names its author as
 ///   `authorized_by`, carries its own note's id, and names both seats by
-///   their primary names as seated now (an alias is no seat).
+///   their primary names as seated now (an alias is no seat). A revocation
+///   names a plan of its own thread.
 /// - A dispatch ([`meta::BATCH_DISPATCH`]) is a claim, not a grant: a root
 ///   `request` with the id derived from (plan, batch, action), so a retry
 ///   is stored once. Only the Speaker's scope check grants it.
@@ -992,6 +1005,16 @@ async fn check_batch_plan(
                 return Err(ApiFailure::forbidden(format!(
                     "meta.{}: revoked_by must name the person writing it ({person})",
                     meta::BATCH_PLAN_REVOKE
+                )));
+            }
+            if stored_plan(state, &event.committee, root, &revoke.plan_id)
+                .await?
+                .is_none()
+            {
+                return Err(ApiFailure::bad_request(format!(
+                    "meta.{}: no batch plan {} exists in thread {root}",
+                    meta::BATCH_PLAN_REVOKE,
+                    revoke.plan_id
                 )));
             }
         }
