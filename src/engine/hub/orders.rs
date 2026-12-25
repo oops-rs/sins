@@ -1049,15 +1049,14 @@ impl OrderEngine {
 
 #[cfg(feature = "host")]
 impl OrderEngine {
-    /// Report how a run ended. `may_override`: the caller governs the
-    /// committee, so it may complete a run another machine claimed.
+    /// Report how a run ended. Who governs the committee may complete a run
+    /// another person claimed.
     pub(crate) async fn complete(
         &self,
         committee: &CommitteeId,
         name: &Name,
         run_id: &EventId,
         person: &Name,
-        may_override: bool,
         request: CompleteOrderRunRequest,
     ) -> Result<CompleteOrderRunResponse> {
         for (field, text) in [("summary", &request.summary), ("error", &request.error)] {
@@ -1083,7 +1082,7 @@ impl OrderEngine {
         };
         if let Some(claimant) = &run.claimed_by
             && claimant != person
-            && !may_override
+            && !self.hub.may_govern_committee(person, committee).await?
         {
             return Err(OrderError::Forbidden(format!(
                 "run {run_id} was claimed by {claimant}"
@@ -1308,6 +1307,8 @@ impl OrderEngine {
         let digest = sha256_hex(format!("{matter}\0{body}").as_bytes());
 
         let gate = self.lock().await;
+        // Again: a revocation may have answered since.
+        self.authorize(token, committee, name).await?;
         let mut runtime = self.settled(&gate, committee, name).await?;
         let (order, rejections) = self.known_order(committee, name).await?;
         if order.spec.intake.is_none() {
@@ -1400,7 +1401,13 @@ impl OrderEngine {
         admin: OrderTokenAdmin,
     ) -> Result<OrderTokenResponse> {
         let _gate = self.gate.lock().await;
+        if !self.hub.may_enact_rules(person, committee).await? {
+            return Err(OrderError::Forbidden(format!(
+                "{person} may not manage intake tokens on {committee}"
+            )));
+        }
         let (order, _) = self.known_order(committee, name).await?;
+        auth::admit(&self.hub).await?;
         let issue = async |label: Option<String>| -> Result<(Grant, String)> {
             if order.spec.intake.is_none() {
                 return Err(OrderError::Conflict(format!(
