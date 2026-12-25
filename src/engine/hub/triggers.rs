@@ -325,6 +325,14 @@ impl Triggers {
                         )
                     }))
                 {
+                    // Not in reach, whoever else may read it.
+                    if !self
+                        .hub
+                        .roster_now()
+                        .can_read_committee(person, &t.committee)
+                    {
+                        continue;
+                    }
                     match self.hub.may_see(person, &t.committee, None).await {
                         Ok(true) => {}
                         Ok(false) => continue,

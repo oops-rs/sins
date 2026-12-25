@@ -295,7 +295,14 @@ impl World {
             ("helper", "bob"),
         ];
         let roster = RosterConfig {
-            principals: ["alice", "bob"].map(|p| Principal::new(name(p))).into(),
+            principals: vec![
+                Principal::new(name("alice")),
+                Principal::new(name("bob")),
+                Principal {
+                    committees: Some([at("other")].into()),
+                    ..Principal::new(name("carol"))
+                },
+            ],
             agents: agents
                 .map(|(agent, owner)| SeatedAgent::new(seat(agent), name(owner)))
                 .into(),
@@ -313,7 +320,7 @@ impl World {
         let host = host::launch(
             Server::builder(config, self.gate.clone()),
             Some(name("alice")),
-            [name("bob")].into(),
+            [name("bob"), name("carol")].into(),
             |_| Ok(()),
             async { Ok(()) },
         );
@@ -1149,6 +1156,11 @@ async fn a_committee_whose_writer_missed_a_change_is_not_taken_for_public() {
             assert!(w.say(noted("web", "lost")).await.is_err());
             let unknown = seen().await.unwrap_err();
             assert!(unknown.message().contains("try again"), "{unknown:?}");
+            // Carol is limited to `other`, which has none.
+            let carol = h.managed[&name("carol")].identify(&h.requests)?;
+            let requests = h.requests.clone();
+            let none = requests.manage_trigger(Admin::List, &carol).await?;
+            assert_eq!(none, json!([]));
             *w.gate.fail.lock().unwrap() = None;
             assert_eq!(seen().await?, ["tidy"]);
             Ok(())

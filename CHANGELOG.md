@@ -76,7 +76,7 @@ No event format changes since 0.7.1, and no migration is needed. The registry ho
 - `ReadBatchContext` leaves the plan's execution seat out of `agents` when it no longer belongs to the plan's author.
 - A repeated unseat can answer with an empty `removed_aliases` although the first call failed: the server has released the aliases by itself in the meantime.
 - A note with `meta.duty` whose `meta.intended` names a seat of another committee answers 400.
-- A message that calls the secretary is refused with 503 while the log of the office cannot be read, and is not stored. Send it again. Other messages do not depend on the office.
+- A message that calls the secretary, answered with 503 while the log of the office cannot be read, is not stored. Before, it was stored and only the notice to the secretary was missing. Send it again. Other messages do not depend on the office.
 - The list of triggers leaves out those of a committee while the server cannot tell who may read it, and its log says so. If none is left, the list is an error.
 - A worktree run whose order is revoked before a machine claims it ends as failed at once, not after six hours.
 
