@@ -213,8 +213,9 @@ pub(in crate::engine) async fn append_inner(
 }
 
 /// What a post to a conference room may not claim. A room takes posts from
-/// senators only and routes none, so of an append's rules it needs those that
-/// look at the event and its sender. The answer does not depend on the room.
+/// senators only and routes none, so of an append's rules it needs those on
+/// what a sender may claim, without the ones that read the committee's chair
+/// or log. The answer does not depend on the room.
 #[cfg(feature = "host")]
 pub(crate) fn check_room_post(
     state: &Context,
@@ -235,6 +236,7 @@ pub(crate) fn check_room_post(
     crate::engine::rules::check_bridge_origin(&event, person.machine_local())
         .map_err(ApiFailure::forbidden)?;
     reject_issued_keys(&event)?;
+    service_dispatch(state, person, None, &mut event)?;
     reject_server_provenance(&event, false)?;
     routing::reject_office_keys(&event, Sender::Senator)?;
     reject_brief_top_and_agent_decisions(&roster, &event)?;

@@ -8,7 +8,7 @@ use futures::FutureExt as _;
 use serde_json::{Value, json};
 use sins::{
     Address, CommitteeId, ConferenceCreateKey, ConferenceId, Event, EventId, Kind, Name, NewEvent,
-    Principal, RosterConfig, SeatedAgent, Seq,
+    Principal, PrincipalKind, RosterConfig, SeatedAgent, Seq,
     api::SetCommitteeVisibility,
     engine::{
         ApiFailure, Server, ServerConfig, TokenConfig,
@@ -51,13 +51,14 @@ fn body<T: serde::de::DeserializeOwned>(value: Value) -> Reply<T> {
 }
 
 /// Alice is the Speaker. Bob is a person with no office and runs `scout`.
-/// Carol may use `open` only and runs `clerk`.
+/// Carol may use `open` only and runs `clerk`. `robot` is a service.
 async fn launch(log: Arc<dyn LogStore>) -> Result<host::Hosted<(), ()>> {
     let roster = RosterConfig {
         principals: vec![
             Principal::new(name("alice")),
             Principal::new(name("bob")),
             Principal::new(name("carol")).with_committees([at("open")]),
+            Principal::of_kind(name("robot"), PrincipalKind::Service),
         ],
         agents: [("scout", "bob"), ("aide", "alice"), ("clerk", "carol")]
             .map(|(agent, owner)| SeatedAgent::new(agent.parse().unwrap(), name(owner)))
@@ -69,7 +70,7 @@ async fn launch(log: Arc<dyn LogStore>) -> Result<host::Hosted<(), ()>> {
     let launched = host::launch(
         Server::builder(ServerConfig::new(roster, tokens), log),
         Some(name("alice")),
-        ["bob", "carol"].map(name).into(),
+        ["bob", "carol", "robot"].map(name).into(),
         |_| Ok(()),
         async { Ok(()) },
     );
@@ -744,6 +745,34 @@ async fn a_room_refuses_the_claims_that_an_append_refuses() {
         let post = json!({"from": "senator::bob", "body": "agreed", "kind": "decision"});
         let done = conference::post_event(w.ctx(), w.who("bob"), Ok(id.to_string()), body(post));
         Box::pin(done).await?;
+        Ok(())
+    })
+    .await;
+}
+
+/// A service writes requests through its Speaker policy only.
+#[tokio::test]
+async fn a_service_makes_no_request_in_a_room() {
+    on_both(async |w: World| {
+        let id = w.room("bob", &["open::senator::robot"], json!({})).await?;
+        let attend = json!({"action": "attend", "participant": "senator::robot"});
+        w.rsvp("robot", &id, attend).await?;
+        let post = async |kind: &str| {
+            let post = json!({"from": "senator::robot", "body": "run it", "kind": kind,
+                "to": ["senator::aide"]});
+            let done =
+                conference::post_event(w.ctx(), w.who("robot"), Ok(id.to_string()), body(post));
+            Box::pin(done).await
+        };
+        let mut plain = note("open", "robot", "run it").to("senator::aide".parse()?);
+        plain.kind = Kind::Request;
+        let append = w.say("robot", plain).await.unwrap_err();
+        assert_eq!(append.status(), 403);
+        let before = w.events(id.as_str()).await.len();
+        let refused = post("request").await.err().ok_or("the request was taken")?;
+        assert_eq!(refused.to_string(), append.to_string());
+        assert_eq!(w.events(id.as_str()).await.len(), before);
+        post("note").await?;
         Ok(())
     })
     .await;

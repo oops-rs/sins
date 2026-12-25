@@ -386,8 +386,9 @@ append, outside the receiving committee's writer, so a change racing with that
 one append can still see the record written.
 
 A post may not claim what an append by the same senator may not: a decision by
-an agent, an event kind or a key that only the server or the Speaker writes, or
-a bridge's origin from anyone but the machine's own bridge.
+an agent, a request by a service, an event kind or a key that only the server or
+the Speaker writes, or a bridge's origin from anyone but the machine's own
+bridge.
 
 ## Late seats
 
