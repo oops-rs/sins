@@ -1,6 +1,6 @@
 #![cfg(feature = "host")]
-//! Standing orders: calls that wait for an order while their caller loses the
-//! right to make them. Synthetic identities, an in-memory and a SQLite store.
+//! Standing orders and scheduled triggers: calls that wait for an order while
+//! their caller loses the right to make them, and who sees a schedule. Synthetic identities, an in-memory and a SQLite store.
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::FutureExt as _;
@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use sins::{
     Address, Appended, CommitteeId, Event, EventId, Kind, MirrorRef, Name, NewEvent, Principal,
     RosterConfig, SeatedAgent, SenatorName, Seq,
-    api::{Heartbeat, SetCommitteeSeatPolicy},
+    api::{Heartbeat, SetCommitteeSeatPolicy, SetCommitteeVisibility},
     engine::{
         ApiFailure, Authenticate, Server, ServerConfig, TokenConfig,
         host::{
@@ -16,10 +16,11 @@ use sins::{
             ops::{Person, orders},
             procedure::invoke,
         },
-        procedure::{AppendEvent, ResolveProposal, SetSeatPolicy},
+        procedure::{AppendEvent, ResolveProposal, SetSeatPolicy, SetVisibility},
     },
     meta,
     storage::{CursorOwner, HeartbeatRecord, LogError, LogStore},
+    trigger::Admin,
 };
 use std::{
     panic::AssertUnwindSafe,
@@ -199,6 +200,7 @@ struct World {
     host: Option<Host>,
     gate: Arc<Gate>,
     bearers: Arc<Bearers>,
+    triggers: Value,
     _dir: tempfile::TempDir,
 }
 
@@ -213,6 +215,7 @@ impl World {
             host: None,
             gate: Gate::over(sins::storage::connect(&url).await?),
             bearers: Arc::default(),
+            triggers: json!({}),
             _dir: dir,
         };
         w.start().await?;
@@ -231,6 +234,7 @@ impl World {
         let token = TokenConfig::with_token(name("alice"), "alice-token");
         let mut config = ServerConfig::new(roster, vec![token]);
         config.owners = vec![name("alice")];
+        config.triggers = serde_json::from_value(self.triggers.clone())?;
         let host = host::launch(
             Server::builder(config, self.gate.clone()).auth(self.bearers.clone()),
             Some(name("alice")),
@@ -502,6 +506,36 @@ async fn who_stops_governing_a_committee_ends_no_run_of_another() {
         let ended = w.behind_a_revocation(id, w.complete_as("bob"), w.own("open", &[]));
         let ended = ended.await??;
         assert_eq!(ended.map_err(|e| e.status()), Err(403));
+        Ok(())
+    })
+    .await;
+}
+
+// ---- who sees a schedule ----
+
+#[tokio::test]
+async fn an_outsider_sees_no_trigger_of_a_private_committee() {
+    on_both(async |w| {
+        w.stop().await?;
+        w.triggers = json!({"schedules": [{"name": "payday", "committee": "payroll",
+            "cron": "0 0 1 1 *", "prompt": "run"}, {"name": "nightly", "committee": "open",
+            "cron": "0 0 1 1 *", "prompt": "run"}]});
+        w.start().await?;
+        let hide = SetCommitteeVisibility {
+            private: true,
+            members: Some(vec![name("bob")]),
+            id: EventId::new(),
+        };
+        let hide = SetVisibility(at("payroll"), hide);
+        Box::pin(invoke(&w.h().requests, &w.who("alice"), None, hide)).await?;
+        let seen = async |who| -> Result<Vec<String>> {
+            let rows = w.ctx().manage_trigger(Admin::List, &w.who(who)).await;
+            let rows = rows?;
+            let rows = rows.as_array().unwrap().iter();
+            Ok(rows.map(|r| r["name"].as_str().unwrap().into()).collect())
+        };
+        assert_eq!(seen("bob").await?, ["payday", "nightly"]);
+        assert_eq!(seen("dana").await?, ["nightly"]);
         Ok(())
     })
     .await;

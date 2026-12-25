@@ -312,8 +312,8 @@ impl Triggers {
                 {
                     if !self
                         .hub
-                        .roster_now()
-                        .can_read_committee(person, &t.committee)
+                        .can_access_committee(person, &t.committee, None)
+                        .await?
                     {
                         continue;
                     }
