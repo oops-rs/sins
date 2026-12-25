@@ -331,6 +331,21 @@ fn person_controls_address(roster: &Roster, person: &Name, addr: &Address) -> bo
     actor_senator(addr).is_some_and(|s| person_controls_senator(roster, person, s))
 }
 
+/// Whether `seat` is an office's and `person` does not run its `holder` of
+/// now: they took it before the office changed hands. They still take part
+/// in the room, and what they approved in office stands, but the seat is not
+/// theirs to use.
+#[cfg(feature = "host")]
+fn left_office(
+    seat: &InvitedSeat,
+    holder: Option<&Address>,
+    person: &Name,
+    roster: &Roster,
+) -> bool {
+    seat.target.address() == &Address::Chair
+        && !holder.is_some_and(|holder| person_controls_address(roster, person, holder))
+}
+
 #[cfg(feature = "host")]
 fn extract_mentions(
     here: &crate::SenatePath,
@@ -643,22 +658,6 @@ impl ServerHub {
             return Ok(true);
         }
         Ok(false)
-    }
-
-    /// Whether `seat` is an office's and the person who took it no longer
-    /// runs who holds that office. They may still follow the room, and what
-    /// they approved in office stands, but the seat is not theirs to use.
-    async fn left_office(
-        &self,
-        seat: &InvitedSeat,
-        person: &Name,
-        roster: &Roster,
-    ) -> Result<bool, ConferenceError> {
-        Ok(seat.target.address() == &Address::Chair
-            && !self
-                .resolve_seat_holder(seat, roster)
-                .await?
-                .is_some_and(|holder| person_controls_address(roster, person, &holder)))
     }
 
     async fn can_person_access_conference(
@@ -1419,23 +1418,27 @@ impl ServerHub {
             ConferenceRsvpAction::Delegate { target, .. } => target.as_ref(),
         };
 
-        let mut matched_idx = None;
+        let mut matched = None;
         for (idx, seat) in record.seats.iter().enumerate() {
             if let Some(t) = requested_target
                 && &seat.target != t
             {
                 continue;
             }
-            if self.can_person_access_seat(seat, person, &roster).await?
-                && (record.state == ConferenceState::Adjourned
-                    || !self.left_office(seat, person, &roster).await?)
+            if !self.can_person_access_seat(seat, person, &roster).await? {
+                continue;
+            }
+            // Looked up once: the office can change hands at any time.
+            let holder = self.resolve_seat_holder(seat, &roster).await?;
+            if record.state == ConferenceState::Adjourned
+                || !left_office(seat, holder.as_ref(), person, &roster)
             {
-                matched_idx = Some(idx);
+                matched = Some((idx, holder));
                 break;
             }
         }
 
-        let Some(idx) = matched_idx else {
+        let Some((idx, holder)) = matched else {
             return Err(ConferenceError::Forbidden(format!(
                 "{person} does not hold an invited seat matching this RSVP on conference {id}"
             )));
@@ -1450,9 +1453,6 @@ impl ServerHub {
         let previous = record.seats[idx].status.clone();
         let seat_target = record.seats[idx].target.clone();
         let seat_committee = record.seats[idx].committee.clone();
-        let holder = self
-            .resolve_seat_holder(&record.seats[idx], &roster)
-            .await?;
 
         let note_body = match action {
             ConferenceRsvpAction::Attend { participant, .. } => {
@@ -1510,7 +1510,7 @@ impl ServerHub {
                         }
                         addr
                     }
-                    // The holder can be somebody else by now, such as a new chair.
+                    // An agent named in the invite can have another owner by now.
                     None => holder
                         .filter(|holder| person_controls_address(&roster, person, holder))
                         .unwrap_or_else(|| {

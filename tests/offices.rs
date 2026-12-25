@@ -718,6 +718,39 @@ async fn a_former_chair_is_not_told_who_chairs_a_private_committee() {
     .await;
 }
 
+/// Nor when the office changes hands during the call.
+#[tokio::test]
+async fn a_chair_who_leaves_office_during_a_call_is_not_told_who_follows() {
+    on_both(async |w| {
+        w.chair("ios", "scout").await?;
+        let id = w.room(&["ios::chair"]).await?;
+        w.attend("bob", &id, "ios::chair", SCOUT).await?;
+        let hide = json!({"private": true, "members": ["bob"], "id": EventId::new()});
+        w.call("alice", SetVisibility(at("ios"), from_json(hide)))
+            .await?;
+        let mut refusals = 0;
+        for looks in 0..6 {
+            w.chair("ios", "scout").await?;
+            let attend = json!({"action": "attend", "target": "ios::chair"});
+            let attend = w.rsvp("bob", &id, attend);
+            let (sat, changed) =
+                between_looks(&w, &w.log.hold_list, looks, attend, w.chair("ios", "aide")).await;
+            changed?;
+            if let Err(refused) = sat {
+                assert_eq!(refused.status(), 403);
+                assert!(
+                    !format!("{refused:?}").contains("aide"),
+                    "{looks}: {refused:?}"
+                );
+                refusals += 1;
+            }
+        }
+        assert!(refusals > 0, "the chair never changed in time");
+        w.stop().await
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_seat_in_another_senate_is_refused() {
     on_both(async |w| {

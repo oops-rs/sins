@@ -7,7 +7,7 @@ use crate::{Address, Kind, Locale, Name, NewEvent, Roster, SenatorName, meta};
 use chrono::{DateTime, Utc};
 use serde_json::json;
 
-use super::{ConferenceError, ConferenceRecord, Refused, ServerHub, log_error};
+use super::{ConferenceError, ConferenceRecord, Refused, ServerHub, left_office, log_error};
 use crate::HubError;
 use crate::engine::auth::{admit, consequence};
 use crate::engine::hub::closings::{Outcome, Turn};
@@ -192,11 +192,14 @@ impl ServerHub {
                 SeatStatus::Seated { participant, .. } => Some(participant.clone()),
                 _ => self.resolve_seat_holder(seat, &roster).await?,
             };
-            if holder.as_ref() != Some(&actor)
-                || (record.state != ConferenceState::Adjourned
-                    && self.left_office(seat, person, &roster).await?)
-            {
+            if holder.as_ref() != Some(&actor) {
                 continue;
+            }
+            if record.state != ConferenceState::Adjourned {
+                let holder = self.resolve_seat_holder(seat, &roster).await?;
+                if left_office(seat, holder.as_ref(), person, &roster) {
+                    continue;
+                }
             }
             if matched.is_some() {
                 return Err(ConferenceError::BadRequest(
