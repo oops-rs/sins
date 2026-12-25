@@ -156,8 +156,9 @@ pub struct ServerHub {
     /// Orders changes of a mandate. A save keeps it until it is stored.
     pub(crate) joint_gate: Arc<tokio::sync::Mutex<()>>,
     open_joints: joint::JointCache,
-    /// Serializes changes of which committees a secretary covers.
-    scope_gate: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes changes of which committees a secretary covers, and holds
+    /// what their writers have not answered.
+    scope_gate: Arc<tokio::sync::Mutex<secretary_scope::Unanswered>>,
     /// Orders changes of a room. A save keeps it until it is stored.
     #[cfg(feature = "host")]
     conference_gate: Arc<tokio::sync::Mutex<()>>,
