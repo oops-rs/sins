@@ -54,7 +54,10 @@ impl Log {
         if speaker == "ci" {
             builder = builder.service_speaker(ServiceSpeakerPolicy::new(
                 ci,
-                [("ios".parse()?, "lead".parse()?)],
+                [
+                    ("ios".parse()?, "lead".parse()?),
+                    ("web".parse()?, "lead".parse()?),
+                ],
             ));
         }
         Ok(builder.start_embedded().await?)
@@ -168,4 +171,25 @@ async fn receiver_state_is_never_called_an_invalid_request_in_memory() -> Result
 #[tokio::test]
 async fn receiver_state_is_never_called_an_invalid_request_in_sqlite() -> Result {
     receiver_state_is_never_called_an_invalid_request(Log::Sqlite(tempfile::tempdir()?)).await
+}
+
+/// A conflict says that the ID is taken, not that nothing was accepted.
+#[tokio::test]
+async fn a_conflict_after_a_route_change_hides_an_accepted_task() -> Result {
+    let kernel = Log::Memory(Arc::default()).start("ci").await?;
+    let mut peer = Peer::connect(&kernel).await?;
+    for committee in ["ios", "web"] {
+        kernel
+            .client()
+            .join_as_chair(&peer.ci, committee, "lead")
+            .await?;
+    }
+    let accepted = peer.submit("a", "Review").await?;
+    assert_eq!(accepted["result"]["status"], "accepted");
+    peer.route.committee = "web".parse()?;
+    assert_eq!(peer.submit("a", "Review").await?["error"]["code"], -32002);
+    peer.route.committee = "ios".parse()?;
+    assert_eq!(peer.submit("a", "Review").await?, accepted);
+    kernel.adjourn().await?;
+    Ok(())
 }

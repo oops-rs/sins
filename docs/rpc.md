@@ -91,8 +91,12 @@ A receiver derives a scoped lookup key from receiver, epoch, authenticated peer 
 
 A receiver refuses a destination that is not exported to the authenticated peer before any write. SINS checks the route before the binding and answers `-32001`, even for a request ID it already bound under another destination. Another conforming receiver may answer `-32002` for an ID it already bound. Either way no root is added. A sender never sends that intent again under another identity or destination.
 
-`-32001` means that the receiver does not take the request now, and it never says why. The cause can be the peer's route or the receiver's own state: the chair has not joined yet, another chair is in place, or the committee is archived. So it can pass. The sender may send the same pinned intent to the same receiver and destination again later, which never adds a second root. A `-32001` also does not prove that an earlier attempt, or this one, left nothing behind: resolve the request ID before giving it up. `-32002` is final for that intent.
+`-32001` means that the receiver does not take the request now, and it never says why. The cause can be the peer's route or the receiver's own state: the chair has not joined yet, another chair is in place, or the committee is archived. So it can pass. The sender may send the same pinned intent to the same receiver and destination again later, which never adds a second root. A `-32001` also does not prove that an earlier attempt, or this one, left nothing behind: resolve the request ID before giving it up.
 
-`-32602` always means that the document itself is wrong. SINS up to 0.7.0 also answered it when the receiver's own state refused a correct request, for example in an archived committee.
+`-32002` means that the receiver already bound this request ID to another text or route. So an earlier request with this ID was accepted, and its task exists. It can even be the same intent, if the receiver's owner has since pointed the destination at another committee or chair. Do not use the ID for other work, and do not send the work again under a new ID before you settle with the receiver what became of the first request.
+
+`-32005` means that the receiver cannot tell, for example because it is stopping. The task may be stored. Resolve the request ID once the receiver is back.
+
+`-32602` always means that the document itself is wrong. SINS up to 0.7.0 also answered it when the receiver's own state refused a correct request, for example in an archived committee, or when it stopped just after it stored the task. After a `-32602` from such a receiver, resolve the request ID before giving it up.
 
 See the [compatibility plan](compatibility.md) and the verification hosts in the source repository: `verification/exchange` (SINS hosts, the shared host contract and the S6.3 and ablation suites) and `verification/peer` (an independent receiver).
