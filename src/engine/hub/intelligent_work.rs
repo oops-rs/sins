@@ -170,20 +170,6 @@ fn memory_point_id(committee: &CommitteeId, through: Seq, number: usize) -> Even
     ])
 }
 
-/// The texts of the memory points an earlier try of the same digest stored,
-/// in force or not. They are numbered from 0 without a gap, unless another
-/// event took a number. Then the texts still in force are known all the same.
-fn stored_digest_points(item: &IntelligentTaskItem, memory: &MemoryFold) -> Vec<String> {
-    let points: BTreeMap<_, _> = memory
-        .history()
-        .filter_map(|hit| Some((hit.point.id?, hit.point.text)))
-        .collect();
-    (0..)
-        .map_while(|n| points.get(&memory_point_id(&item.committee, item.through_seq, n)))
-        .map(|text| text.to_lowercase())
-        .collect()
-}
-
 /// What may be stored of a digest. Drafts whose text is in `stored` stay, so
 /// that they count as they did in the try that stored them.
 fn checked_digest_drafts(
@@ -292,6 +278,26 @@ impl ServerHub {
         self.load_task_record(id).await?.ok_or_else(|| {
             SecretaryWorkError::Conflict("intelligent task inputs are no longer current".into())
         })
+    }
+
+    /// The texts of the memory points that earlier tries of the same digest
+    /// stored, in force or not, by their numbers. Another event may hold a
+    /// number, and every number before the first free one is in use.
+    async fn stored_digest_points(
+        &self,
+        item: &IntelligentTaskItem,
+    ) -> Result<Vec<String>, HubError> {
+        let mut stored = Vec::new();
+        for number in 0.. {
+            let id = memory_point_id(&item.committee, item.through_seq, number);
+            let Some(event) = self.get_by_id(&item.committee, &id).await? else {
+                break;
+            };
+            if let Some(MemoryPayload::Point { .. }) = MemoryPayload::of(&event) {
+                stored.push(event.body.to_lowercase());
+            }
+        }
+        Ok(stored)
     }
 
     /// Cancel a task. A worker that claimed it may still ask about it. If
@@ -1410,7 +1416,8 @@ impl ServerHub {
                         .await?;
                 }
                 let had_input_points = !points.is_empty() || !memory.is_empty();
-                let (checked_points, checked_drafts, stored) = {
+                let stored = self.stored_digest_points(item).await?;
+                let (checked_points, checked_drafts) = {
                     let guard = self.folded(&self.briefs, &item.committee).await?;
                     let mem = guard.fold.memory();
                     if mem.last_human_edit() != item.input_revision {
@@ -1419,10 +1426,7 @@ impl ServerHub {
                                 .into(),
                         ));
                     }
-                    let stored = stored_digest_points(item, mem);
-                    let (points, drafts) =
-                        checked_digest_drafts(points, memory, &allowed_refs, mem, &stored);
-                    (points, drafts, stored)
+                    checked_digest_drafts(points, memory, &allowed_refs, mem, &stored)
                 };
                 if had_input_points && checked_points.is_empty() && checked_drafts.is_empty() {
                     return Err(SecretaryWorkError::Conflict(
@@ -1455,11 +1459,18 @@ impl ServerHub {
                 let digest_seq = write(digest_note, head).await?.event.seq;
                 // Replaying an existing note returns its original sequence.
                 let mut expected = head.max(digest_seq);
+                let sent: Vec<_> = checked_drafts
+                    .iter()
+                    .map(|draft| draft.text.to_lowercase())
+                    .collect();
+                // If the point stored at a place is not sent again, the draft
+                // there is taken for the same point in other words.
+                let left = checked_drafts.into_iter().enumerate().filter(|(place, _)| {
+                    !stored.contains(&sent[*place])
+                        && stored.get(*place).is_none_or(|text| sent.contains(text))
+                });
                 let mut number = stored.len();
-                for draft in checked_drafts {
-                    if stored.contains(&draft.text.to_lowercase()) {
-                        continue;
-                    }
+                for (_, draft) in left.take(MAX_NEW_POINTS.saturating_sub(stored.len())) {
                     let point_note = NewEvent::new(
                         item.committee.clone(),
                         Kind::Note,

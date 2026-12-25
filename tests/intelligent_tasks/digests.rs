@@ -220,14 +220,36 @@ async fn a_digest_sent_twice_stores_no_more_points_than_one_sent_once() -> Resul
     .await
 }
 
-/// Another worker may finish what the first one began, in its own words.
+/// A worker may write the digest again in other words. A place that holds a
+/// point keeps it, so that no fact is stored twice.
 #[tokio::test]
-async fn a_different_second_digest_keeps_all_its_points() -> Result {
+async fn a_reworded_digest_adds_only_the_points_it_had_left() -> Result {
     on_both(async |store| {
         let d = Digest::claimed(store).await?;
         d.cut(&["a", "b"], "b").await;
-        d.submit(&["c", "d"]).await?;
-        assert_eq!(d.stored().await?, ["a", "c", "d"]);
+        d.submit(&["a in other words", "b in other words"]).await?;
+        assert_eq!(d.stored().await?, ["a", "b in other words"]);
+        d.s.stop().await
+    })
+    .await
+}
+
+/// However often it is sent, and whatever is moved or reworded.
+#[tokio::test]
+async fn a_digest_never_stores_more_points_than_the_limit() -> Result {
+    on_both(async |store| {
+        let d = Digest::claimed(store).await?;
+        let first = ["a", "b", "c", "d", "e", "f", "g"];
+        d.cut(&first, "g").await;
+        let whole = ["a", "b", "c", "d", "e", "f", "7"];
+        d.store.refuse(TASKS);
+        let reworded = ["1", "2", "3", "4", "5", "6", "7"];
+        assert!(d.submit(&reworded).await.is_err());
+        assert_eq!(d.stored().await?, whole);
+        let moved = ["b", "c", "d", "e", "f", "7", "new"];
+        let done = d.submit(&moved).await?;
+        assert_eq!(done.state, State::Completed);
+        assert_eq!(d.stored().await?, whole);
         d.s.stop().await
     })
     .await
@@ -240,7 +262,13 @@ async fn a_point_whose_id_is_taken_is_stored_under_another() -> Result {
         let d = Digest::claimed(store).await?;
         let taken = note(senator("worker"), "mine").with_id(d.id(0));
         d.s.1.append(taken).await?;
-        d.submit(&["a", "b"]).await?;
+        let memory = json!([d.draft("a", &[]), d.draft("b", &[])]);
+        d.store.refuse(TASKS);
+        assert!(d.send(json!([]), memory.clone()).await.is_err());
+        assert_eq!(d.stored().await?, ["a", "b"]);
+        // Both are found again, though the first number is not theirs.
+        let done = d.send(json!([]), memory).await?;
+        assert_eq!(done.state, State::Completed);
         assert_eq!(d.stored().await?, ["a", "b"]);
         d.s.stop().await
     })
