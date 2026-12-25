@@ -459,3 +459,41 @@ async fn a_plan_revocation_that_would_end_nothing_is_refused() -> Result {
     }
     Ok(())
 }
+
+/// A grant or a revocation means something only on its own committee. One
+/// that would be delivered to another is refused, not stored there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grant_or_revocation_does_not_move_to_another_committee() -> Result {
+    let (_dir, stores) = stores().await?;
+    for store in stores {
+        let s = Senate::open(store).await?;
+        let mut lab = note("alice");
+        lab.committee = CommitteeId::new("lab")?;
+        s.send(lab).await?;
+        let grant = s.send(seat_grant(false)).await?;
+        let plan = s.plan().await?;
+        let to = |event: NewEvent, seat: &str| event.with_meta(meta::INTENDED, seat.into());
+        let end_plan = || plan_revocation("alice", &plan.plan_id, plan.parent_root);
+        let end_grant = || seat_revocation("alice", &grant.id);
+        for event in [
+            seat_grant(true),
+            plan_for("runner", plan.parent_root).1,
+            end_grant(),
+            end_plan(),
+        ] {
+            assert_eq!(status(s.send(to(event, "lab::chair")).await), 400);
+        }
+        assert!(s.seat_grant_active().await);
+        assert_eq!(s.judge(dispatch(&plan, "a")).await?, TriageVerdict::Agent);
+
+        // Naming a seat of the same committee moves nothing.
+        s.send(to(end_grant(), "ios::senator::runner")).await?;
+        assert!(!s.seat_grant_active().await);
+        s.send(to(end_plan(), "ios::senator::runner")).await?;
+        assert_eq!(
+            s.judge(dispatch(&plan, "b")).await?,
+            TriageVerdict::NeedsHuman
+        );
+    }
+    Ok(())
+}
