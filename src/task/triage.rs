@@ -220,6 +220,9 @@ fn request_triage(matched: Option<Vec<MatchedSeatGrant>>, locale: Locale) -> Tri
 /// (`own_agent`, `batch_plan`, `seat_grant`, or `request`), and `None` only
 /// when `event` is not a triage candidate or is a cross-principal
 /// [`Kind::Question`] that requires optional semantic judgment.
+///
+/// `committee_agents` are the agents seated on the event's committee. Neither
+/// a seat grant nor a batch plan releases a request to any other.
 pub fn deterministic_root_triage(
     event: &Event,
     roster: &Roster,
@@ -253,7 +256,7 @@ pub fn deterministic_root_triage(
                 event,
                 plan_thread,
                 &human_people,
-                |seat| roster.is_agent(seat),
+                |seat| roster.is_agent(seat) && committee_agents.contains(seat),
                 now,
             ) {
                 // Earlier versions stored plans for somebody else's agent, and

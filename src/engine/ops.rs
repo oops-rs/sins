@@ -617,9 +617,10 @@ pub async fn subscribe(
         }
         None => None,
     };
-    if let Some(agent) = &agent {
-        seat_duty::check_seat(state, &committee, agent, None).await?;
-    }
+    let _seat = match &agent {
+        Some(agent) => seat_duty::check_seat(state, &committee, agent, None).await?,
+        None => None,
+    };
     let after = request.last_event_id?.unwrap_or(params.after);
     // Before attaching, so a refused stream never counts toward presence.
     reject_cursor_ahead(state, &committee, after).await?;

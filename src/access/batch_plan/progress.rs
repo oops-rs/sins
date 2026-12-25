@@ -409,7 +409,7 @@ pub struct BatchContextQuery {
 
 /// What the server holds now for a dispatch's delivery-time check
 /// ([`delivery_check`]): the plan's thread, the dispatch's own thread, the
-/// Senate's people and the agents seated now.
+/// Senate's people and its agents that are not removed from the committee.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BatchContext {
     pub plan_thread: Vec<Event>,

@@ -47,7 +47,7 @@ The default store is private memory. No network listener, config file, workspace
 
 `join_as_chair` explicitly announces a new agent session at cursor zero and then names that agent as chair. Each operation checks authority. If naming the chair fails, the heartbeat stays in place. Use the lower-level presence procedure to resume an existing session with its own cursor.
 
-A chair named this way coordinates its committee. It has no authority to assign work. What it asks of other agents waits for approval like any other request, and an agent run by a service cannot send such a request at all. A service lets its chair hand out work with [`delegable_mandate`](#delegating-from-a-chair).
+A chair named this way coordinates its committee. It has no authority to assign work. What it asks of other agents waits for approval like any other request, except where a [standing mandate](docs/architecture.md#standing-mandates) between two committees covers it. An agent run by a service cannot send a request that waits for approval at all. A service lets its chair hand out work with [`delegable_mandate`](#delegating-from-a-chair).
 
 An [appointed chair](docs/architecture.md#appointed-chairs) may assign work without an approval for each piece. Only a trusted host can have one: `engine::assembly::launch` returns the `Admin` that switches the rule on and the identity of the person at the machine who appoints. A Senate opened with `convene()` cannot appoint a chair, and neither can a service that is Speaker.
 

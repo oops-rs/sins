@@ -123,6 +123,8 @@ async fn finish<T: Send + 'static>(
 // A queued decision must keep child presence and secretary authority stable
 // even if the requesting future times out or is cancelled before commit.
 pub(crate) type DecisionGuard = Arc<tokio::sync::OwnedMutexGuard<()>>;
+/// See [`ServerHub::seat_lock`].
+pub(crate) type SeatGuard = tokio::sync::OwnedMutexGuard<()>;
 
 type AliasGuard = tokio::sync::OwnedRwLockWriteGuard<CommitteeAliases>;
 
@@ -185,6 +187,8 @@ pub struct ServerHub {
     /// state changes), so a standing order's next revision is computed and
     /// written with nothing in between.
     pub(crate) governance_gate: tokio::sync::Mutex<()>,
+    /// See [`ServerHub::seat_lock`].
+    seat_gates: Mutex<HashMap<CommitteeId, Arc<tokio::sync::Mutex<()>>>>,
     /// The standing-order engine, once it runs (`orders::OrderEngine::start`).
     order_engine: std::sync::Mutex<std::sync::Weak<orders::OrderEngine>>,
 }
@@ -195,6 +199,11 @@ trait Fold: Send + 'static {
     fn fresh(committee: &CommitteeId, roster: &Roster) -> Self;
     fn head(&self) -> Seq;
     fn observe(&mut self, event: &Event);
+    /// Whether what was folded still holds with the roster as it is now. A
+    /// fold for which it does not is made again from the log.
+    fn holds(&self, _: &Seats) -> bool {
+        true
+    }
 }
 
 impl Fold for BriefBuilder {
@@ -316,6 +325,11 @@ impl Fold for SeatGrantFold {
     }
     fn observe(&mut self, event: &Event) {
         SeatGrantFold::observe(self, event);
+    }
+    /// It leaves out a grant to or from somebody who is not listed.
+    fn holds(&self, seats: &Seats) -> bool {
+        let roster = seats.snapshot();
+        self.is_for(&roster.people(), &roster.human_people())
     }
 }
 
@@ -796,6 +810,7 @@ impl ServerHub {
                 }
             },
         };
+        let _seats = self.seat_lock(&committee).await;
         let aliases = self.aliases.clone().write_owned().await;
         let roster = self.seats.snapshot();
         if (runs_it && roster.may_act_as(person, primary).is_err())
@@ -836,6 +851,12 @@ impl ServerHub {
         if roster.resolve(alias.as_str()).is_some() {
             return Err(HubError::Rejected(format!(
                 "{alias} is what a person in this Senate is called; choose another alias"
+            )));
+        }
+        let bots = self.external_bot_seats(&committee).await?;
+        if bots.by_alias(alias.as_str(), chrono::Utc::now()).is_some() {
+            return Err(HubError::Rejected(format!(
+                "alias `{alias}` already names an external bot on `{committee}`"
             )));
         }
         let mut next = aliases.clone();
@@ -1676,7 +1697,7 @@ impl ServerHub {
         };
         let mut cached = cache.lock_owned().await;
         let epoch = self.store.epoch().await.map_err(log_error)?;
-        if cached.epoch != epoch {
+        if cached.epoch != epoch || !cached.fold.holds(&self.seats) {
             *cached = Cached {
                 epoch,
                 fold: T::fresh(committee, &self.seats.snapshot()),
@@ -2342,6 +2363,9 @@ impl ServerHub {
         id: EventId,
     ) -> Result<crate::api::ExternalBotSeatInfo, HubError> {
         let by = change.by().clone();
+        // Who may do it is asked after the wait: an owner can be removed
+        // meanwhile.
+        let _seats = self.seat_lock(committee).await;
         if !self.may_govern_committee(&by, committee).await? {
             return Err(HubError::Rejected(format!(
                 "only a Senate owner (or Speaker in person) or a committee owner may change the external bot seats of `{committee}`; {by} is not"
@@ -2406,6 +2430,22 @@ impl ServerHub {
         })
         .await?
         .map_err(log_error)
+    }
+
+    /// Whoever gives out a seat, a duty or a name on `committee` holds this
+    /// from the check until the writer answers, so that two calls at once do
+    /// not both find it free. Ask the writer after taking it: a write whose
+    /// caller left is in the log once the writer answers. Take it before
+    /// [`Self::aliases`].
+    pub(crate) async fn seat_lock(&self, committee: &CommitteeId) -> SeatGuard {
+        let gate = {
+            let mut gates = self
+                .seat_gates
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            gates.entry(committee.clone()).or_default().clone()
+        };
+        gate.lock_owned().await
     }
 
     pub(crate) async fn set_committee_seat(
@@ -2651,7 +2691,9 @@ impl ServerHub {
         } else {
             Vec::new()
         };
-        let (seat_grants, seated) = if event.kind == Kind::Request && !crate::is_dispatch(event) {
+        let (seat_grants, seated) = if crate::is_dispatch(event) {
+            (Default::default(), self.batch_seats(&event.committee))
+        } else if event.kind == Kind::Request {
             (
                 self.seat_grants(&event.committee).await?,
                 self.committee_agents(&event.committee).await?,
@@ -3223,6 +3265,21 @@ impl ServerHub {
         &self,
         mut event: NewEvent,
     ) -> Result<Appended, HubError> {
+        self.resolve_wildcards(&mut event).await?;
+        self.append(event).await
+    }
+
+    /// The recipients [`Self::resolve_and_append`] would store `event` with.
+    pub(super) async fn stored_recipients(
+        &self,
+        mut event: NewEvent,
+    ) -> Result<Vec<Address>, HubError> {
+        self.resolve_wildcards(&mut event).await?;
+        self.settle_recipients(&mut event).await?;
+        Ok(event.to)
+    }
+
+    async fn resolve_wildcards(&self, event: &mut NewEvent) -> Result<(), HubError> {
         if event.to.iter().any(Address::is_wildcard) {
             let candidates = self.committee_agents(&event.committee).await?;
             event.to = self
@@ -3230,7 +3287,7 @@ impl ServerHub {
                 .await?
                 .resolve_recipients_among(&event.to, &candidates)?;
         }
-        self.append(event).await
+        Ok(())
     }
 
     /// Whether `owner` can be reached through an agent on the committee: a
@@ -3253,15 +3310,10 @@ impl ServerHub {
         Ok(DelegationPresence::Absent)
     }
 
-    /// A stored event names concrete senators, so one still holding
-    /// `senator::*` is rejected (use `Admin::resolve_and_append`),
-    /// and a sender that may not change state (a guest) cannot write a kind
-    /// or a meta key that does.
-    pub(super) async fn append(&self, mut event: NewEvent) -> Result<Appended, HubError> {
-        event.meta.remove(secretary::SUMMON);
-        event.meta.remove(secretary::DELIVERY);
-        self.sign_secretary_reply(&mut event).await?;
-        self.add_secretary_summon(&mut event).await;
+    /// Add a secretary the text calls, and put each agent in place of its
+    /// alias, once.
+    async fn settle_recipients(&self, event: &mut NewEvent) -> Result<(), HubError> {
+        self.add_secretary_summon(event).await;
         {
             // An alias stands for its agent, resolved from the committee the
             // event is written on; one several agents have, none of them
@@ -3284,6 +3336,18 @@ impl ServerHub {
                 event.to.retain(|address| seen.insert(address.clone()));
             }
         }
+        Ok(())
+    }
+
+    /// A stored event names concrete senators, so one still holding
+    /// `senator::*` is rejected (use `Admin::resolve_and_append`),
+    /// and a sender that may not change state (a guest) cannot write a kind
+    /// or a meta key that does.
+    pub(super) async fn append(&self, mut event: NewEvent) -> Result<Appended, HubError> {
+        event.meta.remove(secretary::SUMMON);
+        event.meta.remove(secretary::DELIVERY);
+        self.sign_secretary_reply(&mut event).await?;
+        self.settle_recipients(&mut event).await?;
         if !event.is_resolved() {
             return Err(HubError::Rejected(
                 "an address is still senator::*; resolve it before appending".into(),
@@ -3384,6 +3448,14 @@ impl ServerHub {
     ) -> Result<Vec<SenatorName>, HubError> {
         let page = self.presence(committee).await?;
         Ok(self.agents_with_presence(committee, &page, &self.roster_now()))
+    }
+
+    /// The agents a batch plan may use on the committee: every agent of this
+    /// Senate that was not removed from it, whether it has connected or not.
+    pub(super) fn batch_seats(&self, committee: &CommitteeId) -> Vec<SenatorName> {
+        let mut agents = self.roster_now().agents();
+        agents.retain(|agent| !self.presence.is_unseated(committee, agent));
+        agents
     }
 
     /// An open stream, and either a heartbeat or the stream's opening within

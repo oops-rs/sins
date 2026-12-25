@@ -34,6 +34,7 @@ use crate::{
 };
 
 use super::{ApiFailure, Context, SeatRemedy};
+use crate::engine::hub::SeatGuard;
 
 /// Whether the policy leaves `senator` alone: anyone but an agent's
 /// ordinary seat.
@@ -210,16 +211,20 @@ async fn enforce_duplicate_duty(
 ///    sound duty first;
 /// 3. Duplicate-duty policy (`off` / `reject` / `replace_own`);
 /// 4. Per-owner seat cap (`max_seats_per_owner`).
+///
+/// Hold the guard until the seat is taken: the next caller must see it.
+#[must_use = "hold it until the seat is taken"]
 pub async fn check_seat(
     state: &Context,
     committee: &CommitteeId,
     agent: &SenatorName,
     offered: Option<&str>,
-) -> Result<(), ApiFailure> {
-    let roster = state.hub.roster_now();
-    if exempt(&roster, agent) {
-        return Ok(());
+) -> Result<Option<SeatGuard>, ApiFailure> {
+    if exempt(&state.hub.roster_now(), agent) {
+        return Ok(None);
     }
+    let guard = state.hub.seat_lock(committee).await;
+    let roster = state.hub.roster_now();
     let locale = state.hub.locale();
     let owner = roster.owner_of(agent);
     let policy = state.hub.committee_seat_policy(committee).await?.effective;
@@ -330,7 +335,7 @@ pub async fn check_seat(
             .resolve_and_append(payload.note(committee.clone(), Address::senator(agent)))
             .await?;
     }
-    Ok(())
+    Ok(Some(guard))
 }
 
 fn refused_quality(locale: Locale, error: &crate::DutyQualityError) -> ApiFailure {
@@ -346,15 +351,18 @@ fn refused_quality(locale: Locale, error: &crate::DutyQualityError) -> ApiFailur
 ///   agent seated on the committee nor sets one that says too little.
 /// - Under `DuplicateDutyPolicy` (`reject` / `replace_own`), a non-empty duty
 ///   cannot collide with another active agent's duty on the same committee.
+///
+/// Hold the guard until the note is stored: the next caller must see it.
 pub(crate) async fn check_note(
     state: &Context,
     roster: &Roster,
     committee: &CommitteeId,
     payload: &DutyPayload,
-) -> Result<(), ApiFailure> {
+) -> Result<Option<SeatGuard>, ApiFailure> {
     if exempt(roster, &payload.senator) {
-        return Ok(());
+        return Ok(None);
     }
+    let guard = Some(state.hub.seat_lock(committee).await);
     let locale = state.hub.locale();
     let duty = normalize_duty(&payload.duty);
     let page = state.hub.presence(committee).await?;
@@ -379,17 +387,17 @@ pub(crate) async fn check_note(
             )
             .await?;
         }
-        return Ok(());
+        return Ok(guard);
     }
     if !state.hub.seat_duty_policy().is_require() {
-        return Ok(());
+        return Ok(guard);
     }
     if !matches!(
         seat(state, committee, &payload.senator, &page).await?,
         Seat::Known
     ) {
         // Unseated, or never here: nothing routes to it.
-        return Ok(());
+        return Ok(guard);
     }
     let who = Address::senator(&payload.senator).in_text();
     Err(ApiFailure::bad_request(locale.pick(

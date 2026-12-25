@@ -189,7 +189,7 @@ pub async fn batch_context(
         plan_thread: state.hub.thread(&committee, params.plan_root).await?,
         dispatch_thread: state.hub.thread(&committee, params.dispatch).await?,
         people: roster.human_people(),
-        agents: roster.agents(),
+        agents: state.hub.batch_seats(&committee),
     })
 }
 pub(in crate::engine) async fn read_handoff(
@@ -307,7 +307,7 @@ pub async fn get_cursor(
         owner
     } else {
         let owner = state.act_as_or_self(&person, params.senator).await?;
-        seat_duty::check_seat(&state, &committee, &owner, None).await?;
+        let _seat = seat_duty::check_seat(&state, &committee, &owner, None).await?;
         state.hub.take_seat(&committee, &owner).await;
         owner
     };
@@ -329,8 +329,9 @@ pub async fn put_cursor(
         .await?;
     let owner = state.act_as_or_self(&person, params?.senator).await?;
     let cursor = body?;
-    seat_duty::check_seat(&state, &committee, &owner, None).await?;
+    let seat = seat_duty::check_seat(&state, &committee, &owner, None).await?;
     state.hub.take_seat(&committee, &owner).await;
+    drop(seat);
     state
         .hub
         .set_owned_cursor(&committee, &owner, &name, cursor.seq)
@@ -357,10 +358,12 @@ pub async fn heartbeat(
         )));
     }
     state.connect_as(&person, &beat.agent).await?;
-    if !beat.left {
-        // Leaving takes no seat.
-        seat_duty::check_seat(&state, &committee, &beat.agent, None).await?;
-    }
+    // Leaving takes no seat.
+    let _seat = if beat.left {
+        None
+    } else {
+        seat_duty::check_seat(&state, &committee, &beat.agent, None).await?
+    };
     state.hub.record_heartbeat(&committee, beat).await?;
     Ok(())
 }

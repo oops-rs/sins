@@ -100,8 +100,9 @@ to the delivery check. A caller-supplied list is never evidence of authority.
 
 A new receiver checks the recipient mapping and the exact grant for the
 seat being delivered to against current state. Revoking one grant stops
-delivery to that seat. A person can still be matched directly. The list
-neither grants execution rights nor replaces live ownership and expiry checks.
+delivery to that seat. A person can still be matched directly, unless the
+decision supplied for the request left it to a person. The list neither grants
+execution rights nor replaces live ownership and expiry checks.
 
 Only an absent field selects legacy reason matching for an agent. Explicit
 null and malformed entries fail decoding. Empty or inconsistent evidence
@@ -276,6 +277,29 @@ Each committee decides on its own log. The receiving committee does not see that
 the secretary was removed only at the sending one after the request was
 delivered. Nor does a committee see that a worker is a secretary elsewhere.
 
+## Standing mandates
+
+A `JointMandate` is opened by a person at the machine and names the committees
+it joins. Agents of one may then write to agents of another without asking the
+Speaker's desk: questions and notes, and with the scope `execute`, the default,
+requests too.
+
+`participants: chairs`, the default, does not make this safe by itself. A chair
+is whoever is named chair at that moment, and any person who has access to a
+member committee can name one, an agent of their own included. While appointed
+authority is off, a request sent under such a mandate is authorized by the
+mandate, for any seat it covers. Opening it with the scope `execute` therefore
+trusts everybody with access to one of its committees to have work done in the
+others. If that is too much, use the scope `discuss`, or turn appointed
+authority on: each request then goes to an appointed chair, who decides.
+
+The writer of the receiving committee checks the mandate once more in the step
+that stores a message. Nothing is stored in the name of a mandate after its
+end, also not a message that was waiting for that writer. A dissolution waits
+for the messages that are being stored, and its time is later than theirs. A
+sender whose message was not delivered has its own copy in its committee and
+gets an error.
+
 ## Tasks a secretary may do
 
 While appointed authority is on, an appointed secretary may list, claim and
@@ -439,6 +463,40 @@ an agent, a request by a service, an event kind or a key that only the server or
 the Speaker writes, or a bridge's origin from anyone but the machine's own
 bridge. Grants, batch plans, receipts and thread operations belong on a
 committee and are refused in a room from everyone.
+
+## The seat of an office
+
+A seat for `<committee>::chair` is the office's, not the agent's who holds it.
+An invite goes to the chair of the moment. The person who runs the chair may
+sit down as the chair, in person, or as another agent of theirs, and may send
+somebody else.
+
+When the office changes hands, the seat goes with it. The person of the former
+chair can no longer sign for the seat, hand it on or sit down again, unless they
+run the new chair too. A seat in their own agent's name stays theirs. The new
+chair's person takes the seat by attending. While nobody holds the office,
+nobody can.
+
+Until the seat is taken, the former chair's person still takes part in the room.
+They can read it, post in it and, like everybody there, adjourn it. That ends
+the room without the new chair's sign-off. Only the convener can record a
+decision when adjourning.
+
+A reminder of an overdue seat goes to whoever can sign for it at that moment.
+For the seat of an office it is sent once to each of them, so a new chair gets
+one after the former chair did.
+
+An approval given in office stands, also when the room adjourns later. The
+former chair cannot take it back. If the new chair's person takes the seat
+before that, the room waits for their sign-off instead.
+
+The server looks up the chair when it is asked, outside the writer of that
+committee, so a change racing with one sign-off can still see it stored.
+
+A seat names a committee of this Senate. Its full name, with the path of this
+Senate, is accepted. The name of another Senate gets 400, and a mention of
+somebody in another Senate does not give the floor to a local agent of the same
+name.
 
 ## Late seats
 

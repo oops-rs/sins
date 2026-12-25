@@ -89,7 +89,7 @@ pub async fn put_state(
         .require_committee_access(&person, &committee, caller.as_ref())
         .await?;
     require_person(&state, &person)?;
-    let _gate = state.hub.governance_gate.lock().await;
+    let _gate = state.hub.governance_lock(&committee).await?;
     if !state.hub.may_enact_rules(&person.0, &committee).await? {
         return Err(ApiFailure::forbidden(format!(
             "{} may not change standing orders on {committee}",

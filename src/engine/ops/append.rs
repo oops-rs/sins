@@ -160,7 +160,7 @@ pub(in crate::engine) async fn append_inner(
     }
     check_self_request(state, &event).await?;
     check_memory(&roster, sender, &event)?;
-    check_duty(state, &roster, sender, &event).await?;
+    let _seats = check_duty(state, &roster, sender, &event).await?;
     check_batch_plan(state, &roster, sender, &event).await?;
     let action_outcome = check_action_receipt(state, sender, &event).await?;
     check_seat_grant(state, &roster, sender, &event).await?;
@@ -803,9 +803,9 @@ async fn check_duty(
     roster: &Roster,
     sender: Sender,
     event: &NewEvent,
-) -> Result<(), ApiFailure> {
+) -> Result<Option<crate::engine::hub::SeatGuard>, ApiFailure> {
     let Some(value) = event.meta.get(meta::DUTY) else {
-        return Ok(());
+        return Ok(None);
     };
     let (Sender::Senator, Some(from)) = (sender, event.from.as_senator()) else {
         return Err(ApiFailure::forbidden(format!(
@@ -895,6 +895,55 @@ async fn check_action_receipt(
     Ok(receipt.phase.is_terminal())
 }
 
+/// The note that carries the batch plan `id` in the thread `root`, whether or
+/// not the plan still grants anything.
+async fn stored_plan(
+    state: &Context,
+    committee: &CommitteeId,
+    root: crate::Seq,
+    id: &crate::EventId,
+) -> Result<Option<crate::Event>, ApiFailure> {
+    let note = state.hub.get_by_id(committee, id).await?;
+    Ok(note.filter(|e| e.thread == Some(root) && e.meta.contains_key(meta::BATCH_PLAN)))
+}
+
+/// A batch has one id. A dispatch that its plan can never grant is refused
+/// here, because once stored it would use that id up. What can change, and a
+/// batch or an action that is not on the plan, is left to the Speaker's check.
+///
+/// `event` is as it is about to be stored, after [`meta::INTENDED`] was
+/// resolved, and is judged by the recipients it is stored with.
+pub(super) async fn check_dispatch_scope(
+    state: &Context,
+    roster: &Roster,
+    event: &NewEvent,
+    dispatch: &crate::BatchDispatch,
+) -> Result<(), ApiFailure> {
+    use crate::BatchRefusal;
+    let refused = |why: String| {
+        Err(ApiFailure::bad_request(format!(
+            "meta.{}: the dispatch was not stored and nobody was asked: {why}",
+            meta::BATCH_DISPATCH
+        )))
+    };
+    let (id, root) = (&dispatch.plan_id, dispatch.parent_root);
+    let Some(plan) = stored_plan(state, &event.committee, root, id).await? else {
+        return refused(format!("no batch plan {id} exists in thread {root}"));
+    };
+    let now = chrono::Utc::now();
+    let mut judged = event.clone().into_event(crate::Seq::ZERO, now);
+    judged.to = state.hub.stored_recipients(event.clone()).await?;
+    match crate::authorize_dispatch(&judged, [&plan], &roster.human_people(), |_| true, now) {
+        Err(
+            why @ (BatchRefusal::WrongCaller { .. }
+            | BatchRefusal::WrongSeat { .. }
+            | BatchRefusal::WrongRepo { .. }
+            | BatchRefusal::StaleBase { .. }),
+        ) => refused(why.mismatch(crate::Locale::En)),
+        _ => Ok(()),
+    }
+}
+
 /// Person-scoped batch authorization ([`crate::batch_plan`]).
 ///
 /// - A plan ([`meta::BATCH_PLAN`]) and its revocation
@@ -902,10 +951,12 @@ async fn check_action_receipt(
 ///   themselves in the plan's thread: never an agent's, a team's, a
 ///   secretary's or the Speaker's office's. A plan names its author as
 ///   `authorized_by`, carries its own note's id, and names both seats by
-///   their primary names as seated now (an alias is no seat).
+///   their primary names as seated now (an alias is no seat). A revocation
+///   names a plan of its own thread.
 /// - A dispatch ([`meta::BATCH_DISPATCH`]) is a claim, not a grant: a root
 ///   `request` with the id derived from (plan, batch, action), so a retry
-///   is stored once. Only the Speaker's scope check grants it.
+///   is stored once. It must name a plan and fit its seats, repo and base
+///   commit. Only the Speaker's scope check grants it.
 async fn check_batch_plan(
     state: &Context,
     roster: &Roster,
@@ -999,6 +1050,16 @@ async fn check_batch_plan(
                 return Err(ApiFailure::forbidden(format!(
                     "meta.{}: revoked_by must name the person writing it ({person})",
                     meta::BATCH_PLAN_REVOKE
+                )));
+            }
+            if stored_plan(state, &event.committee, root, &revoke.plan_id)
+                .await?
+                .is_none()
+            {
+                return Err(ApiFailure::bad_request(format!(
+                    "meta.{}: no batch plan {} exists in thread {root}",
+                    meta::BATCH_PLAN_REVOKE,
+                    revoke.plan_id
                 )));
             }
         }
@@ -1177,8 +1238,16 @@ async fn check_seat_grant(
         revoke.check().map_err(|why| {
             ApiFailure::bad_request(format!("meta.{}: {why}", meta::SEAT_GRANT_REVOKE))
         })?;
-        let grants = state.hub.seat_grants(&event.committee).await?;
-        let Some(record) = grants.get(&revoke.grant_id) else {
+        // As it was stored: a grant to somebody who left counts again when
+        // they return, so it can be revoked in the meantime.
+        let stored = state
+            .hub
+            .get_by_id(&event.committee, &revoke.grant_id)
+            .await?;
+        let Some(grant) = stored
+            .and_then(|e| SeatGrant::of(&e))
+            .filter(|grant| grant.committee == event.committee)
+        else {
             return Err(ApiFailure::bad_request(format!(
                 "meta.{}: no seat grant {} exists on committee {}",
                 meta::SEAT_GRANT_REVOKE,
@@ -1186,15 +1255,15 @@ async fn check_seat_grant(
                 event.committee
             )));
         };
-        let is_grantor = &record.grant.granted_by == person;
-        let is_current_owner = roster.owner_of(&record.grant.target_seat) == Some(person);
-        let is_grantee = &record.grant.grantee == person;
+        let is_grantor = &grant.granted_by == person;
+        let is_current_owner = roster.owner_of(&grant.target_seat) == Some(person);
+        let is_grantee = &grant.grantee == person;
         if !(is_grantor || is_current_owner || is_grantee) {
             return Err(ApiFailure::forbidden(format!(
                 "meta.{}: only the seat owner ({}) or grantee ({}) may revoke grant {}",
                 meta::SEAT_GRANT_REVOKE,
-                record.grant.granted_by,
-                record.grant.grantee,
+                grant.granted_by,
+                grant.grantee,
                 revoke.grant_id
             )));
         }

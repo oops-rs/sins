@@ -7,7 +7,9 @@ use crate::{Address, Kind, Locale, Name, NewEvent, Roster, SenatorName, meta};
 use chrono::{DateTime, Utc};
 use serde_json::json;
 
-use super::{ConferenceError, ConferenceRecord, Refused, ServerHub, log_error};
+use super::{
+    ConferenceError, ConferenceRecord, Refused, ServerHub, actor_senator, left_office, log_error,
+};
 use crate::HubError;
 use crate::engine::auth::{admit, consequence};
 use crate::engine::hub::closings::{Outcome, Turn};
@@ -195,6 +197,12 @@ impl ServerHub {
             if holder.as_ref() != Some(&actor) {
                 continue;
             }
+            if record.state != ConferenceState::Adjourned {
+                let holder = self.resolve_seat_holder(seat, &roster).await?;
+                if left_office(seat, holder.as_ref(), person, &roster) {
+                    continue;
+                }
+            }
             if matched.is_some() {
                 return Err(ConferenceError::BadRequest(
                     self.locale()
@@ -357,11 +365,25 @@ impl ServerHub {
                     continue;
                 }
             };
-            let recipient = match &seat.status {
-                SeatStatus::Seated { participant, .. } => Some(participant.clone()),
-                _ => self.resolve_seat_holder(seat, &roster).await?,
+            let holder = self.resolve_seat_holder(seat, &roster).await?;
+            // Whoever can sign for the seat now.
+            let may_sign = |participant: &Address| {
+                actor_senator(participant).is_some_and(|senator| {
+                    let person = roster.owner_of(senator).unwrap_or(senator.name());
+                    !left_office(seat, holder.as_ref(), person, &roster)
+                })
             };
-            let recipient = recipient.unwrap_or(Address::Chair);
+            let recipient = match &seat.status {
+                SeatStatus::Seated { participant, .. } if may_sign(participant) => {
+                    participant.clone()
+                }
+                _ => holder.unwrap_or(Address::Chair),
+            };
+            // One reminder per seat, and per holder of an office.
+            let mut once = format!("{id}:overdue:{}", row.target);
+            if seat.target.address() == &Address::Chair {
+                once = format!("{once}:{recipient}");
+            }
             let event = NewEvent::new(
                 committee.clone(),
                 Kind::Note,
@@ -376,7 +398,7 @@ impl ServerHub {
             .to(recipient)
             .with_id(crate::EventId::derived(
                 record.created_at.timestamp_millis() as u64,
-                &format!("{id}:overdue:{}", row.target),
+                &once,
             ))
             .with_meta(meta::CONFERENCE_ID, json!(id));
             notices.push((&row.target, event));

@@ -16,6 +16,10 @@ pub enum JointScope {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JointParticipants {
+    /// Whoever chairs a member committee when the message is sent. Any
+    /// person who has access to that committee can name its chair, so while
+    /// appointed authority is off a mandate with [`JointScope::Execute`]
+    /// trusts all of them to authorize requests in the other committees.
     #[default]
     Chairs,
     #[serde(rename = "all", alias = "all_members")]

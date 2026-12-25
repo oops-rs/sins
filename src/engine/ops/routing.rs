@@ -235,6 +235,22 @@ pub(crate) async fn append_intended(
                     .await?;
                 if direct {
                     state.require_read_committee(person, &committee)?;
+                    // They are about their own committee. On another one a
+                    // grant gives nothing and a revocation ends nothing.
+                    if let Some(key) = [
+                        meta::SEAT_GRANT,
+                        meta::SEAT_GRANT_REVOKE,
+                        meta::BATCH_PLAN,
+                        meta::BATCH_PLAN_REVOKE,
+                    ]
+                    .iter()
+                    .find(|key| event.meta.contains_key(**key))
+                    {
+                        return Err(ApiFailure::bad_request(format!(
+                            "meta.{key} belongs on {}, not on {committee}",
+                            event.committee
+                        )));
+                    }
                     event.committee = committee;
                     // A thread is a root's on its own committee: on another
                     // one the message is a new root.
@@ -317,6 +333,13 @@ async fn append_local(
         Box::pin(super::append::check_child_thread(state, &event)).await?;
     }
     let event = put_to_pick(state, roster, event).await?;
+    if let Some(dispatch) = crate::BatchDispatch::of_new(&event) {
+        // Boxed: every append would carry its size otherwise.
+        Box::pin(super::append::check_dispatch_scope(
+            state, roster, &event, &dispatch,
+        ))
+        .await?;
+    }
     let appended = state.hub.resolve_and_append(event).await?;
     Ok(appended)
 }

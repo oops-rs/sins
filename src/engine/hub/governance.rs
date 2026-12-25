@@ -72,6 +72,19 @@ impl ServerHub {
         self.commit(event).await
     }
 
+    /// The gate of a decision on `committee`'s governance log. Take it before
+    /// reading that log. A write whose call timed out or whose caller left
+    /// has let go of the gate and may still wait for the committee's writer,
+    /// which answers in order: once it answers here, the log holds that write.
+    pub(crate) async fn governance_lock(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, HubError> {
+        let gate = self.governance_gate.lock().await;
+        self.committee_visibility(committee).await?;
+        Ok(gate)
+    }
+
     /// Whether `person` is a person who owns this Senate: a configured
     /// owner, or the Speaker in person.
     pub(crate) fn may_govern_senate(&self, person: &Name) -> bool {
@@ -229,7 +242,7 @@ impl ServerHub {
             crate::governance::check_block("reason", reason, MAX_REJECTION_REASON_CHARS)
                 .map_err(GovernanceError::BadRequest)?;
         }
-        let gate = self.governance_gate.lock().await;
+        let gate = self.governance_lock(committee).await?;
         let (proposal, next_rev, attestation) = self
             .with_governance(committee, |g| {
                 g.proposals().get(root).cloned().map(|p| {
@@ -440,6 +453,8 @@ impl ServerHub {
         name: &Name,
         request: PutAgendaRequest,
     ) -> Result<AgendaRecord, GovernanceError> {
+        // Asked after the wait: the actor may lose the committee meanwhile.
+        let _gate = self.governance_gate.lock().await;
         if !self.may_enact_rules(actor, committee).await? {
             return Err(GovernanceError::Forbidden(format!(
                 "{actor} may not set agendas on {committee}"
@@ -460,7 +475,6 @@ impl ServerHub {
             format!("Agenda {name}: {}", record.title),
         )
         .with_meta(meta::AGENDA, record.value());
-        let _gate = self.governance_gate.lock().await;
         let appended = self.commit_server(event).await?;
         AgendaRecord::of(&appended.event)
             .ok_or_else(|| GovernanceError::BadRequest("the agenda did not read back".into()))
@@ -476,12 +490,12 @@ impl ServerHub {
         change: OrderStateChange,
     ) -> Result<StandingOrderRecord, HubError> {
         self.require_person_access(actor, committee).await?;
+        let _gate = self.governance_lock(committee).await?;
         if !self.may_enact_rules(actor, committee).await? {
             return Err(HubError::Rejected(format!(
                 "{actor} may not change standing orders on {committee}"
             )));
         }
-        let _gate = self.governance_gate.lock().await;
         let current = self
             .with_governance(committee, |g| g.orders().get(name).cloned())
             .await?

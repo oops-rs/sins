@@ -107,6 +107,9 @@ impl ServerHub {
 }
 
 #[cfg(feature = "host")]
+type MandateUsers = tokio::sync::OwnedRwLockWriteGuard<()>;
+
+#[cfg(feature = "host")]
 impl ServerHub {
     /// The mandate `name`, whether or not it has ended.
     pub(crate) async fn joint(
@@ -131,18 +134,26 @@ impl ServerHub {
         Arc::new(self.joint_gate.clone().lock_owned().await)
     }
 
-    /// Store what a call decided under `gate`. A mandate that will owe a
-    /// note is marked for the server before the write, which is why a lost
-    /// answer or a caller that goes away needs no restart.
+    /// Wait for what the committees' writers are storing under a mandate, and
+    /// let them store no more until the guard is gone: they rely on a
+    /// mandate only while they hold the other side of this lock.
+    pub(crate) async fn mandate_users(&self) -> MandateUsers {
+        self.seats.personal_gate.clone().write_owned().await
+    }
+
+    /// Store what a call decided under `gate` and `users`. A mandate that will
+    /// owe a note is marked for the server before the write, which is why a
+    /// lost answer or a caller that goes away needs no restart.
     pub(crate) async fn save_joint(
         &self,
         gate: &super::DecisionGuard,
+        users: MandateUsers,
         joint: &JointCommittee,
     ) -> Result<(), HubError> {
         if !joint.owed.is_empty() {
             self.mark_mandate(&joint.mandate.name);
         }
-        self.store_joint(gate, joint).await
+        self.store_joint(gate, users, joint).await
     }
 
     /// Store what `gate` orders. The write keeps `gate` until it is done,
@@ -150,15 +161,14 @@ impl ServerHub {
     async fn store_joint(
         &self,
         gate: &super::DecisionGuard,
+        users: MandateUsers,
         joint: &JointCommittee,
     ) -> Result<(), HubError> {
         let value = serde_json::to_value(joint).map_err(|e| HubError::Other(Box::new(e)))?;
         let key = format!("{PREFIX}{}", joint.mandate.name);
-        // A committee's writer relies on a mandate only while holding this.
-        let personal = self.seats.personal_gate.clone().write_owned().await;
         let (gate, store) = (gate.clone(), self.store.clone());
         self.change_joints(async move {
-            let (_gate, _personal) = (gate, personal);
+            let (_gate, _users) = (gate, users);
             store.put_registry(&key, Some(value)).await
         })
         .await
@@ -236,7 +246,8 @@ impl ServerHub {
                 }
             }
             if changed {
-                self.store_joint(&gate, &stored).await?;
+                let users = self.mandate_users().await;
+                self.store_joint(&gate, users, &stored).await?;
             }
             Ok(Some((stored, unknown)))
         })
