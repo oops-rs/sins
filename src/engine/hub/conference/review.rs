@@ -340,26 +340,26 @@ impl ServerHub {
         let summary = record.summary();
         let roster = self.roster_now();
         let mut notices = Vec::new();
+        let mut undeliverable = None;
         for (row, seat) in summary
             .signoffs
             .iter()
             .zip(&record.seats)
             .filter(|(row, _)| row.overdue)
         {
-            let recipient = match &seat.status {
-                SeatStatus::Seated { participant, .. } => Some(participant.clone()),
-                _ => self.resolve_seat_holder(seat, &roster).await?,
-            };
             let committee = match seat.committee.as_ref().or(record.origin.as_ref()) {
                 Some(committee) if self.out_of_reach(&record, committee).await?.is_none() => {
                     committee
                 }
+                // One seat out of reach does not hold up the others.
                 _ => {
-                    return Err(ConferenceError::BadRequest(self.locale().pick(
-                        format!("席位 {} 没有可接收提醒的委员会", row.target),
-                        format!("no delivery committee for {}", row.target),
-                    )));
+                    undeliverable.get_or_insert(&row.target);
+                    continue;
                 }
+            };
+            let recipient = match &seat.status {
+                SeatStatus::Seated { participant, .. } => Some(participant.clone()),
+                _ => self.resolve_seat_holder(seat, &roster).await?,
             };
             let recipient = recipient.unwrap_or(Address::Chair);
             let event = NewEvent::new(
@@ -380,6 +380,14 @@ impl ServerHub {
             ))
             .with_meta(meta::CONFERENCE_ID, json!(id));
             notices.push(event);
+        }
+        if let Some(target) = undeliverable
+            && notices.is_empty()
+        {
+            return Err(ConferenceError::BadRequest(self.locale().pick(
+                format!("席位 {target} 没有可接收提醒的委员会"),
+                format!("no delivery committee for {target}"),
+            )));
         }
         for notice in notices {
             self.commit(notice).await?;

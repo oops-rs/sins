@@ -572,6 +572,31 @@ async fn an_open_room_sends_no_reminder_to_a_committee_it_may_not_reach() {
     .await;
 }
 
+/// Making one committee private does not take the reminders from the others.
+#[tokio::test]
+async fn a_reminder_that_cannot_be_sent_does_not_hold_up_the_others() {
+    on_both(async |w: World| {
+        // The seat out of reach comes first, so nothing is sent before it.
+        let seats = ["other::senator::aide", "third::senator::aide"];
+        let id = w.room("bob", &seats, json!({"sla_secs": 0})).await?;
+        let mut sent = Vec::new();
+        for committee in ["other", "third"] {
+            sent.push(w.written_to(committee).await.len());
+        }
+        w.hide("other", true).await?;
+        // A reminder is stored once, however often it is asked for.
+        for _ in 0..2 {
+            let from = body(json!({"from": "senator::bob"}));
+            let done = conference::escalate(w.ctx(), w.who("bob"), Ok(id.to_string()), from);
+            Box::pin(done).await?;
+            assert_eq!(w.written_to("other").await.len(), sent[0]);
+            assert_eq!(w.written_to("third").await.len(), sent[1] + 1);
+        }
+        Ok(())
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_delegation_tells_the_room_nothing_of_a_private_committee() {
     on_both(async |w: World| {
