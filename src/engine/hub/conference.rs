@@ -645,6 +645,22 @@ impl ServerHub {
         Ok(false)
     }
 
+    /// Whether `seat` is an office's and the person who took it no longer
+    /// runs who holds that office. They may still follow the room, and what
+    /// they approved in office stands, but the seat is not theirs to use.
+    async fn left_office(
+        &self,
+        seat: &InvitedSeat,
+        person: &Name,
+        roster: &Roster,
+    ) -> Result<bool, ConferenceError> {
+        Ok(seat.target.address() == &Address::Chair
+            && !self
+                .resolve_seat_holder(seat, roster)
+                .await?
+                .is_some_and(|holder| person_controls_address(roster, person, &holder)))
+    }
+
     async fn can_person_access_conference(
         &self,
         record: &ConferenceRecord,
@@ -1410,7 +1426,10 @@ impl ServerHub {
             {
                 continue;
             }
-            if self.can_person_access_seat(seat, person, &roster).await? {
+            if self.can_person_access_seat(seat, person, &roster).await?
+                && (record.state == ConferenceState::Adjourned
+                    || !self.left_office(seat, person, &roster).await?)
+            {
                 matched_idx = Some(idx);
                 break;
             }

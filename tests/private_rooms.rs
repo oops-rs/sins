@@ -895,15 +895,13 @@ async fn a_delegation_does_not_name_the_new_chair_of_a_private_committee() {
         w.hide("other", true).await?;
         chair("aide").await?;
         let delegate = json!({"action": "delegate", "senator": "senator::scout"});
-        w.rsvp("bob", &id, delegate).await?;
+        let before = w.record(&id).await;
+        let refused = w.rsvp("bob", &id, delegate).await.unwrap_err();
+        assert_eq!(refused.status(), 403);
+        assert!(!format!("{refused:?}").contains("aide"), "{refused:?}");
         let said = w.events(id.as_str()).await;
-        assert!(
-            !said.iter().any(|e| e.body.contains("aide")),
-            "{:?}",
-            said.last().unwrap().body
-        );
-        let by = w.record(&id).await["seats"][0]["status"]["delegated_by"].clone();
-        assert_ne!(by, "senator::aide");
+        assert!(!said.iter().any(|e| e.body.contains("aide")));
+        assert_eq!(w.record(&id).await, before);
         Ok(())
     })
     .await;

@@ -492,6 +492,189 @@ fn status(refused: Reply<impl Sized>) -> Option<u16> {
 }
 
 #[tokio::test]
+async fn a_former_chair_does_not_sign_for_the_office() {
+    on_both(async |w| {
+        for unseated in [false, true] {
+            w.chair("open", "scout").await?;
+            let id = w.room(&[CHAIR]).await?;
+            w.attend("bob", &id, CHAIR, SCOUT).await?;
+            w.chair("open", "aide").await?;
+            if unseated {
+                let leave = joining("scout", CommitteeSeatAction::Unseat);
+                w.call("bob", SetSeat(at("open"), leave)).await?;
+            }
+            let signed = w.approve("bob", &id, CHAIR, SCOUT).await;
+            assert_eq!(status(signed), Some(403), "unseated: {unseated}");
+            assert_eq!(w.decided(&id).await?, None);
+
+            // The seat is the new chair's to take, and to sign for.
+            w.attend("alice", &id, CHAIR, "senator::aide").await?;
+            let state = w.approve("alice", &id, CHAIR, "senator::aide").await?;
+            assert_eq!(state, "adjourned");
+            let decided = w.decided(&id).await?.unwrap();
+            assert!(decided.contains("senator::aide"), "{decided}");
+            // Only now does the room itself refuse, whoever asks.
+            let late = w.approve("alice", &id, CHAIR, "senator::aide").await;
+            assert_eq!(status(late), Some(409));
+        }
+        w.stop().await
+    })
+    .await;
+}
+
+/// It neither sends somebody else to the seat nor sits down again.
+#[tokio::test]
+async fn a_former_chair_does_not_hand_on_the_seat() {
+    on_both(async |w| {
+        w.chair("open", "scout").await?;
+        let id = w.room(&[CHAIR]).await?;
+        w.attend("bob", &id, CHAIR, SCOUT).await?;
+        w.chair("open", "aide").await?;
+        for target in [json!(CHAIR), Value::Null] {
+            let give =
+                json!({"action": "delegate", "target": target, "senator": "senator::ranger"});
+            assert_eq!(status(w.rsvp("bob", &id, give).await), Some(403));
+            let sit = json!({"action": "attend", "target": target, "participant": SCOUT});
+            assert_eq!(status(w.rsvp("bob", &id, sit).await), Some(403));
+        }
+        let signed = w.approve("bob", &id, CHAIR, "senator::ranger").await;
+        assert_eq!(status(signed), Some(403));
+        assert_eq!(w.decided(&id).await?, None);
+        w.stop().await
+    })
+    .await;
+}
+
+/// A seat in the former chair's own name is not the office's.
+#[tokio::test]
+async fn a_former_chair_keeps_a_seat_of_its_own() {
+    on_both(async |w| {
+        w.chair("open", "scout").await?;
+        let id = w.room(&[CHAIR, SCOUT]).await?;
+        w.attend("bob", &id, CHAIR, SCOUT).await?;
+        w.chair("open", "aide").await?;
+        // Neither call names a seat. Only one is still Bob's.
+        w.rsvp(
+            "bob",
+            &id,
+            json!({"action": "attend", "participant": SCOUT}),
+        )
+        .await?;
+        let approve = Ok(from_json(json!({"stance": "approve", "from": SCOUT})));
+        let done = conference::signoff(w.ctx(), w.who("bob"), Ok(id.to_string()), approve);
+        let room = serde_json::to_value(Box::pin(done).await?)?;
+        assert_eq!(room["state"], "in_session");
+        assert_eq!(room["signoffs"][0]["current"], Value::Null, "{room}");
+        assert_eq!(room["signoffs"][1]["current"]["stance"], "approve");
+        w.stop().await
+    })
+    .await;
+}
+
+/// The person who runs the chair may sit in person or send another of their
+/// agents, also after the office passed between two of them.
+#[tokio::test]
+async fn the_chairs_person_signs_for_the_office() {
+    on_both(async |w| {
+        for (sits, delegated, successor) in [
+            (SCOUT, false, None),
+            ("senator::bob", false, None),
+            ("senator::ranger", false, None),
+            ("senator::ranger", true, None),
+            (SCOUT, false, Some("ranger")),
+        ] {
+            w.chair("open", "scout").await?;
+            let id = w.room(&[CHAIR]).await?;
+            if delegated {
+                let give = json!({"action": "delegate", "target": CHAIR, "senator": sits});
+                w.rsvp("bob", &id, give).await?;
+            } else {
+                w.attend("bob", &id, CHAIR, sits).await?;
+            }
+            if let Some(successor) = successor {
+                w.chair("open", successor).await?;
+            }
+            let state = w.approve("bob", &id, CHAIR, sits).await?;
+            assert_eq!(state, "adjourned", "{sits} {successor:?}");
+        }
+        w.stop().await
+    })
+    .await;
+}
+
+/// What the chair approved in office stands when the office changes hands
+/// before the other seats have answered.
+#[tokio::test]
+async fn an_approval_given_in_office_stands() {
+    on_both(async |w| {
+        w.chair("open", "scout").await?;
+        let id = w.room(&[CHAIR, "senator::next"]).await?;
+        w.attend("bob", &id, CHAIR, SCOUT).await?;
+        w.approve("bob", &id, CHAIR, SCOUT).await?;
+        w.chair("open", "aide").await?;
+        // Nor can it be taken back any more.
+        let concern = json!({"stance": "concern", "note": "no", "target": CHAIR, "from": SCOUT});
+        let concern = Ok(from_json(concern));
+        let done = conference::signoff(w.ctx(), w.who("bob"), Ok(id.to_string()), concern);
+        assert_eq!(status(Box::pin(done).await), Some(403));
+
+        w.attend("alice", &id, "senator::next", "senator::next")
+            .await?;
+        let state = w
+            .approve("alice", &id, "senator::next", "senator::next")
+            .await?;
+        assert_eq!(state, "adjourned");
+        let decided = w.decided(&id).await?.unwrap();
+        assert!(decided.contains(SCOUT), "{decided}");
+        // The seat was his to the end, and now the room itself refuses.
+        assert_eq!(status(w.approve("bob", &id, CHAIR, SCOUT).await), Some(409));
+        assert_eq!(status(w.attend("bob", &id, CHAIR, SCOUT).await), Some(409));
+        w.stop().await
+    })
+    .await;
+}
+
+/// Unless the new chair's person takes the seat first.
+#[tokio::test]
+async fn a_new_chair_who_sits_down_signs_again() {
+    on_both(async |w| {
+        w.chair("open", "scout").await?;
+        let id = w.room(&[CHAIR, "senator::next"]).await?;
+        w.attend("bob", &id, CHAIR, SCOUT).await?;
+        w.approve("bob", &id, CHAIR, SCOUT).await?;
+        w.chair("open", "aide").await?;
+        w.attend("alice", &id, CHAIR, "senator::aide").await?;
+        let next = "senator::next";
+        w.attend("alice", &id, next, next).await?;
+        assert_eq!(w.approve("alice", &id, next, next).await?, "in_session");
+        let state = w.approve("alice", &id, CHAIR, "senator::aide").await?;
+        assert_eq!(state, "adjourned");
+        w.stop().await
+    })
+    .await;
+}
+
+/// A committee that became private does not tell who chairs it now.
+#[tokio::test]
+async fn a_former_chair_is_not_told_who_chairs_a_private_committee() {
+    on_both(async |w| {
+        w.chair("ios", "scout").await?;
+        let id = w.room(&["ios::chair"]).await?;
+        w.attend("bob", &id, "ios::chair", SCOUT).await?;
+        let hide = json!({"private": true, "id": EventId::new()});
+        w.call("alice", SetVisibility(at("ios"), from_json(hide)))
+            .await?;
+        w.chair("ios", "aide").await?;
+        let attend = json!({"action": "attend", "target": "ios::chair"});
+        let refused = w.rsvp("bob", &id, attend).await.unwrap_err();
+        assert_eq!(refused.status(), 403);
+        assert!(!format!("{refused:?}").contains("aide"), "{refused:?}");
+        w.stop().await
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_seat_in_another_senate_is_refused() {
     on_both(async |w| {
         w.chair("open", "scout").await?;

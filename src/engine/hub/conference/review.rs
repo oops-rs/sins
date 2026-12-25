@@ -192,7 +192,10 @@ impl ServerHub {
                 SeatStatus::Seated { participant, .. } => Some(participant.clone()),
                 _ => self.resolve_seat_holder(seat, &roster).await?,
             };
-            if holder.as_ref() != Some(&actor) {
+            if holder.as_ref() != Some(&actor)
+                || (record.state != ConferenceState::Adjourned
+                    && self.left_office(seat, person, &roster).await?)
+            {
                 continue;
             }
             if matched.is_some() {

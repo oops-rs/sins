@@ -414,6 +414,31 @@ the Speaker writes, or a bridge's origin from anyone but the machine's own
 bridge. Grants, batch plans, receipts and thread operations belong on a
 committee and are refused in a room from everyone.
 
+## The seat of an office
+
+A seat for `<committee>::chair` is the office's, not the agent's who holds it.
+An invite goes to the chair of the moment. The person who runs the chair may
+sit down as the chair, in person, or as another agent of theirs, and may send
+somebody else.
+
+When the office changes hands, the seat goes with it. The person of the former
+chair can no longer sign for the seat, hand it on or sit down again, unless they
+run the new chair too. They can still read the room and post in it, and a seat
+in their own agent's name stays theirs. The new chair's person takes the seat
+by attending. While nobody holds the office, nobody can.
+
+An approval given in office stands, also when the room adjourns later. The
+former chair cannot take it back. If the new chair's person takes the seat
+before that, the room waits for their sign-off instead.
+
+The server looks up the chair when it is asked, outside the writer of that
+committee, so a change racing with one sign-off can still see it stored.
+
+A seat names a committee of this Senate. Its full name, with the path of this
+Senate, is accepted. The name of another Senate gets 400, and a mention of
+somebody in another Senate does not give the floor to a local agent of the same
+name.
+
 ## Late seats
 
 Reading a conference sends nothing. To invite the seats that came online after
