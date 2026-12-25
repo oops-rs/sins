@@ -73,8 +73,9 @@ to the delivery check. A caller-supplied list is never evidence of authority.
 
 A new receiver checks the recipient mapping and the exact grant for the
 seat being delivered to against current state. Revoking one grant stops
-delivery to that seat. A person can still be matched directly. The list
-neither grants execution rights nor replaces live ownership and expiry checks.
+delivery to that seat. A person can still be matched directly, unless the
+decision supplied for the request left it to a person. The list neither grants
+execution rights nor replaces live ownership and expiry checks.
 
 Only an absent field selects legacy reason matching for an agent. Explicit
 null and malformed entries fail decoding. Empty or inconsistent evidence

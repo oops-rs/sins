@@ -348,12 +348,21 @@ impl SeatGrantsPage {
         {
             return None;
         }
+        // The Speaker left it to a person.
+        if triage.is_some_and(|t| t.verdict != TriageVerdict::Agent) {
+            return None;
+        }
         let caller = event
             .on_behalf_of
             .as_ref()
             .unwrap_or(&event.from)
             .as_senator()?;
-        let person = people.is_person(caller);
+        let person = personal_caller(
+            &event.from,
+            event.on_behalf_of.as_ref(),
+            event.source.as_ref(),
+        )
+        .is_some_and(|caller| people.is_person(caller));
         let decision = triage.filter(|t| {
             t.verdict == TriageVerdict::Agent && t.rule.as_deref() == Some(RULE_SEAT_GRANT)
         });
@@ -687,6 +696,23 @@ fn is_human_person(roster: &Roster, handle: &Name) -> bool {
         .is_some_and(|principal| principal.kind.is_person())
 }
 
+/// The senator who makes a request as themselves, directly or through a real
+/// chat that the Speaker relays. Everybody else speaks for somebody.
+fn personal_caller<'a>(
+    from: &'a Address,
+    on_behalf_of: Option<&'a Address>,
+    source: Option<&Source>,
+) -> Option<&'a SenatorName> {
+    if source.is_some_and(|s| s.simulated || s.sender_is_bot) {
+        return None;
+    }
+    match on_behalf_of {
+        None => from.as_senator(),
+        Some(person) if *from == Address::Speaker && source.is_some() => person.as_senator(),
+        Some(_) => None,
+    }
+}
+
 /// Human caller of a `Kind::Request`: either directly (`from` is a human
 /// person, unproxied, unsimulated) or a real Speaker chat relay
 /// (`from == Address::Speaker`, `on_behalf_of` is a human person, non-simulated
@@ -697,23 +723,9 @@ pub fn human_request_caller<'a>(
     source: Option<&Source>,
     roster: &Roster,
 ) -> Option<&'a Name> {
-    if source.is_some_and(|s| s.simulated || s.sender_is_bot) {
-        return None;
-    }
-    if let Some(senator) = from.as_senator()
-        && on_behalf_of.is_none()
-        && is_human_person(roster, senator.name())
-    {
-        return Some(senator.name());
-    }
-    if *from == Address::Speaker
-        && source.is_some_and(|s| !s.simulated)
-        && let Some(senator) = on_behalf_of.and_then(Address::as_senator)
-        && is_human_person(roster, senator.name())
-    {
-        return Some(senator.name());
-    }
-    None
+    personal_caller(from, on_behalf_of, source)
+        .map(SenatorName::name)
+        .filter(|name| is_human_person(roster, name))
 }
 
 enum RequestCaller<'a> {

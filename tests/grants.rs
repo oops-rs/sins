@@ -623,3 +623,96 @@ async fn a_dispatch_may_name_its_agent_by_alias() -> Result {
     }
     Ok(())
 }
+
+/// The receiver's check of a seat grant releases no request that the server
+/// left to a person.
+#[test]
+fn the_receiver_takes_for_a_person_only_whom_the_server_does() -> Result {
+    let now = Utc::now();
+    let roster = sins::Roster::new(
+        principals(&["alice", "bob"]),
+        AGENTS
+            .map(|(a, o)| SeatedAgent::new(seat(a), name(o)))
+            .into(),
+    )?;
+    let people = roster.people();
+    // For Bob himself, not for his agents.
+    let granted = seat_grant(false).into_event(Seq(1), now);
+    let fold = sins::SeatGrantFold::fold([&granted], people.clone());
+    let page = SeatGrantsPage {
+        committee: ios(),
+        head: Seq(1),
+        grants: fold.records(),
+    };
+    let source = |simulated, sender_is_bot| {
+        serde_json::from_value::<sins::Source>(serde_json::json!({
+            "platform": "test", "group_id": "g", "simulated": simulated, "sender_is_bot": sender_is_bot,
+        }))
+    };
+    let for_bob = |from| {
+        let mut event = NewEvent::new(ios(), Kind::Request, from, "do it").to(addr("runner"));
+        event.on_behalf_of = Some(addr("bob"));
+        event
+    };
+    let direct = || request("bob", "runner");
+    for (what, event, agent) in [
+        ("Bob", direct(), true),
+        (
+            "Bob from chat",
+            for_bob(Address::Speaker).with_source(source(false, false)?),
+            true,
+        ),
+        ("an agent for Bob", for_bob(addr("bob-agent")), false),
+        (
+            "an agent for Bob, naming a chat",
+            for_bob(addr("bob-agent")).with_source(source(false, false)?),
+            false,
+        ),
+        ("the Speaker for Bob", for_bob(Address::Speaker), false),
+        (
+            "a simulated chat",
+            for_bob(Address::Speaker).with_source(source(true, false)?),
+            false,
+        ),
+        (
+            "a bot as Bob",
+            direct().with_source(source(false, true)?),
+            false,
+        ),
+        (
+            "Bob, also to an agent without a grant",
+            direct().to(addr("other")),
+            false,
+        ),
+    ] {
+        let event = event.into_event(Seq(2), now);
+        let seated = [seat("runner"), seat("other")];
+        let triage = sins::deterministic_root_triage(
+            &event,
+            &roster,
+            &[],
+            &fold,
+            &seated,
+            sins::Locale::En,
+            now,
+        )
+        .unwrap();
+        assert_eq!(triage.verdict == TriageVerdict::Agent, agent, "{what}");
+        let delivers = |triage| {
+            page.allows_delivery(
+                &event,
+                &seat("runner"),
+                &name("alice"),
+                &people,
+                triage,
+                now,
+            )
+        };
+        assert_eq!(delivers(Some(&triage)), agent, "{what}");
+        // Without the verdict the receiver cannot know the other recipients.
+        if event.to.len() == 1 {
+            assert_eq!(delivers(None), agent, "{what}, no verdict");
+        }
+    }
+    Ok(())
+}
