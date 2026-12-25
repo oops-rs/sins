@@ -683,6 +683,31 @@ async fn a_dispatch_is_judged_by_where_it_goes() -> Result {
     Ok(())
 }
 
+/// Whoever sent a dispatch that does not fit its plan learns what is wrong,
+/// and that no person was asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_dispatch_says_that_nobody_was_asked() -> Result {
+    let s = Senate::open(Arc::new(MemoryStore::new())).await?;
+    let plan = s.plan().await?;
+    let good = payload(&plan, "a");
+    let mut stale = good.clone();
+    stale.base_sha = "b".repeat(40);
+    for (event, wrong) in [
+        (dispatch_of("lead", "runner", &stale), "base commit"),
+        (
+            dispatch_of("lead", "other", &good),
+            "addressed to [senator::other]",
+        ),
+    ] {
+        let why = s.send(event).await.expect_err("accepted").to_string();
+        assert!(why.contains(wrong), "{why}");
+        assert!(why.contains("was not stored and nobody was asked"), "{why}");
+        assert!(!why.contains("needs a person"), "{why}");
+        assert!(!why.contains("never an alias"), "{why}");
+    }
+    Ok(())
+}
+
 /// The receiver's check of a seat grant releases no request that the server
 /// left to a person.
 #[test]

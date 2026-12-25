@@ -922,7 +922,7 @@ pub(super) async fn check_dispatch_scope(
     use crate::BatchRefusal;
     let refused = |why: String| {
         Err(ApiFailure::bad_request(format!(
-            "meta.{}: {why}",
+            "meta.{}: the dispatch was not stored and nobody was asked: {why}",
             meta::BATCH_DISPATCH
         )))
     };
@@ -939,7 +939,7 @@ pub(super) async fn check_dispatch_scope(
             | BatchRefusal::WrongSeat { .. }
             | BatchRefusal::WrongRepo { .. }
             | BatchRefusal::StaleBase { .. }),
-        ) => refused(why.reason(crate::Locale::En)),
+        ) => refused(why.mismatch(crate::Locale::En)),
         _ => Ok(()),
     }
 }

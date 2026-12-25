@@ -420,7 +420,16 @@ pub enum BatchRefusal {
 impl BatchRefusal {
     /// One line for the triage note and the person it is parked on.
     pub fn reason(&self, l: Locale) -> String {
-        let why = match (self, l) {
+        let why = self.mismatch(l);
+        match l {
+            Locale::Zh => format!("批次请求未获自动授权，需要本人：{why}"),
+            Locale::En => format!("Batch dispatch not authorized, needs a person: {why}"),
+        }
+    }
+
+    /// Only what is wrong, for a sender whose dispatch was not stored.
+    pub(crate) fn mismatch(&self, l: Locale) -> String {
+        match (self, l) {
             (Self::Malformed(e), Locale::Zh) => format!("批次请求格式不对：{e}"),
             (Self::Malformed(e), Locale::En) => format!("the batch request is malformed: {e}"),
             (Self::IdMismatch, _) => l
@@ -460,11 +469,11 @@ impl BatchRefusal {
                 "sent by [{got}]; the plan allows only the seat [senator::{expected}] to dispatch"
             ),
             (Self::WrongSeat { expected, got }, Locale::Zh) => format!(
-                "发给了 {}，计划只允许执行席位 [senator::{expected}]（按主名，不认别名）",
+                "发给了 {}，计划只允许执行席位 [senator::{expected}]",
                 list(got)
             ),
             (Self::WrongSeat { expected, got }, Locale::En) => format!(
-                "addressed to {}; the plan allows only the execution seat [senator::{expected}] (by primary name, never an alias)",
+                "addressed to {}; the plan allows only the execution seat [senator::{expected}]",
                 list(got)
             ),
             (Self::SeatGone { seat }, Locale::Zh) => {
@@ -508,10 +517,6 @@ impl BatchRefusal {
                     action.wire()
                 )
             }
-        };
-        match l {
-            Locale::Zh => format!("批次请求未获自动授权，需要本人：{why}"),
-            Locale::En => format!("Batch dispatch not authorized, needs a person: {why}"),
         }
     }
 
