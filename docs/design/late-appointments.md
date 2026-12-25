@@ -16,6 +16,7 @@ Now, whatever is late, lost, repeated or restarted, the logs end up as the last 
 2. A later change that leaves such a committee out asks it to end the appointment, whatever its log says, and is pending until it answers.
 3. A later change that names one asks its writer again before it is decided. While the writer is silent the change is refused with 503 and nothing of it is stored.
 4. An appointment that the last change does not name is listed as pending removal, and a repeat of that change ends it.
+5. All removals of a change are asked for at once, and then all additions. Silent committees cost one timeout, however many there are.
 
 There is no new event, no change to the log or to stored records, and no change of a public type.
 
@@ -25,7 +26,7 @@ There is no new event, no change to the log or to stored records, and no change 
 2. Under `scope_gate`, the hub reads every committee's log. It reads the store and not the writer, so it cannot see what is queued or on its way.
 3. The change is stored and applied in a task of its own that keeps the gate.
 4. A committee that is left out is asked for an end only if its log shows an appointment. A named one is settled if its log shows one by the same Speaker.
-5. Each committee is asked and gets 30 s.
+5. The committees are asked one after another, and each gets 30 s.
 6. The logs are read again. If nothing is outstanding, the change is stored as complete. Nothing looked at a complete change again.
 
 A writer that nobody waits for goes on. It does not stop an append because the caller left, and it handles what is in its queue when it gets to it. It decides from the log as it is then and does not know that a later change replaced the request.
@@ -115,7 +116,9 @@ Its queue is gone and the supervisor starts a new one, which reads the log. The 
 
 ### Locks
 
-Unchanged: `scope_gate`, and within it the writers one after another, each of which takes `personal_gate` for reading. No code asks for `scope_gate` while it holds another gate. Two waits are new, each up to 30 s under the gate: a change that leaves out a silent committee waits for each of them, as it did for one whose log showed the secretary, and a change that names one and was already let in waits for the first that stays silent.
+The order is unchanged: `scope_gate`, and within it the writers, each of which takes `personal_gate` for reading. No code asks for `scope_gate` while it holds another gate. Two waits are new, each up to 30 s under the gate: a change that leaves out silent committees waits for them, as it did for those whose logs showed the secretary, and a change that names one and was already let in waits for the first that stays silent.
+
+The writers of one phase are now asked at the same time. One after another, the first wait would be 30 s for each silent committee, and the listing and the changes of every other secretary would wait with it. 0.7.0 answered such a withdrawal at once, only wrongly. All are noted as unanswered before the first is asked, and the additions still wait until every removal has succeeded. What one writer does has no effect on another: each decides from its own log.
 
 ### Cost
 
@@ -147,24 +150,27 @@ A1 is the earlier change, A2 the later one. "Late" means that A1's request on `i
 - **An appointment that came back before the upgrade** is listed as pending removal after it. Repeat the last change with its ID, its committees and by the same Speaker, or send a new change. Upgrading and starting end nothing by themselves.
 - **An end that landed behind a new appointment before the upgrade** is not shown. The last change was complete and names a committee where the secretary is not in office. A seat that was removed on purpose looks the same, so this cannot be repaired by the server. Compare the last list you confirmed with `SecretaryScope::committees`.
 - **Downgrade**: no condition. 0.7.0 resumes a pending change as this version does. The old behaviour is then back.
-- **API**: no type changes. `SecretaryScope::pending` can list a committee where the log does not show the secretary, with `removal: true`: it may still get the appointment. It can list a removal for a change that was complete. A withdrawal that used to answer at once can take 30 s for each silent committee and answer with something pending. A change that was let in before a writer fell silent can answer 503.
+- **API**: no type changes. `SecretaryScope::pending` can list a committee where the log does not show the secretary, with `removal: true`: it may still get the appointment. It can list a removal for a change that was complete. A withdrawal that used to answer at once can take 30 s and answer with something pending. A change that was let in before a writer fell silent can answer 503.
 
 ## Limits
 
-1. **What the store has to promise.** After `LogStore::append` returned an error, the event is stored already or never will be. The same holds once the writer that sent it is gone. A client of a remote database that gives up after its own time limit, and whose write still lands, breaks this, and then an appointment can follow a complete withdrawal. No later request can be behind such a write. Both built-in stores keep the promise: the in-memory store appends within one step, and SQLite reports an error only after its transaction has ended, and is not opened again before a write it began is finished (see limit 8 of [order-runs.md](order-runs.md)). With another store such an appointment is listed as pending removal. The committee's writer learns of it with the next event it writes or at a restart, so only then does a repeat end it.
+1. **What the store has to promise.** After `LogStore::append` returned an error, the event is stored already or never will be. The same holds once the writer that sent it is gone. A client of a remote database that gives up after its own time limit, and whose write still lands, breaks this, and then an appointment can follow a complete withdrawal. No later request can be behind such a write. Both built-in stores keep the promise: the in-memory store appends within one step, and SQLite reports an error only after its transaction has ended, and is not opened again before a write it began is finished (see limit 8 of [order-runs.md](order-runs.md)). With another store such an appointment is listed as pending removal. The committee's writer learns of it with the next event it writes or at a restart, so only then does a repeat end it (`an_appointment_its_writer_has_not_seen_stays_pending`). Until then the change stays pending, and the reply gives no reason.
 2. **A server that is dropped instead of shut down**, on a memory store or a custom store that a second server then uses. The first server's writers may still finish a write. SQLite's lock prevents this. Shut the first server down and wait. Read from the code, not tried.
 3. **Authority until the answer.** While a committee is pending for removal, the secretary may hold the office there. A late appointment can be written and then ended, and in between the secretary can act.
 4. **Nobody completes a pending change by itself.** It takes a repeat or a start. If a secretary is moved away from a silent committee, the new committee is without it until then, even if the silent one answers a second later. Nothing changed here.
 5. **A change that names a silent committee does nothing at all**, also not the withdrawals in it. This was so. To withdraw at once, send a change that leaves the silent committee out.
-6. **Silent committees are waited for one after another**, under the gate. The listing and the changes of other secretaries wait with them. Asking them at the same time, as closings do, would limit it to 30 s. It is separate work.
+6. **Everybody waits for a silent committee.** The listing and the changes of other secretaries wait behind the gate, up to 30 s for the removals of a change and up to 30 s for its additions. Additions are not asked for after a removal without an answer, so a silent committee costs 30 s once. Each repeat takes that long again, and at start each pending change does.
+7. **All parts of a change are written at the same time.** On a store that takes a second for each write, a change over more than 30 committees leaves some of them pending, where one after another each had its own 30 s. A repeat completes it.
 
 ## Tests
 
-In [`tests/secretary/late.rs`](../../tests/secretary/late.rs) and [`late_walk.rs`](../../tests/secretary/late_walk.rs). Most run on the memory store and on SQLite, and for a request on its way and a queued one. The clock is paused, so it jumps the 30 s when nothing else is left to do. That is what the `test-util` feature of tokio is for, in the dev-dependencies only. `Cargo.lock` does not change.
+In [`tests/secretary/late.rs`](../../tests/secretary/late.rs), [`late_walk.rs`](../../tests/secretary/late_walk.rs) and [`late_model.rs`](../../tests/secretary/late_model.rs). Most run on the memory store and on SQLite, and for a request on its way and a queued one. The clock is paused, so it jumps the 30 s when nothing else is left to do. That is what the `test-util` feature of tokio is for, in the dev-dependencies only. `Cargo.lock` does not change.
 
 ```sh
 cargo test --locked --features assembly --test secretary late::
 WALKS=4000 cargo test --locked --features assembly --test secretary walk -- --nocapture
+MODEL_RUNS=4000 cargo test --locked --features assembly --test secretary logs_agree -- --nocapture
+MODEL_RUNS=600 cargo test --locked --features assembly --test secretary logs_on_sqlite -- --ignored --nocapture
 ```
 
 "0.7.0" is the same tests with `src` of `main@4719b60`.
@@ -182,9 +188,12 @@ WALKS=4000 cargo test --locked --features assembly --test secretary walk -- --no
 | `a_withdrawal_is_pending_until_the_writer_answered` | fails: nothing pending | passes |
 | `a_change_whose_caller_left_before_the_answer_is_not_made` | fails: accepted | passes |
 | `a_silent_committee_holds_up_no_other_secretary` | fails: as row 1 | passes |
+| `silent_committees_are_waited_for_together` | fails | passes |
+| `an_appointment_its_writer_has_not_seen_stays_pending` (limit 1) | fails: nothing pending | passes |
 | `an_appointment_that_the_last_change_does_not_name_ends_with_its_repeat` | fails: nothing pending | passes |
 | `the_last_of_three_changes_stands_whichever_write_is_late`: all 64 sequences of three changes over two committees, the first or second write held and let go after the second or third change. In memory | fails 32 of the 152 in which a write was held | passes |
 | `the_last_change_stands_after_any_walk`: random changes, one or two at once, with held or failed writes, lost replies, seat removals and restarts. 300 walks, more with `WALKS`. In memory | 171 of 4000 fail | 0 of 4000 |
+| `the_logs_agree_with_a_model_of_the_last_accepted_change`: random runs with up to three callers at once, see below. 300 runs, more with `MODEL_RUNS`. In memory | 38 of 300 fail | 0 of 4000 |
 | `a_change_that_names_a_silent_committee_is_refused_and_not_stored` | passes | passes |
 | `a_retry_…` and `startup_does_not_revive_one_kept_behind_a_late_end`, `a_withdrawal_with_the_switch_off_is_not_refused_after_a_late_end`: the faults of option B | pass | pass |
 | `a_new_writer_answers_for_one_that_died`, `a_writer_that_has_answered_is_not_waited_for_again`, `a_completed_change_adds_nothing_more` | pass | pass |
@@ -194,18 +203,29 @@ WALKS=4000 cargo test --locked --features assembly --test secretary walk -- --no
 
 | Broken | Tests that fail |
 | --- | --- |
-| Not noted before it is asked | 14 |
-| An answer does not take it out | 21 |
-| Named committees are not asked before the change is decided | 6 |
-| Their silence is taken for an answer | 5 |
+| Not noted before it is asked | 16 |
+| An answer does not take it out | 24 |
+| Named committees are not asked before the change is decided | 8 |
+| Their silence is taken for an answer | 6 |
 | Their answer does not take them out | 1: `a_writer_that_has_answered_is_not_waited_for_again` |
-| Those left out are not outstanding | 9 |
+| Those left out are not outstanding | 12 |
 | They are not read again | 1: `an_end_that_fails_behind_a_late_appointment_stays_pending` |
 | One set for all secretaries | 1: `a_silent_committee_holds_up_no_other_secretary` |
-| A complete change has no removals outstanding | 1: `an_appointment_that_the_last_change_does_not_name_ends_with_its_repeat` |
+| A complete change has no removals outstanding | 2: `an_appointment_that_the_last_change_does_not_name_ends_with_its_repeat`, `an_appointment_its_writer_has_not_seen_stays_pending` |
 | A complete change still adds | 1: `a_completed_change_adds_nothing_more` |
+| Additions do not wait for removals | 1: `an_interrupted_change_resumes_without_reviving_what_ended` |
 
-**Not shown by a test**: a new Speaker between two late requests, a caller that leaves after the answer and before the save, archived committees, and a downgrade in turn with the published version. The first three follow from the code above, the last from the stored data being the same.
+**The model** has two secretaries, three committees and, beyond what the walk does, writers that die, logs that cannot be read, slow or failing saves of the change itself, `expected`, repeats of older changes, chairs, archived committees, the switch, callers that leave and a new Speaker after a restart. The store notes when a change is stored and how long each log was then. From the logs alone, read with a fold of its own, the test checks that
+
+- nothing is written about a committee after a reply or a listing called it settled, and it was as the change says at that moment;
+- no committee that the last change names gets an end, and none gets the appointment of an earlier change;
+- an appointment that ended with its seat is not made again;
+- no withdrawal is refused with 400, and each chair a secretary appointed falls within its term;
+- the last repeat completes, and a new change works at once afterwards.
+
+A seed always gives the same run. On SQLite it does not, because threads finish in any order, so that test is ignored by default. 0 of 600 runs failed there.
+
+**Not shown by a test**: a downgrade in turn with the published version. It follows from the stored data being the same. A new Speaker, archived committees and a caller that leaves come up only in the random runs.
 
 ## Decisions
 

@@ -66,6 +66,8 @@ struct Faulty {
     /// No log can be read, though single events can.
     unreadable: AtomicBool,
     late: Arc<Late>,
+    /// Decides about every write instead of the above.
+    script: Option<late::model::Script>,
 }
 
 enum Write<'a> {
@@ -125,6 +127,10 @@ enum At {
 
 impl Faulty {
     fn over(inner: Arc<dyn LogStore>) -> Arc<Self> {
+        Self::scripted(inner, None)
+    }
+
+    fn scripted(inner: Arc<dyn LogStore>, script: Option<late::model::Script>) -> Arc<Self> {
         Arc::new(Self {
             inner,
             failing: Default::default(),
@@ -138,6 +144,7 @@ impl Faulty {
             fault: Default::default(),
             unreadable: Default::default(),
             late: Default::default(),
+            script,
         })
     }
 
@@ -191,6 +198,9 @@ impl LogStore for Faulty {
         self.inner.close().await
     }
     async fn append(&self, event: NewEvent) -> Stored<Appended> {
+        if let Some(script) = &self.script {
+            return script.append(self.inner.as_ref(), event).await;
+        }
         match self.fault(Write::Append(&event)) {
             Some(Act::Fail) => return injected(),
             Some(Act::LoseReply) => {
@@ -255,7 +265,7 @@ impl LogStore for Faulty {
     }
     async fn read(&self, c: &CommitteeId, after: Seq, limit: usize) -> Stored<Vec<Event>> {
         self.reads.fetch_add(1, Relaxed);
-        if self.unreadable.load(Relaxed) {
+        if self.unreadable.load(Relaxed) || self.script.as_ref().is_some_and(|s| s.unreadable(c)) {
             return injected();
         }
         let page = self.inner.read(c, after, limit).await;
@@ -355,6 +365,9 @@ impl LogStore for Faulty {
         self.inner.bind_registry(entries).await
     }
     async fn put_registry(&self, key: &str, value: Option<serde_json::Value>) -> Stored<()> {
+        if let Some(script) = &self.script {
+            return script.put_registry(self.inner.as_ref(), key, value).await;
+        }
         match self.fault(Write::Put(key, value.as_ref())) {
             Some(Act::Fail) => return injected(),
             Some(Act::LoseReply) => {

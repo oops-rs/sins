@@ -797,3 +797,6 @@ async fn the_last_of_three_changes_stands_whichever_write_is_late() -> Result {
 
 #[path = "late_walk.rs"]
 mod walk;
+
+#[path = "late_model.rs"]
+pub(super) mod model;
