@@ -1,8 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.8.0 (2026-12-25)
 
-No event format changes since 0.7.1, and no migration is needed. The registry holds some new entries and fields, see [compatibility](docs/compatibility.md). Several calls that used to succeed are now refused, and some answers have another status or code: see [Changed answers](#changed-answers).
+Security and reliability fixes. The changes were reviewed for who may do what, what happens when a store or a committee does not answer, and what a retry or a restart leaves behind.
+
+No event format changes since 0.7.1, and no migration is needed. The registry holds some new entries and fields, see [compatibility](docs/compatibility.md). Several calls that used to succeed are now refused, and some answers have another status or code: see [Changed answers](#changed-answers) and [Upgrading](#upgrading-to-080). No public item was removed and no signature changed.
 
 ### Security
 
@@ -77,7 +79,7 @@ No event format changes since 0.7.1, and no migration is needed. The registry ho
 - A note with `meta.duty` whose `meta.intended` names a seat of another committee answers 400.
 - A worktree run whose order is revoked before a machine claims it ends as failed at once, not after six hours.
 
-### Upgrading
+### Upgrading to 0.8.0
 
 1. Look for code that matches 503 `internal` to notice a stopped Senate. It is now `stopped`.
 2. Plans for somebody else's agent stop working. Let the owner of the agent grant them.
