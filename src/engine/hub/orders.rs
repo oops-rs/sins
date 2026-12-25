@@ -891,8 +891,19 @@ impl OrderEngine {
             changed = run.seen_at.replace(seen) != Some(seen);
             seen
         });
+        let gave_up = runtime.active.as_ref().and_then(|run| {
+            let waits =
+                run.claimed_by.is_none() && matches!(run.scope, OrderScope::Worktree { .. });
+            if waits && order.spec.state == OrderState::Revoked {
+                Some("the order was revoked before a machine claimed the run")
+            } else if started_at.is_some_and(|at| now - at > RUN_TIMEOUT) {
+                Some("timed out: no completion was reported")
+            } else {
+                None
+            }
+        });
         if let Some(run) = &runtime.active
-            && started_at.is_some_and(|at| now - at > RUN_TIMEOUT)
+            && let Some(why) = gave_up
         {
             let completion = OrderRunCompletion {
                 run_id: run.run_id.clone(),
@@ -902,7 +913,7 @@ impl OrderEngine {
                 proposal_seq: None,
                 commit_sha: None,
                 handled_matters: Vec::new(),
-                error: Some("timed out: no completion was reported".into()),
+                error: Some(why.into()),
                 recovered: false,
                 by: Name::new("senate").unwrap_or_else(|_| name.clone()),
             };
@@ -1239,8 +1250,41 @@ impl OrderEngine {
         })
     }
 
+    /// The order as it was approved for `run`, and the rejections that run
+    /// carries. `None`: that revision was revoked, or the order is now.
+    async fn order_of(
+        &self,
+        committee: &CommitteeId,
+        name: &Name,
+        run: &ActiveRun,
+    ) -> Result<Option<(StandingOrderRecord, Vec<OrderRejectionNote>)>> {
+        let goes_on = |order: &StandingOrderRecord| order.spec.state != OrderState::Revoked;
+        let current = self.order(committee, name).await?;
+        let Some((order, rejections)) = current.filter(|(order, _)| goes_on(order)) else {
+            return Ok(None);
+        };
+        if order.revision == run.order_rev {
+            return Ok(Some((order, rejections)));
+        }
+        let dispatch = self.hub.get(committee, run.run_seq).await?;
+        let Some(OrderRunPayload::Dispatched(dispatch)) =
+            dispatch.as_ref().and_then(OrderRunPayload::of)
+        else {
+            return Ok(None);
+        };
+        // An approval and every change of its state are in one thread.
+        let thread = self.hub.thread(committee, dispatch.proposal).await?;
+        let approved = thread
+            .iter()
+            .filter_map(StandingOrderRecord::of)
+            .rfind(|order| order.spec.name == *name && order.revision == run.order_rev);
+        Ok(approved
+            .filter(goes_on)
+            .map(|order| (order, dispatch.rejections)))
+    }
+
     /// Claim the oldest unclaimed worktree run for `machine` on a committee
-    /// `person` may access.
+    /// `person` may access. A run of a revoked order is not handed out.
     pub(crate) async fn claim(
         &self,
         machine: &Name,
@@ -1281,11 +1325,11 @@ impl OrderEngine {
             {
                 continue;
             }
-            let Some((order, rejections)) = self.order(&committee, &name).await? else {
-                continue;
-            };
             let mut runtime = self.runtime(&committee, &name).await?;
             let Some(run) = runtime.active.as_mut().filter(|r| r.claimed_by.is_none()) else {
+                continue;
+            };
+            let Some((order, rejections)) = self.order_of(&committee, &name, run).await? else {
                 continue;
             };
             run.claimed_by = Some(person.clone());

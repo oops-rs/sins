@@ -68,6 +68,14 @@ Added after 0.7.0.
 - **A next tick that a clock ahead of time stored** is computed again once the calendar has an earlier one, beyond five minutes. The old value is kept in `Runtime.counted`. If it was the later clock that was wrong, the old value is taken back.
 - **A run whose start is still to come** by the present clock keeps the earliest look at it in `ActiveRun.seen_at`, and its six hours count from there.
 
+### A run that waits for a machine
+
+Added after 0.7.1. A worktree run goes out twice: the dispatch is stored, and later a machine claims it.
+
+- **A revoked order's run is not handed out.** The next look at the order ends it as failed, and says why. A run that a machine has claimed goes on, as the machine already has the work.
+- **A run is handed out as it was approved.** If the order was approved again in between, `claim` answers with the title, the prompt and the approval of the revision that the run was dispatched for. If that revision was revoked, the run is not handed out, and ends at its timeout.
+- **A paused order's run is still handed out**, as a run dispatched a moment before the pause is.
+
 ### Whose credentials
 
 - **`auth::admit` before save 1.** It checks the caller's bearer against the roster of now and does nothing when there is none: a tick, a local identity, or a delivery, whose order token is checked on entry. A refused caller leaves no staged entry and no event. This is also the last check of the paths that only write the registry (`claim`, `dismiss`, a silent `complete`), which had none: a bearer withdrawn after it was admitted could still claim a run, dismiss a matter or end a run silently. The tests `a_lapsed_bearer_*` show this on 0.6.2.
@@ -85,7 +93,7 @@ Under the gate and as the server.
    - `HubError::Rejected`: the writer refused it this time, for example because the committee was archived since. The writer applies its own rules before it looks for the id, so this says nothing about an earlier attempt. Look the event up by id.
    - Any other error: unknown. The entry stays staged, and the next holder of the gate, at the latest the next tick, tries again.
 5. **After a lookup.**
-   - Found: the event counts as appended. A dispatch becomes the run in flight even though its order is now paused or revoked or its committee archived, as a run dispatched a moment before the change is. The timeout still ends it.
+   - Found: the event counts as appended. A dispatch becomes the run in flight even though its order is now paused or revoked or its committee archived, as a run dispatched a moment before the change is. The timeout still ends it, or the [revocation](#a-run-that-waits-for-a-machine).
    - Not found: the event is dropped, with a warning. A dropped dispatch starts no run. Its matters and deliveries were stored at save 1 and stay pending. A dropped scheduled dispatch puts `next_tick` back to the tick it was for, so the tick runs once when the order is resumed or the committee opened again. A Run-Now whose own dispatch is dropped answers with the refusal. A delivery is acknowledged without a run.
 
 **The lookup is exact** because it follows a round trip through the committee's writer made under the gate: the refused append, or the question in step 3. The writer handles its queue in order, so an attempt that a caller left there has been handled by then, and nobody else can append the event without the gate. `a_run_its_caller_left_in_the_queue_is_looked_up_after_the_writer_handled_it` fails without the question in step 3. See limit 8 for what this relies on.
@@ -132,7 +140,7 @@ No request, response or error code changed.
 | `run_now` | 409 "has a run in flight (seq N)", which names the run it started, or a new run if nothing was decided. |
 | `intake` | 200 with `duplicate: true` if the delivery was stored, else 201. |
 | `complete` | 409 "not in flight" once the run has ended. |
-| `claim` | Unchanged. See decision 3. |
+| `claim` | Unchanged. See decision 3. A revoked order's run is not handed out. |
 
 **Senate** (code read, its tests not run) needs no code change. Its runner already treats 404 and 409 from `complete` as done, and Run-Now errors go to the person.
 

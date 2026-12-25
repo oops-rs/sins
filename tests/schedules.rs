@@ -20,7 +20,7 @@ use sins::{
         procedure::{AppendEvent, ResolveProposal, SetSeatPolicy, SetVisibility},
     },
     meta,
-    standing_order::{OrderRunPayload, RunTrigger},
+    standing_order::{OrderRunPayload, RunTrigger, StandingOrderRecord},
     storage::{CursorOwner, HeartbeatRecord, LogError, LogStore},
     trigger::Admin,
 };
@@ -531,6 +531,89 @@ async fn who_stops_governing_a_committee_ends_no_run_of_another() {
         let ended = w.behind_a_revocation(id, w.complete_as("bob"), w.own("open", &[]));
         let ended = ended.await??;
         assert_eq!(ended.map_err(|e| e.status()), Err(403));
+        Ok(())
+    })
+    .await;
+}
+
+// ---- a run that waits for a machine ----
+
+impl World {
+    /// Start a run of `sweep`, which waits for the machine `mbp`.
+    async fn waiting_run(&self) -> Result {
+        let scope = json!({"kind": "worktree", "machine": "mbp", "repo": "r"});
+        self.enact("open", json!({"scope": scope})).await?;
+        self.due(Utc::now() - SECOND).await?;
+        self.look(Utc::now()).await;
+        let state = self.state().await?;
+        assert!(!state["active"].is_null(), "no run");
+        Ok(())
+    }
+
+    async fn change(&self, change: &str) -> Reply<()> {
+        let path = Ok(("open".into(), "sweep".into()));
+        let change = Ok(serde_json::from_value(json!({"change": change})).unwrap());
+        let done = orders::put_state(self.ctx(), self.who("alice"), None, path, change);
+        Box::pin(done).await.map(|_| ())
+    }
+
+    /// What `mbp` gets to run.
+    async fn claim(&self) -> Result<Value> {
+        let machine = Ok(serde_json::from_value(json!({"machine": "mbp"}))?);
+        let claimed = orders::claim(self.ctx(), self.who("alice"), machine);
+        Ok(json!(Box::pin(claimed).await?.run))
+    }
+}
+
+/// Nobody runs what a person has revoked, and the run does not stay in flight.
+#[tokio::test]
+async fn a_run_of_a_revoked_order_is_not_handed_out() {
+    on_both(async |w| {
+        w.waiting_run().await?;
+        w.change("revoke").await?;
+        assert_eq!(w.claim().await?, Value::Null);
+        w.look(Utc::now()).await;
+        assert_eq!(w.state().await?["active"], Value::Null);
+        let log = w.gate.inner.read(&at("open"), Seq::ZERO, 500).await?;
+        let ended = log.iter().find_map(|e| match OrderRunPayload::of(e) {
+            Some(OrderRunPayload::Completed(run)) => run.error,
+            _ => None,
+        });
+        assert!(ended.is_some_and(|why| why.contains("revoked")));
+        Ok(())
+    })
+    .await;
+}
+
+/// Nor does an order enacted under the same name bring it back.
+#[tokio::test]
+async fn a_run_goes_out_as_it_was_approved() {
+    on_both(async |w| {
+        w.waiting_run().await?;
+        let scope = json!({"kind": "worktree", "machine": "mbp", "repo": "r"});
+        let amended = json!({"scope": scope, "title": "new", "prompt": "delete"});
+        w.enact("open", amended.clone()).await?;
+        let run = w.claim().await?;
+        assert_eq!(run["order_rev"], 1);
+        assert_eq!(
+            (&run["title"], &run["prompt"]),
+            (&json!("t"), &json!("look"))
+        );
+        let approval = run["proposal"].as_u64().ok_or("no proposal")?;
+        let thread = w.gate.inner.thread(&at("open"), Seq(approval)).await?;
+        let of = |e: &Event| StandingOrderRecord::of(e).map(|o| o.revision);
+        assert_eq!(thread.iter().find_map(of), Some(1));
+        w.complete().await?;
+
+        w.due(Utc::now() - SECOND).await?;
+        w.look(Utc::now()).await;
+        // The engine does not see the revocation before the next approval.
+        let waits = w.state().await?;
+        assert!(!waits["active"].is_null(), "no run");
+        w.change("revoke").await?;
+        w.enact("open", amended).await?;
+        w.put(STATE, waits).await?;
+        assert_eq!(w.claim().await?, Value::Null);
         Ok(())
     })
     .await;
