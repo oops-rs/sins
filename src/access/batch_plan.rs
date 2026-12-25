@@ -37,8 +37,9 @@
 //! A bridge runs the same check again, against the plan's thread and the
 //! roster as the server has them then ([`BatchContext`],
 //! [`delivery_check`]), just before it hands a granted dispatch to the
-//! execution seat: a plan that expired, was revoked or lost a seat since
-//! the Speaker judged it releases nothing, whatever the bridge cached.
+//! execution seat: a plan that expired, was revoked, lost a seat or whose
+//! execution seat has another owner since the Speaker judged it releases
+//! nothing, whatever the bridge cached.
 //!
 //! # Granted is not done
 //!

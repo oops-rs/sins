@@ -565,6 +565,39 @@ async fn a_plan_releases_nothing_to_a_removed_seat() -> Result {
     Ok(())
 }
 
+/// A plan speaks for the owner of its execution seat. The receiver of a
+/// dispatch it granted earlier hears that the agent has another owner now.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_releases_nothing_once_its_seat_has_another_owner() -> Result {
+    let passed_on = vec![("lead", "alice"), ("runner", "dana"), ("other", "alice")];
+    let (_dir, stores) = stores().await?;
+    for store in stores {
+        let s = Senate::open(store.clone()).await?;
+        let plan = s.plan().await?;
+        let early = s.send(dispatch(&plan, "a")).await?;
+        s.close().await?;
+
+        let s = Senate::open_as(store.clone(), &PEOPLE, passed_on.clone()).await?;
+        assert!(matches!(
+            s.recheck(&plan, &early).await,
+            DeliveryCheck::Refused(BatchRefusal::SeatGone { .. })
+        ));
+        assert_eq!(
+            s.judge(dispatch(&plan, "b")).await?,
+            TriageVerdict::NeedsHuman
+        );
+        s.close().await?;
+
+        let s = Senate::open(store).await?;
+        assert!(matches!(
+            s.recheck(&plan, &early).await,
+            DeliveryCheck::Deliver(_)
+        ));
+        s.close().await?;
+    }
+    Ok(())
+}
+
 /// What a note may set as a duty is judged on the note's own committee, and a
 /// request to oneself by where it goes.
 #[tokio::test(flavor = "multi_thread")]
