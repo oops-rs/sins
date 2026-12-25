@@ -160,7 +160,7 @@ pub(in crate::engine) async fn append_inner(
     }
     check_self_request(state, &event).await?;
     check_memory(&roster, sender, &event)?;
-    check_duty(state, &roster, sender, &event).await?;
+    let _seats = check_duty(state, &roster, sender, &event).await?;
     check_batch_plan(state, &roster, sender, &event).await?;
     let action_outcome = check_action_receipt(state, sender, &event).await?;
     check_seat_grant(state, &roster, sender, &event).await?;
@@ -803,9 +803,9 @@ async fn check_duty(
     roster: &Roster,
     sender: Sender,
     event: &NewEvent,
-) -> Result<(), ApiFailure> {
+) -> Result<Option<crate::engine::hub::SeatGuard>, ApiFailure> {
     let Some(value) = event.meta.get(meta::DUTY) else {
-        return Ok(());
+        return Ok(None);
     };
     let (Sender::Senator, Some(from)) = (sender, event.from.as_senator()) else {
         return Err(ApiFailure::forbidden(format!(

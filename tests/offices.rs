@@ -725,3 +725,140 @@ async fn a_mention_of_somebody_in_another_senate_is_not_of_a_local_one() {
     })
     .await;
 }
+
+// ---- names and seats on a committee ----------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+enum Way {
+    Join,
+    Heartbeat,
+    Stream,
+    ReadCursor,
+    PutCursor,
+}
+
+impl World {
+    /// Bob's `agent` takes a seat on `ios`.
+    async fn take(&self, way: Way, agent: &str) -> Reply<()> {
+        let ios = at("ios");
+        let whose = CursorQuery {
+            senator: Some(seat(agent)),
+            peek: false,
+        };
+        match way {
+            Way::Join => {
+                let join = joining(agent, CommitteeSeatAction::Join);
+                self.call("bob", SetSeat(ios, join)).await?;
+            }
+            Way::Heartbeat => self.beat("ios", agent, "bob").await?,
+            Way::Stream => {
+                let query = StreamQuery {
+                    after: Seq::ZERO,
+                    senator: Some(seat(agent)),
+                };
+                self.call("bob", Subscribe(ios, query, false)).await?;
+            }
+            Way::ReadCursor => {
+                let get = GetCursor {
+                    committee: ios,
+                    name: "inbox".into(),
+                    query: whose,
+                };
+                self.call("bob", get).await?;
+            }
+            Way::PutCursor => {
+                let put = PutCursor {
+                    committee: ios,
+                    name: "inbox".into(),
+                    senator: whose.senator,
+                    cursor: Cursor { seq: Seq::ZERO },
+                };
+                self.call("bob", put).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn an_owners_agents_take_one_place_at_once() {
+    for way in [
+        Way::Join,
+        Way::Heartbeat,
+        Way::Stream,
+        Way::ReadCursor,
+        Way::PutCursor,
+    ] {
+        on_both(async |w| {
+            w.policy("ios", json!({"max_seats_per_owner": 1})).await?;
+            let (one, two) = tokio::join!(w.take(way, "scout"), w.take(way, "ranger"));
+            assert!(one.is_ok() != two.is_ok(), "{way:?}: {one:?} {two:?}");
+            // The one that is seated comes back, the other does not get in.
+            let (seated, other) = match one {
+                Ok(()) => ("scout", "ranger"),
+                Err(_) => ("ranger", "scout"),
+            };
+            w.take(way, seated).await?;
+            assert_eq!(status(w.take(way, other).await), Some(409), "{way:?}");
+            // Alice's agents have a place of their own.
+            w.beat("ios", "next", "alice").await?;
+            w.stop().await
+        })
+        .await;
+    }
+}
+
+/// A stream looks at the log once more before it is attached.
+#[tokio::test]
+async fn nobody_gets_in_while_a_stream_is_opened() {
+    for looks in 0..8 {
+        on_both(async |w| {
+            w.policy("ios", json!({"max_seats_per_owner": 1})).await?;
+            let (one, two) = (w.take(Way::Stream, "scout"), w.take(Way::Stream, "ranger"));
+            let (one, two) = between_looks(&w, looks, one, two).await;
+            assert!(one.is_ok() != two.is_ok(), "{looks}: {one:?} {two:?}");
+            w.stop().await
+        })
+        .await;
+    }
+}
+
+/// The seat of an agent whose caller left counts once it is stored.
+#[tokio::test]
+async fn a_seat_that_is_still_being_stored_takes_its_place() {
+    on_both(async |w| {
+        w.policy("ios", json!({"max_seats_per_owner": 1})).await?;
+        w.log.hold(|e| e.meta.contains_key(meta::COMMITTEE_SEAT));
+        let (one, two) = (w.take(Way::Join, "scout"), w.take(Way::Join, "ranger"));
+        assert_eq!(
+            status(overtaken(&w, First::Leaves, false, one, two).await),
+            Some(409)
+        );
+        w.stop().await
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn one_duty_is_not_given_twice_at_once() {
+    on_both(async |w| {
+        w.policy("ios", json!({"duplicate_duty": "reject"})).await?;
+        for agent in ["scout", "ranger"] {
+            w.take(Way::Join, agent).await?;
+        }
+        let duty = async |agent: &str| {
+            let duty = DutyPayload {
+                senator: seat(agent),
+                duty: "reviews the billing code".into(),
+            };
+            let note = duty.note(at("ios"), Address::senator(&seat(agent)));
+            w.say(note).await
+        };
+        let (one, two) = tokio::join!(duty("scout"), duty("ranger"));
+        assert!(one.is_ok() != two.is_ok(), "{one:?} {two:?}");
+        let held = w.call("bob", ReadPresence(at("ios"))).await?.duties;
+        assert_eq!(held.len(), 1);
+        w.stop().await
+    })
+    .await;
+}

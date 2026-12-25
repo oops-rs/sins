@@ -123,6 +123,8 @@ async fn finish<T: Send + 'static>(
 // A queued decision must keep child presence and secretary authority stable
 // even if the requesting future times out or is cancelled before commit.
 pub(crate) type DecisionGuard = Arc<tokio::sync::OwnedMutexGuard<()>>;
+/// See [`ServerHub::seat_lock`].
+pub(crate) type SeatGuard = tokio::sync::OwnedMutexGuard<()>;
 
 type AliasGuard = tokio::sync::OwnedRwLockWriteGuard<CommitteeAliases>;
 
@@ -185,6 +187,8 @@ pub struct ServerHub {
     /// state changes), so a standing order's next revision is computed and
     /// written with nothing in between.
     pub(crate) governance_gate: tokio::sync::Mutex<()>,
+    /// See [`ServerHub::seat_lock`].
+    seat_gates: Mutex<HashMap<CommitteeId, Arc<tokio::sync::Mutex<()>>>>,
     /// The standing-order engine, once it runs (`orders::OrderEngine::start`).
     order_engine: std::sync::Mutex<std::sync::Weak<orders::OrderEngine>>,
 }
@@ -2416,6 +2420,22 @@ impl ServerHub {
         })
         .await?
         .map_err(log_error)
+    }
+
+    /// Whoever gives out a seat, a duty or a name on `committee` holds this
+    /// from the check until the writer answers, so that two calls at once do
+    /// not both find it free. Ask the writer after taking it: a write whose
+    /// caller left is in the log once the writer answers. Take it before
+    /// [`Self::aliases`].
+    pub(crate) async fn seat_lock(&self, committee: &CommitteeId) -> SeatGuard {
+        let gate = {
+            let mut gates = self
+                .seat_gates
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            gates.entry(committee.clone()).or_default().clone()
+        };
+        gate.lock_owned().await
     }
 
     pub(crate) async fn set_committee_seat(

@@ -161,7 +161,7 @@ pub(in crate::engine) async fn change_seat(
         .filter(|_| owns && join)
         .map(crate::normalize_duty)
         .filter(|duty| !duty.is_empty());
-    if join
+    let _seat = if join
         && state
             .hub
             .new_seat_request(&committee, &change, &request)
@@ -173,8 +173,10 @@ pub(in crate::engine) async fn change_seat(
             &change.senator,
             request.duty.as_deref(),
         )
-        .await?;
-    }
+        .await?
+    } else {
+        None
+    };
     Ok(state
         .hub
         .set_seat_request(&committee, change, request)

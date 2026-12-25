@@ -431,6 +431,7 @@ impl ServerBuilder {
             seat_grants: Mutex::default(),
             governance: Mutex::default(),
             governance_gate: tokio::sync::Mutex::new(()),
+            seat_gates: Default::default(),
             order_engine: std::sync::Mutex::new(std::sync::Weak::new()),
         });
 
