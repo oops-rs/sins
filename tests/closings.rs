@@ -1851,7 +1851,7 @@ async fn a_call_and_the_task_write_each_record_once() {
     .await;
 }
 
-// ---- D. The released 0.6.2 and this version on one SQLite file --------------
+// ---- D. A released version and this one on one SQLite file ------------------
 
 /// One step each, run by `verification/compat/closings.sh` in turn by the
 /// two versions on the log that `CLOSINGS_DB` names. The same code runs on
@@ -1973,6 +1973,7 @@ mod versions {
         w.turn().await;
         let room = detail(&w, &id).await?;
         assert_eq!(room["unrecorded"][0]["committee"], "ios");
+        assert!(room["owed"].is_null());
         assert!(!records(&w, &id).await?.contains_key("ios report"));
         w.stop().await
     }

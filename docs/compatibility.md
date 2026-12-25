@@ -269,6 +269,7 @@ Upgrade:
 
 Downgrade:
 
+- 0.7.0 knows these fields and finishes what is owed at its start.
 - Releases up to 0.6.2 read the entries and ignore the new fields. Their
   answers do not show `owed` or `unrecorded`.
 - A conference that owes records is finished by 0.6.2 as it always was: when
@@ -285,8 +286,8 @@ Downgrade:
   that can be written, and stop it. It then leaves nothing owed. Records that
   a committee refused stay refused.
 
-`verification/compat/closings.sh` lets the published 0.6.2 and this version
-take turns on one SQLite file for each of these cases.
+`verification/compat/closings.sh` lets a published release, 0.6.2 or the one
+named, and this version take turns on one SQLite file for each of these cases.
 
 ### Older authorizations
 
