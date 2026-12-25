@@ -129,6 +129,8 @@ pub async fn dissolve(
     // Once the end is stored, writing its notes belongs to the server, so
     // this is the last look at who is asking.
     admit(hub).await?;
+    // What is being stored under the mandate comes before its end.
+    let users = hub.mandate_users().await;
     let changed = if joint.dissolved_at.is_none() {
         joint.dissolved_at = Some(Utc::now());
         joint.summary = summary.filter(|s| !s.trim().is_empty());
@@ -145,7 +147,9 @@ pub async fn dissolve(
         !refused.is_empty()
     };
     if changed {
-        hub.save_joint(&gate, &joint).await?;
+        hub.save_joint(&gate, users, &joint).await?;
+    } else {
+        drop(users);
     }
     Ok(hub.conclude_mandate(gate, joint).await.info(Utc::now()))
 }

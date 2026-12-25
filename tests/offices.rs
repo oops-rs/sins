@@ -1151,3 +1151,177 @@ async fn an_owner_removed_while_waiting_changes_nothing() {
     })
     .await;
 }
+
+// ---- joint mandates --------------------------------------------------------
+
+impl World {
+    async fn mandate(&self) -> Reply<()> {
+        for (committee, agent) in [("ios", "next"), ("web", "scout")] {
+            let person = if agent == "next" { "alice" } else { "bob" };
+            self.beat(committee, agent, person).await?;
+        }
+        let mandate = json!({
+            "name": "apps", "committees": ["ios", "web"], "participants": "all",
+        });
+        mandates::open(self.ctx(), self.local(), from_json(mandate)).await?;
+        Ok(())
+    }
+
+    async fn dissolve(&self) -> Reply<Value> {
+        let done = mandates::dissolve(self.ctx(), self.local(), at("apps"), None);
+        Ok(serde_json::to_value(Box::pin(done).await?).unwrap())
+    }
+
+    /// `next` on ios writes to `scout` on web, under the mandate.
+    async fn across(&self, kind: Kind) -> Reply<Event> {
+        let ask = event("ios", kind, "next", "deploy it");
+        self.say(ask.with_meta(meta::INTENDED, "web::senator::scout".into()))
+            .await
+    }
+
+    /// How many messages under the mandate ios holds.
+    async fn sent(&self) -> Result<usize> {
+        let events = self.events("ios").await?;
+        let sent = |e: &&Event| e.meta.contains_key(meta::JOINT_RECIPIENT);
+        Ok(events.iter().filter(sent).count())
+    }
+
+    /// When each message under the mandate was stored on web.
+    async fn delivered(&self) -> Result<Vec<DateTime<Utc>>> {
+        let events = self.events("web").await?;
+        let delivered = |e: &&Event| e.meta.contains_key(meta::JOINT);
+        Ok(events.iter().filter(delivered).map(|e| e.ts).collect())
+    }
+
+    async fn ended(&self) -> Result<Option<DateTime<Utc>>> {
+        let stored = self.log.registry_value("joint:apps").await?.unwrap();
+        Ok(serde_json::from_value(stored["dissolved_at"].clone())?)
+    }
+}
+
+/// The delivery is being stored when the mandate is dissolved. The end comes
+/// after it.
+async fn a_delivery_comes_before_the_end(w: World, ends: First) -> Result {
+    w.mandate().await?;
+    w.log.hold(|e| e.meta.contains_key(meta::EXECUTION_AUTH));
+    let dissolved = overtaken(&w, ends, true, w.across(Kind::Request), w.dissolve()).await?;
+    assert_eq!(dissolved["status"], "dissolved");
+    assert_eq!(dissolved.get("owed"), None);
+    let (delivered, ended) = (w.delivered().await?, w.ended().await?.unwrap());
+    assert_eq!(delivered.len(), 1);
+    assert!(delivered[0] <= ended, "{} after {ended}", delivered[0]);
+    w.stop().await
+}
+
+#[tokio::test]
+async fn a_mandate_ends_after_a_delivery_whose_caller_left() {
+    on_both(async |w| a_delivery_comes_before_the_end(w, First::Leaves).await).await;
+}
+
+/// In memory alone, as above.
+#[tokio::test]
+async fn a_mandate_ends_after_a_delivery_that_timed_out() -> Result {
+    let w = World::new(false).await?;
+    Box::pin(a_delivery_comes_before_the_end(w, First::TimesOut)).await
+}
+
+/// `next` has written across and left. Its delivery has reached the writer of
+/// web and waits there behind another write, which is returned. That one is
+/// stored once the store goes on. On a very slow machine the delivery may not
+/// have come so far, and then there is nothing to deliver either.
+async fn a_delivery_waits(w: &World, kind: Kind) -> Result<impl Future<Output = Result>> {
+    w.mandate().await?;
+    w.across(kind.clone()).await?;
+    assert_eq!(w.delivered().await?.len(), 1, "while it stands");
+    let register = bot("b1", "helper");
+    let register = SetBotSeat(at("web"), register.1);
+    w.call("alice", register).await?;
+
+    let a_while = Duration::from_millis(50);
+    // Web gets busy once the sender's own copy is being stored.
+    w.log.hold(|e| e.meta.contains_key(meta::JOINT_RECIPIENT));
+    let mut late = Box::pin(w.across(kind));
+    tokio::select! {
+        biased;
+        _ = &mut late => panic!("answered"),
+        () = w.log.holds() => {}
+    }
+    w.log.hold(|e| e.body == "busy");
+    let mut first = Box::pin(w.say(event("web", Kind::Note, "alice", "busy")));
+    tokio::select! {
+        biased;
+        _ = &mut first => panic!("answered"),
+        () = w.log.holds() => {}
+    }
+    // The first of the two goes on, and the delivery asks the writer of web.
+    w.log.go_on.notify_one();
+    while w.sent().await? < 2 {
+        let early = tokio::time::timeout(Duration::from_millis(5), &mut late).await;
+        assert!(early.is_err(), "it does not wait: {early:?}");
+    }
+    let early = tokio::time::timeout(a_while, &mut late).await;
+    assert!(early.is_err(), "it does not wait: {early:?}");
+    // This one asks nothing before, so it is next in line. The writer
+    // answers the delivery's question and gets busy again.
+    let (web, alice) = (at("web"), name("alice"));
+    let leave = ExternalBotSeatChange::Unseat {
+        platform: "feishu".into(),
+        bot_id: "b1".into(),
+        by: alice,
+    };
+    let mut second = Box::pin(async move {
+        w.admin
+            .set_external_bot_seat(&web, leave, EventId::new())
+            .await?;
+        Result::Ok(())
+    });
+    let early = tokio::time::timeout(Duration::from_millis(5), &mut second).await;
+    assert!(early.is_err(), "it does not wait: {early:?}");
+    w.log.hold(|e| e.meta.contains_key(meta::EXTERNAL_BOT_SEAT));
+    w.log.go_on.notify_one();
+    first.await?;
+    w.log.holds().await;
+    let early = tokio::time::timeout(a_while, &mut late).await;
+    assert!(early.is_err(), "it does not wait: {early:?}");
+    Ok(second)
+}
+
+/// The mandate is dissolved while a delivery waits. Then nothing is stored in
+/// its name.
+#[tokio::test]
+async fn a_dissolved_mandate_authorizes_nothing_that_still_waits() {
+    for kind in [Kind::Request, Kind::Question, Kind::Note] {
+        on_both(async |w| {
+            let busy = a_delivery_waits(&w, kind.clone()).await?;
+            // The end is stored, and its note waits for web as well.
+            let mut end = Box::pin(w.dissolve());
+            while w.ended().await?.is_none() {
+                let step = tokio::time::timeout(Duration::from_millis(10), &mut end).await;
+                assert!(step.is_err(), "answered: {step:?}");
+            }
+            w.log.go_on.notify_one();
+            busy.await?;
+            assert_eq!(end.await?.get("owed"), None);
+            assert_eq!(w.delivered().await?.len(), 1, "after the end");
+            w.stop().await
+        })
+        .await;
+    }
+}
+
+/// The receiving chair decides on requests from here on, also on one that was
+/// on its way.
+#[tokio::test]
+async fn a_waiting_request_is_not_delivered_once_chairs_decide() {
+    on_both(async |w| {
+        let busy = a_delivery_waits(&w, Kind::Request).await?;
+        w.admin.set_appointed_authority(true).await?;
+        w.log.go_on.notify_one();
+        busy.await?;
+        // The writer answers in order.
+        w.say(event("web", Kind::Note, "alice", "next")).await?;
+        assert_eq!(w.delivered().await?.len(), 1);
+        w.stop().await
+    })
+    .await;
+}

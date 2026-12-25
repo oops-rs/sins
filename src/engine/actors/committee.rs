@@ -374,6 +374,12 @@ pub(crate) struct CommitteeState {
 
 pub(crate) struct CommitteeActor;
 
+/// The mandate under which the server delivers `event` from another
+/// committee. The sender's own copy names it too, and authorizes nothing.
+fn delivered_under(event: &NewEvent) -> Option<&serde_json::Value> {
+    (event.meta.get(crate::meta::JOINT)).filter(|_| event.from == Address::Speaker)
+}
+
 // The policy fixes a route, never a durable entitlement to a former chair.
 // Check the final envelope, including any recipient resolution by the hub.
 fn service_route_current(
@@ -758,7 +764,10 @@ impl CommitteeState {
                 .then_some(Lapse::SecretaryRemoved),
             crate::HandoffBasis::Joint { name } => {
                 let covers = match source {
-                    Some(from) => self.mandate(name, from, &self.args.committee).await?,
+                    Some(from) => {
+                        self.mandate(name, from, &self.args.committee, &Kind::Request)
+                            .await?
+                    }
                     None => None,
                 };
                 covers.is_none().then_some(Lapse::JointEnded)
@@ -776,7 +785,7 @@ impl CommitteeState {
         held.is_some_and(|a| &a.id == appointment) && self.owner_admitted(roster, secretary)
     }
 
-    /// The standing mandate `name`, if it covers a request between the two
+    /// The standing mandate `name`, if it covers this kind between the two
     /// committees now. Its end is stored under `personal_gate`, which the
     /// caller holds. A name is never used again.
     async fn mandate(
@@ -784,12 +793,36 @@ impl CommitteeState {
         name: &CommitteeId,
         from: &CommitteeId,
         to: &CommitteeId,
+        kind: &Kind,
     ) -> Result<Option<crate::joint::JointCommittee>, LogError> {
         Ok(
             crate::engine::registry::joint(self.args.store.as_ref(), name)
                 .await?
-                .filter(|joint| joint.covers(from, to, &Kind::Request, chrono::Utc::now())),
+                .filter(|joint| joint.covers(from, to, kind, chrono::Utc::now())),
         )
+    }
+
+    /// What the server delivers here under a standing mandate is stored only
+    /// while that mandate covers it, and a request only while appointed
+    /// authority is off. The caller holds `personal_gate`.
+    async fn check_mandate(&self, event: &NewEvent) -> Result<(), LogError> {
+        let Some(mandate) = delivered_under(event) else {
+            return Ok(());
+        };
+        let origin = crate::Origin::of_new(event);
+        if let Some(name) = mandate.as_str().and_then(|name| name.parse().ok())
+            && let Some(from) = origin.as_ref().and_then(|o| o.locator.committee())
+            && !(event.kind == Kind::Request && self.args.seats.appointed_authority())
+            && self
+                .mandate(&name, from, &event.committee, &event.kind)
+                .await?
+                .is_some()
+        {
+            return Ok(());
+        }
+        Err(LogError::Invalid(format!(
+            "the joint mandate {mandate} no longer covers this message"
+        )))
     }
 
     /// Whether `from` may send a request marked `handoff` to `target`.
@@ -816,7 +849,7 @@ impl CommitteeState {
                     && (from == secretary || view.appointment().is_some_and(|a| &a.chair == from))
             }
             crate::HandoffBasis::Joint { name } => self
-                .mandate(name, &self.args.committee, target)
+                .mandate(name, &self.args.committee, target, &Kind::Request)
                 .await?
                 .is_some_and(|joint| {
                     view.chair().is_some_and(|(chair, _)| chair == from)
@@ -2781,6 +2814,7 @@ impl Actor for CommitteeActor {
                     || event.meta.contains_key(crate::meta::EXPECTED_APPOINTMENT)
                     || state.may_be_assignment(&event)
                     || state.may_be_handoff(&event)
+                    || delivered_under(&event).is_some()
                 {
                     Some(state.args.seats.personal_gate.clone().read_owned().await)
                 } else {
@@ -2827,6 +2861,10 @@ impl Actor for CommitteeActor {
                 // After every check of what the caller supplied: only this
                 // writer stamps an assignment.
                 if let Err(error) = state.stamp_assignment(&mut event).await {
+                    reply_or_log(reply, Err(error));
+                    return Ok(());
+                }
+                if let Err(error) = state.check_mandate(&event).await {
                     reply_or_log(reply, Err(error));
                     return Ok(());
                 }
