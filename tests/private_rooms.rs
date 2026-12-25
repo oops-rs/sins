@@ -934,3 +934,37 @@ async fn a_reminder_an_archived_committee_refuses_does_not_hold_up_the_others() 
     })
     .await;
 }
+
+/// What an append takes from a person only, an agent does not claim in a room.
+#[tokio::test]
+async fn an_agent_grants_nothing_in_a_room() {
+    on_both(async |w: World| {
+        let id = w.room("bob", &[SCOUT], json!({})).await?;
+        let attend = json!({"action": "attend", "participant": "senator::scout"});
+        w.rsvp("bob", &id, attend).await?;
+        let mut taken = Vec::new();
+        for key in [
+            "seat_grant",
+            "seat_grant_revoke",
+            "batch_plan",
+            "batch_plan_revoke",
+        ] {
+            let mut plain = note("open", "scout", "hello");
+            plain.meta.insert(key.into(), json!({}));
+            assert_eq!(
+                w.say("bob", plain).await.unwrap_err().status(),
+                403,
+                "{key}"
+            );
+            let post = json!({"from": "senator::scout", "body": "hello", "meta": {key: {}}});
+            let done =
+                conference::post_event(w.ctx(), w.who("bob"), Ok(id.to_string()), body(post));
+            if Box::pin(done).await.is_ok() {
+                taken.push(key);
+            }
+        }
+        assert!(taken.is_empty(), "{taken:?}");
+        Ok(())
+    })
+    .await;
+}
