@@ -312,6 +312,10 @@ async fn append_local(
     roster: &Roster,
     event: NewEvent,
 ) -> Result<Appended, ApiFailure> {
+    if event.from.as_child().is_some() {
+        // Boxed: every append would carry its size otherwise.
+        Box::pin(super::append::check_child_thread(state, &event)).await?;
+    }
     let event = put_to_pick(state, roster, event).await?;
     let appended = state.hub.resolve_and_append(event).await?;
     Ok(appended)

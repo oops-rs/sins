@@ -1365,6 +1365,60 @@ fn check_child_status(
     )))
 }
 
+/// A child Senate's office writes only in threads that concern it: the child
+/// opened the thread, or an event in it was addressed to that same office.
+/// A `status` has its own, stricter rule ([`check_child_status`]).
+///
+/// A child that changed its name goes on in its old threads: an office of
+/// another child counts as this one when it is for the same committee and
+/// both are registered with the same Speaker, who may write as either
+/// ([`routing::speak_for_child`]).
+///
+/// `event` is as it will be stored, after [`meta::INTENDED`] was resolved.
+/// The root settles most writes. Otherwise the whole thread is read once, as
+/// for an agent's status. The refusal is the same whether the thread exists
+/// or not.
+pub(super) async fn check_child_thread(
+    state: &Context,
+    event: &NewEvent,
+) -> Result<(), ApiFailure> {
+    let (Some((senate, committee)), Some(thread)) = (event.from.as_child(), event.thread) else {
+        return Ok(());
+    };
+    if event.kind == Kind::Status {
+        return Ok(());
+    }
+    let speaker_of = |senate: &Name| state.hub.child(senate).map(|child| child.speaker);
+    let same_office = |address: &Address| {
+        address == &event.from
+            || address.as_child().is_some_and(|(name, of)| {
+                of == committee
+                    && speaker_of(name).is_some_and(|speaker| speaker_of(senate) == Some(speaker))
+            })
+    };
+    let addressed = |stored: &crate::Event| stored.to.iter().any(same_office);
+    let root = state.hub.get(&event.committee, thread).await?;
+    if root.is_some_and(|root| {
+        let own = root.from.as_child().is_some_and(|(name, _)| name == senate);
+        addressed(&root) || root.thread.is_none() && (own || same_office(&root.from))
+    }) {
+        return Ok(());
+    }
+    let events = state.hub.thread(&event.committee, thread).await?;
+    if events.iter().any(addressed) {
+        return Ok(());
+    }
+    // A retry of what is stored gets its first answer from the writer.
+    let stored = state.hub.get_by_id(&event.committee, &event.id).await?;
+    if stored.is_some() {
+        return Ok(());
+    }
+    Err(ApiFailure::forbidden(format!(
+        "{} may only write in threads it opened or that were addressed to it",
+        event.from
+    )))
+}
+
 /// Whether `who` asked the thread `root` opens: wrote it, or it was written
 /// on `who`'s behalf.
 pub(crate) fn asked_it(root: &crate::Event, who: &Address) -> bool {
