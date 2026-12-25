@@ -8,12 +8,13 @@ use chrono::{Duration, Utc};
 use sins::{
     Address, Admin, Administration, BatchAction, BatchContext, BatchDispatch, BatchPlan,
     BatchPlanRevocation, BatchRefusal, CommitteeId, DeliveryCheck, Event, EventId, Kind, Name,
-    NewEvent, Principal, RosterConfig, SeatedAgent, SenatorName, Seq, TriagePayload, TriageVerdict,
+    NewEvent, Principal, RosterConfig, SeatGrant, SeatGrantRevocation, SeatGrantsPage, SeatedAgent,
+    SenatorName, Seq, TriagePayload, TriageVerdict,
     api::{AppendResponse, Heartbeat},
     engine::{
         ApiFailure, Server, ServerConfig, TokenConfig, assembly,
         host::{self, procedure::invoke},
-        procedure::{AppendEvent, ReadBatchContext, SendHeartbeat},
+        procedure::{AppendEvent, ListSeatGrants, ReadBatchContext, SendHeartbeat},
     },
     meta,
     storage::{self, LogStore, MemoryStore},
@@ -119,6 +120,28 @@ fn plan_revocation(by: &str, plan: &EventId, thread: Seq) -> NewEvent {
     note(by)
         .in_thread(thread)
         .with_meta(meta::BATCH_PLAN_REVOKE, revoke.value())
+}
+
+/// Alice lets Bob send requests to `runner`, for good.
+fn seat_grant(their_agents: bool) -> NewEvent {
+    let grant = SeatGrant {
+        committee: ios(),
+        target_seat: seat("runner"),
+        granted_by: name("alice"),
+        grantee: name("bob"),
+        include_their_agents: their_agents,
+        expires_at: None,
+        note: None,
+    };
+    note("alice").with_meta(meta::SEAT_GRANT, grant.value())
+}
+
+fn seat_revocation(by: &str, grant: &EventId) -> NewEvent {
+    let revoke = SeatGrantRevocation {
+        grant_id: grant.clone(),
+        reason: None,
+    };
+    note(by).with_meta(meta::SEAT_GRANT_REVOKE, revoke.value())
 }
 
 impl Senate {
@@ -254,6 +277,25 @@ impl Senate {
         let context = self.context(plan.parent_root, sent.seq).await;
         sins::delivery_check(sent, &context, Utc::now())
     }
+
+    async fn grants(&self) -> SeatGrantsPage {
+        let who = self.person("alice");
+        Box::pin(invoke(
+            &self.host.requests,
+            &who,
+            None,
+            ListSeatGrants(ios()),
+        ))
+        .await
+        .unwrap()
+    }
+
+    /// Whether the one seat grant of the committee is in force.
+    async fn seat_grant_active(&self) -> bool {
+        let page = self.grants().await;
+        assert_eq!(page.grants.len(), 1);
+        page.grants[0].is_active(Utc::now())
+    }
 }
 
 async fn stores() -> Result<(tempfile::TempDir, Vec<Arc<dyn LogStore>>)> {
@@ -261,6 +303,10 @@ async fn stores() -> Result<(tempfile::TempDir, Vec<Arc<dyn LogStore>>)> {
     let url = format!("sqlite:{}", dir.path().join("log.db").display());
     let sqlite = storage::connect(&url).await?;
     Ok((dir, vec![Arc::new(MemoryStore::new()), sqlite]))
+}
+
+fn status<T: std::fmt::Debug>(reply: Reply<T>) -> u16 {
+    reply.expect_err("accepted").status()
 }
 
 /// Whoever revoked a plan may leave. The plan stays revoked, for the server
@@ -295,6 +341,41 @@ async fn a_plan_stays_revoked_when_the_revoker_leaves() -> Result {
             s.judge(dispatch(&plan, "c")).await?,
             TriageVerdict::NeedsHuman
         );
+    }
+    Ok(())
+}
+
+/// The owner of an agent may end a grant that an earlier owner made. It does
+/// not come back when the agent does, or when that owner leaves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_owners_revocation_ends_a_seat_grant_for_good() -> Result {
+    let passed_on = vec![("lead", "alice"), ("runner", "dana"), ("bob-agent", "bob")];
+    let (_dir, stores) = stores().await?;
+    for store in stores {
+        let s = Senate::open(store.clone()).await?;
+        let grant = s.send(seat_grant(true)).await?;
+        assert_eq!(
+            s.judge(request("bob", "runner")).await?,
+            TriageVerdict::Agent
+        );
+        // Dana does not own the agent yet.
+        let refused = s.send(seat_revocation("dana", &grant.id)).await;
+        assert_eq!(status(refused), 403);
+        s.close().await?;
+
+        let s = Senate::open_as(store.clone(), &PEOPLE, passed_on.clone()).await?;
+        s.send(seat_revocation("dana", &grant.id)).await?;
+        assert!(!s.seat_grant_active().await);
+        s.close().await?;
+
+        let s = Senate::open_as(store, &["alice", "bob"], AGENTS.into()).await?;
+        assert!(!s.seat_grant_active().await);
+        for from in ["bob", "bob-agent"] {
+            assert_eq!(
+                s.judge(request(from, "runner")).await?,
+                TriageVerdict::NeedsHuman
+            );
+        }
     }
     Ok(())
 }

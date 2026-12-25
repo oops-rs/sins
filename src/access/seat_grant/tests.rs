@@ -203,18 +203,19 @@ fn grant_of_enforces_envelope_bounds_and_principals() {
 }
 
 #[test]
-fn fold_handles_owner_and_grantee_revocation_and_ignores_third_party() {
+fn fold_takes_every_revocation_the_server_stored_after_its_grant() {
     let roster = base_roster();
     let people = roster.people();
     let t0 = Utc::now();
     let g1 = make_grant("claude", "alice", "bob", false, t0 + Duration::days(30));
-    let e1 = grant_event(1, "senator::alice", &g1, t0);
+    let e1 = grant_event(2, "senator::alice", &g1, t0);
     let g2 = make_grant("codex", "alice", "bob", false, t0 + Duration::days(30));
-    let e2 = grant_event(2, "senator::alice", &g2, t0);
+    let e2 = grant_event(3, "senator::alice", &g2, t0);
+    let e3 = grant_event(7, "senator::alice", &g2, t0);
 
-    // Unrelated third party carol cannot revoke e1.
-    let r_bad = revoke_event(
-        3,
+    // Carol names e1 before it exists. That was no revocation of hers to make.
+    let r_early = revoke_event(
+        1,
         "senate",
         "senator::carol",
         e1.id.clone(),
@@ -248,9 +249,27 @@ fn fold_handles_owner_and_grantee_revocation_and_ignores_third_party() {
         Some("leaving"),
         t0 + Duration::seconds(4),
     );
+    // Carol owned the seat when the server took this one. She no longer does.
+    let r_later_owner = revoke_event(
+        8,
+        "senate",
+        "senator::carol",
+        e3.id.clone(),
+        None,
+        t0 + Duration::seconds(4),
+    );
 
     let fold = SeatGrantFold::fold(
-        [&e1, &e2, &r_bad, &r_wrong_comm, &r_owner, &r_grantee],
+        [
+            &r_early,
+            &e1,
+            &e2,
+            &r_wrong_comm,
+            &r_owner,
+            &r_grantee,
+            &e3,
+            &r_later_owner,
+        ],
         people,
     );
     let rec1 = fold.get(&e1.id).unwrap();
@@ -270,6 +289,10 @@ fn fold_handles_owner_and_grantee_revocation_and_ignores_third_party() {
         SeatGrantStatus::Revoked
     );
     assert_eq!(rec2.revoked.as_ref().unwrap().by, name("bob"));
+
+    let rec3 = fold.get(&e3.id).unwrap();
+    assert_eq!(rec3.revoked.as_ref().unwrap().by, name("carol"));
+    assert_eq!(roster.owner_of(&seat("codex")), Some(&name("alice")));
 }
 
 #[test]

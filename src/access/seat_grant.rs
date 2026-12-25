@@ -17,9 +17,10 @@
 //!   fail-closed once expired).
 //! - A **revocation** is a root `note` (`thread: None`, `on_behalf_of: None`,
 //!   `source: None`) written by an authenticated person carrying
-//!   [`meta::SEAT_GRANT_REVOKE`]. It takes effect when written by the grantor
-//!   (`granted_by`) or the collaborator (`grantee`, self-renounce); the
-//!   server also permits the current owner of `target_seat` to write one.
+//!   [`meta::SEAT_GRANT_REVOKE`]. The server takes one only from the grantor
+//!   (`granted_by`), the collaborator (`grantee`, self-renounce) or the owner
+//!   of `target_seat` at that time. One it took ends the grant for good,
+//!   whoever owns the seat or leaves the roster later.
 //! - **Deterministic authorization ([`authorize_request`])**: pure,
 //!   deterministic, never asks a model. For a `Kind::Request` with non-empty
 //!   `to`, EVERY recipient must be a local [`Address::Senator`] (v1 never
@@ -212,10 +213,11 @@ impl SeatGrantRevocation {
         check_optional_line("reason", self.reason.as_deref())
     }
 
-    /// The revocation `event` makes when a person wrote it as themselves on a
+    /// The revocation `event` makes when its author wrote it as themselves on a
     /// root note (`thread.is_none()`, `on_behalf_of.is_none()`,
-    /// `source.is_none()`).
-    pub fn verified(event: &Event, people: &People) -> Option<VerifiedSeatGrantRevocation> {
+    /// `source.is_none()`). The server stores one only from a person who may
+    /// revoke that grant. They need not be among the people listed now.
+    pub fn verified(event: &Event, _people: &People) -> Option<VerifiedSeatGrantRevocation> {
         if event.kind != Kind::Note
             || event.thread.is_some()
             || event.on_behalf_of.is_some()
@@ -225,7 +227,7 @@ impl SeatGrantRevocation {
         }
         let revocation = Self::of(event)?;
         revocation.check().ok()?;
-        let author = event.from.as_senator().filter(|s| people.is_person(s))?;
+        let author = event.from.as_senator()?;
         Some(VerifiedSeatGrantRevocation {
             grant_id: revocation.grant_id,
             committee: event.committee.clone(),
@@ -393,21 +395,22 @@ impl SeatGrantsPage {
 /// Pure incremental fold of a committee's [`SeatGrant`] and
 /// [`SeatGrantRevocation`] notes.
 ///
-/// A revocation takes effect during pure folding only when written in the same
-/// committee by `grant.granted_by` (the grantor / seat owner) or
-/// `grant.grantee` (self-renounce). Revocations by other verified people are
-/// kept separately and ignored unless [`Self::records_with_roster`] confirms
-/// the writer is the current owner of `grant.target_seat`.
+/// A revocation ends a grant folded before it when it is in the same committee.
+/// The server checked, when it stored the revocation, that its author made or
+/// received the grant or owned `grant.target_seat`. A log does not say who
+/// owned a seat then, so the fold does not judge it again.
+///
+/// One that comes before its grant ends it when `grant.granted_by` or
+/// `grant.grantee` wrote it, or when [`Self::records_with_roster`] confirms
+/// that the current owner of `grant.target_seat` did.
 #[derive(Debug, Clone, Default)]
 pub struct SeatGrantFold {
     people: People,
     human_people: People,
     head: Seq,
     grants: BTreeMap<EventId, SeatGrantRecord>,
-    /// Verified revocations by people other than `granted_by`/`grantee`,
-    /// retained so roster-aware views can reflect a revocation written by a
-    /// new owner of `target_seat` after ownership moved.
-    other_revocations: Vec<VerifiedSeatGrantRevocation>,
+    /// Revocations of grants not folded before them.
+    early_revocations: Vec<VerifiedSeatGrantRevocation>,
 }
 
 impl SeatGrantFold {
@@ -422,7 +425,7 @@ impl SeatGrantFold {
             human_people,
             head: Seq::ZERO,
             grants: BTreeMap::new(),
-            other_revocations: Vec::new(),
+            early_revocations: Vec::new(),
         }
     }
 
@@ -448,7 +451,7 @@ impl SeatGrantFold {
                 SeatGrant::grant_of_with_humans(event, &self.people, &self.human_people)
         {
             let pre_revoked = self
-                .other_revocations
+                .early_revocations
                 .iter()
                 .find(|rev| {
                     rev.grant_id == event.id
@@ -476,23 +479,17 @@ impl SeatGrantFold {
         {
             if let Some(record) = self.grants.get_mut(&rev.grant_id) {
                 if record.grant.committee == rev.committee && record.revoked.is_none() {
-                    if rev.revoked_by == record.grant.granted_by
-                        || rev.revoked_by == record.grant.grantee
-                    {
-                        record.revoked = Some(SeatGrantRevokedInfo {
-                            by: rev.revoked_by,
-                            seq: rev.seq,
-                            ts: rev.ts,
-                            reason: rev.reason,
-                        });
-                    } else {
-                        self.other_revocations.push(rev);
-                    }
+                    record.revoked = Some(SeatGrantRevokedInfo {
+                        by: rev.revoked_by,
+                        seq: rev.seq,
+                        ts: rev.ts,
+                        reason: rev.reason,
+                    });
                 }
             } else {
                 // Retain out-of-order revocation tombstone so a delayed/retried
                 // grant write with the revoked EventId lands already revoked.
-                self.other_revocations.push(rev);
+                self.early_revocations.push(rev);
             }
         }
     }
@@ -516,7 +513,7 @@ impl SeatGrantFold {
             if record.revoked.is_some() {
                 continue;
             }
-            if let Some(rev) = self.other_revocations.iter().find(|rev| {
+            if let Some(rev) = self.early_revocations.iter().find(|rev| {
                 rev.grant_id == record.grant_id
                     && rev.committee == record.grant.committee
                     && roster.owner_of(&record.grant.target_seat) == Some(&rev.revoked_by)
