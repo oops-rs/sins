@@ -1,9 +1,9 @@
 //! Which committees a secretary covers.
 //!
 //! Each committee's log is the record. One change can touch several logs, so
-//! it is stored first and applied one committee at a time: removals, then
-//! additions. If it is interrupted, startup or a retry with the same ID
-//! resumes it. A later change replaces it.
+//! it is stored first and then applied: all removals, then all additions. If it
+//! is interrupted, startup or a retry with the same ID resumes it. A later
+//! change replaces it.
 //!
 //! A committee's writer can answer after its caller stopped waiting, and then
 //! still write what it was asked. So a later change does not go by the log of
@@ -12,6 +12,8 @@
 //! stays pending. See `docs/design/late-appointments.md`.
 
 use std::collections::{BTreeMap, BTreeSet};
+
+use futures::future::join_all;
 
 use super::{ServerHub, log_error};
 #[cfg(feature = "host")]
@@ -116,6 +118,7 @@ impl ServerHub {
             if !failed.is_empty() {
                 break;
             }
+            let mut parts = Vec::new();
             for (committee, _) in outstanding(secretary, record, seen, unanswered)
                 .into_iter()
                 .filter(|(_, removal)| *removal == removing)
@@ -139,19 +142,25 @@ impl ServerHub {
                         unverified: record.unverified,
                     }
                 };
-                unanswered.insert(committee.clone());
-                let answer = self
-                    .ask_writer(committee, |reply| CommitteeMsg::SetSecretary {
-                        change: change.clone(),
-                        locale: self.locale,
-                        reply,
-                    })
-                    .await;
+                parts.push((committee.clone(), change));
+            }
+            unanswered.extend(parts.iter().map(|(committee, _)| committee.clone()));
+            // All at once: committees that do not answer cost one timeout,
+            // however many there are.
+            let answers = join_all(parts.iter().map(|(committee, change)| {
+                self.ask_writer(committee, |reply| CommitteeMsg::SetSecretary {
+                    change: change.clone(),
+                    locale: self.locale,
+                    reply,
+                })
+            }))
+            .await;
+            for ((committee, _), answer) in parts.into_iter().zip(answers) {
                 if answer.is_ok() {
-                    unanswered.remove(committee);
+                    unanswered.remove(&committee);
                 }
                 if let Err(error) = answer.and_then(|done| done.map_err(log_error)) {
-                    failed.insert(committee.clone(), error.to_string());
+                    failed.insert(committee, error.to_string());
                 }
             }
         }

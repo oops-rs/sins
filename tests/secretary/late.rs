@@ -611,6 +611,41 @@ async fn a_silent_committee_holds_up_no_other_secretary() {
     .await;
 }
 
+/// Committees that do not answer are waited for together, so they cost one
+/// timeout, however many there are. The listing and the changes of other
+/// secretaries wait behind them no longer than that.
+#[tokio::test(start_paused = true)]
+async fn silent_committees_are_waited_for_together() -> Result {
+    let store = Faulty::over(memory());
+    let s = Senate::ready(store.clone()).await?;
+    let silent = |w: &Write<'_>| appointment(w, "ios") || appointment(w, "web");
+    store.next(2, Act::Hold, silent);
+    let begun = tokio::time::Instant::now();
+    let scope = s.cover(&["ios", "web"]).await?;
+    assert_eq!(pending(&scope), [("ios", false), ("web", false)]);
+    let appointed = begun.elapsed();
+
+    let (last, other) = (EventId::new(), EventId::new());
+    let begun = tokio::time::Instant::now();
+    let (withdrawn, elsewhere, listing) = tokio::join!(
+        s.set(&last, "clerk", &[])
+            .map(|done| (done, begun.elapsed())),
+        s.set(&other, "next", &["ops"])
+            .map(|done| (done, begun.elapsed())),
+        listed(&s).map(|done| (done, begun.elapsed())),
+    );
+    assert_eq!(pending(&withdrawn.0?), [("ios", true), ("web", true)]);
+    assert_eq!(pending(&elsewhere.0?), []);
+    listing.0?;
+    let waited = [appointed, withdrawn.1, elsewhere.1, listing.1];
+    let most = Duration::from_secs(31);
+    assert!(waited.iter().all(|w| *w < most), "waited {waited:?}");
+
+    store.go_on.notify_one();
+    release(&s, &store).await?;
+    stands(s, &store, &last, &[]).await
+}
+
 /// A store that finishes an append after the writer that sent it has died, or
 /// after it reported an error. No later change can be behind such a write, and
 /// neither built-in store does this. The appointment is then one that no change
