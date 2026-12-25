@@ -13,7 +13,8 @@ use sins::{
         Admin, ApiFailure, Authenticate, Frame, Server, ServerConfig, Subscription, assembly,
         host::{self, ops, ops::roles, procedure::invoke},
         procedure::{
-            AppendEvent, Procedure, ReadDirectory, SetArchive, SetVisibility, Subscribe, WhoAmI,
+            AppendEvent, DocketRole, Procedure, ReadDirectory, ReadDocket, SetArchive,
+            SetVisibility, Subscribe, WhoAmI,
         },
     },
     storage::LogStore,
@@ -434,6 +435,20 @@ async fn the_directory_of_a_committee_waits_for_no_other_writer() {
             Result::Ok(())
         };
         tokio::try_join!(busy, asked)?;
+        Ok(())
+    })
+    .await;
+}
+
+/// The log stays the same one while a server runs.
+#[tokio::test]
+async fn a_docket_does_not_ask_the_store_which_log_it_holds() {
+    on_both(async |w| {
+        w.note("ios", "alice", "hello").await?;
+        let before = w.gate.epochs.load(SeqCst);
+        w.call("alice", ReadDocket(at("ios"), DocketRole::Speaker))
+            .await?;
+        assert_eq!(w.gate.epochs.load(SeqCst), before);
         Ok(())
     })
     .await;

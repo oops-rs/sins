@@ -737,8 +737,8 @@ impl ServerHub {
     ) -> Result<Vec<IntelligentTaskItem>, HubError> {
         let (digested_through, previous, revision, edits, top_basis, decision_seqs, needs_top) = {
             let guard = self.folded(&self.briefs, committee).await?;
-            let mem = guard.fold.memory();
-            let brief = guard.fold.brief();
+            let mem = guard.memory();
+            let brief = guard.brief();
             let needs_top = !brief.decisions.is_empty()
                 && (brief.top.is_none() || brief.top.as_ref().is_some_and(|t| t.stale));
             let decision_seqs: Vec<Seq> = brief.decisions.iter().map(|d| d.seq).collect();
@@ -1419,7 +1419,7 @@ impl ServerHub {
                 let stored = self.stored_digest_points(item).await?;
                 let (checked_points, checked_drafts) = {
                     let guard = self.folded(&self.briefs, &item.committee).await?;
-                    let mem = guard.fold.memory();
+                    let mem = guard.memory();
                     if mem.last_human_edit() != item.input_revision {
                         return Err(SecretaryWorkError::Conflict(
                             "committee memory was edited by a person after this task snapshot"
@@ -1507,7 +1507,7 @@ impl ServerHub {
                 }
                 {
                     let guard = self.folded(&self.briefs, &item.committee).await?;
-                    let mem = guard.fold.memory();
+                    let mem = guard.memory();
                     if mem.last_human_edit() != item.input_revision {
                         return Err(SecretaryWorkError::Conflict(
                             "committee memory was edited by a person after this task snapshot"

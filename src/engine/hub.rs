@@ -9,9 +9,8 @@
 //!
 //! `Admin::brief` keeps one [`BriefBuilder`] per committee and folds only the
 //! events committed since its last call, so a brief costs a read of what is
-//! new rather than a scan of the log. A builder remembers the epoch it was
-//! built under and is dropped if the store's differs. `Admin::tasks` and
-//! `Admin::latest_checkpoint` are cached the same way.
+//! new rather than a scan of the log. `Admin::tasks` and `Admin::latest_checkpoint`
+//! are cached the same way.
 //!
 //! Presence (`Admin::presence`, `Admin::mark_taken_over`, `Admin::reassign`) is answered by the
 //! committee's writer, which owns the leases; the brief's presence section is
@@ -327,15 +326,10 @@ impl Fold for SeatGrantFold {
     }
 }
 
-/// A committee's fold and the epoch of the log it folded. The async mutex
-/// around it is held while new events are read and folded, so two
-/// concurrent readers of one committee fold each event once.
-struct Cached<T> {
-    epoch: String,
-    fold: T,
-}
-
-type Caches<T> = Mutex<HashMap<CommitteeId, Arc<tokio::sync::Mutex<Cached<T>>>>>;
+/// Each committee's fold. The async mutex around it is held while new events
+/// are read and folded, so two concurrent readers of one committee fold each
+/// event once.
+type Caches<T> = Mutex<HashMap<CommitteeId, Arc<tokio::sync::Mutex<T>>>>;
 
 /// Who reads, and from which committee when it is an agent's session.
 #[derive(Clone, Copy)]
@@ -1117,7 +1111,7 @@ impl ServerHub {
         &self,
         committee: &CommitteeId,
     ) -> Result<BTreeMap<SenatorName, String>, HubError> {
-        Ok(self.folded(&self.duties, committee).await?.fold.duties())
+        Ok(self.folded(&self.duties, committee).await?.duties())
     }
 
     /// The committee's chair, and how it was found ([`crate::chair`];
@@ -1125,13 +1119,13 @@ impl ServerHub {
     /// `ChairView`).
     pub async fn chair(&self, committee: &CommitteeId) -> Result<ChairInfo, HubError> {
         let cached = self.folded(&self.chairs, committee).await?;
-        let found = cached.fold.chair();
+        let found = cached.chair();
         Ok(ChairInfo {
             committee: committee.clone(),
             chair: found.map(|(s, _)| s.clone()),
             source: found.map(|(_, how)| how),
-            appointments: cached.fold.appointments().to_vec(),
-            secretaries: cached.fold.secretaries().appointments().to_vec(),
+            appointments: cached.appointments().to_vec(),
+            secretaries: cached.secretaries().appointments().to_vec(),
         })
     }
 
@@ -1549,7 +1543,7 @@ impl ServerHub {
     /// about every seated agent (connected, presence, latest checkpoint,
     /// open threads).
     pub async fn docket(&self, committee: &CommitteeId) -> Result<DocketPage, HubError> {
-        let mut items = self.folded(&self.dockets, committee).await?.fold.items();
+        let mut items = self.folded(&self.dockets, committee).await?.items();
         let chair = self.chair(committee).await?.chair;
         if chair
             .as_ref()
@@ -1562,7 +1556,6 @@ impl ServerHub {
             items.extend(
                 self.folded(&self.chair_dockets, committee)
                     .await?
-                    .fold
                     .items()
                     .into_iter()
                     .filter(|item| {
@@ -1581,7 +1574,6 @@ impl ServerHub {
         items.extend(
             self.folded(&self.dockets, committee)
                 .await?
-                .fold
                 .of_children()
                 .filter(|(_, child)| {
                     children
@@ -1608,11 +1600,7 @@ impl ServerHub {
     /// dealt with, then the unanswered questions to away members, as for
     /// the desk ([`ServerHub::docket`]).
     pub async fn chair_docket(&self, committee: &CommitteeId) -> Result<DocketPage, HubError> {
-        let items = self
-            .folded(&self.chair_dockets, committee)
-            .await?
-            .fold
-            .items();
+        let items = self.folded(&self.chair_dockets, committee).await?.items();
         let chair = self.chair(committee).await?.chair;
         self.docket_page(committee, items, chair).await
     }
@@ -1652,7 +1640,7 @@ impl ServerHub {
                 .agents()
                 .iter()
                 .filter_map(|agent| {
-                    let c = cached.fold.latest(agent)?;
+                    let c = cached.latest(agent)?;
                     Some((
                         agent.clone(),
                         CheckpointFacts {
@@ -1775,38 +1763,29 @@ impl ServerHub {
         &self,
         caches: &Caches<T>,
         committee: &CommitteeId,
-    ) -> Result<tokio::sync::OwnedMutexGuard<Cached<T>>, HubError> {
+    ) -> Result<tokio::sync::OwnedMutexGuard<T>, HubError> {
         let cache = {
             let mut caches = caches.lock().unwrap_or_else(PoisonError::into_inner);
             caches
                 .entry(committee.clone())
                 .or_insert_with(|| {
-                    Arc::new(tokio::sync::Mutex::new(Cached {
-                        epoch: String::new(),
-                        fold: T::fresh(committee, &self.seats.snapshot()),
-                    }))
+                    let fold = T::fresh(committee, &self.seats.snapshot());
+                    Arc::new(tokio::sync::Mutex::new(fold))
                 })
                 .clone()
         };
-        let mut cached = cache.lock_owned().await;
-        let epoch = self.store.epoch().await.map_err(log_error)?;
-        if cached.epoch != epoch {
-            *cached = Cached {
-                epoch,
-                fold: T::fresh(committee, &self.seats.snapshot()),
-            };
-        }
+        let mut fold = cache.lock_owned().await;
         loop {
-            let after = cached.fold.head();
+            let after = fold.head();
             let page = self.read(committee, after, SCAN_PAGE).await?;
             for event in &page {
-                cached.fold.observe(event);
+                fold.observe(event);
             }
             if page.len() < SCAN_PAGE {
                 break;
             }
         }
-        Ok(cached)
+        Ok(fold)
     }
 
     /// Start the writer of every committee in the log (see [`Server::start`]).
@@ -2149,7 +2128,6 @@ impl ServerHub {
         Ok(self
             .folded(&self.briefs, committee)
             .await?
-            .fold
             .memory()
             .ranked(terms, limit, all, |p| p.ts))
     }
@@ -2944,14 +2922,13 @@ impl ServerHub {
         let gone: Vec<(Seq, Address, String)> = {
             let guard = self.folded(&self.briefs, committee).await?;
             guard
-                .fold
                 .open_questions()
                 .filter_map(|q| {
                     crate::gone_seat_for_recipients(
                         &q.to,
                         q.intended.as_ref(),
                         |agent| roster.is_person(agent),
-                        |agent| guard.fold.is_unseated(agent),
+                        |agent| guard.is_unseated(agent),
                         &children,
                     )
                     .map(|seat| (q.seq, q.from.clone(), seat))
@@ -3030,7 +3007,7 @@ impl ServerHub {
     ) -> Result<crate::api::ThreadsPage, HubError> {
         let page = {
             let cached = self.folded(&self.discussions, committee).await?;
-            let board = &cached.fold.0;
+            let board = &cached.0;
             LinkedPage::of(
                 board,
                 board.committee_threads(
@@ -3106,7 +3083,6 @@ impl ServerHub {
     ) -> Result<usize, HubError> {
         let cached = self.folded(&self.discussions, committee).await?;
         Ok(cached
-            .fold
             .0
             .open_questions_by(author)
             .filter(|question| !question.answered_by.as_ref().is_some_and(&is_final_sender))
@@ -3673,7 +3649,6 @@ impl ServerHub {
         Ok(self
             .folded(&self.briefs, committee)
             .await?
-            .fold
             .memory()
             .search(query, limit, all))
     }
@@ -3681,7 +3656,7 @@ impl ServerHub {
     /// Folds what the committee committed since the cached builder's head;
     /// the presence section is the writer's live view.
     pub(super) async fn brief(&self, committee: &CommitteeId) -> Result<Brief, HubError> {
-        let mut brief = self.folded(&self.briefs, committee).await?.fold.brief();
+        let mut brief = self.folded(&self.briefs, committee).await?.brief();
         match self.presence(committee).await {
             Ok(page) => brief.presence = page.agents,
             Err(e) => tracing::debug!(%committee, "brief with the logged presence: {e}"),
@@ -3696,7 +3671,8 @@ impl ServerHub {
         committee: &CommitteeId,
         read: impl FnOnce(&TaskBoard) -> R,
     ) -> Result<R, HubError> {
-        Ok(read(&self.folded(&self.tasks, committee).await?.fold))
+        let tasks = self.folded(&self.tasks, committee).await?;
+        Ok(read(&tasks))
     }
 
     /// A copy of the whole board, finished threads included, for
@@ -3709,11 +3685,7 @@ impl ServerHub {
         &self,
         committee: &CommitteeId,
     ) -> Result<SeatGrantFold, HubError> {
-        Ok(self
-            .folded(&self.seat_grants, committee)
-            .await?
-            .fold
-            .clone())
+        Ok(self.folded(&self.seat_grants, committee).await?.clone())
     }
 
     pub(super) async fn latest_checkpoint(
@@ -3722,7 +3694,7 @@ impl ServerHub {
         agent: &SenatorName,
     ) -> Result<Option<CheckpointRecord>, HubError> {
         let cached = self.folded(&self.checkpoints, committee).await?;
-        Ok(cached.fold.latest(agent).cloned())
+        Ok(cached.latest(agent).cloned())
     }
 
     pub(super) fn workspace_display_template(

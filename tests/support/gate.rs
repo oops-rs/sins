@@ -23,6 +23,8 @@ pub struct Gate {
     pub go_on: Notify,
     /// How often the head of a log was read.
     pub heads: AtomicUsize,
+    /// How often the store was asked which log it holds.
+    pub epochs: AtomicUsize,
 }
 
 impl Gate {
@@ -33,6 +35,7 @@ impl Gate {
             held: Notify::new(),
             go_on: Notify::new(),
             heads: 0.into(),
+            epochs: 0.into(),
         })
     }
 }
@@ -88,6 +91,7 @@ impl LogStore for Gate {
         self.inner.set_cursor(c, o, n, s).await
     }
     async fn epoch(&self) -> Stored<String> {
+        self.epochs.fetch_add(1, SeqCst);
         self.inner.epoch().await
     }
     async fn thread(&self, c: &CommitteeId, root: Seq) -> Stored<Vec<Event>> {
