@@ -83,6 +83,8 @@ struct Probe {
     done: Mutex<Vec<String>>,
     /// While set, the events of this committee cannot be read.
     unreadable: Mutex<Option<CommitteeId>>,
+    /// Becomes unreadable with the next fault.
+    then_unreadable: Mutex<Option<CommitteeId>>,
 }
 
 struct Paused {
@@ -97,6 +99,7 @@ impl Probe {
             faults: Mutex::default(),
             done: Mutex::default(),
             unreadable: Mutex::default(),
+            then_unreadable: Mutex::default(),
         })
     }
 
@@ -129,6 +132,11 @@ impl Probe {
             let at = faults.iter().position(|(p, _)| label.starts_with(p));
             at.map(|i| faults.remove(i).1)
         };
+        if fault.is_some()
+            && let Some(committee) = self.then_unreadable.lock().unwrap().take()
+        {
+            *self.unreadable.lock().unwrap() = Some(committee);
+        }
         let lost = || LogError::Task("injected".into());
         match fault {
             Some(Fault::Before) => return Err(lost()),

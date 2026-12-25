@@ -312,6 +312,7 @@ impl Triggers {
         match cmd {
             Admin::List => {
                 let mut rows = Vec::new();
+                let mut left_out = false;
                 for (source, t, definition) in self
                     .schedules
                     .iter()
@@ -331,6 +332,7 @@ impl Triggers {
                         // not hide the triggers of the others.
                         Err(error) => {
                             tracing::warn!(trigger = %t.name, committee = %t.committee, %error, "trigger left out of the list");
+                            left_out = true;
                             continue;
                         }
                     }
@@ -346,6 +348,13 @@ impl Triggers {
                         outcome: state.outcome,
                         next: state.next.filter(|_| t.enabled),
                     });
+                }
+                // An empty list would say that there are none.
+                if left_out && rows.is_empty() {
+                    anyhow::bail!(l.pick(
+                        "暂时无法读取触发器列表，请稍后重试",
+                        "the triggers cannot be listed now; try again later"
+                    ));
                 }
                 Ok(serde_json::to_value(rows)?)
             }

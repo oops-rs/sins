@@ -265,10 +265,13 @@ impl World {
             false => "memory:".into(),
         };
         let gate = Gate::over(sins::storage::connect(&url).await?);
-        // A child Senate that was here long ago.
-        let seen = Utc::now() - TimeDelta::days(1);
-        let child = json!({"name": "lab", "speaker": "bob", "last_seen": seen});
-        gate.put_registry("child:lab", Some(child)).await?;
+        // `lab` was here long ago, `north` is here.
+        for (child, days) in [("lab", 1), ("north", 0)] {
+            let seen = Utc::now() - TimeDelta::days(days);
+            let record = json!({"name": child, "speaker": "bob", "last_seen": seen});
+            gate.put_registry(&format!("child:{child}"), Some(record))
+                .await?;
+        }
         let mut w = Self {
             host: None,
             gate,
@@ -1137,6 +1140,17 @@ async fn a_committee_whose_writer_missed_a_change_is_not_taken_for_public() {
                 ..say
             });
             assert_eq!(w.during(slow("slow"), say, seen()).await?, ["tidy"]);
+
+            // With none left, an empty list would say that there are none.
+            w.gate.lose(
+                how,
+                |w| matches!(w, Write::Append(e) if e.committee == at("web")),
+            );
+            assert!(w.say(noted("web", "lost")).await.is_err());
+            let unknown = seen().await.unwrap_err();
+            assert!(unknown.message().contains("try again"), "{unknown:?}");
+            *w.gate.fail.lock().unwrap() = None;
+            assert_eq!(seen().await?, ["tidy"]);
             Ok(())
         })
         .await;
@@ -1146,15 +1160,20 @@ async fn a_committee_whose_writer_missed_a_change_is_not_taken_for_public() {
 // ---- A child Senate that is offline -----------------------------------------
 
 /// The office answers for it. On a committee that is private by then, the
-/// answer is for the person who asked, and does not go to the child.
+/// answer is for the person who asked, and goes to no child, also not to one
+/// that asked.
 #[tokio::test]
 async fn an_answer_for_an_offline_child_stays_on_a_private_committee() {
-    for private in [false, true] {
+    for (private, child_asks) in [(false, false), (true, false), (false, true), (true, true)] {
         on_both(async |w| {
             let lab: Address = "lab::open::speaker".parse()?;
             let mut ask = event(Kind::Question, "bob", "bob");
             ask.to = vec![lab.clone()];
-            let asked = w.say(ask).await?.seq;
+            if child_asks {
+                ask.from = "north::open::speaker".parse()?;
+            }
+            let asker = ask.from.clone();
+            let asked = w.call("bob", AppendEvent(ask)).await?.event.seq;
             let set =
                 json!({"private": private, "members": ["alice", "bob"], "id": EventId::new()});
             let set = SetVisibility(at("open"), serde_json::from_value(set)?);
@@ -1199,8 +1218,9 @@ async fn an_answer_for_an_offline_child_stays_on_a_private_committee() {
             work(submit).await?;
             let log = w.log().await;
             let answer = log.iter().find(|e| e.kind == Kind::Answer).unwrap();
-            let to = [vec![senator("bob")], vec![senator("bob"), lab]];
-            assert_eq!(answer.to, to[usize::from(!private)]);
+            let mut to = vec![asker, lab];
+            to.retain(|to| !private || to.as_child().is_none());
+            assert_eq!(answer.to, to);
             assert!(answer.body.contains("tomorrow"));
             Ok(())
         })

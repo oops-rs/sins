@@ -1632,13 +1632,14 @@ impl ServerHub {
                     ]))
                     .with_meta(meta::CHILD_OFFLINE, serde_json::json!(child.name))
                     .with_meta(meta::ACTED_BY, serde_json::json!(actor));
+                    // Nothing said on a private committee goes to a child,
+                    // which may also be the one that asked.
+                    let private = self.is_committee_private(&item.committee).await?;
                     let asker = root.on_behalf_of.as_ref().unwrap_or(&root.from);
-                    if *asker != Address::Speaker {
-                        answer = answer.to(asker.clone());
-                    }
-                    // Nothing said on a private committee goes to a child.
-                    if !self.is_committee_private(&item.committee).await? {
-                        answer = answer.to(desk.clone());
+                    for to in [asker, &desk] {
+                        if *to != Address::Speaker && !(private && to.as_child().is_some()) {
+                            answer = answer.to(to.clone());
+                        }
                     }
                     return commit(answer.on_behalf_of(desk)).await;
                 }

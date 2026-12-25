@@ -291,7 +291,7 @@ async fn an_end_is_recorded_later_on_a_committee_without_leases() -> Result {
 /// Carol writes on `ios` while its store fails so, and its events cannot be
 /// read from then on.
 async fn lose(d: &Desk, probe: &Probe, fault: Fault) -> Result {
-    *probe.unreadable.lock().unwrap() = Some(ios());
+    *probe.then_unreadable.lock().unwrap() = Some(ios());
     probe.fail("append other", fault);
     let carol = d.0.managed[&Name::new("carol")?].identify(&d.0.requests)?;
     let note = NewEvent::new(
