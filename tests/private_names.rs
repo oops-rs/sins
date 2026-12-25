@@ -14,8 +14,8 @@ use sins::{
         ApiFailure, Server, ServerConfig, TokenConfig,
         host::{self, procedure::invoke},
         procedure::{
-            AppendEvent, AssignAlias, ListCommitteeAliases, Procedure, ReplaceSecretaries,
-            ResolveName, SendHeartbeat, SetArchive, SetBotSeat, SetVisibility,
+            AppendEvent, AssignAlias, ListCommitteeAliases, Procedure, ReadEvents,
+            ReplaceSecretaries, ResolveName, SendHeartbeat, SetArchive, SetBotSeat, SetVisibility,
         },
     },
     meta,
@@ -424,6 +424,33 @@ async fn a_secretary_is_not_found_by_an_alias_of_a_private_committee() {
         let set = ReplaceSecretaries(seat("alice"), body(set));
         let done = told(w.call("alice", None, set).await);
         assert_eq!(done["alice"], json!(["claude-desk", "claude-ledger"]));
+        Ok(())
+    })
+    .await;
+}
+
+async fn seen(w: &World, who: &str, committee: &str) -> Reply<String> {
+    let read = ReadEvents(at(committee), body(json!({"after": 0})));
+    let page = w.call(who, None, read).await?;
+    Ok(serde_json::to_string(&page.events).unwrap())
+}
+
+#[tokio::test]
+async fn an_office_notice_shows_its_source_only_to_who_may_read_it() {
+    on_both(async |w| {
+        w.alias("bob", "claude-desk", "secretary", Some("office"))
+            .await?;
+        w.say("dana", note("other", "dana", "@secretary CONFIDENTIAL"))
+            .await?;
+        assert!(seen(w, "bob", "office").await?.contains("CONFIDENTIAL"));
+        w.hide("other", &["dana"]).await?;
+        assert_eq!(seen(w, "bob", "other").await.unwrap_err().status(), 404);
+        let notice = seen(w, "bob", "office").await?;
+        for hidden in ["CONFIDENTIAL", "dana", "other"] {
+            assert!(!notice.contains(hidden), "{hidden}: {notice}");
+        }
+        w.hide("other", &["dana", "bob"]).await?;
+        assert!(seen(w, "bob", "office").await?.contains("CONFIDENTIAL"));
         Ok(())
     })
     .await;

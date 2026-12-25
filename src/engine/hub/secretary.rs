@@ -232,7 +232,11 @@ impl ServerHub {
         else {
             return Ok(());
         };
-        if !can_deliver(&roster, worker, &source.committee) {
+        if !can_deliver(&roster, worker, &source.committee)
+            || !self
+                .can_access_committee(person, &source.committee, None)
+                .await?
+        {
             return Ok(());
         }
         let Some(source_event) = self.get(&source.committee, source.seq).await? else {
@@ -244,6 +248,12 @@ impl ServerHub {
             return Ok(());
         }
         // Recheck current authorization after the log and registry awaits.
+        if !self
+            .can_access_committee(person, &source.committee, None)
+            .await?
+        {
+            return Ok(());
+        }
         let roster = self.roster_now();
         let aliases = self.aliases.read().await;
         if roster.owner_of(worker) != Some(person)
