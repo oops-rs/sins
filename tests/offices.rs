@@ -751,6 +751,50 @@ async fn a_chair_who_leaves_office_during_a_call_is_not_told_who_follows() {
     .await;
 }
 
+/// The reminder of an overdue seat goes to whoever can sign for it now, and
+/// to each of them once.
+#[tokio::test]
+async fn an_overdue_office_is_reminded_of_through_its_holder() {
+    on_both(async |w| {
+        w.chair("open", "scout").await?;
+        let late = json!({"topic": "Plan", "origin": "open", "sla_secs": 0,
+            "seats": [{"target": CHAIR}, {"target": "senator::next"}]});
+        let late = conference::create(w.ctx(), w.who("alice"), None, Ok(from_json(late)));
+        let id = Box::pin(late).await?.id;
+        let mut told: Vec<Address> = Vec::new();
+        let mut remind = async |now: &str| -> Result {
+            for _ in 0..2 {
+                let from = Ok(from_json(json!({"from": "senator::alice"})));
+                let ask = conference::escalate(w.ctx(), w.who("alice"), Ok(id.to_string()), from);
+                Box::pin(ask).await?;
+            }
+            told.push(now.parse()?);
+            let mut sent = w.events("open").await?;
+            sent.retain(|e| e.body.contains(&format!("({CHAIR})")) && e.body.contains("overdue"));
+            let to: Vec<_> = sent.into_iter().flat_map(|e| e.to).collect();
+            assert_eq!(to, told);
+            Ok(())
+        };
+        // Nobody sits there yet.
+        remind(SCOUT).await?;
+        // The chair's person sent another agent of theirs, who can sign.
+        w.attend("bob", &id, CHAIR, "senator::ranger").await?;
+        remind("senator::ranger").await?;
+        w.chair("open", "aide").await?;
+        remind("senator::aide").await?;
+        // With no chair set, the office falls to who opened the committee.
+        let leave = joining("aide", CommitteeSeatAction::Unseat);
+        w.call("alice", SetSeat(at("open"), leave)).await?;
+        remind("senator::alice").await?;
+        // The other seat is nobody's office and was reminded of once.
+        let mut other = w.events("open").await?;
+        other.retain(|e| e.body.contains("(senator::next)") && e.body.contains("overdue"));
+        assert_eq!(other.len(), 1);
+        w.stop().await
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_seat_in_another_senate_is_refused() {
     on_both(async |w| {
