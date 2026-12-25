@@ -140,9 +140,10 @@ const UNKNOWN: Fault = Fault {
 impl From<ApiFailure> for Fault {
     fn from(e: ApiFailure) -> Self {
         match e.status() {
-            401 | 403 | 404 => DENIED,
+            // A 400 is about this receiver too, such as an archived committee.
+            // Bad parameters never get this far: they are INVALID directly.
+            400 | 401 | 403 | 404 => DENIED,
             409 => CONFLICT,
-            400 => INVALID,
             _ => UNKNOWN,
         }
     }
