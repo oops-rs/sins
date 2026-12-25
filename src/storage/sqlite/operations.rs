@@ -775,6 +775,69 @@ mod tests {
         Ok(())
     }
 
+    /// The newest call's task runs the two older ones first. Their callers must
+    /// get the answers while the newest still runs, whether their own tasks
+    /// start late or are waiting already.
+    #[test]
+    fn an_answer_does_not_wait_for_a_later_call() -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::mpsc::RecvTimeoutError;
+        const STUCK: Duration = Duration::from_secs(10);
+        for waiting in [false, true] {
+            let main = tokio::runtime::Runtime::new()?;
+            let db = main.block_on(SqliteStore::open(":memory:"))?;
+            let late = tokio::runtime::Builder::new_current_thread()
+                .max_blocking_threads(2)
+                .build()?;
+            // Both blocking threads are taken until `start` is dropped.
+            let (start, held) = std::sync::mpsc::channel::<()>();
+            let held = Arc::new(std::sync::Mutex::new(held));
+            for _ in 0..2 {
+                let held = held.clone();
+                late.spawn_blocking(move || held.lock().map(|held| held.recv()).is_ok());
+            }
+            // A call that runs until its second channel is dropped, and says
+            // whether that happened in time.
+            let long = || {
+                let (running, begun) = oneshot::channel::<()>();
+                let (finish, end) = std::sync::mpsc::channel::<()>();
+                let call = db.run(move |_| {
+                    let _ = running.send(());
+                    Ok(end.recv_timeout(STUCK) == Err(RecvTimeoutError::Disconnected))
+                });
+                (Box::pin(call), begun, finish)
+            };
+            let (mut first, first_begun, finish_first) = long();
+            let mut second = db.put_registry("record", Some("value".into()));
+            let (mut newest, newest_begun, finish_newest) = long();
+            late.block_on(async {
+                assert!(poll_once(&mut first).await.is_pending());
+                assert!(poll_once(&mut second).await.is_pending());
+            });
+            main.block_on(async {
+                assert!(poll_once(&mut newest).await.is_pending());
+                first_begun.await?;
+                if waiting {
+                    drop(start);
+                    while db.queue.lock().map_or(0, |queue| queue.waiting.len()) < 2 {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    drop(finish_first);
+                    newest_begun.await?;
+                } else {
+                    drop(finish_first);
+                    newest_begun.await?;
+                    drop(start);
+                }
+                assert!(first.await?);
+                second.await?;
+                drop(finish_newest);
+                assert!(newest.await?, "held back, waiting: {waiting}");
+                Ok::<_, Box<dyn std::error::Error>>(())
+            })?;
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_call_made_during_a_long_search_runs_before_its_end() -> Result<(), LogError> {
         let db = SqliteStore::open(":memory:").await?;

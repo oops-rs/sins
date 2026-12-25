@@ -34,9 +34,10 @@
 
 mod operations;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::thread::{self, Thread};
 use std::time::Duration;
 use std::{fs, io, path::Path};
 
@@ -60,20 +61,22 @@ use migration::{MIGRATIONS, migrate, read_version, refuse_foreign};
 /// A [`LogStore`] over one SQLite file.
 #[derive(Clone)]
 pub struct SqliteStore {
-    queue: Arc<Queue>,
+    queue: Arc<Mutex<Queue>>,
     access: Access,
 }
 
 type Call = Box<dyn FnOnce(&mut Option<Connection>) + Send>;
 
-/// The connection and the calls that wait for it, oldest first.
+/// The connection and the calls that wait for it.
 struct Queue {
-    conn: Mutex<Option<Connection>>,
-    calls: Mutex<VecDeque<Call>>,
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    /// `None` while a call runs. The inner value is `None` once the store is
+    /// closed.
+    idle: Option<Option<Connection>>,
+    /// Oldest first. Each has a number of its own.
+    calls: VecDeque<(u64, Call)>,
+    next: u64,
+    /// Parked threads by the number of the call whose answer they wait for.
+    waiting: BTreeMap<u64, Thread>,
 }
 
 #[derive(Clone)]
@@ -571,10 +574,12 @@ impl SqliteStore {
                 migrate(&mut conn, file.as_deref())?;
             }
             Ok(Self {
-                queue: Arc::new(Queue {
-                    conn: Mutex::new(Some(conn)),
-                    calls: Mutex::default(),
-                }),
+                queue: Arc::new(Mutex::new(Queue {
+                    idle: Some(Some(conn)),
+                    calls: VecDeque::new(),
+                    next: 0,
+                    waiting: BTreeMap::new(),
+                })),
                 access: Access::Raw(Arc::new(tokio::sync::Mutex::new(primary))),
             })
         })
@@ -650,29 +655,62 @@ impl SqliteStore {
         f: impl FnOnce(&mut Option<Connection>) -> Result<T, LogError> + Send + 'static,
     ) -> Result<T, LogError> {
         let (answer, mut answered) = oneshot::channel();
-        lock(&self.queue.calls).push_back(Box::new(move |conn| {
-            let _ = answer.send(f(conn));
-        }));
-        let queue = self.queue.clone();
+        let shared = self.queue.clone();
+        let own = {
+            let mut queue = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            let own = queue.next;
+            queue.next += 1;
+            let call: Call = Box::new(move |conn| {
+                let _ = answer.send(f(conn));
+            });
+            queue.calls.push_back((own, call));
+            own
+        };
         tokio::task::spawn_blocking(move || {
-            loop {
-                // Look for the answer and take the next call only with the
-                // connection in hand. Otherwise a later call could overtake.
-                let mut conn = lock(&queue.conn);
+            let lock = || shared.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut queue = lock();
+            let result = loop {
                 match answered.try_recv() {
-                    Ok(result) => return result,
+                    Ok(result) => break result,
                     Err(TryRecvError::Closed) => {
-                        return Err(LogError::Task("SQLite call panicked".into()));
+                        break Err(LogError::Task("SQLite call panicked".into()));
                     }
                     Err(TryRecvError::Empty) => {}
                 }
-                let call = lock(&queue.calls).pop_front();
-                if let Some(call) = call {
-                    // This may be another caller's. Its panic drops its answer,
-                    // which tells that caller, and must not end this task.
-                    let _ = catch_unwind(AssertUnwindSafe(|| call(&mut conn)));
+                // The connection and the next call are taken in one step, so
+                // that no later call can overtake.
+                if let Some(mut conn) = queue.idle.take() {
+                    let next = queue.calls.pop_front();
+                    // Others can take their answers while this call runs.
+                    drop(queue);
+                    let ran = next.map(|(number, call)| {
+                        // This may be another caller's. Its panic drops its
+                        // answer, which tells that caller, and must not end
+                        // this task.
+                        let _ = catch_unwind(AssertUnwindSafe(|| call(&mut conn)));
+                        number
+                    });
+                    queue = lock();
+                    queue.idle = Some(conn);
+                    if let Some(thread) = ran.and_then(|number| queue.waiting.remove(&number)) {
+                        thread.unpark();
+                    }
+                } else {
+                    queue.waiting.insert(own, thread::current());
+                    drop(queue);
+                    thread::park();
+                    queue = lock();
+                    queue.waiting.remove(&own);
                 }
+            };
+            // Leave the rest to one waiting thread. Waking them all for each
+            // call would cost more than the calls.
+            if queue.idle.is_some()
+                && let Some((_, thread)) = queue.waiting.pop_first()
+            {
+                thread.unpark();
             }
+            result
         })
         .await
         .map_err(task_failed)?
