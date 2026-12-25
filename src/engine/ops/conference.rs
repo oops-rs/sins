@@ -182,9 +182,11 @@ pub async fn post_event(
 ) -> Result<PostConferenceEventResponse, ApiFailure> {
     person.check(&state)?;
     let id = conference_id(path)?;
+    let request = body?;
+    super::append::check_room_post(&state, &person, &id, &request)?;
     Ok(state
         .hub
-        .post_conference_event(&person.0, &id, body?)
+        .post_conference_event(&person.0, &id, request)
         .await?)
 }
 pub async fn events(

@@ -652,3 +652,98 @@ async fn an_intended_seat_does_not_take_a_person_out_of_their_committees() {
     })
     .await;
 }
+
+// ---- Posts to a room --------------------------------------------------------
+
+#[tokio::test]
+async fn a_room_refuses_the_claims_that_an_append_refuses() {
+    on_both(async |w: World| {
+        let id = w.room("bob", &[SCOUT], json!({})).await?;
+        let attend = json!({"action": "attend", "participant": "senator::scout"});
+        w.rsvp("bob", &id, attend).await?;
+        let post = async |kind: &str, meta: &Value| {
+            let post = json!({"from": "senator::scout", "body": "hello", "kind": kind,
+                "to": ["senator::aide"], "meta": meta});
+            let done =
+                conference::post_event(w.ctx(), w.who("bob"), Ok(id.to_string()), body(post));
+            Box::pin(done).await
+        };
+        let before = w.events(id.as_str()).await.len();
+        let stamp = json!({"mode": {"kind": "direct"}, "authorized_by": "alice"});
+        for (kind, meta) in [
+            ("decision", json!({})),
+            ("chat", json!({})),
+            ("binding", json!({})),
+            ("presence", json!({})),
+            ("request", json!({"execution_auth": stamp})),
+            ("note", json!({"acted_by": "alice"})),
+            ("note", json!({"verified_origin": {"kind": "human"}})),
+            ("note", json!({"trigger": "payday"})),
+            ("note", json!({"action_dispatch": {"v": 1}})),
+            ("note", json!({"order_run": {"v": 1}})),
+            ("note", json!({"delegation": {}})),
+            ("note", json!({"service_result": {}})),
+            ("note", json!({"committee_visibility": {}})),
+            ("note", json!({"brief_top": ["x"]})),
+            ("note", json!({"triage": "fyi"})),
+            ("note", json!({"memory": {"op": "point", "refs": [1]}})),
+            ("note", json!({"conference_report": {}})),
+            (
+                "note",
+                json!({"conference_push_targets": ["senator::aide"]}),
+            ),
+            ("note", json!({"companion": true})),
+            ("checkpoint", json!({})),
+        ] {
+            let refused = post(kind, &meta).await;
+            let status = refused.err().map(|error| error.status());
+            // The ordinary way in answers the same.
+            let mut plain = note("open", "scout", "hello");
+            plain.kind = serde_json::from_value(json!(kind))?;
+            plain.to = vec!["senator::aide".parse()?];
+            plain.meta = meta.as_object().unwrap().clone();
+            let refused = w.say("bob", plain).await;
+            let refused = refused.err().map(|error| error.status());
+            assert!(refused.is_some(), "the append was taken: {kind} {meta}");
+            assert_eq!(status, refused, "{kind} {meta}");
+        }
+        assert_eq!(w.events(id.as_str()).await.len(), before);
+
+        // What people and agents say to each other goes in, with their own keys.
+        for kind in ["note", "question", "answer", "request"] {
+            let posted = post(kind, &json!({"my_key": 1})).await?;
+            assert_eq!(posted.event.meta["my_key"], 1);
+            assert_eq!(posted.event.meta[meta::CONFERENCE_ID], json!(id));
+        }
+        // A person decides in a room as on a committee.
+        let post = json!({"from": "senator::bob", "body": "agreed", "kind": "decision"});
+        let done = conference::post_event(w.ctx(), w.who("bob"), Ok(id.to_string()), body(post));
+        Box::pin(done).await?;
+        Ok(())
+    })
+    .await;
+}
+
+/// A refused post does not say whether the room exists.
+#[tokio::test]
+async fn a_refused_claim_says_nothing_about_the_room() {
+    on_both(async |w: World| {
+        let made = w
+            .keyed("alice", &["open::senator::aide"], json!({}))
+            .await?;
+        let made = made["summary"]["id"].as_str().unwrap().to_owned();
+        for meta in [json!({}), json!({"order_run": {"v": 1}})] {
+            let mut answers = Vec::new();
+            for id in [made.as_str(), "conf-absent"] {
+                let post = json!({"from": "senator::bob", "body": "hi", "meta": meta});
+                let done = conference::post_event(w.ctx(), w.who("bob"), Ok(id.into()), body(post));
+                let refused = Box::pin(done).await.unwrap_err();
+                let text = refused.to_string().replace(id, "it");
+                answers.push((refused.status(), text));
+            }
+            assert_eq!(answers[0], answers[1]);
+        }
+        Ok(())
+    })
+    .await;
+}

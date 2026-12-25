@@ -42,7 +42,7 @@ use crate::{
     },
     engine::{
         auth::{admit, consequence},
-        rules::{SPEAKER_KEYS, check_may_change_state},
+        rules::check_may_change_state,
     },
     mention::Mention,
     meta,
@@ -1601,6 +1601,7 @@ impl ServerHub {
         self.conclude(gate, record).await
     }
 
+    /// `ops::conference::post_event` has checked what `request` claims.
     pub(crate) async fn post_conference_event(
         &self,
         person: &Name,
@@ -1669,24 +1670,7 @@ impl ServerHub {
             request.body,
         );
         new_event.to = request.to;
-        for (k, v) in request.meta {
-            if SPEAKER_KEYS.contains(&k.as_str())
-                || matches!(
-                    k.as_str(),
-                    meta::CONFERENCE_ID
-                        | meta::CONFERENCE_INVITE
-                        | meta::CONFERENCE_DECISION
-                        | meta::CONFERENCE_REPORT
-                        | meta::CONFERENCE_STATE
-                        | PUSH_TARGETS
-                )
-            {
-                return Err(ConferenceError::Forbidden(format!(
-                    "meta.{k} is reserved for the server"
-                )));
-            }
-            new_event.meta.insert(k, v);
-        }
+        new_event.meta = request.meta;
         new_event
             .meta
             .insert(meta::CONFERENCE_ID.to_owned(), json!(record.id));
