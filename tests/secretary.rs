@@ -79,7 +79,7 @@ struct Fault {
     times: usize,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Act {
     /// It is not stored.
     Fail,
@@ -88,9 +88,13 @@ enum Act {
     /// It is stored once released, also when its caller has gone away: SQLite
     /// finishes a write it began.
     Late,
+    /// Its caller waits for the store until told to go on. Then it is stored.
+    Hold,
     /// As [`Act::Late`], and the append panics, which ends the committee's
     /// writer while the write is on its way.
     Die,
+    /// The writer gets an error, and it is stored once released.
+    ErrorThenStore,
 }
 
 #[derive(Default)]
@@ -194,6 +198,20 @@ impl LogStore for Faulty {
                 return injected();
             }
             Some(Act::Late) => unreachable!("only a registry write is late"),
+            Some(Act::Hold) => {
+                self.held.notify_one();
+                self.go_on.notified().await;
+            }
+            Some(Act::ErrorThenStore) => {
+                let (inner, late) = (self.inner.clone(), self.late.clone());
+                tokio::spawn(async move {
+                    late.release.notified().await;
+                    let stored = inner.append(event).await;
+                    late.stored.notify_one();
+                    stored
+                });
+                return injected();
+            }
             Some(Act::Die) => {
                 let (inner, late) = (self.inner.clone(), self.late.clone());
                 tokio::spawn(async move {
@@ -343,7 +361,7 @@ impl LogStore for Faulty {
                 self.inner.put_registry(key, value).await?;
                 return injected();
             }
-            Some(Act::Die) => unreachable!("only an append ends its writer"),
+            Some(Act::Die | Act::Hold | Act::ErrorThenStore) => unreachable!("only for an append"),
             Some(Act::Late) => {
                 self.held.notify_one();
                 let (inner, late, key) = (self.inner.clone(), self.late.clone(), key.to_owned());
@@ -2854,3 +2872,6 @@ mod recovery;
 
 #[path = "secretary/order_runs.rs"]
 mod order_runs;
+
+#[path = "secretary/late.rs"]
+mod late;
