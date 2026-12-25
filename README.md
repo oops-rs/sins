@@ -155,7 +155,7 @@ for entry in senate.mandates().iter() {
 }
 ```
 
-Each handler above accepts TaskWork. Use service_executor for fixed ServiceWork handlers. Both forms may coexist under different IDs. For a complete SQLite example see [the registry integration test](https://github.com/oops-rs/sins/blob/v0.7.0/verification/embedded/tests/mandate_registry.rs). Registering a mandate neither appoints the chair nor reports participation. The writer checks the live seat, issuer, route and deadline on each admission.
+Each handler above accepts TaskWork. Use service_executor for fixed ServiceWork handlers. Both forms may coexist under different IDs. For a complete SQLite example see [the registry integration test](https://github.com/oops-rs/sins/blob/v0.7.0/verification/embedded/tests/mandate_registry.rs). Registering a mandate neither names the chair nor reports participation. The writer checks the live seat, issuer, route and deadline on each admission.
 
 - The runtime owner can inspect MandateRegistry with len, is_empty, get and iter. Registration order does not affect selection. The view omits prompts and callbacks. Entries describe configured limits, not remaining credits or a live authorization decision.
 - A policy has its own zero-based slots. Slot zero of one policy is independent of slot zero of every other policy. Changing a task's policy requires a distinct submission and an intentional business decision. Never treat an untrusted report's policy ID as a trusted route.
@@ -331,7 +331,7 @@ let kernel = Kernel::builder(config, store)
     .service_speaker(policy)
     .start_embedded().await?;
 
-// After the target joins and is appointed chair, retain this ID for retries.
+// After the target joins and is named chair, retain this ID for retries.
 let request = RequestTask {
     id: EventId::new(),
     committee: ios,
@@ -342,7 +342,7 @@ let request = RequestTask {
 let receipt = kernel.client().invoke(&ci, request.clone()).await?;
 ```
 
-The same builder option is available on the Senate HTTP adapter. No ambient or serialized policy is read. Omit the option on restart to disable dispatch. Revoking the credential or changing the current chair also stops further dispatch. Reappointing the configured agent can restore eligibility. Policy is pinned to the primary name, not to a particular term of office.
+The same builder option is available on the Senate HTTP adapter. No ambient or serialized policy is read. Omit the option on restart to disable dispatch. Revoking the credential or changing the current chair also stops further dispatch. Naming the configured agent as chair again can restore eligibility. Policy is pinned to the primary name, not to a particular term of office.
 
 Only a nonempty local root request with one named recipient is eligible. The engine rejects caller-supplied metadata, provenance, references, forwarding and thread context. It verifies the current office and checks the final recipient, joined seat and committee visibility at the writer. A committed request remains in the append-only log.
 
