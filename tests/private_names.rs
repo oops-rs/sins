@@ -486,3 +486,36 @@ async fn a_private_office_names_no_secretary_outside() {
     })
     .await;
 }
+
+/// The desk asked a question on another committee, and one of the two went
+/// private before the answer came. Nothing leaves it or comes in, now or later.
+#[tokio::test]
+async fn an_answer_given_in_private_stays_there() {
+    on_both(async |w| {
+        for hidden in ["other", "open"] {
+            let mut ask = note("open", "dana", "which port?").to(Address::Speaker);
+            ask.kind = Kind::Question;
+            let asked = w.say("dana", ask).await?;
+            let origin = json!({"locator": "open::senator::dana", "thread": asked.seq});
+            let mut ask = NewEvent::new(at("other"), Kind::Question, Address::Speaker, "port?")
+                .with_meta(meta::ACTED_BY, "alice".into())
+                .with_meta(meta::ORIGIN, origin);
+            ask.to = vec![Address::senator(&seat("aide"))];
+            let there = w.say("alice", ask).await?;
+
+            w.hide(hidden, &["dana"]).await?;
+            let mut answer = note("other", "aide", "8080").in_thread(there.seq);
+            answer.kind = Kind::Answer;
+            w.say("alice", answer.clone()).await?;
+            let show = body(json!({"private": false, "id": EventId::new()}));
+            w.call("alice", None, SetVisibility(at(hidden), show))
+                .await?;
+            w.say("alice", answer).await?;
+            let told = w.events("open").await;
+            let told = told.iter().filter(|e| e.thread == Some(asked.seq));
+            assert_eq!(told.filter(|e| e.body == "8080").count(), 0, "{hidden}");
+        }
+        Ok(())
+    })
+    .await;
+}
