@@ -6,7 +6,7 @@ use crate::engine::{
     personal,
 };
 use crate::secretary_work::SecretaryGrant;
-use crate::{Address, EventId, SenatorName};
+use crate::{Address, EventId, HubError, SenatorName};
 
 fn local(ctx: &Context, person: &Person) -> Result<(), ApiFailure> {
     ops::require_person(ctx, person)?;
@@ -182,7 +182,7 @@ pub async fn revoke_grant(ctx: &Context, person: &Person, id: &EventId) -> Resul
         personal::revoke(hub.store.as_ref(), &principal, &id).await
     })
     .await
-    .map_err(|_| ApiFailure::stopped())?
+    .map_err(|e| HubError::Other(e.into()))?
     .map_err(|e| log_error(e).into())
 }
 

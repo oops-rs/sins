@@ -20,6 +20,12 @@ mod status {
     pub(super) const SERVICE_UNAVAILABLE: u16 = 503;
 }
 
+/// What a call says that was under way when its Senate stopped, or came later.
+pub(crate) const STOPPED: &str = "the embedded senate server has stopped";
+
+/// The same from the SQLite store, whose errors carry only a text.
+const STORE_STOPPED: [&str; 2] = ["SQLite engine stopped", "SQLite store closed"];
+
 /// Structured guidance for a refused seat operation. Hosts may attach
 /// their own localized examples or commands without parsing user input.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,14 +125,10 @@ impl ApiFailure {
         )
     }
 
-    /// The embedded server has stopped, or is stopping: 503, as for a log
-    /// that is unavailable.
+    /// The embedded server has stopped, or is stopping: 503 like a log that is
+    /// unavailable, but with [`code::STOPPED`], since no retry on it can help.
     pub fn stopped() -> Self {
-        Self::new(
-            status::SERVICE_UNAVAILABLE,
-            code::INTERNAL,
-            "the embedded senate server has stopped",
-        )
+        Self::new(status::SERVICE_UNAVAILABLE, code::STOPPED, STOPPED)
     }
 
     #[cfg(feature = "host")]
@@ -161,6 +163,9 @@ impl From<HubError> for ApiFailure {
             {
                 Self::conflict(message)
             }
+            HubError::Rejected(message) if STORE_STOPPED.contains(&message.as_str()) => {
+                Self::stopped()
+            }
             HubError::Rejected(message) => Self::bad_request(message),
             // Several agents: 409 with the candidates, so the sender names
             // one. No agent and nobody to take it instead: 400.
@@ -185,6 +190,7 @@ impl From<HubError> for ApiFailure {
                 }
             }
             HubError::NotFound(message) => Self::not_found(message),
+            HubError::Unavailable(message) if message == STOPPED => Self::stopped(),
             HubError::Unavailable(message) => {
                 tracing::warn!(%message, "request failed: log unavailable");
                 Self::new(status::SERVICE_UNAVAILABLE, code::INTERNAL, message)
@@ -258,3 +264,40 @@ impl std::fmt::Display for ApiFailure {
 }
 
 impl std::error::Error for ApiFailure {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn told(error: HubError) -> (u16, &'static str) {
+        let failure = ApiFailure::from(error);
+        (failure.status(), failure.code())
+    }
+
+    #[test]
+    fn a_log_that_does_not_answer_is_not_called_stopped() {
+        let error = HubError::Unavailable("the writer for ios timed out".into());
+        assert_eq!(told(error), (503, code::INTERNAL));
+        let error = HubError::Unavailable(STOPPED.into());
+        assert_eq!(told(error), (503, code::STOPPED));
+    }
+
+    /// A call that is under way at a stop finds the store gone.
+    #[cfg(feature = "log")]
+    #[tokio::test]
+    async fn a_store_that_its_senate_gave_up_is_called_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("log.db").display());
+        let store = crate::storage::connect(&url).await.unwrap();
+        let read = async |store: &dyn crate::storage::LogStore| match store.epoch().await {
+            Err(crate::storage::LogError::Invalid(message)) => told(HubError::Rejected(message)),
+            other => panic!("{other:?}"),
+        };
+        let lease = store.acquire_engine().await.unwrap().unwrap();
+        let engine = lease.store();
+        lease.release().await;
+        assert_eq!(read(engine.as_ref()).await, (503, code::STOPPED));
+        store.close().await.unwrap();
+        assert_eq!(read(store.as_ref()).await, (503, code::STOPPED));
+    }
+}

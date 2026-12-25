@@ -3,7 +3,8 @@
 use serde_json::json;
 use sins::{
     Kernel, Name, Principal, RosterConfig,
-    engine::ServerConfig,
+    api::code,
+    engine::{ApiFailure, ServerConfig},
     prelude::*,
     storage::{LogStore, MemoryStore},
 };
@@ -82,4 +83,15 @@ async fn a_host_keeps_its_own_checkpoints_in_sqlite() -> Result {
     let dir = tempfile::tempdir()?;
     let url = format!("sqlite:{}", dir.path().join("host.db").display());
     a_host_keeps_its_own(async || Ok(sins::storage::connect(&url).await?)).await
+}
+
+/// Its administration tells a host the same as a client does.
+#[tokio::test]
+async fn an_administration_kept_past_the_stop_says_that_it_stopped() -> Result {
+    let (kernel, admin) = start(Arc::new(MemoryStore::default()), Administration::Services).await?;
+    kernel.adjourn().await?;
+    let refused = admin.save_checkpoint("host:mybot:cursor", None).await;
+    let refused = ApiFailure::from(refused.unwrap_err());
+    assert_eq!((refused.status(), refused.code()), (503, code::STOPPED));
+    Ok(())
 }

@@ -49,10 +49,12 @@ use crate::engine::server::{Core, ServerError};
 /// Finish any caller-owned service work before ending the session.
 ///
 /// Either way, every [`EmbeddedClient`] and [`Subscription`] is told first:
-/// from then on a call is refused (`503`, code `internal`) before it checks
-/// its bearer, and a subscription ends before its next frame. A call
-/// already under way finishes or fails, but starts no further effect: no
-/// first-contact registration, append or stream presence.
+/// from then on a call is refused (`503`, code
+/// [`stopped`](crate::api::code::STOPPED)) before it checks its bearer, and a
+/// subscription ends before its next frame. A call already under way finishes
+/// or fails, but starts no further effect: no first-contact registration,
+/// append or stream presence. `503` with another code can pass, and a retry on
+/// the same handle may succeed.
 pub struct Embedded {
     // Dropped first: the clients are told before the server stops.
     stop: Stop,

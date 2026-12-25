@@ -1830,7 +1830,7 @@ impl ServerHub {
             Ok(CallResult::Success(result)) => result.map_err(HubError::Unavailable),
             Ok(CallResult::Timeout) => Err(HubError::Unavailable("supervisor timed out".into())),
             Ok(CallResult::SenderError) | Err(_) => {
-                Err(HubError::Unavailable("the server is shutting down".into()))
+                Err(HubError::Unavailable(crate::engine::ops::STOPPED.into()))
             }
         }
     }

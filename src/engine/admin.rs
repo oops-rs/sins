@@ -152,7 +152,7 @@ impl Admin {
     fn check(&self) -> Result<(), HubError> {
         self.active()
             .then_some(())
-            .ok_or_else(|| HubError::Unavailable("kernel stopped".into()))
+            .ok_or_else(|| HubError::Unavailable(crate::engine::ops::STOPPED.into()))
     }
     fn service(&self) -> Result<(), HubError> {
         self.check()?;

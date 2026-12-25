@@ -423,7 +423,7 @@ async fn a_host_runs_an_organization_through_the_kernel_and_after_a_restart() {
     // request id is still the same request; the stopped client is refused.
     let before = seen(&client).await;
     senate.shutdown().await.unwrap();
-    assert_eq!(refused(client.me(&alice).await), (503, "internal"));
+    assert_eq!(refused(client.me(&alice).await), (503, "stopped"));
     let again = start(dir.path(), auth.clone()).await.unwrap();
     let client = again.client();
     assert_eq!(seen(&client).await, before);
