@@ -32,15 +32,16 @@ pub(super) type Unanswered = BTreeMap<SenatorName, BTreeSet<CommitteeId>>;
 /// still record an appointment that `record` leaves out. An ended appointment
 /// is final, so an addition that has ended since is settled, whether this
 /// change made the appointment or kept it.
+///
+/// A completed change adds nothing more. An appointment that it leaves out can
+/// only be one that an earlier change made late: every change is stored before
+/// anybody is appointed under it, and nothing else appoints a secretary.
 fn outstanding<'a>(
     secretary: &SenatorName,
     record: &'a ScopeRecord,
     seen: &'a BTreeMap<CommitteeId, ChairInfo>,
     unanswered: &BTreeSet<CommitteeId>,
 ) -> Vec<(&'a CommitteeId, bool)> {
-    if record.done {
-        return Vec::new();
-    }
     let gone = seen
         .iter()
         .filter(|(c, info)| {
@@ -48,7 +49,8 @@ fn outstanding<'a>(
                 && (info.secretary(secretary).is_some() || unanswered.contains(*c))
         })
         .map(|(c, _)| (c, true));
-    let missing = record.committees.iter().filter(|c| {
+    let added = record.committees.iter().filter(|_| !record.done);
+    let missing = added.filter(|c| {
         seen.get(*c)
             .is_none_or(|info| match info.secretary(secretary) {
                 Some(held) => held.by != record.by,

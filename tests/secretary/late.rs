@@ -642,6 +642,45 @@ async fn an_appointment_that_the_last_change_does_not_name_ends_with_its_repeat(
     .await;
 }
 
+/// A writer that has answered since is not waited for again. ios answers when
+/// the second change names it. Its seat is removed there, and once its writer
+/// is silent for another reason, leaving it out asks nothing of it.
+#[tokio::test(start_paused = true)]
+async fn a_writer_that_has_answered_is_not_waited_for_again() {
+    on_each(["answered"], async |store, _| {
+        let s = Senate::ready(store.clone()).await?;
+        left(&s, &store, Left::Queued, s.cover(&["ios"])).await?;
+        release(&s, &store).await?;
+        assert_eq!(pending(&s.cover(&["ios", "web"]).await?), []);
+        reseat(&s, "ios").await?;
+        let last = EventId::new();
+        let change = s.set(&last, "clerk", &["web"]);
+        let scope = left(&s, &store, Left::Queued, change).await?;
+        assert_eq!((covered(&scope), pending(&scope)), (vec!["web"], vec![]));
+        release(&s, &store).await?;
+        stands(s, &store, &last, &["web"]).await
+    })
+    .await;
+}
+
+/// A completed change adds nothing more, also one that an earlier version
+/// stored without what it kept. Here its appointment on ios has ended.
+#[tokio::test]
+async fn a_completed_change_adds_nothing_more() -> Result {
+    let (store, id) = (memory(), EventId::new());
+    let record = serde_json::json!({
+        "id": id, "by": "alice", "committees": ["ios"], "done": true,
+    });
+    store
+        .put_registry("secretary-scope:clerk", Some(record))
+        .await?;
+    let s = Senate::ready(store).await?;
+    assert_eq!(pending(&listed(&s).await?), []);
+    let scope = s.set(&id, "clerk", &["ios"]).await?;
+    assert_eq!((covered(&scope), pending(&scope)), (vec![], vec![]));
+    s.stop().await
+}
+
 /// Every sequence of three changes over two committees, all let in before the
 /// first is stored. The first or the second write of ios's part is held and let
 /// go after the second or the third change.
