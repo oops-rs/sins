@@ -1,0 +1,544 @@
+#![cfg(all(feature = "assembly", feature = "log"))]
+//! Offices, seats and mandates: who speaks for an office that changed hands,
+//! and what a decision relies on when an earlier write is still on its way
+//! or two calls come at once. Synthetic identities; every case runs on an
+//! in-memory store and on a SQLite one.
+use std::{
+    panic::AssertUnwindSafe,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use futures::FutureExt as _;
+use serde_json::{Value, json};
+use sins::{
+    Address, Admin, Administration, Appended, CommitteeId, CommitteeSeatAction,
+    ConferenceCreateKey, ConferenceId, DutyPayload, Event, EventId, ExternalBotSeatChange, Kind,
+    MirrorRef, Name, NewEvent, Principal, RosterConfig, SeatedAgent, SenatorName, Seq,
+    api::{
+        Cursor, CursorQuery, Heartbeat, OrderStateChange, ProposalAction, PutAgendaRequest,
+        PutOrderStateRequest, ResolveProposalRequest, SetAlias, SetCommitteeSeat, StreamQuery,
+    },
+    engine::{
+        ApiFailure, Server, ServerConfig, TokenConfig, assembly,
+        host::{
+            self,
+            ops::{conference, mandates, orders},
+            procedure::invoke,
+        },
+        procedure::{
+            AppendEvent, AssignAlias, GetCursor, ListBotSeats, ListCommitteeAliases, Procedure,
+            PutChair, PutCursor, ReadPresence, ResolveName, ResolveProposal, SendHeartbeat,
+            SetBotSeat, SetSeat, SetSeatPolicy, SetVisibility, Subscribe,
+        },
+    },
+    meta,
+    standing_order::StandingOrderRecord,
+    storage::{self, CursorOwner, HeartbeatRecord, LogError, LogStore, MemoryStore},
+};
+use tokio::sync::Notify;
+
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+type Reply<T> = std::result::Result<T, ApiFailure>;
+type Stored<T> = std::result::Result<T, LogError>;
+type Hits = Box<dyn Fn(&NewEvent) -> bool + Send>;
+
+/// Forwards to a log. The next event that matches `hold` waits in the store,
+/// as with a slow disk, and is stored once told to go on. The committee's
+/// writer waits with it, whether or not the caller does.
+struct Slow {
+    inner: Arc<dyn LogStore>,
+    hold: Mutex<Option<Hits>>,
+    /// Hold a look at the head of a log, after letting this many pass.
+    hold_look: Mutex<Option<usize>>,
+    held: Notify,
+    go_on: Notify,
+}
+
+impl Slow {
+    fn hold(&self, hits: impl Fn(&NewEvent) -> bool + Send + 'static) {
+        *self.hold.lock().unwrap() = Some(Box::new(hits));
+    }
+    /// Wait until the store holds that event.
+    async fn holds(&self) {
+        let held = tokio::time::timeout(Duration::from_secs(10), self.held.notified());
+        held.await.expect("no such event came");
+    }
+}
+
+#[async_trait]
+impl LogStore for Slow {
+    fn supports_organization_id(&self) -> bool {
+        self.inner.supports_organization_id()
+    }
+    async fn close(&self) -> Stored<()> {
+        self.inner.close().await
+    }
+    async fn append(&self, event: NewEvent) -> Stored<Appended> {
+        let hit = self.hold.lock().unwrap().take_if(|hits| hits(&event));
+        if hit.is_some() {
+            self.held.notify_one();
+            self.go_on.notified().await;
+        }
+        self.inner.append(event).await
+    }
+    async fn append_bound(
+        &self,
+        event: NewEvent,
+        bindings: &[(String, Value)],
+    ) -> Stored<Option<Appended>> {
+        self.inner.append_bound(event, bindings).await
+    }
+    async fn read(&self, c: &CommitteeId, after: Seq, limit: usize) -> Stored<Vec<Event>> {
+        self.inner.read(c, after, limit).await
+    }
+    async fn get(&self, c: &CommitteeId, seq: Seq) -> Stored<Option<Event>> {
+        self.inner.get(c, seq).await
+    }
+    async fn get_by_id(&self, c: &CommitteeId, id: &EventId) -> Stored<Option<Event>> {
+        self.inner.get_by_id(c, id).await
+    }
+    async fn head(&self, c: &CommitteeId) -> Stored<Seq> {
+        let last = |left: &mut usize| left.checked_sub(1).map(|n| *left = n).is_none();
+        let hit = self.hold_look.lock().unwrap().take_if(last);
+        if hit.is_some() {
+            self.held.notify_one();
+            self.go_on.notified().await;
+        }
+        self.inner.head(c).await
+    }
+    async fn committees(&self) -> Stored<Vec<CommitteeId>> {
+        self.inner.committees().await
+    }
+    async fn cursor(&self, c: &CommitteeId, o: &CursorOwner, n: &str) -> Stored<Option<Seq>> {
+        self.inner.cursor(c, o, n).await
+    }
+    async fn set_cursor(&self, c: &CommitteeId, o: &CursorOwner, n: &str, s: Seq) -> Stored<()> {
+        self.inner.set_cursor(c, o, n, s).await
+    }
+    async fn epoch(&self) -> Stored<String> {
+        self.inner.epoch().await
+    }
+    async fn thread(&self, c: &CommitteeId, root: Seq) -> Stored<Vec<Event>> {
+        self.inner.thread(c, root).await
+    }
+    async fn bindings(&self) -> Stored<Vec<Event>> {
+        self.inner.bindings().await
+    }
+    async fn search(&self, c: &CommitteeId, query: &str, limit: usize) -> Stored<Vec<Event>> {
+        self.inner.search(c, query, limit).await
+    }
+    async fn put_mirror(&self, mirror: MirrorRef) -> Stored<()> {
+        self.inner.put_mirror(mirror).await
+    }
+    async fn mirrors_of_seq(&self, c: &CommitteeId, s: Seq, p: &str) -> Stored<Vec<MirrorRef>> {
+        self.inner.mirrors_of_seq(c, s, p).await
+    }
+    async fn mirror_of_message(&self, p: &str, m: &str) -> Stored<Option<MirrorRef>> {
+        self.inner.mirror_of_message(p, m).await
+    }
+    async fn record_heartbeat(
+        &self,
+        c: &CommitteeId,
+        beat: Heartbeat,
+        at: DateTime<Utc>,
+    ) -> Stored<()> {
+        self.inner.record_heartbeat(c, beat, at).await
+    }
+    async fn heartbeats(&self, c: &CommitteeId) -> Stored<Vec<HeartbeatRecord>> {
+        self.inner.heartbeats(c).await
+    }
+    async fn last_heartbeat(
+        &self,
+        c: &CommitteeId,
+        agent: &SenatorName,
+    ) -> Stored<Option<HeartbeatRecord>> {
+        self.inner.last_heartbeat(c, agent).await
+    }
+    async fn registry(&self, prefix: &str) -> Stored<Vec<(String, Value)>> {
+        self.inner.registry(prefix).await
+    }
+    async fn registry_value(&self, key: &str) -> Stored<Option<Value>> {
+        self.inner.registry_value(key).await
+    }
+    async fn registry_slots(&self, prefix: &str, limit: u8) -> Stored<Vec<u8>> {
+        self.inner.registry_slots(prefix, limit).await
+    }
+    async fn insert_registry(&self, key: &str, value: Value) -> Stored<bool> {
+        self.inner.insert_registry(key, value).await
+    }
+    async fn bind_registry(&self, entries: &[(String, Value)]) -> Stored<bool> {
+        self.inner.bind_registry(entries).await
+    }
+    async fn put_registry(&self, key: &str, value: Option<Value>) -> Stored<()> {
+        self.inner.put_registry(key, value).await
+    }
+}
+
+/// Alice is the Speaker and owns the Senate. She runs `aide` and `next`. Bob
+/// holds no office and runs `scout`, `ranger` and a coding session.
+struct World {
+    host: host::Hosted<(), ()>,
+    admin: Arc<Admin>,
+    log: Arc<Slow>,
+    _dir: tempfile::TempDir,
+}
+
+const AGENTS: [(&str, &str); 5] = [
+    ("aide", "alice"),
+    ("next", "alice"),
+    ("scout", "bob"),
+    ("ranger", "bob"),
+    (SESSION, "bob"),
+];
+/// Only a coding session may have an alias.
+const SESSION: &str = "claude-b1";
+
+fn at(committee: &str) -> CommitteeId {
+    CommitteeId::new(committee).unwrap()
+}
+
+fn name(name: &str) -> Name {
+    Name::new(name).unwrap()
+}
+
+fn seat(name: &str) -> SenatorName {
+    name.parse().unwrap()
+}
+
+fn from_json<T: serde::de::DeserializeOwned>(value: Value) -> T {
+    serde_json::from_value(value).unwrap()
+}
+
+fn event(committee: &str, kind: Kind, from: &str, body: &str) -> NewEvent {
+    NewEvent::new(at(committee), kind, Address::senator(&seat(from)), body)
+}
+
+fn joining(agent: &str, action: CommitteeSeatAction) -> SetCommitteeSeat {
+    SetCommitteeSeat {
+        id: EventId::new(),
+        senator: seat(agent),
+        action,
+        acted_by: None,
+        duty: None,
+        keep_alias: false,
+    }
+}
+
+impl World {
+    /// `open`, `ios` and `web` exist and nobody is seated there.
+    async fn new(sqlite: bool) -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let inner = if sqlite {
+            storage::connect(&format!("sqlite:{}", dir.path().join("log.db").display())).await?
+        } else {
+            Arc::new(MemoryStore::new())
+        };
+        let log = Arc::new(Slow {
+            inner,
+            hold: Mutex::default(),
+            held: Notify::new(),
+            go_on: Notify::new(),
+            hold_look: Mutex::default(),
+        });
+        let people = [name("alice"), name("bob")];
+        let agents = AGENTS.map(|(agent, owner)| SeatedAgent::new(seat(agent), name(owner)));
+        let roster = RosterConfig {
+            principals: people.clone().map(Principal::new).into(),
+            agents: agents.into(),
+            speaker: Some("senator::alice".parse()?),
+            ..Default::default()
+        };
+        let tokens = people
+            .iter()
+            .map(|p| TokenConfig::with_token(p.clone(), format!("{p}-token")));
+        let mut config = ServerConfig::new(roster, tokens.collect());
+        config.owners = vec![name("alice")];
+        let launched = assembly::launch(
+            Server::builder(config, log.clone()),
+            Administration::ServicesAndGovernance,
+            Some(name("alice")),
+            people.into(),
+            |_| Ok(()),
+            async { Ok(()) },
+        );
+        let (host, admin) = Box::pin(launched).await?;
+        let w = Self {
+            host,
+            admin,
+            log,
+            _dir: dir,
+        };
+        for committee in ["open", "ios", "web"] {
+            w.say(event(committee, Kind::Note, "alice", "hello"))
+                .await?;
+        }
+        Ok(w)
+    }
+
+    fn who(&self, person: &str) -> host::ops::Person {
+        let id = &self.host.managed[&name(person)];
+        id.identify(&self.host.requests).unwrap()
+    }
+
+    /// Alice at her own machine.
+    fn local(&self) -> host::ops::Person {
+        let local = self.host.local.as_ref().unwrap();
+        local.identify(&self.host.requests).unwrap()
+    }
+
+    fn ctx(&self) -> host::ops::Context {
+        self.host.requests.clone()
+    }
+
+    async fn call<P: Procedure>(&self, person: &str, what: P) -> Reply<P::Output> {
+        let who = self.who(person);
+        Box::pin(invoke(&self.host.requests, &who, None, what)).await
+    }
+
+    /// Append `event` as whoever runs its sender.
+    async fn say(&self, event: NewEvent) -> Reply<Event> {
+        let from = event.from.as_senator().unwrap().to_string();
+        let owner = AGENTS.iter().find(|(agent, _)| *agent == from);
+        let person = owner.map_or(from.as_str(), |(_, owner)| owner);
+        Ok(self.call(person, AppendEvent(event)).await?.event)
+    }
+
+    async fn events(&self, committee: &str) -> Result<Vec<Event>> {
+        Ok(self.log.read(&at(committee), Seq::ZERO, 500).await?)
+    }
+
+    async fn chair(&self, committee: &str, agent: &str) -> Reply<()> {
+        let put = PutChair {
+            committee: at(committee),
+            senator: seat(agent),
+            acted_by: None,
+        };
+        self.call("alice", put).await?;
+        Ok(())
+    }
+
+    async fn policy(&self, committee: &str, policy: Value) -> Reply<()> {
+        let change = from_json(json!({"id": EventId::new(), "policy": policy}));
+        let change = SetSeatPolicy(at(committee), change);
+        self.call("alice", change).await?;
+        Ok(())
+    }
+
+    async fn beat(&self, committee: &str, agent: &str, owner: &str) -> Reply<()> {
+        let beat = Heartbeat {
+            agent: seat(agent),
+            dir: None,
+            branch: None,
+            sessions: 1,
+            cursor: Seq::ZERO,
+            left: false,
+            paused: false,
+            hosted: None,
+        };
+        self.call(owner, SendHeartbeat(at(committee), beat)).await
+    }
+
+    async fn stop(self) -> Result {
+        Ok(self.host.runtime.shutdown().await?)
+    }
+}
+
+/// Run `case` on both kinds of store.
+async fn on_both(case: impl AsyncFn(World) -> Result) {
+    let mut failed = Vec::new();
+    for sqlite in [false, true] {
+        let world = World::new(sqlite).await.unwrap();
+        // The cases are deep: keep them off the test thread's stack.
+        let case = AssertUnwindSafe(Box::pin(case(world))).catch_unwind();
+        match tokio::time::timeout(Duration::from_secs(60), case).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(error))) => failed.push(format!("sqlite={sqlite}: {error}")),
+            Err(_) => failed.push(format!("sqlite={sqlite}: does not end")),
+            Ok(Err(_)) => failed.push(format!("sqlite={sqlite}: panicked, see above")),
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum First {
+    /// The first call's caller goes away.
+    Leaves,
+    /// The first call gives up after 30 s.
+    TimesOut,
+}
+
+/// The write of `first` is held by the store when its call ends. `second`
+/// came with it, so it may be past some checks by then, or comes right after
+/// (`later`). The write is stored once `second` has had time to go wrong.
+async fn overtaken<A, B>(
+    w: &World,
+    ends: First,
+    later: bool,
+    first: impl Future<Output = A>,
+    second: impl Future<Output = B>,
+) -> B {
+    let (mut first, mut second) = (Box::pin(first), Box::pin(second));
+    tokio::select! {
+        biased;
+        _ = &mut first => panic!("the first call was answered"),
+        _ = &mut second, if !later => panic!("the second call was answered"),
+        () = w.log.holds() => {}
+    }
+    if ends == First::TimesOut {
+        tokio::time::pause();
+        tokio::select! {
+            _ = &mut first => {}
+            _ = &mut second, if !later => panic!("the second call was answered"),
+        }
+        tokio::time::resume();
+    }
+    drop(first);
+    let early = tokio::time::timeout(Duration::from_millis(100), &mut second).await;
+    w.log.go_on.notify_one();
+    match early {
+        Ok(answer) => answer,
+        Err(_) => second.await,
+    }
+}
+
+/// Run `second` while `first` is held at one of its looks at the store, or
+/// after it if it looks less often.
+async fn between_looks<A, B>(
+    w: &World,
+    looks: usize,
+    first: impl Future<Output = A>,
+    second: impl Future<Output = B>,
+) -> (A, B) {
+    *w.log.hold_look.lock().unwrap() = Some(looks);
+    let (mut first, mut second) = (Box::pin(first), Box::pin(second));
+    let done = tokio::select! {
+        biased;
+        done = &mut first => Some(done),
+        () = w.log.holds() => None,
+    };
+    if let Some(done) = done {
+        *w.log.hold_look.lock().unwrap() = None;
+        return (done, second.await);
+    }
+    let early = tokio::time::timeout(Duration::from_millis(30), &mut second).await;
+    w.log.go_on.notify_one();
+    match early {
+        Ok(second) => (first.await, second),
+        Err(_) => tokio::join!(first, second),
+    }
+}
+
+// ---- conferences: the seat of an office ------------------------------------
+
+impl World {
+    /// A room in session that Alice convened for `open`.
+    async fn room(&self, seats: &[&str]) -> Reply<ConferenceId> {
+        let id = self.convene(seats).await?;
+        let start = conference::start(self.ctx(), self.who("alice"), Ok(id.to_string()));
+        Box::pin(start).await?;
+        Ok(id)
+    }
+
+    async fn convene(&self, seats: &[&str]) -> Reply<ConferenceId> {
+        let ask = Ok(from_json(ask(seats)));
+        let made = conference::create(self.ctx(), self.who("alice"), None, ask);
+        Ok(Box::pin(made).await?.id)
+    }
+
+    async fn rsvp(&self, who: &str, id: &ConferenceId, action: Value) -> Reply<()> {
+        let action = Ok(from_json(action));
+        let done = conference::rsvp(self.ctx(), self.who(who), Ok(id.to_string()), action);
+        Box::pin(done).await?;
+        Ok(())
+    }
+
+    async fn attend(&self, who: &str, id: &ConferenceId, seat: &str, as_: &str) -> Reply<()> {
+        let attend = json!({"action": "attend", "target": seat, "participant": as_});
+        self.rsvp(who, id, attend).await
+    }
+
+    /// Approve for `seat` and return the room's state.
+    async fn approve(&self, who: &str, id: &ConferenceId, seat: &str, as_: &str) -> Reply<Value> {
+        let approve = from_json(json!({"stance": "approve", "target": seat, "from": as_}));
+        let done = conference::signoff(self.ctx(), self.who(who), Ok(id.to_string()), Ok(approve));
+        let room = serde_json::to_value(Box::pin(done).await?).unwrap();
+        Ok(room["state"].clone())
+    }
+
+    /// The decision the room left in `open`.
+    async fn decided(&self, id: &ConferenceId) -> Result<Option<String>> {
+        let decided = |e: &Event| {
+            e.kind == Kind::Decision && e.meta.get(meta::CONFERENCE_ID) == Some(&json!(id))
+        };
+        let events = self.events("open").await?;
+        Ok(events.into_iter().find(decided).map(|e| e.body))
+    }
+}
+
+fn ask(seats: &[&str]) -> Value {
+    let seats: Vec<_> = seats.iter().map(|seat| json!({"target": seat})).collect();
+    json!({"topic": "Plan", "origin": "open", "seats": seats})
+}
+
+const CHAIR: &str = "open::chair";
+const SCOUT: &str = "senator::scout";
+
+fn status(refused: Reply<impl Sized>) -> Option<u16> {
+    refused.err().map(|failure| failure.status())
+}
+
+#[tokio::test]
+async fn a_seat_in_another_senate_is_refused() {
+    on_both(async |w| {
+        w.chair("open", "scout").await?;
+        for seat in [
+            "/elsewhere::open::chair",
+            "/elsewhere::open::senator::scout",
+        ] {
+            assert_eq!(status(w.convene(&[seat]).await), Some(400), "{seat}");
+            let key = ConferenceCreateKey::new("key")?;
+            let ask = from_json(ask(&[seat]));
+            let made = conference::create_by_key(w.ctx(), w.who("alice"), None, key, ask);
+            assert_eq!(status(Box::pin(made).await), Some(400), "{seat}");
+        }
+        assert!(w.log.registry("conference:").await?.is_empty());
+
+        // This Senate may be named in full.
+        let ask = ResolveName(sins::api::ResolveQuery {
+            name: CHAIR.parse()?,
+            committee: Some(at("open")),
+        });
+        let found = serde_json::to_value(w.call("alice", ask).await?)?;
+        let full = found["locator"].as_str().unwrap();
+        assert!(full.ends_with("::open::chair") && full.len() > "::open::chair".len());
+        w.convene(&[full]).await?;
+        w.stop().await
+    })
+    .await;
+}
+
+/// The turn does not pass to a local agent whose namesake was meant.
+#[tokio::test]
+async fn a_mention_of_somebody_in_another_senate_is_not_of_a_local_one() {
+    on_both(async |w| {
+        let id = w.room(&[SCOUT, "senator::next"]).await?;
+        w.attend("bob", &id, SCOUT, SCOUT).await?;
+        w.attend("alice", &id, "senator::next", "senator::next")
+            .await?;
+        for (body, theirs) in [
+            ("Ask [/elsewhere::open::senator::scout].", false),
+            ("Ask [open::senator::scout].", true),
+        ] {
+            let post = Ok(from_json(json!({"from": "senator::alice", "body": body})));
+            let post = conference::post_event(w.ctx(), w.who("alice"), Ok(id.to_string()), post);
+            let addressed = Box::pin(post).await?.floor.addressed;
+            assert_eq!(addressed.contains(&SCOUT.parse()?), theirs, "{body}");
+        }
+        w.stop().await
+    })
+    .await;
+}

@@ -333,6 +333,7 @@ fn person_controls_address(roster: &Roster, person: &Name, addr: &Address) -> bo
 
 #[cfg(feature = "host")]
 fn extract_mentions(
+    here: &crate::SenatePath,
     body: &str,
     explicit_to: &[Address],
     seated_agents: &[Address],
@@ -348,7 +349,10 @@ fn extract_mentions(
             if !out.contains(&addr) {
                 out.push(addr);
             }
-        } else if let Mention::Locator(locator) = found.mention {
+        } else if let Mention::Locator(locator) = found.mention
+            // Somebody of that name here is not who was meant.
+            && locator.senate().is_none_or(|senate| here.ends_with(senate))
+        {
             let addr = locator.address().clone();
             if !out.contains(&addr) {
                 out.push(addr);
@@ -503,6 +507,14 @@ impl ServerHub {
         roster: &Roster,
         committees: &[CommitteeId],
     ) -> Result<InvitedSeat, ConferenceError> {
+        if locator
+            .senate()
+            .is_some_and(|senate| !self.senate_path().ends_with(senate))
+        {
+            return Err(ConferenceError::BadRequest(format!(
+                "{locator} is not a seat in this Senate"
+            )));
+        }
         match locator.address() {
             Address::Chair if locator.committee().is_none() => {
                 return Err(ConferenceError::BadRequest(format!(
@@ -1669,7 +1681,12 @@ impl ServerHub {
             .filter(|participant| actor_senator(participant).is_some_and(|s| !roster.is_person(s)))
             .collect();
 
-        let mentioned = extract_mentions(&request.body, &request.to, &seated_agents);
+        let mentioned = extract_mentions(
+            &self.senate_path(),
+            &request.body,
+            &request.to,
+            &seated_agents,
+        );
         let push_targets =
             record
                 .floor
