@@ -127,15 +127,23 @@ async fn walk(seed: u64) -> Result<Vec<String>> {
             open.clear();
         }
     }
+    let complete = last.is_some() && listed(&s).await?.pending.is_empty();
     if armed && store.spent() {
         release(&s, &store).await?;
     }
     store.next(0, Act::Fail, |_| false);
     if let Some(last) = last {
-        for when in ["settled", "restarted"] {
-            let scope = s.set(&last, "clerk", &sets[&last]).await?;
-            if !scope.pending.is_empty() {
-                wrong.push(format!("{when}: pending {:?}", pending(&scope)));
+        for when in ["complete", "settled", "restarted"] {
+            if when == "complete" {
+                // Whatever was still on its way changes nothing any more.
+                if !complete {
+                    continue;
+                }
+            } else {
+                let scope = s.set(&last, "clerk", &sets[&last]).await?;
+                if !scope.pending.is_empty() {
+                    wrong.push(format!("{when}: pending {:?}", pending(&scope)));
+                }
             }
             for on in ALL {
                 let wanted = sets[&last].contains(&on) && !ended.contains(on);
@@ -143,8 +151,10 @@ async fn walk(seed: u64) -> Result<Vec<String>> {
                     wrong.push(format!("{when}: {on} should be {wanted}"));
                 }
             }
-            s.stop().await?;
-            s = Senate::open(store.clone(), "alice").await?;
+            if when != "complete" {
+                s.stop().await?;
+                s = Senate::open(store.clone(), "alice").await?;
+            }
         }
     }
     s.stop().await?;
