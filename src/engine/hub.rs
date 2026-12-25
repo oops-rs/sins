@@ -810,6 +810,7 @@ impl ServerHub {
                 }
             },
         };
+        let _seats = self.seat_lock(&committee).await;
         let aliases = self.aliases.clone().write_owned().await;
         let roster = self.seats.snapshot();
         if (runs_it && roster.may_act_as(person, primary).is_err())
@@ -850,6 +851,12 @@ impl ServerHub {
         if roster.resolve(alias.as_str()).is_some() {
             return Err(HubError::Rejected(format!(
                 "{alias} is what a person in this Senate is called; choose another alias"
+            )));
+        }
+        let bots = self.external_bot_seats(&committee).await?;
+        if bots.by_alias(alias.as_str(), chrono::Utc::now()).is_some() {
+            return Err(HubError::Rejected(format!(
+                "alias `{alias}` already names an external bot on `{committee}`"
             )));
         }
         let mut next = aliases.clone();
@@ -2361,6 +2368,7 @@ impl ServerHub {
                 "only a Senate owner (or Speaker in person) or a committee owner may change the external bot seats of `{committee}`; {by} is not"
             )));
         }
+        let _seats = self.seat_lock(committee).await;
         // The writer verifies existing IDs against the original operation.
         // Alias availability and quota apply only to a new registration.
         if let crate::ExternalBotSeatChange::Register(seat) = &change

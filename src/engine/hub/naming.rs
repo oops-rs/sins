@@ -107,8 +107,13 @@ impl ServerHub {
             return Ok(());
         };
         let children = self.children();
+        let (bots, now) = (
+            self.external_bot_seats(committee).await?,
+            chrono::Utc::now(),
+        );
         let Some(alias) = candidate(&base, &roster, |name| {
             aliases.get(committee, name).is_some()
+                || bots.by_alias(name.as_str(), now).is_some()
                 || children
                     .iter()
                     .flat_map(|c| &c.seats)

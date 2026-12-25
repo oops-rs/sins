@@ -728,6 +728,119 @@ async fn a_mention_of_somebody_in_another_senate_is_not_of_a_local_one() {
 
 // ---- names and seats on a committee ----------------------------------------
 
+fn bot(id: &str, alias: &str) -> SetBotSeat {
+    let change = json!({
+        "change": {"action": "register", "platform": "feishu", "bot_id": id,
+            "alias": alias, "duty": "answers questions", "registered_by": "alice"},
+        "id": EventId::new(),
+    });
+    SetBotSeat(at("open"), from_json(change))
+}
+
+fn alias(committee: &str, alias: &str) -> AssignAlias {
+    let request = SetAlias {
+        alias: seat(alias),
+        initial: false,
+        committee: Some(at(committee)),
+        acted_by: None,
+    };
+    AssignAlias(seat(SESSION), request)
+}
+
+/// The other order is refused too: a bot may not take an alias an agent has.
+#[tokio::test]
+async fn an_agent_does_not_take_a_seated_bots_alias() {
+    on_both(async |w| {
+        w.call("bob", alias("open", "first")).await?;
+        assert!(w.call("alice", bot("b1", "first")).await.is_err());
+        w.call("alice", bot("b2", "helper")).await?;
+        assert!(w.call("bob", alias("open", "helper")).await.is_err());
+        // The bot's person can still renew its seat under that name.
+        w.call("alice", bot("b2", "helper")).await?;
+        // The name is the bot's on its own committee only, and until it
+        // leaves.
+        w.call("bob", alias("ios", "helper")).await?;
+        let leave = json!({
+            "change": {"action": "unseat", "platform": "feishu", "bot_id": "b2", "by": "alice"},
+            "id": EventId::new(),
+        });
+        w.call("alice", SetBotSeat(at("open"), from_json(leave)))
+            .await?;
+        w.call("bob", alias("open", "helper")).await?;
+        w.stop().await
+    })
+    .await;
+}
+
+/// Nor does the server give it to a session that has no name yet.
+#[tokio::test]
+async fn a_default_name_is_not_a_seated_bots() {
+    on_both(async |w| {
+        w.call("alice", bot("b1", "helper")).await?;
+        w.policy("open", json!({"default_alias_template": "helper"}))
+            .await?;
+        w.beat("open", SESSION, "bob").await?;
+        let aliases = w.call("bob", ListCommitteeAliases).await?;
+        let given = aliases.alias_of(&at("open"), &seat(SESSION));
+        assert_eq!(given, Some(&seat("helper-2")));
+        w.stop().await
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn bots_registered_at_once_share_no_name_and_no_place() {
+    on_both(async |w| {
+        w.policy("open", json!({"max_seats_per_owner": 2})).await?;
+        let seats = async || -> Result<usize> {
+            Ok(w.call("alice", ListBotSeats(at("open"))).await?.seats.len())
+        };
+        let twins = [bot("t1", "twin"), bot("t2", "twin")];
+        futures::future::join_all(twins.map(|bot| w.call("alice", bot))).await;
+        assert_eq!(seats().await?, 1, "one name for two");
+        let more = [1, 2, 3].map(|n| bot(&format!("m{n}"), &format!("more-{n}")));
+        futures::future::join_all(more.map(|bot| w.call("alice", bot))).await;
+        assert_eq!(seats().await?, 2, "over the limit");
+        w.stop().await
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_agent_and_a_bot_do_not_get_one_name_at_once() {
+    on_both(async |w| {
+        for looks in 0..8 {
+            let name = format!("name-{looks}");
+            let register = w.call("alice", bot(&name, &name));
+            let (bot, agent) =
+                between_looks(&w, looks, register, w.call("bob", alias("open", &name))).await;
+            assert!(bot.is_ok() != agent.is_ok(), "{looks}: {bot:?} {agent:?}");
+        }
+        w.stop().await
+    })
+    .await;
+}
+
+/// An agent takes a name while a bot's registration under it is stored.
+#[tokio::test]
+async fn a_bot_whose_caller_left_keeps_its_name() {
+    on_both(async |w| {
+        w.log.hold(|e| e.meta.contains_key(meta::EXTERNAL_BOT_SEAT));
+        let register = w.call("alice", bot("b1", "helper"));
+        let taken = overtaken(
+            &w,
+            First::Leaves,
+            true,
+            register,
+            w.call("bob", alias("open", "helper")),
+        )
+        .await;
+        assert!(taken.is_err(), "the bot has that name");
+        w.stop().await
+    })
+    .await;
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Way {
     Join,
