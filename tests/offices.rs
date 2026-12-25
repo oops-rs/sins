@@ -975,3 +975,128 @@ async fn one_duty_is_not_given_twice_at_once() {
     })
     .await;
 }
+
+// ---- standing orders -------------------------------------------------------
+
+impl World {
+    /// A proposal of the order `sweep` with this prompt.
+    async fn propose(&self, prompt: &str) -> Reply<Event> {
+        let payload = json!({
+            "v": 1, "title": "t", "resolution": "r",
+            "effect": {"kind": "standing_order", "spec": {
+                "name": "sweep", "title": "t", "prompt": prompt,
+                "scope": {"kind": "advisory"}, "schedule": {"cron": "0 0 1 1 *"},
+            }},
+        });
+        let asked = event("ios", Kind::Note, "next", "please");
+        self.say(asked.with_meta(meta::PROPOSAL, payload)).await
+    }
+
+    async fn accept(&self, asked: &Event) -> Reply<()> {
+        let approve = ResolveProposalRequest {
+            action: ProposalAction::Approve,
+            expected_revision: asked.id.clone(),
+        };
+        self.call("alice", ResolveProposal(at("ios"), asked.seq, approve))
+            .await?;
+        Ok(())
+    }
+
+    /// Change the order's state, through the embedded administration or as a
+    /// client does.
+    async fn order(&self, embedded: bool, change: OrderStateChange) -> Result<StandingOrderRecord> {
+        let (ios, sweep) = (at("ios"), name("sweep"));
+        if embedded {
+            let alice = name("alice");
+            let done = self.admin.put_order_state(&alice, &ios, &sweep, change);
+            return Ok(Box::pin(done).await?);
+        }
+        let (path, body) = (
+            ("ios".into(), "sweep".into()),
+            PutOrderStateRequest { change },
+        );
+        let done = orders::put_state(self.ctx(), self.who("alice"), None, Ok(path), Ok(body));
+        Ok(Box::pin(done).await?)
+    }
+
+    /// Every revision and state of the order, as stored.
+    async fn stored_orders(&self) -> Result<Vec<(u64, String)>> {
+        let events = self.events("ios").await?;
+        let orders = events.iter().filter_map(StandingOrderRecord::of);
+        Ok(orders
+            .map(|o| (o.revision, format!("{:?}", o.spec.state)))
+            .collect())
+    }
+}
+
+fn an_order(event: &NewEvent) -> bool {
+    event.meta.contains_key(meta::STANDING_ORDER)
+}
+
+fn states(expected: &[(u64, &str)]) -> Vec<(u64, String)> {
+    let owned = |(revision, state): &(u64, &str)| (*revision, (*state).to_owned());
+    expected.iter().map(owned).collect()
+}
+
+async fn a_revoked_order_stays_revoked(w: World, ends: First) -> Result {
+    let asked = w.propose("look").await?;
+    w.accept(&asked).await?;
+    for (n, embedded) in [true, false].into_iter().enumerate() {
+        if n > 0 {
+            // Only a new proposal brings it back.
+            w.accept(&w.propose("look again").await?).await?;
+        }
+        w.log.hold(an_order);
+        let revoke = w.order(embedded, OrderStateChange::Revoke);
+        let pause = w.order(embedded, OrderStateChange::Pause);
+        let paused = overtaken(&w, ends, false, revoke, pause).await;
+        assert!(paused.is_err(), "embedded: {embedded}");
+        assert!(w.order(embedded, OrderStateChange::Resume).await.is_err());
+    }
+    let expected = [(1, "Active"), (1, "Revoked"), (2, "Active"), (2, "Revoked")];
+    assert_eq!(w.stored_orders().await?, states(&expected));
+    w.stop().await
+}
+
+#[tokio::test]
+async fn a_revoked_order_stays_revoked_when_its_caller_left() {
+    on_both(async |w| a_revoked_order_stays_revoked(w, First::Leaves).await).await;
+}
+
+/// In memory alone: the clock is stopped, which a file does not wait for.
+#[tokio::test]
+async fn a_revoked_order_stays_revoked_when_its_call_timed_out() -> Result {
+    let w = World::new(false).await?;
+    Box::pin(a_revoked_order_stays_revoked(w, First::TimesOut)).await
+}
+
+#[tokio::test]
+async fn two_approvals_give_an_order_two_revisions() {
+    on_both(async |w| {
+        let (one, two) = (w.propose("one").await?, w.propose("two").await?);
+        w.log.hold(an_order);
+        overtaken(&w, First::Leaves, false, w.accept(&one), w.accept(&two)).await?;
+        let expected = states(&[(1, "Active"), (2, "Active")]);
+        assert_eq!(w.stored_orders().await?, expected);
+        w.stop().await
+    })
+    .await;
+}
+
+/// The revocation ends the order as it is stored, not an earlier revision.
+#[tokio::test]
+async fn a_revocation_ends_the_revision_that_was_on_its_way() {
+    on_both(async |w| {
+        w.accept(&w.propose("one").await?).await?;
+        let two = w.propose("two").await?;
+        w.log.hold(an_order);
+        let revoke = w.order(false, OrderStateChange::Revoke);
+        let revoked = overtaken(&w, First::Leaves, false, w.accept(&two), revoke).await?;
+        assert_eq!(revoked.revision, 2);
+        let last = w.admin.orders(&at("ios")).await?;
+        let last = serde_json::to_value(&last)?;
+        assert!(last.to_string().contains("\"revoked\""), "{last}");
+        w.stop().await
+    })
+    .await;
+}
