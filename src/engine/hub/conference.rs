@@ -1479,11 +1479,15 @@ impl ServerHub {
                         }
                         addr
                     }
-                    None => holder.unwrap_or_else(|| {
-                        Address::Senator(
-                            SenatorName::new(person.clone()).expect("person Name is SenatorName"),
-                        )
-                    }),
+                    // The holder can be somebody else by now, such as a new chair.
+                    None => holder
+                        .filter(|holder| person_controls_address(&roster, person, holder))
+                        .unwrap_or_else(|| {
+                            Address::Senator(
+                                SenatorName::new(person.clone())
+                                    .expect("person Name is SenatorName"),
+                            )
+                        }),
                 };
                 record.seats[idx].status = SeatStatus::Seated {
                     participant: senator.clone(),

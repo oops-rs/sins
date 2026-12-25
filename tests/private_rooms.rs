@@ -874,3 +874,37 @@ async fn a_delegation_tells_a_limited_convener_nothing_of_another_committee() {
     })
     .await;
 }
+
+/// Bob's agent held the seat when it chaired `other`. Alice's agent does now.
+#[tokio::test]
+async fn a_delegation_does_not_name_the_new_chair_of_a_private_committee() {
+    on_both(async |w: World| {
+        let chair = async |senator: &str| {
+            let put = sins::engine::procedure::PutChair {
+                committee: at("other"),
+                senator: senator.parse().unwrap(),
+                acted_by: None,
+            };
+            let who = w.who("alice");
+            Box::pin(invoke(&w.h().requests, &who, None, put)).await
+        };
+        chair("scout").await?;
+        let id = w.room("bob", &["other::chair"], json!({})).await?;
+        let attend = json!({"action": "attend", "participant": "senator::scout"});
+        w.rsvp("bob", &id, attend).await?;
+        w.hide("other", true).await?;
+        chair("aide").await?;
+        let delegate = json!({"action": "delegate", "senator": "senator::scout"});
+        w.rsvp("bob", &id, delegate).await?;
+        let said = w.events(id.as_str()).await;
+        assert!(
+            !said.iter().any(|e| e.body.contains("aide")),
+            "{:?}",
+            said.last().unwrap().body
+        );
+        let by = w.record(&id).await["seats"][0]["status"]["delegated_by"].clone();
+        assert_ne!(by, "senator::aide");
+        Ok(())
+    })
+    .await;
+}
