@@ -270,7 +270,7 @@ impl ServerBuilder {
             product_version,
             identity,
         } = self;
-        let mandates = mandates?;
+        let mut mandates = mandates?;
         config.validate_intervals()?;
         // Claim the actual store (which may differ from config.database_url)
         // before any registry reads, migrations or writer recovery.
@@ -309,7 +309,7 @@ impl ServerBuilder {
                 "[delegation] no longer issues budgets; its max_children only caps service runs. Set service_run_limit instead"
             );
         }
-        mandates.validate(
+        mandates.check(
             &roster,
             service_speaker.as_ref(),
             config.effective_service_run_limit(),
@@ -358,7 +358,9 @@ impl ServerBuilder {
         let checked_epoch = check_epoch(&epoch)?;
         let senate_id = registry::organization_id(store.as_ref(), identity).await?;
         if let Some(speaker) = &service_speaker {
-            mandates.bind(store.as_ref(), speaker).await?;
+            mandates
+                .bind(store.as_ref(), speaker, crate::storage::now())
+                .await?;
         }
 
         let (events, _) = broadcast::channel(BROADCAST_CAPACITY);
