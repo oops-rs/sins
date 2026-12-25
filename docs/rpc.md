@@ -75,7 +75,7 @@ All parameters are strings. Request IDs and destination names use 1–128 UTF-8 
 {"jsonrpc":"2.0","id":"a","method":"task.submit","params":{"profile":"task-exchange/1","epoch":"log-A","request_id":"case-19","destination":"review","text":"Review this change."}}
 ```
 
-The result contains only `epoch`, `request_id`, `ticket` and `status`. Default status is `accepted`, meaning a recoverable task root exists. A host can supply a nonblocking, read-only `with_status` projection for `in_progress`, `completed`, `failed` or `unknown`. Completion requires an explicit persisted application decision. An unknown future status decodes as unknown. The adapter does not execute tasks, grant worker authority, or include raw callbacks or artifacts.
+The result contains only `epoch`, `request_id`, `ticket` and `status`. Default status is `accepted`, meaning a recoverable task root exists. A host that builds its own `Dispatcher` can supply a nonblocking, read-only `with_status` projection for `in_progress`, `completed`, `failed` or `unknown`. A dispatch over a [treaty](federation.md) has none and always reports `accepted`. Completion requires an explicit persisted application decision. An unknown future status decodes as unknown. The adapter does not execute tasks, grant worker authority, or include raw callbacks or artifacts.
 
 | Code | Meaning |
 | --- | --- |
