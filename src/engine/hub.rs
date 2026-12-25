@@ -2661,7 +2661,9 @@ impl ServerHub {
         } else {
             Vec::new()
         };
-        let (seat_grants, seated) = if event.kind == Kind::Request && !crate::is_dispatch(event) {
+        let (seat_grants, seated) = if crate::is_dispatch(event) {
+            (Default::default(), self.batch_seats(&event.committee))
+        } else if event.kind == Kind::Request {
             (
                 self.seat_grants(&event.committee).await?,
                 self.committee_agents(&event.committee).await?,
@@ -3394,6 +3396,14 @@ impl ServerHub {
     ) -> Result<Vec<SenatorName>, HubError> {
         let page = self.presence(committee).await?;
         Ok(self.agents_with_presence(committee, &page, &self.roster_now()))
+    }
+
+    /// The agents a batch plan may use on the committee: every agent of this
+    /// Senate that was not removed from it, whether it has connected or not.
+    pub(super) fn batch_seats(&self, committee: &CommitteeId) -> Vec<SenatorName> {
+        let mut agents = self.roster_now().agents();
+        agents.retain(|agent| !self.presence.is_unseated(committee, agent));
+        agents
     }
 
     /// An open stream, and either a heartbeat or the stream's opening within

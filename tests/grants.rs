@@ -7,14 +7,14 @@ use std::sync::Arc;
 use chrono::{Duration, Utc};
 use sins::{
     Address, Admin, Administration, BatchAction, BatchContext, BatchDispatch, BatchPlan,
-    BatchPlanRevocation, BatchRefusal, CommitteeId, DeliveryCheck, Event, EventId, Kind, Name,
-    NewEvent, Principal, RosterConfig, SeatGrant, SeatGrantRevocation, SeatGrantsPage, SeatedAgent,
-    SenatorName, Seq, TriagePayload, TriageVerdict,
-    api::{AppendResponse, Heartbeat},
+    BatchPlanRevocation, BatchRefusal, CommitteeId, CommitteeSeatAction, DeliveryCheck, Event,
+    EventId, Kind, Name, NewEvent, Principal, RosterConfig, SeatGrant, SeatGrantRevocation,
+    SeatGrantsPage, SeatedAgent, SenatorName, Seq, TriagePayload, TriageVerdict,
+    api::{AppendResponse, Heartbeat, SetCommitteeSeat},
     engine::{
         ApiFailure, Server, ServerConfig, TokenConfig, assembly,
         host::{self, procedure::invoke},
-        procedure::{AppendEvent, ListSeatGrants, ReadBatchContext, SendHeartbeat},
+        procedure::{AppendEvent, ListSeatGrants, ReadBatchContext, SendHeartbeat, SetSeat},
     },
     meta,
     storage::{self, LogStore, MemoryStore},
@@ -237,6 +237,26 @@ impl Senate {
         let (plan, event) = plan_for("runner", root);
         self.send(event).await?;
         Ok(plan)
+    }
+
+    async fn seat(&self, agent: &str, action: CommitteeSeatAction) -> Reply<()> {
+        let change = SetCommitteeSeat {
+            id: EventId::new(),
+            senator: seat(agent),
+            action,
+            acted_by: None,
+            duty: None,
+            keep_alias: false,
+        };
+        let who = self.person("alice");
+        Box::pin(invoke(
+            &self.host.requests,
+            &who,
+            None,
+            SetSeat(ios(), change),
+        ))
+        .await?;
+        Ok(())
     }
 
     async fn context(&self, plan_root: Seq, dispatch: Seq) -> BatchContext {
@@ -494,6 +514,34 @@ async fn a_grant_or_revocation_does_not_move_to_another_committee() -> Result {
             s.judge(dispatch(&plan, "b")).await?,
             TriageVerdict::NeedsHuman
         );
+    }
+    Ok(())
+}
+
+/// A plan releases nothing to an agent that was removed from the committee.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_releases_nothing_to_a_removed_seat() -> Result {
+    let (_dir, stores) = stores().await?;
+    for store in stores {
+        let s = Senate::open(store).await?;
+        let plan = s.plan().await?;
+        let early = s.send(dispatch(&plan, "a")).await?;
+        assert_eq!(s.verdict(early.seq).await, TriageVerdict::Agent);
+        s.seat("runner", CommitteeSeatAction::Unseat).await?;
+        assert!(matches!(
+            s.recheck(&plan, &early).await,
+            DeliveryCheck::Refused(BatchRefusal::SeatGone { .. })
+        ));
+        assert_eq!(
+            s.judge(dispatch(&plan, "b")).await?,
+            TriageVerdict::NeedsHuman
+        );
+        s.seat("runner", CommitteeSeatAction::Join).await?;
+        assert!(matches!(
+            s.recheck(&plan, &early).await,
+            DeliveryCheck::Deliver(_)
+        ));
+        assert_eq!(s.judge(dispatch(&plan, "c")).await?, TriageVerdict::Agent);
     }
     Ok(())
 }

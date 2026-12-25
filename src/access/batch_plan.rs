@@ -535,8 +535,8 @@ fn list(addresses: &[Address]) -> String {
 /// - `plan_thread`: the events of the plan's thread (its root and replies);
 ///   only a person's grant ([`BatchPlan::grant_of`]) and a person's
 ///   revocation ([`BatchPlanRevocation::verified`]) in it count.
-/// - `is_seated`: whether a primary seat is seated now; a replaced seat is
-///   not, and its replacement has another name.
+/// - `is_seated`: whether a primary seat is seated on the committee now; a
+///   replaced or removed seat is not, and a replacement has another name.
 /// - `now`: when it is judged. A dispatch written after expiry is refused
 ///   whenever it is judged.
 pub fn authorize_dispatch<'a>(

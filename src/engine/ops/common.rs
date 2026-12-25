@@ -189,7 +189,7 @@ pub async fn batch_context(
         plan_thread: state.hub.thread(&committee, params.plan_root).await?,
         dispatch_thread: state.hub.thread(&committee, params.dispatch).await?,
         people: roster.human_people(),
-        agents: roster.agents(),
+        agents: state.hub.batch_seats(&committee),
     })
 }
 pub(in crate::engine) async fn read_handoff(
