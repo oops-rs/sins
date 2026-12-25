@@ -30,7 +30,7 @@ impl LogStore for SqliteStore {
             return Err(engine_busy());
         };
         let slot = slot.clone().try_lock_owned().map_err(|_| engine_busy())?;
-        let conn = self.conn.clone();
+        let queue = self.queue.clone();
         tokio::task::spawn_blocking(move || {
             let file = slot.as_ref().map(SqliteFile::lock_engine).transpose()?;
             let (release, released) = oneshot::channel();
@@ -41,7 +41,7 @@ impl LogStore for SqliteStore {
             });
             Ok(Some(EngineLease {
                 store: Arc::new(SqliteStore {
-                    conn,
+                    queue,
                     access: Access::Engine(Arc::downgrade(&owner)),
                 }),
                 owner,
@@ -58,22 +58,19 @@ impl LogStore for SqliteStore {
                 "only the original SQLite store can close its connection".into(),
             ));
         }
-        // Aborting a caller cannot stop its spawn_blocking job. Serialize
-        // the final SQLite close with those jobs, even when actors retain
-        // handles. A queued job that acquires the mutex later sees None.
-        let conn = self.conn.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut guard = conn.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(db) = guard.take()
+        // Closing takes its turn: earlier calls finish first, also those
+        // whose caller has gone, and later ones see None, even when actors
+        // retain handles.
+        self.enqueue(|slot| {
+            if let Some(db) = slot.take()
                 && let Err((db, error)) = db.close()
             {
-                *guard = Some(db);
+                *slot = Some(db);
                 return Err(LogError::from(error));
             }
             Ok(())
         })
         .await
-        .map_err(task_failed)?
     }
 
     async fn append(&self, event: NewEvent) -> Result<Appended, LogError> {
@@ -700,6 +697,11 @@ mod tests {
     use super::*;
     use crate::{Address, Kind};
 
+    async fn poll_once<F: Future + Unpin>(call: &mut F) -> std::task::Poll<F::Output> {
+        std::future::poll_fn(|cx| std::task::Poll::Ready(std::pin::Pin::new(&mut *call).poll(cx)))
+            .await
+    }
+
     #[tokio::test]
     async fn registry_slots_only_decode_exact_in_range_keys() -> Result<(), LogError> {
         let dir = tempfile::tempdir()?;
@@ -718,6 +720,36 @@ mod tests {
             db.registry_slots("組_%:", 12).await,
             Err(LogError::Corrupt(_))
         ));
+        Ok(())
+    }
+
+    /// A call whose own task cannot start is run by the next one, here from
+    /// another runtime. If it panics, only its own caller learns of it.
+    #[test]
+    fn a_call_does_not_depend_on_its_own_task() -> Result<(), Box<dyn std::error::Error>> {
+        let next = tokio::runtime::Runtime::new()?;
+        let db = next.block_on(SqliteStore::open(":memory:"))?;
+        let gone = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()?;
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        // The only blocking thread is taken.
+        gone.spawn_blocking(move || held.recv());
+        let mut older = db.put_registry("record", Some("older".into()));
+        let mut broken = Box::pin(db.run(|_| -> Result<(), LogError> { panic!("synthetic") }));
+        gone.block_on(async {
+            assert!(poll_once(&mut older).await.is_pending());
+            assert!(poll_once(&mut broken).await.is_pending());
+        });
+        gone.shutdown_background();
+        next.block_on(async {
+            assert!(!db.insert_registry("record", "newer".into()).await?);
+            assert_eq!(db.registry_value("record").await?, Some("older".into()));
+            drop(release);
+            older.await?;
+            assert!(matches!(broken.await, Err(LogError::Task(_))));
+            Ok::<_, LogError>(())
+        })?;
         Ok(())
     }
 

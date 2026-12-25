@@ -8,7 +8,14 @@
 //! # Blocking calls
 //!
 //! SQLite's API blocks, so every call runs on tokio's blocking pool
-//! ([`tokio::task::spawn_blocking`]) over one connection behind a mutex.
+//! ([`tokio::task::spawn_blocking`]) over one connection.
+//!
+//! Calls take effect one at a time, in the order in which they were made. A
+//! call is made when its future is first polled. From then on it runs, even
+//! when its caller goes away or stops polling, and no call waits for another
+//! caller. Clones and the store of an [`EngineLease`] share this order;
+//! opening the file again gives a store with an order of its own.
+//!
 //! Seq assignment happens in an `IMMEDIATE` transaction, so it stays gapless
 //! and correct even when a second process opens the same file.
 //!
@@ -26,7 +33,9 @@
 
 mod operations;
 
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 use std::{fs, io, path::Path};
 
@@ -36,7 +45,8 @@ use crate::{Appended, CommitteeId, Event, EventId, MirrorRef, NewEvent, SenatorN
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, SubsecRound, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
-use tokio::sync::{OwnedMutexGuard, oneshot};
+use tokio::sync::OwnedMutexGuard;
+use tokio::sync::oneshot::{self, error::TryRecvError};
 
 use crate::storage::error::LogError;
 
@@ -49,8 +59,20 @@ use migration::{MIGRATIONS, migrate, read_version, refuse_foreign};
 /// A [`LogStore`] over one SQLite file.
 #[derive(Clone)]
 pub struct SqliteStore {
-    conn: Arc<Mutex<Option<Connection>>>,
+    queue: Arc<Queue>,
     access: Access,
+}
+
+type Call = Box<dyn FnOnce(&mut Option<Connection>) + Send>;
+
+/// The connection and the calls that wait for it, oldest first.
+struct Queue {
+    conn: Mutex<Option<Connection>>,
+    calls: Mutex<VecDeque<Call>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[derive(Clone)]
@@ -548,7 +570,10 @@ impl SqliteStore {
                 migrate(&mut conn, file.as_deref())?;
             }
             Ok(Self {
-                conn: Arc::new(Mutex::new(Some(conn))),
+                queue: Arc::new(Queue {
+                    conn: Mutex::new(Some(conn)),
+                    calls: Mutex::default(),
+                }),
                 access: Access::Raw(Arc::new(tokio::sync::Mutex::new(primary))),
             })
         })
@@ -588,17 +613,16 @@ impl SqliteStore {
         .map_err(task_failed)?
     }
 
-    /// Run `f` on the blocking pool with the connection.
+    /// Run `f` with the connection when its turn comes.
     async fn run<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Connection) -> Result<T, LogError> + Send + 'static,
     ) -> Result<T, LogError> {
-        let store = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut conn = store.conn.lock().unwrap_or_else(PoisonError::into_inner);
-            // Pin ownership only inside the connection mutex. A cancelled
-            // call may finish, but a queued call cannot inherit its pin.
-            let _owner = match store.access {
+        let access = self.access.clone();
+        self.enqueue(move |conn| {
+            // Pin ownership only while the call runs. A cancelled call may
+            // finish, but a queued call cannot inherit its pin.
+            let _owner = match access {
                 Access::Raw(_) => None,
                 Access::Engine(owner) => Some(
                     owner
@@ -609,6 +633,45 @@ impl SqliteStore {
             f(conn
                 .as_mut()
                 .ok_or_else(|| LogError::Invalid("SQLite store closed".into()))?)
+        })
+        .await
+    }
+
+    /// Put `f` at the end of the queue, then work through the queue on the
+    /// blocking pool until `f` has run.
+    ///
+    /// The place in the queue belongs to the call, not to its caller or to
+    /// its task. A lock handed from caller to caller would stop every call
+    /// once it reaches a future that nobody polls. A task may start late, or
+    /// never when its runtime shuts down; the next call then runs `f` first.
+    async fn enqueue<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Option<Connection>) -> Result<T, LogError> + Send + 'static,
+    ) -> Result<T, LogError> {
+        let (answer, mut answered) = oneshot::channel();
+        lock(&self.queue.calls).push_back(Box::new(move |conn| {
+            let _ = answer.send(f(conn));
+        }));
+        let queue = self.queue.clone();
+        tokio::task::spawn_blocking(move || {
+            loop {
+                // Look for the answer and take the next call only with the
+                // connection in hand. Otherwise a later call could overtake.
+                let mut conn = lock(&queue.conn);
+                match answered.try_recv() {
+                    Ok(result) => return result,
+                    Err(TryRecvError::Closed) => {
+                        return Err(LogError::Task("SQLite call panicked".into()));
+                    }
+                    Err(TryRecvError::Empty) => {}
+                }
+                let call = lock(&queue.calls).pop_front();
+                if let Some(call) = call {
+                    // This may be another caller's. Its panic drops its answer,
+                    // which tells that caller, and must not end this task.
+                    let _ = catch_unwind(AssertUnwindSafe(|| call(&mut conn)));
+                }
+            }
         })
         .await
         .map_err(task_failed)?
