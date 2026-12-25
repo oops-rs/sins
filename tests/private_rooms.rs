@@ -360,3 +360,191 @@ async fn a_keyed_retry_still_answers_when_a_linked_committee_became_private() {
     })
     .await;
 }
+
+// ---- Rooms that already exist -----------------------------------------------
+
+/// A link, an origin and a seat that were fine when the room was convened.
+#[tokio::test]
+async fn an_adjournment_writes_nothing_to_a_committee_that_became_private() {
+    on_both(async |w: World| {
+        for committee in ["other", "third"] {
+            w.say("alice", note(committee, "alice", "a thread")).await?;
+        }
+        let seats = [SCOUT, "third::senator::bob"];
+        let mut more = links("other");
+        more["origin"] = json!("other");
+        let id = w.room("bob", &seats, more).await?;
+        let before = w.written_to("third").await.len();
+        w.hide("other", true).await?;
+        w.hide("third", true).await?;
+
+        let end = json!({"record_decision": true});
+        let done = w.adjourn("bob", &id, end).await?;
+        assert_eq!(done["state"], "adjourned");
+        assert_eq!(done["decision_record"], Value::Null);
+        let missing = |committee: &str| {
+            (
+                committee.to_owned(),
+                format!("unknown committee {committee}"),
+            )
+        };
+        let mut refused = unrecorded(&done);
+        refused.sort();
+        let all = [missing("other"), missing("other"), missing("third")];
+        assert_eq!(refused, all);
+        // The committees that may take the report have it.
+        let has_report = |events: Vec<Event>| {
+            let mut events = events.into_iter();
+            events.any(|e| e.meta.contains_key(meta::CONFERENCE_REPORT))
+        };
+        assert!(has_report(w.events(id.as_str()).await));
+        assert!(has_report(w.written_to("open").await));
+
+        // Asking again changes nothing while they are private.
+        w.adjourn("bob", &id, json!({})).await?;
+        assert_eq!(w.written_to("other").await.len(), 0);
+        assert_eq!(w.written_to("third").await.len(), before);
+
+        // Once they are public it writes each record.
+        w.hide("other", false).await?;
+        w.hide("third", false).await?;
+        let done = w.adjourn("bob", &id, json!({})).await?;
+        assert_eq!(unrecorded(&done), []);
+        // The decision, its memory point and the report in the thread.
+        assert_eq!(w.written_to("other").await.len(), 3);
+        assert_eq!(w.written_to("third").await.len(), before + 1);
+        Ok(())
+    })
+    .await;
+}
+
+/// Earlier versions took any link and, without a key, any origin.
+#[tokio::test]
+async fn a_room_from_an_earlier_version_adjourns_without_its_forbidden_records() {
+    on_both(async |w: World| {
+        let payroll = w.events("payroll").await.len();
+        let mut reasons = Vec::new();
+        for committee in ["payroll", "nowhere"] {
+            let id = w.room("bob", &[SCOUT], json!({})).await?;
+            let mut old = links(committee);
+            old["origin"] = json!(committee);
+            w.stored_as(&id, old).await?;
+            let end = json!({"record_decision": true});
+            let done = w.adjourn("bob", &id, end).await?;
+            assert_eq!(done["state"], "adjourned");
+            let refused = unrecorded(&done);
+            assert_eq!(refused.len(), 2, "{refused:?}");
+            let reason = |(_, why): (String, String)| why.replace(committee, "it");
+            reasons.push(refused.into_iter().map(reason).collect::<Vec<_>>());
+        }
+        assert_eq!(reasons[0], reasons[1]);
+
+        // Another room is not a committee.
+        let room = w.room("alice", &["open::senator::aide"], json!({})).await?;
+        let before = w.events(room.as_str()).await.len();
+        let id = w.room("bob", &[SCOUT], json!({})).await?;
+        w.stored_as(&id, links(room.as_str())).await?;
+        let done = w.adjourn("bob", &id, json!({})).await?;
+        assert_eq!(unrecorded(&done).len(), 1);
+        assert_eq!(w.events(room.as_str()).await.len(), before);
+
+        // Carol's room, from before her scope was looked at.
+        let seat = "open::senator::clerk";
+        let id = w.room("carol", &[seat], json!({})).await?;
+        let mut old = links("other");
+        old["origin"] = json!("other");
+        w.stored_as(&id, old).await?;
+        let end = json!({"record_decision": true});
+        let done = w.adjourn("carol", &id, end).await?;
+        assert_eq!(done["state"], "adjourned");
+        assert_eq!(unrecorded(&done).len(), 2);
+
+        assert_eq!(w.events("payroll").await.len(), payroll);
+        assert_eq!(w.written_to("other").await.len(), 0);
+        assert_eq!(w.events("nowhere").await.len(), 0);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_server_that_finishes_a_closing_writes_nothing_to_a_private_committee() {
+    on_both(async |mut w: World| {
+        let payroll = w.events("payroll").await.len();
+
+        // Every seat approved, and the room was not adjourned yet.
+        let approved = w.room("bob", &[SCOUT], links("open")).await?;
+        let attend = json!({"action": "attend", "participant": "senator::scout"});
+        w.rsvp("bob", &approved, attend).await?;
+        let mut seats = w.record(&approved).await["seats"].clone();
+        seats[0]["signoffs"] = json!([{
+            "stance": "approve", "by": "senator::scout", "updated_at": chrono::Utc::now()
+        }]);
+        let old = json!({"origin": "payroll", "seats": seats});
+        w.stored_as(&approved, old).await?;
+
+        // Adjourned, with the report for the linked thread still owed.
+        let owing = w.room("bob", &[SCOUT], json!({})).await?;
+        w.adjourn("bob", &owing, json!({})).await?;
+        let report = NewEvent::new(at("payroll"), Kind::Note, Address::Speaker, "PLANTED")
+            .in_thread(Seq(1))
+            .with_meta(meta::CONFERENCE_ID, json!(owing))
+            .with_meta(meta::CONFERENCE_REPORT, json!({}));
+        let old = json!({"publications": [report]});
+        w.stored_as(&owing, old).await?;
+
+        w.restart().await?;
+        for (id, refused) in [(&approved, 1), (&owing, 1)] {
+            let record = w.record(id).await;
+            assert_eq!(record["state"], "adjourned");
+            assert_eq!(record.get("publications"), None, "still owed");
+            assert_eq!(record["refused"].as_array().unwrap().len(), refused);
+        }
+        assert_eq!(w.events("payroll").await.len(), payroll);
+        // The approved room's report in the thread it may write to.
+        let open = w.written_to("open").await;
+        assert!(open.iter().any(|e| e.thread == Some(Seq(1))));
+        Ok(())
+    })
+    .await;
+}
+
+/// A record that was written while the committee was public is not reported
+/// as missing because its answer was lost.
+#[tokio::test]
+async fn a_record_written_before_its_committee_became_private_counts_as_written() {
+    on_both(async |mut w: World| {
+        let id = w.room("bob", &[SCOUT], links("other")).await?;
+        w.adjourn("bob", &id, json!({})).await?;
+        let stored = w.written_to("other").await.remove(0);
+        let mut owed = NewEvent::new(at("other"), Kind::Note, Address::Speaker, &*stored.body)
+            .with_id(stored.id.clone())
+            .in_thread(Seq(1));
+        owed.meta = stored.meta.clone();
+        w.stored_as(&id, json!({"publications": [owed]})).await?;
+        w.hide("other", true).await?;
+        w.restart().await?;
+        let record = w.record(&id).await;
+        assert_eq!(record.get("publications"), None);
+        assert_eq!(record.get("refused"), None);
+        assert_eq!(w.written_to("other").await.len(), 1);
+
+        // A decision is written with its memory point. The point was not.
+        let id = w.room("bob", &[SCOUT], json!({})).await?;
+        w.adjourn("bob", &id, json!({})).await?;
+        let mut decision = note("third", "bob", "agreed")
+            .with_meta(meta::CONFERENCE_ID, json!(id))
+            .with_meta(meta::CONFERENCE_DECISION, json!({}));
+        decision.kind = Kind::Decision;
+        w.hide("third", true).await?;
+        w.log.append(decision.clone()).await?;
+        w.stored_as(&id, json!({"publications": [decision]}))
+            .await?;
+        w.restart().await?;
+        let record = w.record(&id).await;
+        assert_eq!(record["refused"].as_array().unwrap().len(), 1);
+        assert_eq!(w.written_to("third").await.len(), 1, "no memory point");
+        Ok(())
+    })
+    .await;
+}

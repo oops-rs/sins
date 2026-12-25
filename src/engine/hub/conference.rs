@@ -801,6 +801,36 @@ impl ServerHub {
         Ok(InviteDelivery::Written)
     }
 
+    /// Whether the convener's person is limited to other committees than this
+    /// one. A room of an earlier version can name one all the same. A person
+    /// who left the roster has no limit to apply.
+    fn outside_scope(&self, record: &ConferenceRecord, committee: &CommitteeId) -> bool {
+        let roster = self.roster_now();
+        actor_senator(&record.convener).is_some_and(|convener| {
+            let person = roster.owner_of(convener).unwrap_or(convener.name());
+            roster.principal(person).is_some() && !roster.can_read_committee(person, committee)
+        })
+    }
+
+    /// Why the room may not write to `committee` now, if it may not. To a
+    /// room a private committee is one that does not exist, and so is
+    /// another room.
+    async fn out_of_reach(
+        &self,
+        record: &ConferenceRecord,
+        committee: &CommitteeId,
+    ) -> Result<Option<String>, HubError> {
+        if crate::is_conference_stream(committee)
+            || !self.committee_exists(committee).await?
+            || self.is_committee_private(committee).await?
+        {
+            return Ok(Some(format!("unknown committee {committee}")));
+        }
+        Ok(self
+            .outside_scope(record, committee)
+            .then(|| format!("the convener may not use committee {committee}")))
+    }
+
     fn mark_invited(&self, record: &mut ConferenceRecord, idx: usize) {
         record.invited_indices.insert(idx);
         if matches!(record.seats[idx].status, SeatStatus::Absent) {

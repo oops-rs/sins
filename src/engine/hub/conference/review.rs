@@ -7,7 +7,7 @@ use crate::{Address, Kind, Locale, Name, NewEvent, Roster, SenatorName, meta};
 use chrono::{DateTime, Utc};
 use serde_json::json;
 
-use super::{ConferenceError, ConferenceRecord, Refused, ServerHub};
+use super::{ConferenceError, ConferenceRecord, Refused, ServerHub, log_error};
 use crate::HubError;
 use crate::engine::auth::{admit, consequence};
 use crate::engine::hub::closings::{Outcome, Turn};
@@ -458,11 +458,33 @@ impl ServerHub {
         .await
     }
 
+    /// Append one event a room owes, if the room may still write there. That
+    /// is decided now and not when the room ended, so it also holds for an
+    /// end that an earlier version stored, and for a refused record that a
+    /// person has tried again.
+    async fn settle_within_reach(&self, record: &ConferenceRecord, event: &NewEvent) -> Outcome {
+        if event.committee != record.id.as_committee_id() {
+            let refusal = match self.out_of_reach(record, &event.committee).await {
+                Ok(refusal) => refusal,
+                Err(error) => return Outcome::Unknown(error),
+            };
+            if let Some(reason) = refusal {
+                match self.store.get_by_id(&event.committee, &event.id).await {
+                    Ok(None) => return Outcome::Refused(reason),
+                    // Written while it was allowed, and the answer was lost.
+                    Ok(Some(_)) => {}
+                    Err(error) => return Outcome::Unknown(log_error(error)),
+                }
+            }
+        }
+        self.settle_owed(event).await
+    }
+
     /// Append the events a room owes to one committee, in their order.
     async fn settle_log(&self, record: &ConferenceRecord, events: Vec<&NewEvent>) -> LogPass {
         let mut pass = LogPass::default();
         for event in events {
-            let mut outcome = self.settle_owed(event).await;
+            let mut outcome = self.settle_within_reach(record, event).await;
             // A decision record counts as written with its memory point.
             // Both have fixed IDs, so writing them again stores nothing new.
             if let Outcome::Stored(stored) = &outcome
@@ -490,7 +512,7 @@ impl ServerHub {
                 .with_meta(meta::CONFERENCE_ID, json!(record.id))
                 .with_meta(meta::CONFERENCE_DECISION, details.clone());
                 let record_seq = stored.seq;
-                outcome = self.settle_owed(&point).await;
+                outcome = self.settle_within_reach(record, &point).await;
                 if let Outcome::Stored(indexed) = &outcome {
                     pass.decision = Some(crate::conference::DecisionReference {
                         committee: event.committee.clone(),
