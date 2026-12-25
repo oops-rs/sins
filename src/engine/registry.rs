@@ -14,6 +14,7 @@
 //! | `secretary-scope:<secretary>` | a [`ScopeRecord`]: the latest change of the committees it covers |
 //! | `child:<name>` | a [`ChildSenate`] |
 //! | `note:<key>` | `true`: a start note already said once |
+//! | `host:<name>:<key>` | a host's own checkpoint; the kernel keeps nothing under `host:` |
 //! | `committee-aliases` | `{"<committee>": {"<alias>": "<agent>"}}` ([`CommitteeAliases`]) |
 //! | `senator-aliases` | `{"<alias>": "<agent>"}`: the Senate-wide aliases of before, until migrated |
 //!
@@ -76,6 +77,8 @@ pub(crate) const EXECUTION_PROXIES: &str = "execution-proxies:";
 const SECRETARY_TEAM: &str = "secretary-team:";
 pub(crate) const CHILD: &str = "child:";
 pub(crate) const NOTE: &str = "note:";
+/// Left to hosts: no key of the kernel may start with it.
+pub(crate) const HOST: &str = "host:";
 pub(crate) const APPEND_RECEIPT: &str = "append-receipt:";
 const INTELLIGENT_GRANT: &str = "intelligent-grant:";
 const APPOINTED_AUTHORITY: &str = "appointed-authority";

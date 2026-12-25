@@ -252,6 +252,20 @@ pub use engine::{
 #[cfg(feature = "rpc")]
 pub use engine::procedure::rpc;
 
+/// Compiles the examples in the guides with the documentation tests.
+#[cfg(doctest)]
+mod guides {
+    #[cfg(feature = "memory")]
+    #[doc = include_str!("../README.md")]
+    mod readme {}
+    #[cfg(feature = "rpc")]
+    #[doc = include_str!("../docs/rpc.md")]
+    mod rpc {}
+    #[cfg(feature = "federation")]
+    #[doc = include_str!("../docs/federation.md")]
+    mod federation {}
+}
+
 /// What every rendered text is held to in this crate's tests.
 #[cfg(test)]
 pub(crate) mod testing {

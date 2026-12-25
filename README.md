@@ -45,7 +45,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The default store is private memory. No network listener, config file, workspace discovery, secret store, or administrative grant is required. Use `.person("alice", &alice)` to add a human. Each generated credential stays with its caller. The builder keeps a digest and never saves the token. Register fresh credentials on restart or use your own credential source. Use the advanced builder for a live identity provider or in-place revocation.
 
-`join_as_chair` explicitly announces a new agent session at cursor zero and then requests chair appointment. Each operation checks authority. An unsuccessful appointment leaves the heartbeat in place. Use the lower-level presence procedure to resume an existing session with its own cursor.
+`join_as_chair` explicitly announces a new agent session at cursor zero and then names that agent as chair. Each operation checks authority. If naming the chair fails, the heartbeat stays in place. Use the lower-level presence procedure to resume an existing session with its own cursor.
+
+A chair named this way coordinates its committee. It has no authority to assign work. What it asks of other agents waits for approval like any other request, and an agent run by a service cannot send such a request at all. A service lets its chair hand out work with [`delegable_mandate`](#delegating-from-a-chair).
+
+An [appointed chair](docs/architecture.md#appointed-chairs) may assign work without an approval for each piece. Only a trusted host can have one: `engine::assembly::launch` returns the `Admin` that switches the rule on and the identity of the person at the machine who appoints. A Senate opened with `convene()` cannot appoint a chair, and neither can a service that is Speaker.
 
 ### Ownership
 
@@ -65,7 +69,7 @@ On macOS, put private state under the application's Application Support director
 
 The standalone application in `verification/standalone` uses only SINS and Tokio. From the source directory run `cargo run --locked --manifest-path verification/standalone/Cargo.toml`. Its service counts synthetic iOS reports and confirms the same slot cannot run twice. With a fixed grant, add the executor to the builder before starting.
 
-```rust
+```rust,ignore
 let id = grant.id.clone();
 let senate = charter.service_executor(grant, |work| async move {
     count_local_reports(work.id).await
@@ -116,7 +120,7 @@ independent host admission.
 
 Use `Senate::charter(name)` for routine startup. The advanced `Kernel::builder(config, store)` entry point remains available for custom storage and authentication. Ordinary governance actions use credentials and roster policy. Only trusted administrative maintenance requires an explicit startup grant.
 
-```rust
+```rust,ignore
 use sins::prelude::*;
 
 let (kernel, admin) = Kernel::builder(config, store)
@@ -129,11 +133,13 @@ kernel.adjourn().await?;
 
 `Governance` allows typed seat, roster, agenda and decision updates. `Services` allows trusted event production, mirroring, cursors and service checkpoints. Both have broad internal reads. A trusted host can request `ServicesAndGovernance`, then hand out reduced grants via `restrict`. That operation cannot widen the original grant. Clients, observers and request contexts cannot create administrators.
 
+Keep a host's own checkpoints under `host:<name>:<key>` with `Admin::save_checkpoint`, where `<name>` is the component they belong to. SINS never uses a key that starts with `host:`. A checkpoint is private data beside the log. It is no event and gives no authority.
+
 ## Mandate registry
 
 A Senate may host several preauthorized operations. Select each policy by its stable ID and bind it to one explicitly allowed committee and chair. Callbacks are supplied by the embedding application. One Chair may have multiple operations. For example, the owner can authorize both repair and review on iOS and a separate repair workflow on Android.
 
-```rust
+```rust,ignore
 let senate = Senate::charter("isentinel")
     .service("ci", &ci)
     .appoint_speaker("ci")
@@ -151,7 +157,7 @@ for entry in senate.mandates().iter() {
 }
 ```
 
-Each handler above accepts TaskWork. Use service_executor for fixed ServiceWork handlers. Both forms may coexist under different IDs. For a complete SQLite example see [the registry integration test](https://github.com/oops-rs/sins/blob/v0.7.1/verification/embedded/tests/mandate_registry.rs). Registering a mandate neither appoints the chair nor reports participation. The writer checks the live seat, issuer, route and deadline on each admission.
+Each handler above accepts TaskWork. Use service_executor for fixed ServiceWork handlers. Both forms may coexist under different IDs. For a complete SQLite example see [the registry integration test](https://github.com/oops-rs/sins/blob/v0.7.1/verification/embedded/tests/mandate_registry.rs). Registering a mandate neither names the chair nor reports participation. The writer checks the live seat, issuer, route and deadline on each admission.
 
 - The runtime owner can inspect MandateRegistry with len, is_empty, get and iter. Registration order does not affect selection. The view omits prompts and callbacks. Entries describe configured limits, not remaining credits or a live authorization decision.
 - A policy has its own zero-based slots. Slot zero of one policy is independent of slot zero of every other policy. Changing a task's policy requires a distinct submission and an intentional business decision. Never treat an untrusted report's policy ID as a trusted route.
@@ -164,7 +170,7 @@ Each handler above accepts TaskWork. Use service_executor for fixed ServiceWork 
 
 Use `delegable_mandate` to opt a service-owned route into one level of delegation. A regular mandate still cannot delegate. The registered worker set is part of the immutable policy fingerprint, sorted independently of input order. It must consist of distinct, non-desk, service-owned agents other than the chair. The examples below assume a policy for ios and lead, with at least two runs.
 
-```rust
+```rust,ignore
 let senate = Senate::charter("isentinel")
     .service("ci", &ci)
     .appoint_speaker("ci")
@@ -178,7 +184,7 @@ let senate = Senate::charter("isentinel")
 
 The host supplies truthful participation for each seat through the existing session or heartbeat API. The authenticated service acts for the chair. The worker name is a seat assignment and never a bearer credential. Keep the service credential inside the trusted host. Do not forward it to worker code. The application maps the approved name in DelegatedWork.delegation to its handler. No third-party process is spawned by SINS.
 
-```rust
+```rust,ignore
 use sins::procedure::*;
 
 let child = client.invoke(&ci, DelegateTask {
@@ -196,7 +202,7 @@ The policy ID, committee, fixed operation and expiry are inherited from the regi
 
 For a non-scheduled policy the budget covers the whole log. A root and every child each reserve a slot at registration. A four-slot policy with one root has at most three additional slots. Pending, failed, closed and interrupted work do not return slots. A retry must use the original ID, slot, parent and worker. Concurrent assignments cannot spend the same slot twice. Use GetMandateStatus for an advisory view of reserved slots. That read does not reserve a slot.
 
-```rust
+```rust,ignore
 let seq = client.invoke(&ci, RevokeMandate(policy_id.clone())).await?;
 let status = client.invoke(&ci, GetMandateStatus(policy_id)).await?;
 assert_eq!(status.revoked_at, Some(seq));
@@ -210,7 +216,7 @@ See [the autonomous callback and concurrency tests](https://github.com/oops-rs/s
 
 Before submitting a case, durably record its original log epoch, committee, event ID, immutable business revision and, for bound work, the exact policy ID and slot. Save the child's ID separately before delegation. If the host loses the submission reply, recover without repeating a write.
 
-```rust
+```rust,ignore
 use sins::procedure::{ResolveTask, InspectReservation, ReservationState};
 
 let reference = client.invoke(&ci, ResolveTask {
@@ -240,7 +246,7 @@ In the built-in stores, service control events commit together with their append
 
 For a service-owned chair with authorized workers, opt in using a fixed start, an explicit number of periods and the registered policy's end. Plain mandates keep their original lifetime budgets. For example, divide an explicitly approved seven-day interval into seven equal periods.
 
-```rust
+```rust,ignore
 use sins::prelude::*;
 use sins::procedure::Mandate;
 
@@ -272,7 +278,7 @@ A **Task** describes a particular root and its local thread. A **Mandate** ident
 
 Register a task-bound callback with `Charter::mandate(policy, callback)`. The earlier `task_executor` spelling is equivalent. The callback receives a TaskWork with the validated TaskRef and the original ServiceWork. The host should resolve the immutable case from its own store, check its business permissions, and use the execution ID for external idempotency. Keep arbitrary reporter prose outside the mandate.
 
-```rust
+```rust,ignore
 use sins::procedure::*;
 
 let mandate = Mandate { policy_id, slot: 0 };
@@ -306,13 +312,13 @@ Import `sins::procedure` or use the prelude. For example, given a client and a c
 
 A public committee opens on its first accepted event. Use SetVisibility for a private committee. Membership, seat ownership and live participation are separate. Establish chair and worker participation with SendHeartbeat or an agent subscription. Setting a chair or posting a note alone does not establish both participants.
 
-The [independent task example](https://github.com/oops-rs/sins/blob/main/verification/embedded/tests/tasks.rs) demonstrates a request, its approval and a command retry. Use a stable event ID across retries. A request receipt alone never guarantees a valid execution permit. ReadDelegation uses the sequence of the grant or delegated request. ReadDirectory excludes external host cards. ReadFederationMemory searches locally visible records and does not establish a network connection.
+The [independent task example](https://github.com/oops-rs/sins/blob/main/verification/embedded/tests/tasks.rs) demonstrates a request, its approval and a command retry. Use a stable event ID across retries. A request receipt alone never guarantees a valid execution permit. ReadDelegation uses the sequence of the grant or delegated request. `None` means that the work may not start on a permit now. It does not say why, or whether that will change, so do not drop the work on it alone. Work that a person approved directly never has a permit: its approval is on the task that ReadThreads returns. ReadDirectory excludes external host cards. ReadFederationMemory searches locally visible records and does not establish a network connection.
 
 ## Service Speaker
 
 A runtime owner can permit one local Service principal to issue work to a fixed chair in each selected committee. Configure the principal as a Service, explicitly name it as the local Speaker, and register the target agents in the roster before starting. The runtime checks the resolved roster, including recovered registrations. The target agent may be owned by another principal. The route grants no authority to act as that owner.
 
-```rust
+```rust,ignore
 use sins::{Kernel, Name, engine::ServiceSpeakerPolicy, procedure::RequestTask};
 use sins::{Address, EventId};
 
@@ -327,7 +333,7 @@ let kernel = Kernel::builder(config, store)
     .service_speaker(policy)
     .start_embedded().await?;
 
-// After the target joins and is appointed chair, retain this ID for retries.
+// After the target joins and is named chair, retain this ID for retries.
 let request = RequestTask {
     id: EventId::new(),
     committee: ios,
@@ -338,7 +344,7 @@ let request = RequestTask {
 let receipt = kernel.client().invoke(&ci, request.clone()).await?;
 ```
 
-The same builder option is available on the Senate HTTP adapter. No ambient or serialized policy is read. Omit the option on restart to disable dispatch. Revoking the credential or changing the current chair also stops further dispatch. Reappointing the configured agent can restore eligibility. Policy is pinned to the primary name, not to a particular term of office.
+The same builder option is available on the Senate HTTP adapter. No ambient or serialized policy is read. Omit the option on restart to disable dispatch. Revoking the credential or changing the current chair also stops further dispatch. Naming the configured agent as chair again can restore eligibility. Policy is pinned to the primary name, not to a particular term of office.
 
 Only a nonempty local root request with one named recipient is eligible. The engine rejects caller-supplied metadata, provenance, references, forwarding and thread context. It verifies the current office and checks the final recipient, joined seat and committee visibility at the writer. A committed request remains in the append-only log.
 
@@ -348,7 +354,7 @@ The caller selects the office with `Address::Speaker`. The stored event records 
 
 The embedded builder accepts fixed operations for service-owned chairs with distinct policy IDs. The existing Speaker dispatch policy is required. Keep the policy ID, deadline and other terms stable across restarts. This example assumes a configured local service named ci and its registered agent lead.
 
-```rust
+```rust,ignore
 use sins::{EventId, Kernel, Name, CommitteeId, SenatorName};
 use sins::engine::{ServiceExecutionPolicy, ServiceSpeakerPolicy};
 use sins::procedure::RunServiceTask;
@@ -391,6 +397,8 @@ In TOML, that is `service_run_limit = 32`, a top-level key.
 - Raising the ceiling does not refill a policy or change its fingerprint. Lowering it below an installed policy's budget rejects startup. Remove that registration or use a new policy ID for changed terms. A host running an older version may ignore the new key. Before rolling back, verify its registrations against the old limit, especially when disabling execution.
 
 A grant has a maximum lifetime of 90 days. The ID and terms bind on startup. The deadline binds at full precision, so save and pass it unrounded. A new policy must expire in the future. On `Kernel::builder`, a policy that the store already holds with the same terms may stay registered after its deadline: the kernel starts, logs a warning and lists the policy in `mandates().expired()`, and the policy grants nothing. If it had already expired at the start, setting the clock back does not revive it until the next start. A policy that expires while the kernel runs follows the clock, so setting the clock back opens its unused slots again. `Senate::charter` checks deadlines before it opens a store, so omit an expired policy there. The runtime does not inspect the closure's code, enforce an OS sandbox or interrupt a running callback on expiry. Allocate distinct slots for distinct work. Resubmitting a slot returns its status without replaying output, also after the deadline while the policy stays registered. Only the first invocation returns the callback's result. Failed or interrupted work consumes the slot. An unresolved Claimed status can also mean a concurrent call is in progress. Reconcile by work ID before issuing another slot.
+
+The callback runs inside the call. If the call is dropped while the callback runs, for example by a timeout around it or because a client disconnects, the callback stops at its next `await`. The slot stays spent and `Claimed`, and no retry runs it again. Spawn the call as its own task and put the timeout on waiting for that task.
 
 [Working consumer with SQLite, concurrency and restart tests](https://github.com/oops-rs/sins/blob/v0.7.1/verification/embedded/tests/service_execution.rs)
 
@@ -435,7 +443,7 @@ Each module starts in `src/<name>.rs`. Its submodules live in the matching direc
 sins = { version = "0.7" }
 ```
 
-```rust
+```rust,ignore
 use sins::prelude::*;
 
 let committee: CommitteeId = "ios".parse()?;
