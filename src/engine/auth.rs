@@ -236,7 +236,7 @@ impl Proof {
         true
     }
 
-    pub(crate) async fn valid(&self, roster: impl FnOnce() -> crate::Roster) -> bool {
+    pub(crate) async fn valid(&self, roster: impl FnOnce() -> Arc<crate::Roster>) -> bool {
         self.check(roster).await.is_ok()
     }
 
@@ -245,7 +245,7 @@ impl Proof {
     /// [`GRANT_LAPSED`].
     pub(crate) async fn check(
         &self,
-        roster: impl FnOnce() -> crate::Roster,
+        roster: impl FnOnce() -> Arc<crate::Roster>,
     ) -> Result<(), &'static str> {
         // A remote verifier must not hold the serialized writer indefinitely.
         let check = self.verifier.authenticate(&self.token);

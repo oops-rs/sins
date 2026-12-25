@@ -265,7 +265,7 @@ impl Admin {
             let Some(engine) = self.live.as_ref() else {
                 return Ok(Roster::default());
             };
-            engine.roster().await
+            engine.roster().await.map(Arc::unwrap_or_clone)
         })
     }
     pub fn is_agent_connected(
@@ -733,7 +733,7 @@ impl Admin {
         }
         self.live
             .as_ref()
-            .map(|s| s.roster_now())
+            .map(|s| Arc::unwrap_or_clone(s.roster_now()))
             .unwrap_or_default()
     }
     pub fn committees_by_archive(

@@ -1,6 +1,6 @@
 #![cfg(feature = "assembly")]
-//! The work of one call does not grow with committees or finished threads it
-//! does not return. Synthetic identities; in-memory stores.
+//! The work of one call does not grow with committees, agents or finished
+//! threads it does not return. Synthetic identities; in-memory stores.
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
@@ -106,12 +106,20 @@ struct Senate(host::Hosted<(), ()>);
 
 impl Senate {
     async fn open(store: Arc<dyn LogStore>) -> Result<Self> {
+        Self::with(store, 0).await
+    }
+
+    /// With `more` agents that do nothing.
+    async fn with(store: Arc<dyn LogStore>, more: usize) -> Result<Self> {
         let (alice, bob) = (Name::new("alice")?, Name::new("bob")?);
         let roster = RosterConfig {
             principals: vec![Principal::new(alice.clone()), Principal::new(bob.clone())],
             agents: ["lead", "worker", "idle"]
+                .map(str::to_owned)
+                .into_iter()
+                .chain((0..more).map(|i| format!("agent-{i}")))
                 .map(|agent| SeatedAgent::new(agent.parse().unwrap(), alice.clone()))
-                .into(),
+                .collect(),
             speaker: Some("senator::alice".parse()?),
             ..Default::default()
         };
@@ -242,6 +250,19 @@ async fn naming_or_listing_does_not_ask_every_committee() -> Result {
     for (i, what) in ["resolve", "tasks", "discussions"].into_iter().enumerate() {
         assert_level(what, [costs[0][i], costs[1][i]]);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_note_does_not_copy_the_agents_of_the_senate() -> Result {
+    let mut costs = Vec::new();
+    for more in [0, 2000] {
+        let s = Senate::with(Arc::new(MemoryStore::new()), more).await?;
+        let note = || AppendEvent(event("ios", "lead", Kind::Note));
+        costs.push(s.cost(note).await?);
+        s.stop().await?;
+    }
+    assert_level("a note", [costs[0], costs[1]]);
     Ok(())
 }
 

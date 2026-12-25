@@ -678,7 +678,7 @@ impl ServerHub {
         // Keep principal refresh from changing the grantor or delegate
         // between validation, persistence and publication.
         let principals = self.aliases.clone().read_owned().await;
-        let mut check = self.seats.snapshot();
+        let mut check = Roster::clone(&self.seats.snapshot());
         if execution_proxies.is_some() && !check.is_human_person(&principal) {
             return Err(HubError::Rejected(
                 "only a human principal may change execution proxy grants".into(),
@@ -1532,7 +1532,7 @@ impl ServerHub {
     }
 
     /// The roster as it is now, without the async `Admin::roster`.
-    pub fn roster_now(&self) -> Roster {
+    pub fn roster_now(&self) -> Arc<Roster> {
         self.seats.snapshot()
     }
 
@@ -1990,7 +1990,7 @@ impl ServerHub {
                 p.handle
             )));
         }
-        let preview = Seats::new(self.seats.snapshot());
+        let preview = Seats::new(Roster::clone(&self.seats.snapshot()));
         preview
             .replace_principals(principals.clone())
             .map_err(|e| HubError::Rejected(e.to_string()))?;
@@ -3501,7 +3501,7 @@ impl ServerHub {
         Ok(committees)
     }
 
-    pub(super) async fn roster(&self) -> Result<Roster, HubError> {
+    pub(super) async fn roster(&self) -> Result<Arc<Roster>, HubError> {
         Ok(self.seats.snapshot())
     }
 

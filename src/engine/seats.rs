@@ -16,7 +16,7 @@
 //! passes it on).
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use crate::{
     CommitteeId, EventId, Name, Office, Principal, Roster, RosterConfig, RosterError, SenatorName,
@@ -25,9 +25,11 @@ use crate::{
 use tokio::sync::watch;
 
 pub(crate) struct Seats {
-    roster: RwLock<Roster>,
+    /// Shared with those who read it. A change while one of them still holds it
+    /// copies it once.
+    roster: RwLock<Arc<Roster>>,
     /// Serialize personal grants and team changes against writer admission.
-    pub(crate) personal_gate: std::sync::Arc<tokio::sync::RwLock<()>>,
+    pub(crate) personal_gate: Arc<tokio::sync::RwLock<()>>,
     /// Whether chairs may authorize work under an appointment. Changed only
     /// under `personal_gate`, which writers hold while they rely on it.
     appointed_authority: std::sync::atomic::AtomicBool,
@@ -43,7 +45,7 @@ pub(crate) struct Seats {
 #[derive(Default)]
 pub(crate) struct OwedEnds {
     /// People that the committee's delegations were not compared with yet.
-    pub(crate) unchecked: Vec<Roster>,
+    pub(crate) unchecked: Vec<Arc<Roster>>,
     /// Delegations that a change ended, by grant and with the thread of each.
     /// None of them grants anything, whoever the people are by then.
     pub(crate) ended: BTreeMap<EventId, Seq>,
@@ -55,7 +57,7 @@ impl OwedEnds {
     }
 
     /// Have the delegations compared with these people too.
-    pub(crate) fn check(&mut self, people: Roster) {
+    pub(crate) fn check(&mut self, people: Arc<Roster>) {
         if !self.unchecked.contains(&people) {
             self.unchecked.push(people);
         }
@@ -66,7 +68,7 @@ impl Seats {
     pub(crate) fn new(roster: Roster) -> Self {
         Self {
             office: watch::Sender::new(roster.office()),
-            roster: RwLock::new(roster),
+            roster: RwLock::new(Arc::new(roster)),
             personal_gate: Default::default(),
             appointed_authority: Default::default(),
             owed: Default::default(),
@@ -124,7 +126,7 @@ impl Seats {
     }
 
     /// The roster as it is now.
-    pub(crate) fn snapshot(&self) -> Roster {
+    pub(crate) fn snapshot(&self) -> Arc<Roster> {
         self.roster
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -134,8 +136,9 @@ impl Seats {
     /// Change the roster under its lock.
     pub(crate) fn update<R>(&self, change: impl FnOnce(&mut Roster) -> R) -> R {
         let mut roster = self.roster.write().unwrap_or_else(PoisonError::into_inner);
-        let out = change(&mut roster);
-        self.changed(&roster);
+        let roster = Arc::make_mut(&mut roster);
+        let out = change(roster);
+        self.changed(roster);
         out
     }
 
@@ -160,10 +163,11 @@ impl Seats {
     /// Publish an agent after the durable claim.
     pub(crate) fn act_as(&self, person: &Name, senator: &SenatorName) -> Result<bool, RosterError> {
         let mut roster = self.roster.write().unwrap_or_else(PoisonError::into_inner);
+        let roster = Arc::make_mut(&mut roster);
         roster.may_act_as(person, senator)?;
         let new = roster.seat(senator.clone(), person)?;
         if new {
-            self.changed(&roster);
+            self.changed(roster);
         }
         Ok(new)
     }
@@ -173,9 +177,10 @@ impl Seats {
     /// principals come from the store's registry, seated before this).
     pub(crate) fn seat_again(&self, agent: SenatorName) -> Result<bool, RosterError> {
         let mut roster = self.roster.write().unwrap_or_else(PoisonError::into_inner);
+        let roster = Arc::make_mut(&mut roster);
         let new = roster.seat_again(agent)?;
         if new {
-            self.changed(&roster);
+            self.changed(roster);
         }
         Ok(new)
     }
@@ -185,6 +190,7 @@ impl Seats {
     /// their agents for another principal to register.
     pub(crate) fn replace_principals(&self, principals: Vec<Principal>) -> Result<(), RosterError> {
         let mut roster = self.roster.write().unwrap_or_else(PoisonError::into_inner);
+        let roster = Arc::make_mut(&mut roster);
         // The one-principal default for a newly configured Speaker must
         // never transfer an existing Speaker to the last principal left.
         if let Some(speaker) = roster.named_speaker()
@@ -205,7 +211,7 @@ impl Seats {
         }
         config.principals = principals;
         *roster = rebuild(config, roster.built_in().cloned())?;
-        self.changed(&roster);
+        self.changed(roster);
         Ok(())
     }
 }

@@ -198,7 +198,9 @@ async fn a_change_of_the_people_counts_although_it_was_undone_meanwhile() {
         ends.count()
     };
     for (bob, expected) in [(true, 0), (false, 1), (false, 1)] {
-        writer.seats.owed(&ios(), |owed| owed.check(roster(bob)));
+        writer
+            .seats
+            .owed(&ios(), |owed| owed.check(roster(bob).into()));
         writer.ask(CommitteeMsg::RecheckOwners).await.unwrap();
         assert_eq!(ends().await, expected);
     }
