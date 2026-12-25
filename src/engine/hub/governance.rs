@@ -453,6 +453,8 @@ impl ServerHub {
         name: &Name,
         request: PutAgendaRequest,
     ) -> Result<AgendaRecord, GovernanceError> {
+        // Asked after the wait: the actor may lose the committee meanwhile.
+        let _gate = self.governance_gate.lock().await;
         if !self.may_enact_rules(actor, committee).await? {
             return Err(GovernanceError::Forbidden(format!(
                 "{actor} may not set agendas on {committee}"
@@ -473,7 +475,6 @@ impl ServerHub {
             format!("Agenda {name}: {}", record.title),
         )
         .with_meta(meta::AGENDA, record.value());
-        let _gate = self.governance_gate.lock().await;
         let appended = self.commit_server(event).await?;
         AgendaRecord::of(&appended.event)
             .ok_or_else(|| GovernanceError::BadRequest("the agenda did not read back".into()))

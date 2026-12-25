@@ -1100,3 +1100,54 @@ async fn a_revocation_ends_the_revision_that_was_on_its_way() {
     })
     .await;
 }
+
+/// Bob owned the committee when he called, and no longer when his turn came.
+#[tokio::test]
+async fn an_owner_removed_while_waiting_changes_nothing() {
+    on_both(async |w| {
+        w.accept(&w.propose("one").await?).await?;
+        let (bob, ios) = (name("bob"), at("ios"));
+        let agenda = || PutAgendaRequest {
+            title: "Bob's".into(),
+            state: Default::default(),
+            body: "first things first".into(),
+        };
+        w.policy("ios", json!({"owners": ["bob"]})).await?;
+        let sweep = name("sweep");
+        // Another committee's agenda keeps everybody waiting.
+        let late = name("late");
+        let web = at("web");
+        let alice = name("alice");
+        w.log.hold(|e| e.meta.contains_key(meta::AGENDA));
+        let mut busy = Box::pin(w.admin.put_agenda(&alice, &web, &late, agenda()));
+        let mut order =
+            Box::pin((w.admin).put_order_state(&bob, &ios, &sweep, OrderStateChange::Pause));
+        let mut plan = Box::pin(w.admin.put_agenda(&bob, &ios, &late, agenda()));
+        tokio::select! {
+            biased;
+            _ = &mut busy => panic!("answered"),
+            () = w.log.holds() => {}
+        }
+        let waiting = async { tokio::join!(&mut order, &mut plan) };
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), waiting)
+                .await
+                .is_err()
+        );
+        w.policy("ios", json!({"owners": ["alice"]})).await?;
+        w.log.go_on.notify_one();
+        let (_, order, plan) = tokio::join!(busy, order, plan);
+        assert!(order.is_err(), "the order was paused");
+        assert!(plan.is_err(), "the agenda was set");
+        assert_eq!(w.stored_orders().await?, states(&[(1, "Active")]));
+
+        // An owner in office does both.
+        w.policy("ios", json!({"owners": ["bob"]})).await?;
+        w.admin
+            .put_order_state(&bob, &ios, &sweep, OrderStateChange::Pause)
+            .await?;
+        w.admin.put_agenda(&bob, &ios, &late, agenda()).await?;
+        w.stop().await
+    })
+    .await;
+}
