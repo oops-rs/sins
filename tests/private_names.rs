@@ -491,6 +491,23 @@ async fn a_private_office_names_no_secretary_outside() {
     .await;
 }
 
+/// Nor does the office's secretary hear of a private committee.
+#[tokio::test]
+async fn a_private_committee_calls_no_secretary_of_the_office() {
+    on_both(async |w| {
+        w.alias("bob", "claude-desk", "secretary", Some("office"))
+            .await?;
+        w.hide("other", &["dana", "bob"]).await?;
+        let sent = w
+            .say("dana", note("other", "dana", "@secretary help"))
+            .await?;
+        assert!(sent.to.is_empty(), "{:?}", sent.to);
+        assert!(w.events("office").await.is_empty());
+        Ok(())
+    })
+    .await;
+}
+
 /// The desk asked a question on another committee, and one of the two went
 /// private before the answer came. Nothing leaves it or comes in, now or later.
 #[tokio::test]

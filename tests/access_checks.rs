@@ -220,7 +220,8 @@ async fn an_open_stream_reads_no_store_to_check_its_reader() {
             }
             costs.push(w.gate.heads.load(SeqCst) - before);
         }
-        assert_eq!(costs[0], costs[1], "heads read without and with 15 streams");
+        // Only whether there is an `ios`, whether anybody listens or not.
+        assert_eq!(costs, [1, 1], "heads read without and with 15 streams");
         Ok(())
     })
     .await;

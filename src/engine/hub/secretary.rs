@@ -110,6 +110,14 @@ impl ServerHub {
         if !message(&event.kind) || event.from == Address::Committee {
             return;
         }
+        let Ok(alias) = ALIAS.parse() else { return };
+        let office = office_committee();
+        // Most often nobody has the alias. Then no committee is asked.
+        let aliases = self.aliases.read().await;
+        if [&event.committee, &office].map(|c| aliases.get(c, &alias)) == [None; 2] {
+            return;
+        }
+        drop(aliases);
         if self
             .is_committee_private(&event.committee)
             .await
@@ -119,12 +127,11 @@ impl ServerHub {
         }
         // A private office takes no message from another committee.
         let office = self
-            .sees(Sight::On(&event.committee, None), &office_committee())
+            .sees(Sight::On(&event.committee, None), &office)
             .await
             .unwrap_or(false);
         let roster = self.roster_now();
         let aliases = self.aliases.read().await;
-        let Ok(alias) = ALIAS.parse() else { return };
         let local = aliases.get(&event.committee, &alias);
         let default = default_secretary(&aliases, &roster).filter(|_| office);
         if local.is_none() && default.is_none() {
