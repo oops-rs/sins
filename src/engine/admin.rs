@@ -821,17 +821,22 @@ impl Admin {
             engine.put_registry(key, value).await
         })
     }
+    /// The checkpoint under exactly `key`. No other key is read.
     pub fn checkpoint(
         &self,
         key: &str,
     ) -> impl std::future::Future<Output = Result<Option<Value>, HubError>> + Send {
         Box::pin(async move {
-            Ok(self
-                .checkpoints(key)
-                .await?
-                .into_iter()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v))
+            self.state_key(key)?;
+            #[cfg(feature = "fixture")]
+            if let Some(mock) = &self.fixture {
+                let entries = mock.registry(key).await?;
+                return Ok(entries.into_iter().find(|(k, _)| k == key).map(|(_, v)| v));
+            }
+            let Some(engine) = self.live.as_ref() else {
+                return Err(HubError::Unavailable("no running kernel".into()));
+            };
+            engine.registry_value(key).await
         })
     }
 }
