@@ -446,9 +446,18 @@ somebody else.
 
 When the office changes hands, the seat goes with it. The person of the former
 chair can no longer sign for the seat, hand it on or sit down again, unless they
-run the new chair too. They can still read the room and post in it, and a seat
-in their own agent's name stays theirs. The new chair's person takes the seat
-by attending. While nobody holds the office, nobody can.
+run the new chair too. A seat in their own agent's name stays theirs. The new
+chair's person takes the seat by attending. While nobody holds the office,
+nobody can.
+
+Until the seat is taken, the former chair's person still takes part in the room.
+They can read it, post in it and, like everybody there, adjourn it. That ends
+the room without the new chair's sign-off. Only the convener can record a
+decision when adjourning.
+
+A reminder of an overdue seat goes to whoever can sign for it at that moment.
+For the seat of an office it is sent once to each of them, so a new chair gets
+one after the former chair did.
 
 An approval given in office stands, also when the room adjourns later. The
 former chair cannot take it back. If the new chair's person takes the seat

@@ -795,6 +795,34 @@ async fn an_overdue_office_is_reminded_of_through_its_holder() {
     .await;
 }
 
+/// Until the new chair's person sits down, the former chair's takes part
+/// like anybody in the room: they read, post and may close it.
+#[tokio::test]
+async fn a_former_chair_takes_part_until_the_seat_is_taken() {
+    on_both(async |w| {
+        for taken in [false, true] {
+            w.chair("open", "scout").await?;
+            let id = w.room(&[CHAIR]).await?;
+            w.attend("bob", &id, CHAIR, SCOUT).await?;
+            w.chair("open", "aide").await?;
+            if taken {
+                w.attend("alice", &id, CHAIR, "senator::aide").await?;
+            }
+            let expected = taken.then_some(403);
+            let room = || Ok(id.to_string());
+            let post = Ok(from_json(json!({"from": SCOUT, "body": "One more thing."})));
+            let post = conference::post_event(w.ctx(), w.who("bob"), room(), post);
+            assert_eq!(status(Box::pin(post).await), expected);
+            let close = Ok(from_json(json!({"from": SCOUT, "summary": "Enough."})));
+            let close = conference::adjourn(w.ctx(), w.who("bob"), room(), close);
+            assert_eq!(status(Box::pin(close).await), expected);
+            assert_eq!(w.decided(&id).await?, None);
+        }
+        w.stop().await
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_seat_in_another_senate_is_refused() {
     on_both(async |w| {
