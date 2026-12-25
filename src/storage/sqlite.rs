@@ -24,7 +24,8 @@
 //! Search is a plain substring match, not an index: the committee's events
 //! are scanned newest first and kept when every term of the query occurs in
 //! the body, compared exactly as [`matches_terms`] does (case-insensitive,
-//! any language). There are no near matches.
+//! any language). There are no near matches. A long scan is a series of
+//! calls, so others get their turn in between.
 //!
 //! # Schema versions
 //!

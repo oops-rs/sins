@@ -1,6 +1,10 @@
 //! SQLite implementation of the log operations.
 use super::*;
 
+/// How many events a search reads before other calls get their turn. A page
+/// takes well under a millisecond with ordinary events.
+const SEARCH_PAGE: usize = 1_000;
+
 #[async_trait]
 impl LogStore for SqliteStore {
     #[cfg(feature = "memory")]
@@ -277,25 +281,43 @@ impl LogStore for SqliteStore {
         if terms.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let committee = committee.as_str().to_string();
-        self.run(move |conn| {
-            // Newest first; only a hit's envelope is decoded.
-            let mut stmt = conn.prepare_cached(
-                "SELECT body, envelope FROM events WHERE committee = ?1 ORDER BY seq DESC",
-            )?;
-            let mut rows = stmt.query([committee])?;
-            let mut hits = Vec::new();
-            while let Some(row) = rows.next()? {
-                if matches_terms(&row.get::<_, String>(0)?, &terms) {
-                    hits.push(decode_event(&row.get::<_, String>(1)?)?);
-                    if hits.len() == limit {
-                        break;
+        let terms = Arc::new(terms);
+        let mut hits = Vec::new();
+        let mut before = i64::MAX;
+        // Newest first, one page at a time. A stored event never changes and
+        // a new one gets a higher seq, so the pages add up to the log as it
+        // was at the first one.
+        loop {
+            let (committee, terms) = (committee.as_str().to_string(), terms.clone());
+            let wanted = limit - hits.len();
+            let (found, next) = self
+                .run(move |conn| {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT seq, body, envelope FROM events \
+                         WHERE committee = ?1 AND seq < ?2 ORDER BY seq DESC LIMIT ?3",
+                    )?;
+                    let mut rows =
+                        stmt.query(params![committee, before, limit_to_db(SEARCH_PAGE)])?;
+                    let (mut found, mut read, mut last) = (Vec::new(), 0, before);
+                    while let Some(row) = rows.next()? {
+                        (read, last) = (read + 1, row.get(0)?);
+                        // Only a hit's envelope is decoded.
+                        if matches_terms(&row.get::<_, String>(1)?, &terms) {
+                            found.push(decode_event(&row.get::<_, String>(2)?)?);
+                            if found.len() == wanted {
+                                return Ok((found, None));
+                            }
+                        }
                     }
-                }
+                    Ok((found, (read == SEARCH_PAGE).then_some(last)))
+                })
+                .await?;
+            hits.extend(found);
+            match next {
+                Some(last) => before = last,
+                None => return Ok(hits),
             }
-            Ok(hits)
-        })
-        .await
+        }
     }
 
     async fn put_mirror(&self, mirror: MirrorRef) -> Result<(), LogError> {
@@ -750,6 +772,24 @@ mod tests {
             assert!(matches!(broken.await, Err(LogError::Task(_))));
             Ok::<_, LogError>(())
         })?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_call_made_during_a_long_search_runs_before_its_end() -> Result<(), LogError> {
+        let db = SqliteStore::open(":memory:").await?;
+        let room = CommitteeId::new("lab").unwrap();
+        for _ in 0..=SEARCH_PAGE {
+            let note = NewEvent::new(room.clone(), Kind::Note, Address::Committee, "hay");
+            db.append(note).await?;
+        }
+        let mut search = db.search(&room, "needle", 1);
+        assert!(poll_once(&mut search).await.is_pending());
+        // The search reads newest first, so the oldest event is on its last
+        // page. Only a call that runs before that page can change what it finds.
+        db.run(|conn| Ok(conn.execute("UPDATE events SET body = 'needle' WHERE seq = 1", [])?))
+            .await?;
+        assert_eq!(search.await?.len(), 1);
         Ok(())
     }
 

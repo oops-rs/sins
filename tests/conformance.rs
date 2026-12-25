@@ -1092,6 +1092,55 @@ async fn an_abandoned_write_never_lands_after_a_later_one(store: Arc<dyn LogStor
     }
 }
 
+/// Long searches, checked against a plain scan of the same generated log.
+async fn long_searches_match_a_scan(store: Arc<dyn LogStore>) {
+    const WORDS: [&str; 6] = ["Refund", "limit", "退款", "%", "day_s", "window"];
+    let f = committee("refund-v2");
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut random = |below: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % below
+    };
+    for n in 0..2_600 {
+        // One word only at the far end, and otherwise a random few.
+        let mut body = String::from(if n == 0 { "oldest" } else { "" });
+        for _ in 0..random(4) {
+            body.push_str(WORDS[random(6) as usize]);
+            body.push_str(["", " ", "\n"][random(3) as usize]);
+        }
+        store.append(chat(&f, &body)).await.unwrap();
+        if random(3) == 0 {
+            let other = committee("search");
+            store.append(chat(&other, "refund limit")).await.unwrap();
+        }
+    }
+    let mut events = store.read(&f, Seq::ZERO, 5_000).await.unwrap();
+    events.reverse();
+    assert_eq!(events.len(), 2_600);
+    for query in [
+        "refund",
+        "LIMIT refund",
+        "退款 %",
+        "y_s",
+        "oldest",
+        "absent",
+    ] {
+        let terms = search_terms(query);
+        let exact: Vec<_> = events
+            .iter()
+            .filter(|e| matches_terms(&e.body, &terms))
+            .cloned()
+            .collect();
+        for limit in [1, 2, 500, 999, 1_000, 1_001, 5_000, usize::MAX] {
+            let expected = &exact[..exact.len().min(limit)];
+            let hits = store.search(&f, query, limit).await.unwrap();
+            assert!(hits == expected, "{query:?} limited to {limit}");
+        }
+    }
+}
+
 macro_rules! conformance {
     ($($case:ident),* $(,)?) => {
         mod memory {
@@ -1137,6 +1186,7 @@ conformance!(
     thread_returns_the_root_then_its_replies,
     bindings_list_every_committees_binding_events,
     search_matches_every_term_newest_first,
+    long_searches_match_a_scan,
     an_abandoned_write_never_lands_after_a_later_one,
     heartbeats_keep_the_latest_per_agent,
 );
