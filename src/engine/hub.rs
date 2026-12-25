@@ -2363,12 +2363,14 @@ impl ServerHub {
         id: EventId,
     ) -> Result<crate::api::ExternalBotSeatInfo, HubError> {
         let by = change.by().clone();
+        // Who may do it is asked after the wait: an owner can be removed
+        // meanwhile.
+        let _seats = self.seat_lock(committee).await;
         if !self.may_govern_committee(&by, committee).await? {
             return Err(HubError::Rejected(format!(
                 "only a Senate owner (or Speaker in person) or a committee owner may change the external bot seats of `{committee}`; {by} is not"
             )));
         }
-        let _seats = self.seat_lock(committee).await;
         // The writer verifies existing IDs against the original operation.
         // Alias availability and quota apply only to a new registration.
         if let crate::ExternalBotSeatChange::Register(seat) = &change

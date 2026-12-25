@@ -832,6 +832,42 @@ async fn a_default_name_is_not_a_seated_bots() {
     .await;
 }
 
+/// Bob owned the committee when he called, and no longer when his turn came.
+#[tokio::test]
+async fn an_owner_removed_while_waiting_registers_no_bot() {
+    on_both(async |w| {
+        w.policy("open", json!({"owners": ["bob"]})).await?;
+        // An agent is being given a name there.
+        *w.log.hold_entry.lock().unwrap() = Some("committee-aliases");
+        let mut named = Box::pin(w.call("bob", alias("open", "first")));
+        let mut register = Box::pin(w.call("bob", bot("b1", "helper")));
+        tokio::select! {
+            biased;
+            _ = &mut named => panic!("answered"),
+            () = w.log.holds() => {}
+        }
+        let early = tokio::time::timeout(Duration::from_millis(100), &mut register).await;
+        assert!(early.is_err(), "it did not wait");
+        w.policy("open", json!({"owners": ["alice"]})).await?;
+        w.log.go_on.notify_one();
+        let (named, registered) = tokio::join!(named, register);
+        named?;
+        assert!(registered.is_err(), "the bot was registered");
+        assert!(
+            w.call("alice", ListBotSeats(at("open")))
+                .await?
+                .seats
+                .is_empty()
+        );
+
+        // An owner in office may.
+        w.policy("open", json!({"owners": ["bob"]})).await?;
+        w.call("bob", bot("b1", "helper")).await?;
+        w.stop().await
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn bots_registered_at_once_share_no_name_and_no_place() {
     on_both(async |w| {
