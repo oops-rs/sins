@@ -14,7 +14,26 @@ procedure!(ReadThreads => ThreadsPage, |input, ctx, p, caller|
     ops::threads(ctx, p, caller, input.0, Ok(input.1))
 );
 
-/// Look up the calling principal's delegation permit for a thread.
+/// Whether the caller's agent may start now on the request at this sequence.
+/// Ask before each start, and check the permit with
+/// [`DelegationPermit::allows`].
+///
+/// A permit is given for work that starts without a person approving that
+/// piece: under a chair's appointment, by a handoff the chair accepted, or on
+/// a delegation budget from an earlier version. Work that a person approved
+/// directly never has one. That approval is on the task
+/// ([`ThreadSummary::is_authorized`](crate::ThreadSummary::is_authorized)).
+///
+/// `None` means that the work may not start on a permit now. It gives no reason
+/// and does not say whether to wait or to drop the work:
+///
+/// - Some reasons pass: the host switched appointed authority off, the worker
+///   has not joined, the committee is archived, or the chair has not accepted
+///   the handoff yet.
+/// - Others do not: the task was closed, or the appointment behind it ended.
+///
+/// [`ReadHandoff`] gives the reason for a handoff. For an assignment, compare
+/// [`GetChair`](super::GetChair) and [`ReadThreads`].
 pub struct ReadDelegation(pub CommitteeId, pub Seq);
 procedure!(ReadDelegation => Option<DelegationPermit>, |input, ctx, p, caller|
     ops::common::delegation(

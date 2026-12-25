@@ -4,10 +4,13 @@ use crate::procedure::{PutChair, RunServiceTask, SendHeartbeat, ServiceRun};
 use crate::{EventId, SenatorName, Seq};
 
 impl Client {
-    /// Explicitly announce one local session at cursor zero, then appoint
-    /// its agent as chair. Both calls check the caller's current authority.
+    /// Explicitly announce one local session at cursor zero, then name its
+    /// agent as chair. Both calls check the caller's current authority.
     ///
-    /// These steps are not atomic. If appointment fails, the heartbeat
+    /// This is no appointment. The chair coordinates, and gets no authority to
+    /// assign work to other agents.
+    ///
+    /// These steps are not atomic. If naming the chair fails, the heartbeat
     /// still stands. Use [SendHeartbeat] directly for an existing session
     /// with its own cursor or to refresh presence.
     pub async fn join_as_chair(
@@ -45,6 +48,12 @@ impl Client {
 
     /// Invoke a preconfigured service task. Retry with the same zero-based
     /// slot to inspect its status without repeating the work.
+    ///
+    /// The callback runs inside this call. Dropping the call meanwhile, as a
+    /// timeout around it does, stops the callback at its next `await`. Its slot
+    /// stays spent and [`Claimed`](crate::procedure::ServiceRunStatus::Claimed), and
+    /// no retry runs it again. To stop waiting without that, spawn the call and
+    /// put the timeout on its task.
     pub async fn run_service_task(
         &self,
         who: &Credentials,

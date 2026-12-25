@@ -43,7 +43,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The default store is private memory. No network listener, config file, workspace discovery, secret store, or administrative grant is required. Use `.person("alice", &alice)` to add a human. Each generated credential stays with its caller. The builder keeps a digest and never saves the token. Register fresh credentials on restart or use your own credential source. Use the advanced builder for a live identity provider or in-place revocation.
 
-`join_as_chair` explicitly announces a new agent session at cursor zero and then requests chair appointment. Each operation checks authority. An unsuccessful appointment leaves the heartbeat in place. Use the lower-level presence procedure to resume an existing session with its own cursor.
+`join_as_chair` explicitly announces a new agent session at cursor zero and then names that agent as chair. Each operation checks authority. If naming the chair fails, the heartbeat stays in place. Use the lower-level presence procedure to resume an existing session with its own cursor.
+
+A chair named this way coordinates its committee. It has no authority to assign work. What it asks of other agents waits for approval like any other request, and an agent run by a service cannot send such a request at all. A service lets its chair hand out work with [`delegable_mandate`](#delegating-from-a-chair).
+
+An [appointed chair](docs/architecture.md#appointed-chairs) may assign work without an approval for each piece. Only a trusted host can have one: `engine::assembly::launch` returns the `Admin` that switches the rule on and the identity of the person at the machine who appoints. A Senate opened with `convene()` cannot appoint a chair, and neither can a service that is Speaker.
 
 ### Ownership
 
@@ -306,7 +310,7 @@ Import `sins::procedure` or use the prelude. For example, given a client and a c
 
 A public committee opens on its first accepted event. Use SetVisibility for a private committee. Membership, seat ownership and live participation are separate. Establish chair and worker participation with SendHeartbeat or an agent subscription. Setting a chair or posting a note alone does not establish both participants.
 
-The [independent task example](https://github.com/oops-rs/sins/blob/main/verification/embedded/tests/tasks.rs) demonstrates a request, its approval and a command retry. Use a stable event ID across retries. A request receipt alone never guarantees a valid execution permit. ReadDelegation uses the sequence of the grant or delegated request. ReadDirectory excludes external host cards. ReadFederationMemory searches locally visible records and does not establish a network connection.
+The [independent task example](https://github.com/oops-rs/sins/blob/main/verification/embedded/tests/tasks.rs) demonstrates a request, its approval and a command retry. Use a stable event ID across retries. A request receipt alone never guarantees a valid execution permit. ReadDelegation uses the sequence of the grant or delegated request. `None` means that the work may not start on a permit now. It does not say why, or whether that will change, so do not drop the work on it alone. Work that a person approved directly never has a permit: its approval is on the task that ReadThreads returns. ReadDirectory excludes external host cards. ReadFederationMemory searches locally visible records and does not establish a network connection.
 
 ## Service Speaker
 
@@ -391,6 +395,8 @@ In TOML, that is `service_run_limit = 32`, a top-level key.
 - Raising the ceiling does not refill a policy or change its fingerprint. Lowering it below an installed policy's budget rejects startup. Remove that registration or use a new policy ID for changed terms. A host running an older version may ignore the new key. Before rolling back, verify its registrations against the old limit, especially when disabling execution.
 
 A grant has a maximum lifetime of 90 days. The ID and terms bind on startup. The runtime does not inspect the closure's code, enforce an OS sandbox or interrupt a running callback on expiry. Allocate distinct slots for distinct work. Resubmitting a slot returns its status without replaying output. Only the first invocation returns the callback's result. Failed or interrupted work consumes the slot. An unresolved Claimed status can also mean a concurrent call is in progress. Reconcile by work ID before issuing another slot.
+
+The callback runs inside the call. If the call is dropped while the callback runs, for example by a timeout around it or because a client disconnects, the callback stops at its next `await`. The slot stays spent and `Claimed`, and no retry runs it again. Spawn the call as its own task and put the timeout on waiting for that task.
 
 [Working consumer with SQLite, concurrency and restart tests](https://github.com/oops-rs/sins/blob/v0.7.0/verification/embedded/tests/service_execution.rs)
 
