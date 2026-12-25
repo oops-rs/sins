@@ -1738,17 +1738,33 @@ impl CommitteeState {
             self.seat_changed(event, &change);
         }
         if event.meta.contains_key(crate::meta::COMMITTEE_VISIBILITY) {
-            let info = self.views.visibility.info(event.committee.clone());
-            self.args.presence.set_visibility(info);
+            self.publish_visibility();
         }
         self.fanned = event.seq;
         self.fan_out(event);
     }
 
+    fn publish_visibility(&self) {
+        let info = self.views.visibility.info(self.args.committee.clone());
+        self.args.presence.set_visibility(info);
+    }
+
     /// Take in what the log holds after `fanned`, up to `end` if given. Nobody
     /// acts on the results of these events, so what a presence or an agent's
     /// first event leaves behind is recorded here.
+    ///
+    /// If the log cannot be read, one of these events may have made the
+    /// committee private. So who may read it is unknown until this succeeds.
     async fn catch_up(&mut self, end: Option<Seq>) -> Result<(), LogError> {
+        let done = self.read_missed(end).await;
+        match done {
+            Ok(()) => self.publish_visibility(),
+            Err(_) => self.args.presence.forget_visibility(&self.args.committee),
+        }
+        done
+    }
+
+    async fn read_missed(&mut self, end: Option<Seq>) -> Result<(), LogError> {
         self.behind = true;
         self.args.maintenance.reconcile(&self.args.committee);
         loop {

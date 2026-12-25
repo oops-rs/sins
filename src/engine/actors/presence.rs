@@ -170,13 +170,20 @@ impl Presence {
             .contains(&(committee.clone(), agent.clone()))
     }
 
-    /// The committee's writer says who may read it: when it starts, and
-    /// before it answers a change.
+    /// The committee's writer says who may read it: when it starts, before
+    /// it answers a change, and when it has read what it missed.
     pub(crate) fn set_visibility(&self, info: CommitteeVisibilityInfo) {
         self.lock().visibility.insert(info.committee.clone(), info);
     }
 
-    /// What its writer said last. `None`: it had none since the start.
+    /// The writer missed events and cannot read them. Who wants to know has
+    /// to ask it, and it tries again first.
+    pub(crate) fn forget_visibility(&self, committee: &CommitteeId) {
+        self.lock().visibility.remove(committee);
+    }
+
+    /// What its writer said last. `None`: it had none since the start, or it
+    /// does not know.
     pub(crate) fn visibility(&self, committee: &CommitteeId) -> Option<CommitteeVisibilityInfo> {
         self.lock().visibility.get(committee).cloned()
     }

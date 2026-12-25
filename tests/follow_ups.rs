@@ -17,7 +17,7 @@ use sins::{
         host::{self, procedure::invoke},
         procedure::{
             AppendEvent, AssignAlias, ListCommitteeAliases, Procedure, ReadEvents,
-            ReplaceSecretaries, ResolveName, SendHeartbeat, SetSeat,
+            ReplaceSecretaries, ResolveName, SendHeartbeat, SetSeat, SetVisibility,
         },
     },
     meta,
@@ -38,6 +38,7 @@ type Stored<T> = std::result::Result<T, LogError>;
 enum Write<'a> {
     Append(&'a NewEvent),
     Put(&'a str, bool),
+    Read(&'a CommitteeId),
 }
 type Hit = Box<dyn Fn(&Write<'_>) -> bool + Send>;
 
@@ -47,14 +48,15 @@ enum When {
     After,
 }
 
-/// Forwards to a store. It can stop once, before or after a chosen write, and
-/// fail the next writes of a kind.
+/// Forwards to a store. It can stop once, before or after a chosen write, fail
+/// the next writes of a kind, and lose the answer to one.
 struct Gate {
     inner: Arc<dyn LogStore>,
     hold: Mutex<Option<(When, Hit)>>,
     held: Notify,
     go_on: Notify,
     fail: Mutex<Option<(usize, Hit)>>,
+    lose: Mutex<Option<Hit>>,
 }
 
 impl Gate {
@@ -65,10 +67,16 @@ impl Gate {
             held: Notify::new(),
             go_on: Notify::new(),
             fail: Mutex::default(),
+            lose: Mutex::default(),
         })
     }
     fn fail(&self, times: usize, hit: impl Fn(&Write<'_>) -> bool + Send + 'static) {
         *self.fail.lock().unwrap() = Some((times, Box::new(hit)));
+    }
+    /// The next event that matches is stored, but its answer is an error. From
+    /// then on its log cannot be read, until `fail` is taken back.
+    fn lose(&self, hit: impl Fn(&Write<'_>) -> bool + Send + 'static) {
+        *self.lose.lock().unwrap() = Some(Box::new(hit));
     }
     /// How many of the writes to fail have not come yet.
     fn to_fail(&self) -> usize {
@@ -101,9 +109,20 @@ impl Gate {
 impl LogStore for Gate {
     async fn append(&self, event: NewEvent) -> Stored<Appended> {
         let stop = self.check(&Write::Append(&event))?;
+        let lose = |hit: &mut Hit| hit(&Write::Append(&event));
+        let lost = self.lose.lock().unwrap().take_if(lose).is_some();
         self.pass(When::Before, stop).await;
+        let committee = event.committee.clone();
         let done = self.inner.append(event).await;
         self.pass(When::After, stop).await;
+        if lost {
+            done?;
+            self.fail(
+                usize::MAX,
+                move |w| matches!(w, Write::Read(c) if **c == committee),
+            );
+            return Err(LogError::Task("injected".into()));
+        }
         done
     }
     async fn put_registry(&self, key: &str, value: Option<Value>) -> Stored<()> {
@@ -129,6 +148,7 @@ impl LogStore for Gate {
         self.inner.registry_value(key).await
     }
     async fn read(&self, c: &CommitteeId, after: Seq, limit: usize) -> Stored<Vec<Event>> {
+        self.check(&Write::Read(c))?;
         self.inner.read(c, after, limit).await
     }
     async fn get(&self, c: &CommitteeId, seq: Seq) -> Stored<Option<Event>> {
@@ -581,7 +601,7 @@ async fn a_root_for_an_offline_child_is_noted_without_its_caller() {
                 move |w: &Write<'_>| match w {
                     Write::Append(_) if last => park(w),
                     Write::Append(e) => e.id == id,
-                    Write::Put(..) => false,
+                    Write::Put(..) | Write::Read(_) => false,
                 }
             };
             w.cut(When::After, stored, w.say(ask.clone())).await;
@@ -1029,6 +1049,45 @@ async fn the_list_of_triggers_waits_for_no_committee() {
         let list = requests.manage_trigger(Admin::List, &alice);
         let rows = w.during(slow("slow"), w.say(noted("open", "slow")), list);
         assert_eq!(rows.await?[0]["name"], "sweep");
+        Ok(())
+    })
+    .await;
+}
+
+/// Alice's change was stored, but neither she nor the committee's writer could
+/// learn of it. Until the writer has read its log, nobody is told what it said
+/// before.
+#[tokio::test]
+async fn a_committee_whose_writer_missed_a_change_is_not_taken_for_public() {
+    on_both(async |w| {
+        w.say(noted("open", "hello")).await?;
+        let h = w.host.as_ref().unwrap();
+        let bob = h.managed[&name("bob")].identify(&h.requests)?;
+        let seen = async || {
+            let rows = h.requests.clone().manage_trigger(Admin::List, &bob).await?;
+            Reply::Ok(rows.as_array().unwrap().len())
+        };
+        assert_eq!(seen().await?, 1);
+
+        w.gate.lose(
+            |w| matches!(w, Write::Append(e) if e.meta.contains_key(meta::COMMITTEE_VISIBILITY)),
+        );
+        let hide = json!({"private": true, "members": [], "id": EventId::new()});
+        let hide = SetVisibility(at("open"), serde_json::from_value(hide)?);
+        assert!(w.call("alice", hide).await.is_err());
+        let unknown = seen().await;
+        assert!(unknown.is_err(), "{unknown:?}");
+        *w.gate.fail.lock().unwrap() = None;
+        assert_eq!(seen().await?, 0);
+
+        // The writer has said it again: nobody waits for it.
+        let slow = slow("slow");
+        let say = event(Kind::Note, "alice", "alice");
+        let say = w.say(NewEvent {
+            body: "slow".into(),
+            ..say
+        });
+        assert_eq!(w.during(slow, say, seen()).await?, 0);
         Ok(())
     })
     .await;
