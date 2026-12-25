@@ -65,7 +65,8 @@ impl MandateRegistry {
 
     /// The entries whose deadline has passed. They grant nothing. A policy
     /// already past its deadline when the Senate started stays in this list
-    /// until the next start, even if the clock is set back.
+    /// until the next start, even if the clock is set back. One that expires
+    /// later follows the clock.
     pub fn expired(&self) -> impl Iterator<Item = RegisteredMandate<'_>> {
         self.entries
             .values()
