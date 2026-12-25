@@ -172,7 +172,14 @@ impl ServerHub {
             loop {
                 marked.ready().await;
                 let mut again = Vec::new();
+                // Each event of a committee whose writer does not answer would
+                // wait for it as long as the first did.
+                let mut stuck = None;
                 for item in marked.take() {
+                    if stuck.as_ref() == Some(&item.0) {
+                        again.push(item);
+                        continue;
+                    }
                     match hub.follow_up(&item).await {
                         Ok(()) => {}
                         // The committee does not take it, now or later.
@@ -181,6 +188,9 @@ impl ServerHub {
                         }
                         Err(error) => {
                             tracing::warn!(committee = %item.0, event = %item.1, %error, "follow-up failed");
+                            if matches!(error, HubError::Unavailable(_)) {
+                                stuck = Some(item.0.clone());
+                            }
                             again.push(item);
                         }
                     }

@@ -852,6 +852,36 @@ async fn a_repeated_unseat_keeps_its_record() {
     .await;
 }
 
+/// Six roots on `web` wait for a write that does not end. What is owed for
+/// them holds up nothing on `open`.
+#[tokio::test(start_paused = true)]
+async fn a_stuck_committee_delays_no_follow_up_elsewhere() {
+    let w = World::on(false).await.unwrap();
+    let stuck = |e: NewEvent| NewEvent {
+        committee: at("web"),
+        ..e
+    };
+    w.say(stuck(event(Kind::Note, "bob", "bob"))).await.unwrap();
+    *w.gate.hold.lock().unwrap() = Some((
+        When::Before,
+        Box::new(|w| matches!(w, Write::Append(e) if e.committee == at("web"))),
+    ));
+    let roots = (0..6).map(|_| w.say(stuck(request())));
+    let sent = futures::future::join_all(roots).await;
+    assert!(sent.iter().all(|s| s.is_err()), "{sent:?}");
+
+    let since = tokio::time::Instant::now();
+    w.gate.fail(1, triage);
+    let root = w.say(request()).await.unwrap();
+    while w.triages(&root.id).await == 0 {
+        assert!(since.elapsed() < Duration::from_secs(200), "not triaged");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let waited = since.elapsed();
+    assert!(waited < Duration::from_secs(40), "{waited:?}");
+    w.gate.go_on.notify_one();
+}
+
 // ---- Names ------------------------------------------------------------------
 
 /// `open` and `other` have an alias `main`, each for its own agent, and `other`
