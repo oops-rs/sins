@@ -55,6 +55,33 @@ with 503. Its streams stay open.
 - Callbacks run in the embedding process. SINS cannot undo external effects or sandbox callback code. Apply application-specific isolation, resource limits and idempotency outside the kernel.
 - Local cross-organization locators and scoped queries do not establish a network trust relationship. A deployment must negotiate compatibility and authorization independently.
 
+## Child Senates
+
+A Senate can register with the one above it as its child. Its Speaker there is a
+person or service of the Senate above, and only that account writes as the
+child's office for a committee, `<child>::<committee>::speaker`.
+
+The office writes only in threads that concern it:
+
+- A `status` needs a task whose root was put to that same office.
+- Anything else needs a thread that the child opened, or one with an event
+  addressed to that same office. Otherwise the Senate above answers 403, in the
+  same words whether the thread exists or not.
+
+A child may register under a new name and go on in its old threads. The office
+under the old name counts as the same one while both names are registered with
+the same Speaker and the committee is the same. This does not apply to a
+`status`.
+
+The rule limits mistakes, such as an answer sent to a thread number from an
+earlier log. It does not protect against a stolen credential: whoever holds the
+Speaker's account can also write as that person.
+
+The check reads the thread's root. If the root does not settle it, the check
+reads the whole thread once. A thread that concerns the child only from its
+middle therefore costs one read of the thread for each event the child writes
+in it.
+
 ## Compatibility
 
 Before opening an older store, read the migration notes for [0.2.0 consumers](../CHANGELOG.md#migrating-from-020) and, if applicable, [0.1.0 consumers](../CHANGELOG.md#migrating-from-010). Pin a compatible version in the final application and test old records, interrupted operations and a restore before changing versions. A missing capability must never expand a grant. The crate does not promise independent version interoperability across transports.

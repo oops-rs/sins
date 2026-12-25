@@ -3441,6 +3441,14 @@ impl ServerHub {
         Ok(entries)
     }
 
+    /// The value under exactly `key`. The caller has checked the key.
+    pub(super) async fn registry_value(
+        &self,
+        key: &str,
+    ) -> Result<Option<serde_json::Value>, HubError> {
+        self.store.registry_value(key).await.map_err(log_error)
+    }
+
     pub(super) async fn put_registry(
         &self,
         key: &str,
