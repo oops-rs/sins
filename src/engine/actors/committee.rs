@@ -2002,6 +2002,13 @@ impl CommitteeState {
             None
         };
         self.check_successor(&senator, basis.is_some())?;
+        // A service names its chair at every start. Only the first time is news.
+        if basis.is_none()
+            && let Some((chair, crate::ChairSource::Set)) = self.views.chair.chair()
+            && *chair == senator
+        {
+            return Ok(self.fanned);
+        }
         // The sitting chair gains authority: say so, though nobody moves.
         let confirmed = basis.is_some() && self.views.chair.appointment().is_none();
         let incoming = Address::senator(&senator);

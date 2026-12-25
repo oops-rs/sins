@@ -7,13 +7,14 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sins::{
     Address, Appended, CommitteeId, Event, EventId, Kind, MirrorRef, Name, NewEvent, Principal,
-    RosterConfig, SenatorName, Seq,
+    RosterConfig, SeatedAgent, SenatorName, Seq,
     api::{CommitteeVisibilityInfo, Heartbeat, SetCommitteeVisibility, code},
     engine::{
         ApiFailure, Server, ServerConfig, TokenConfig,
         host::{self, procedure::invoke},
-        procedure::{AppendEvent, Procedure, ReadEvents, SetVisibility},
+        procedure::{AppendEvent, GetChair, Procedure, PutChair, ReadEvents, SetVisibility},
     },
+    meta,
     storage::{CursorOwner, HeartbeatRecord, LogError, LogStore},
 };
 use std::{
@@ -150,7 +151,8 @@ fn private(members: Option<&[&str]>) -> SetCommitteeVisibility {
     serde_json::from_value(change).unwrap()
 }
 
-/// Alice is the Speaker. Bob and dana hold no office.
+/// Alice is the Speaker. Bob and dana hold no office. Bob runs `scout` and
+/// `guide`.
 struct World {
     host: host::Hosted<(), ()>,
     gate: Arc<Gate>,
@@ -175,6 +177,9 @@ impl World {
         let roster = RosterConfig {
             principals: ["alice", "bob", "dana"]
                 .map(|p| Principal::new(name(p)))
+                .into(),
+            agents: ["scout", "guide"]
+                .map(|agent| SeatedAgent::new(agent.parse().unwrap(), name("bob")))
                 .into(),
             speaker: Some("senator::alice".parse()?),
             ..Default::default()
@@ -386,6 +391,34 @@ async fn a_repeat_sent_before_the_first_answer_gets_that_answer() {
         let (first, repeat) = (first?, repeat?);
         assert_eq!(first.owner, Some(name("dana")));
         assert_eq!((repeat.owner, repeat.members), (first.owner, first.members));
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn naming_the_sitting_chair_again_writes_nothing() {
+    on_both(async |w| {
+        w.call("bob", AppendEvent(note("ios", "scout"))).await?;
+        let chair = async |who: &str| {
+            let put = PutChair {
+                committee: at("ios"),
+                senator: who.parse().unwrap(),
+                acted_by: None,
+            };
+            let set = w.call("bob", put).await?;
+            assert_eq!(set.chair, Some(who.parse().unwrap()));
+            assert_eq!(set, w.call("bob", GetChair(at("ios"))).await?);
+            let events = w.gate.read(&at("ios"), Seq::ZERO, 50).await.unwrap();
+            let set = events.iter().filter(|e| e.meta.contains_key(meta::CHAIR));
+            Reply::Ok(set.count())
+        };
+        // It chairs as the first agent until somebody names it.
+        assert_eq!(chair("scout").await?, 1);
+        assert_eq!(chair("scout").await?, 1);
+        assert_eq!(chair("guide").await?, 2);
+        assert_eq!(chair("scout").await?, 3);
+        assert_eq!(chair("scout").await?, 3);
         Ok(())
     })
     .await;
