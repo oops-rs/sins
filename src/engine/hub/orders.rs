@@ -611,26 +611,28 @@ impl OrderEngine {
 
     /// The id for the run of the tick due at `at`, or `None` if the log holds
     /// that run. It follows from the tick, so that a clock that goes back
-    /// makes no tick run twice.
+    /// makes no tick run twice. Everybody can work it out and store another
+    /// event under it, so there is always a next one.
     async fn tick_run(
         &self,
         committee: &CommitteeId,
         name: &Name,
         at: DateTime<Utc>,
     ) -> Result<Option<EventId>> {
-        let id = EventId::derived(
-            at.timestamp_millis() as u64,
-            &format!("order:{committee}:{name}"),
-        );
-        let Some(held) = self.hub.store.get_by_id(committee, &id).await? else {
-            return Ok(Some(id));
-        };
-        let ran = matches!(
-            OrderRunPayload::of(&held),
-            Some(OrderRunPayload::Dispatched(run))
-                if run.order == *name && run.trigger == RunTrigger::Schedule { at }
-        );
-        Ok((!ran).then(EventId::new))
+        let mut salt = format!("order:{committee}:{name}");
+        loop {
+            let id = EventId::derived(at.timestamp_millis() as u64, &salt);
+            let Some(held) = self.hub.store.get_by_id(committee, &id).await? else {
+                return Ok(Some(id));
+            };
+            if let Some(OrderRunPayload::Dispatched(run)) = OrderRunPayload::of(&held)
+                && run.order == *name
+                && run.trigger == (RunTrigger::Schedule { at })
+            {
+                return Ok(None);
+            }
+            salt = format!("order:{committee}:{name}:{id}");
+        }
     }
 
     /// Decide one run carrying `matters` (already chosen): its dispatch is

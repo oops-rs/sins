@@ -696,7 +696,7 @@ fn run_id(tick: DateTime<Utc>) -> EventId {
 }
 
 /// Somebody stores another event under the id of the next run, before the tick
-/// is decided or just after. The tick still runs once.
+/// is decided or just after. The tick still runs, and only once.
 #[tokio::test]
 async fn a_note_under_the_id_of_a_run_does_not_stop_it() {
     on_both(async |w| {
@@ -708,6 +708,9 @@ async fn a_note_under_the_id_of_a_run_does_not_stop_it() {
         w.look(now).await;
         assert_eq!(w.ticks().await?, [one]);
         w.complete().await?;
+        w.due(one).await?;
+        w.look(now).await;
+        assert_eq!(w.ticks().await?, [one], "not known as run");
 
         w.due(two).await?;
         w.gate.stop_at(|w| matches!(w, Write::Put(STATE)));
