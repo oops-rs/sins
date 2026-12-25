@@ -1,7 +1,14 @@
 #![cfg(all(feature = "fixture", feature = "log"))]
 //! Tasks Senate hands to its workers: what a digest stores when it is sent
-//! again. Synthetic identities; in-memory and `tempfile` stores.
-use std::sync::{Arc, Mutex};
+//! again, and what a list keeps and costs. Synthetic identities; in-memory
+//! and `tempfile` stores.
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
+};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -26,6 +33,8 @@ use sins::{
 
 #[path = "intelligent_tasks/digests.rs"]
 mod digests;
+#[path = "intelligent_tasks/lists.rs"]
+mod lists;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Reply<T> = std::result::Result<T, ApiFailure>;
@@ -33,9 +42,10 @@ type Stored<T> = std::result::Result<T, LogError>;
 
 const TASKS: &str = "intelligent-task:";
 
-/// Refuses the next write that is named.
+/// Counts its calls, and refuses the next write that is named.
 struct Watched {
     inner: Arc<dyn LogStore>,
+    calls: AtomicUsize,
     /// The text of an event, or the prefix of a registry key.
     refuse: Mutex<Option<String>>,
 }
@@ -53,7 +63,13 @@ impl Watched {
     }
 
     fn inner(&self) -> &dyn LogStore {
+        self.calls.fetch_add(1, Relaxed);
         self.inner.as_ref()
+    }
+
+    async fn tasks(&self) -> Result<Vec<Value>> {
+        let rows = self.inner.registry(TASKS).await?;
+        Ok(rows.into_iter().map(|(_, value)| value).collect())
     }
 }
 
@@ -172,6 +188,7 @@ async fn on_both(test: impl AsyncFn(Arc<Watched>) -> Result) -> Result {
     for (name, inner) in ["memory", "sqlite"].into_iter().zip(stores) {
         let store = Arc::new(Watched {
             inner: inner.clone(),
+            calls: AtomicUsize::new(0),
             refuse: Mutex::default(),
         });
         let done = test(store).await;
@@ -213,9 +230,11 @@ impl Senate {
         Ok(())
     }
 
-    /// What alice is answered.
+    /// What alice is answered, who acts as herself if no `actor` is named.
     async fn work(&self, mut operation: Value) -> Reply<SecretaryWorkReply> {
-        operation["actor"] = "alice".into();
+        if operation["actor"].is_null() {
+            operation["actor"] = "alice".into();
+        }
         let request: SecretaryWorkRequest = serde_json::from_value(operation).unwrap();
         let ctx = self.0.requests.clone();
         let alice = self.0.local.as_ref().unwrap().identify(&ctx)?;
@@ -246,5 +265,15 @@ impl Senate {
             "attempt": claimed.attempts, "submission": submission,
         }))
         .await
+    }
+
+    async fn list(&self, kind: Task, closed: bool) -> Result<Vec<IntelligentTaskItem>> {
+        let list = json!({
+            "action": "list_intelligent_tasks", "kind": kind, "include_closed": closed,
+        });
+        match self.work(list).await? {
+            SecretaryWorkReply::IntelligentTasks { tasks } => Ok(tasks),
+            other => panic!("{other:?}"),
+        }
     }
 }

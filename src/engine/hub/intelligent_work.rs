@@ -141,10 +141,6 @@ fn basis_ended() -> SecretaryWorkError {
     )
 }
 
-fn missing_task(id: &EventId) -> HubError {
-    HubError::NotFound(format!("no intelligent task {id}"))
-}
-
 fn format_top_lines(raw: &str) -> String {
     raw.lines()
         .map(str::trim)
@@ -282,6 +278,39 @@ impl ServerHub {
             return Ok(None);
         };
         read_task_record(value).map(Some)
+    }
+
+    /// The task a worker names. One that is gone was withdrawn before anybody
+    /// claimed it, and whoever listed it before that is told so.
+    async fn issued_task(
+        &self,
+        person: &Name,
+        actor: &crate::SenatorName,
+        id: &EventId,
+    ) -> Result<IntelligentTaskRecord, SecretaryWorkError> {
+        self.verify_intelligent_caller(person, actor)?;
+        self.load_task_record(id).await?.ok_or_else(|| {
+            SecretaryWorkError::Conflict("intelligent task inputs are no longer current".into())
+        })
+    }
+
+    /// Cancel a task. A worker that claimed it may still ask about it. If
+    /// nobody did, no record stays, and this returns `false`.
+    async fn withdraw_task(&self, record: &mut IntelligentTaskRecord) -> Result<bool, HubError> {
+        if record.item.attempts == 0 {
+            self.store
+                .put_registry(&task_key(&record.item.id), None)
+                .await
+                .map_err(log_error)?;
+            return Ok(false);
+        }
+        if record.item.state != IntelligentTaskState::Cancelled {
+            record.item.state = IntelligentTaskState::Cancelled;
+            record.item.claim = None;
+            record.item.updated_at = crate::storage::now();
+            self.save_task_record(record).await?;
+        }
+        Ok(true)
     }
 
     // Under secretary_gate, before cancellation, lease expiry or a retry.
@@ -566,7 +595,6 @@ impl ServerHub {
     ) -> Result<(IntelligentTaskItem, bool), HubError> {
         spec.input_refs.sort();
         spec.input_refs.dedup();
-        let now = crate::storage::now();
         let rows = self.store.registry(TASK_PREFIX).await.map_err(log_error)?;
         let mut duplicate = None;
         for (_, value) in rows {
@@ -600,10 +628,7 @@ impl ServerHub {
                     .as_deref()
                     .is_some_and(|k| k.starts_with(prefix) && Some(k) != spec.dedup_key.as_deref())
             {
-                record.item.state = IntelligentTaskState::Cancelled;
-                record.item.claim = None;
-                record.item.updated_at = now;
-                self.save_task_record(&record).await?;
+                self.withdraw_task(&mut record).await?;
             }
         }
         if let Some(existing) = duplicate {
@@ -852,19 +877,25 @@ impl ServerHub {
         let mut inputs = self.discover_locked(person, actor, committee, kind).await?;
         let now = crate::storage::now();
         let rows = self.store.registry(TASK_PREFIX).await.map_err(log_error)?;
+        // Asked once for each committee and kind, after the tasks were read.
+        let mut allowed = BTreeMap::new();
+        let mut may_see = async |committee: &CommitteeId, kind| {
+            let scope = (committee.clone(), kind);
+            if let Some(known) = allowed.get(&scope) {
+                return Ok(*known);
+            }
+            let now = self
+                .worker_authorized_for_task(person, actor, committee, Some(kind))
+                .await?;
+            allowed.insert(scope, now);
+            Ok::<_, SecretaryWorkError>(now)
+        };
         let mut out = Vec::new();
         for (_, value) in rows {
             let record = read_task_record(value)?;
             if committee.is_some_and(|c| c != &record.item.committee)
                 || kind.is_some_and(|k| k != record.item.kind)
-                || !self
-                    .worker_authorized_for_task(
-                        person,
-                        actor,
-                        &record.item.committee,
-                        Some(record.item.kind),
-                    )
-                    .await?
+                || !may_see(&record.item.committee, record.item.kind).await?
             {
                 continue;
             }
@@ -876,18 +907,18 @@ impl ServerHub {
             {
                 completed_bursts.insert((record.item.committee.clone(), record.item.through_seq));
             }
-            if record.item.state != IntelligentTaskState::Cancelled
-                && let Some(key) = record.discovery_key()
-                && inputs.remove(key).is_none()
+            let cancelled = record.item.state == IntelligentTaskState::Cancelled;
+            let stale = !cancelled
+                && record
+                    .discovery_key()
+                    .is_some_and(|key| inputs.remove(key).is_none())
                 && matches!(
                     record.item.state,
                     IntelligentTaskState::Pending | IntelligentTaskState::Claimed
-                )
-            {
-                record.item.state = IntelligentTaskState::Cancelled;
-                record.item.claim = None;
-                record.item.updated_at = now;
-                self.save_task_record(&record).await?;
+                );
+            // An earlier version kept a cancelled task nobody had claimed.
+            if (cancelled || stale) && !self.withdraw_task(&mut record).await? {
+                continue;
             }
             if record.item.state == IntelligentTaskState::Claimed
                 && record
@@ -919,10 +950,7 @@ impl ServerHub {
             {
                 continue;
             }
-            if self
-                .worker_authorized_for_task(person, actor, &spec.committee, Some(spec.kind))
-                .await?
-            {
+            if may_see(&spec.committee, spec.kind).await? {
                 out.push(self.insert_task_locked(spec).await?);
             }
         }
@@ -942,10 +970,7 @@ impl ServerHub {
         op_id: EventId,
         lease_secs: Option<u64>,
     ) -> Result<(IntelligentTaskItem, bool), SecretaryWorkError> {
-        let record = self
-            .load_task_record(task_id)
-            .await?
-            .ok_or_else(|| missing_task(task_id))?;
+        let record = self.issued_task(person, actor, task_id).await?;
         let Some(basis) = self
             .task_basis(
                 person,
@@ -1027,10 +1052,7 @@ impl ServerHub {
         attempt: u32,
         error: String,
     ) -> Result<(IntelligentTaskItem, bool), SecretaryWorkError> {
-        let record = self
-            .load_task_record(task_id)
-            .await?
-            .ok_or_else(|| missing_task(task_id))?;
+        let record = self.issued_task(person, actor, task_id).await?;
         let Some(basis) = self
             .task_basis(
                 person,
@@ -1086,10 +1108,7 @@ impl ServerHub {
         attempt: u32,
         submission: IntelligentTaskSubmission,
     ) -> Result<(IntelligentTaskItem, bool), SecretaryWorkError> {
-        let record = self
-            .load_task_record(task_id)
-            .await?
-            .ok_or_else(|| missing_task(task_id))?;
+        let record = self.issued_task(person, actor, task_id).await?;
         // Include authority changes on the committee in the writer fence.
         let head = self.head(&record.item.committee).await?;
         let Some(basis) = self
