@@ -424,6 +424,9 @@ pub(in crate::engine) async fn change_visibility(
                 person.0
             )));
         }
+        if !exists {
+            state.require_read_committee(person, &committee)?;
+        }
         private_visibility(person, person.0.clone(), members.unwrap_or_default())
     } else {
         let is_owner = current.owner.as_ref() == Some(&person.0);

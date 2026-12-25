@@ -124,13 +124,17 @@ impl World {
     }
 
     async fn hide(&self, committee: &str, private: bool) -> Reply<()> {
+        self.hide_as("alice", committee, private).await
+    }
+
+    async fn hide_as(&self, who: &str, committee: &str, private: bool) -> Reply<()> {
         let change = SetCommitteeVisibility {
             private,
             members: None,
             id: EventId::new(),
         };
         let change = SetVisibility(at(committee), change);
-        let who = self.who("alice");
+        let who = self.who(who);
         let done = invoke(&self.h().requests, &who, None, change);
         Box::pin(done).await?;
         Ok(())
@@ -718,6 +722,58 @@ async fn an_intended_seat_does_not_take_a_person_out_of_their_committees() {
         Ok(())
     })
     .await;
+}
+
+// ---- New committees ---------------------------------------------------------
+
+#[tokio::test]
+async fn a_limited_person_opens_no_committee_outside_their_limit() {
+    on_both(async |w: World| {
+        let mut refused = Vec::new();
+        // One that exists, and one that would begin with this event.
+        for committee in ["other", "nowhere"] {
+            for from in ["carol", "clerk"] {
+                let text = w.say("carol", note(committee, from, "PLANTED")).await;
+                let text = text.err().ok_or("the event was taken")?;
+                assert_eq!(text.status(), 403);
+                refused.push(text.to_string().replace(committee, "it"));
+            }
+        }
+        assert!(
+            refused.iter().all(|text| text == &refused[0]),
+            "{refused:?}"
+        );
+        let hidden = w.hide_as("carol", "nowhere", true).await;
+        let hidden = hidden.err().ok_or("a private committee was opened")?;
+        assert_eq!(hidden.status(), 403);
+        assert_eq!(hidden.to_string().replace("nowhere", "it"), refused[0]);
+        assert_eq!(w.events("nowhere").await, []);
+
+        // Everybody else still opens one by writing to it.
+        for (who, from, committee) in [
+            ("bob", "bob", "bobs"),
+            ("bob", "scout", "scouts"),
+            ("robot", "robot", "robots"),
+        ] {
+            let opened = w.say(who, note(committee, from, "first")).await?;
+            assert_eq!(opened.seq, Seq(1));
+        }
+        w.hide_as("bob", "hideout", true).await?;
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_limited_person_opens_a_committee_within_their_limit() {
+    let log = sins::storage::connect("memory:").await.unwrap();
+    let w = World {
+        host: Some(launch(log.clone()).await.unwrap()),
+        log,
+        _dir: tempfile::tempdir().unwrap(),
+    };
+    let first = w.say("carol", note("open", "carol", "first")).await;
+    assert_eq!(first.unwrap().seq, Seq(1));
 }
 
 // ---- Posts to a room --------------------------------------------------------

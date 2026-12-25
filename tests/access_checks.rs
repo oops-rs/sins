@@ -221,8 +221,8 @@ async fn an_open_stream_reads_no_store_to_check_its_reader() {
             }
             costs.push(w.gate.heads.load(SeqCst) - before);
         }
-        // Only whether there is an `ios`, whether anybody listens or not.
-        assert_eq!(costs, [1, 1], "heads read without and with 15 streams");
+        // The writer knows `ios`, whether anybody listens or not.
+        assert_eq!(costs, [0, 0], "heads read without and with 15 streams");
         Ok(())
     })
     .await;
