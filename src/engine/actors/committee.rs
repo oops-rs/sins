@@ -60,8 +60,17 @@ use super::presence::{ConnId, Presence};
 use super::proxy::{AgentProxy, ProxyArgs, ProxyMsg};
 use crate::engine::hub::AppendReceipt;
 use crate::engine::personal;
-use crate::engine::seats::Seats;
+use crate::engine::seats::{OwedEnds, Seats};
 use crate::procedure::{DelegationLink, TaskRef};
+
+/// What a change of visibility was decided on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VisibilitySeen {
+    /// Whether the committee had a log.
+    pub exists: bool,
+    /// When its visibility last changed.
+    pub changed_at: Option<Seq>,
+}
 
 /// Snapshot of a committee's folded runtime seat policy override and initial binder.
 #[derive(Debug, Clone)]
@@ -233,7 +242,7 @@ pub(crate) enum CommitteeMsg {
     /// heartbeat or a cursor; a write as the agent is its own seat). Replies
     /// once the seat is in the log, when it needed to be.
     Contact(SenatorName, RpcReplyPort<()>),
-    /// Re-evaluate every lease.
+    /// Re-evaluate every lease, and write what an earlier failure left owed.
     PresenceTick,
     /// Record activity and re-evaluate the lease in seat-change order.
     Heartbeat(Heartbeat, RpcReplyPort<Result<bool, LogError>>),
@@ -244,6 +253,8 @@ pub(crate) enum CommitteeMsg {
     Relays(RpcReplyPort<crate::engine::hub::relay::Relays>),
     /// Whether the committee is archived: the seq it was archived at.
     IsArchived(RpcReplyPort<Option<Seq>>),
+    /// The people changed: write which delegations that ended. [`Seats::owed`]
+    /// has what they changed to, since they may have changed back by now.
     RecheckOwners(RpcReplyPort<Result<(), LogError>>),
     #[cfg(feature = "host")]
     /// Read behind any pending append, even if its RPC caller was cancelled.
@@ -254,7 +265,8 @@ pub(crate) enum CommitteeMsg {
         RpcReplyPort<Result<Option<crate::DelegationPermit>, LogError>>,
     ),
     /// Archive or unarchive the committee (the Speaker in person, checked
-    /// by the caller). Refused while an agent is connected to it.
+    /// by the caller). Refused while an agent is connected to it or its
+    /// lease holds.
     SetArchive {
         change: CommitteeArchive,
         id: EventId,
@@ -264,10 +276,12 @@ pub(crate) enum CommitteeMsg {
     /// Current visibility (public vs private, owner, members).
     Visibility(RpcReplyPort<CommitteeVisibilityInfo>),
     /// Change visibility (public vs private, owner, members); evicts
-    /// unauthorized streams before writing the event.
+    /// unauthorized streams before writing the event. Refused when the
+    /// committee is no longer as `seen`. Without it nothing is changed: the
+    /// caller only confirms that the committee is public.
     SetVisibility {
         change: CommitteeVisibility,
-        public_only: bool,
+        seen: Option<VisibilitySeen>,
         id: EventId,
         locale: Locale,
         reply: RpcReplyPort<Result<CommitteeVisibilityInfo, LogError>>,
@@ -508,19 +522,20 @@ impl CommitteeState {
         claim: &NewEvent,
     ) -> Result<(), LogError> {
         let lapsed = || LogError::Invalid(crate::engine::auth::GRANT_LAPSED.into());
+        let refused = |why: &str| self.service_refused(binding, why);
         // All changes to this committee, including revocations, serialize here.
         let store = &self.args.store;
         let room = &self.args.committee;
         if let Some(w) = &binding.window {
             let used = store.registry(&w.prefix()).await?;
             if !w.permits_history(&used) {
-                return Err(lapsed());
+                return Err(refused("a later window of its policy was already used"));
             }
         }
         if let Some(id) = &binding.revocation
             && store.get_by_id(room, id).await?.is_some()
         {
-            return Err(lapsed());
+            return Err(refused("its policy was revoked"));
         }
         let marker = claim
             .meta
@@ -532,14 +547,16 @@ impl CommitteeState {
                 || binding.service_expiry.is_none()
                 || &link.parent.committee != room
                 || link.parent.epoch != store.epoch().await?
-                || !parent_open(
-                    &store.thread(room, link.parent.root).await?,
-                    link,
-                    claim,
-                    marker,
-                )
             {
                 return Err(lapsed());
+            }
+            let history = store.thread(room, link.parent.root).await?;
+            if !parent_open(&history, link, claim, marker) {
+                return Err(if history.len() > 1 {
+                    refused("somebody wrote in the parent task's thread")
+                } else {
+                    lapsed()
+                });
             }
         } else if marker.is_some_and(|m| m.get("delegation").is_some()) {
             return Err(lapsed());
@@ -566,9 +583,55 @@ impl CommitteeState {
             .store
             .thread(&self.args.committee, task.root)
             .await?;
-        task_open_for_claim(&history, task, claim)
-            .then_some(())
-            .ok_or_else(lapsed)
+        if task_open_for_claim(&history, task, claim) {
+            Ok(())
+        } else if history.len() > 1 {
+            Err(refused("somebody wrote in the task's thread"))
+        } else {
+            Err(lapsed())
+        }
+    }
+
+    /// Refuse a service's work and say why. A service that may no longer read
+    /// this committee learns nothing about it.
+    fn service_refused(&self, binding: &AppendReceipt, why: &str) -> LogError {
+        let reads = binding
+            .service_dispatch
+            .as_ref()
+            .is_some_and(|(service, _)| self.views.visibility.allows_person(service));
+        LogError::Invalid(if reads {
+            format!("{}{why}", crate::engine::auth::SERVICE_REFUSED)
+        } else {
+            crate::engine::auth::GRANT_LAPSED.into()
+        })
+    }
+
+    /// What the last check of a service's work found missing. This only words
+    /// a refusal that was already decided.
+    fn service_missing(&self, binding: &AppendReceipt) -> LogError {
+        let Some((_, chair)) = &binding.service_dispatch else {
+            return LogError::Invalid(crate::engine::auth::GRANT_LAPSED.into());
+        };
+        let room = &self.args.committee;
+        let absent = |agent: &SenatorName| {
+            !self.joined.contains(agent) || self.views.seats.is_unseated(agent)
+        };
+        let worker = binding.delegation.as_ref().map(|link| &link.worker);
+        let now = crate::storage::now();
+        let why = if binding.service_expiry.is_some_and(|end| end <= now)
+            || binding.window.as_ref().is_some_and(|w| !w.contains(now))
+        {
+            "it is outside the time of its policy".into()
+        } else if self.views.chair.chair().map(|(sitting, _)| sitting) != Some(chair) {
+            format!("{} does not chair {room}", Address::senator(chair))
+        } else if absent(chair) {
+            format!("{} has not joined {room}", Address::senator(chair))
+        } else if let Some(worker) = worker.filter(|worker| absent(worker)) {
+            format!("{} has not joined {room}", Address::senator(worker))
+        } else {
+            "its policy no longer fits the people of this Senate".into()
+        };
+        self.service_refused(binding, &why)
     }
 
     /// Serialized with revocations and seat changes. Read the durable
@@ -1254,7 +1317,7 @@ impl CommitteeState {
         {
             return Ok(None);
         }
-        if self.views.delegations.get(&mandate.grant.id).is_none()
+        if self.assignments(&mandate.grant.id).is_none()
             || !self.current_personal(&mandate).await?
             || self.views.chair.since() > mandate.grant.seq
             || self.views.archive.archived().is_some()
@@ -1318,11 +1381,7 @@ impl CommitteeState {
         let parent: Seq = serde_json::from_value(parent.clone()).map_err(|_| lapsed())?;
         let history = self.args.store.thread(&self.args.committee, parent).await?;
         let mandate = crate::engine::delegation::Mandate::read(&history).ok_or_else(lapsed)?;
-        let assignments = self
-            .views
-            .delegations
-            .get(&mandate.grant.id)
-            .ok_or_else(lapsed)?;
+        let assignments = self.assignments(&mandate.grant.id).ok_or_else(lapsed)?;
         let worker = event
             .to
             .first()
@@ -1422,25 +1481,62 @@ impl CommitteeState {
         self.commit(note).await.map(|_| ())
     }
 
-    /// A change of roster is outside the committee log. Persist its effect
-    /// so re-adding the person cannot revive their old assignments.
-    async fn recheck_owners(&mut self) -> Result<(), LogError> {
-        let changes = self
-            .views
+    /// What was assigned under a grant that no log entry and no change of the
+    /// people ended.
+    fn assignments(&self, grant: &EventId) -> Option<&crate::engine::delegation::Assignments> {
+        self.views
             .delegations
-            .changed_owners(&self.args.seats.snapshot());
-        for (parent, id) in changes {
-            let note = NewEvent::new(
-                self.args.committee.clone(),
-                Kind::Note,
-                Address::Committee,
-                "Delegation ended after an ownership change.",
-            )
-            .in_thread(parent)
-            .with_meta(crate::meta::DELEGATION_REVOKED, serde_json::json!(id));
-            self.commit(note).await?;
+            .get(grant)
+            .filter(|_| !self.owed(|owed| owed.ended.contains_key(grant)))
+    }
+
+    fn owed<T>(&self, look: impl FnOnce(&mut OwedEnds) -> T) -> T {
+        self.args.seats.owed(&self.args.committee, look)
+    }
+
+    /// A change of roster is outside the committee log. Find what it ended,
+    /// so re-adding the person cannot revive their old assignments. The views
+    /// must hold the whole log, and nothing may be granted before.
+    fn check_owners(&self) {
+        self.owed(|owed| {
+            for people in std::mem::take(&mut owed.unchecked) {
+                let changes = self.views.delegations.changed_owners(&people);
+                let changes = changes.into_iter().map(|(parent, id)| (id, parent));
+                owed.ended.extend(changes);
+            }
+        });
+    }
+
+    /// Write the ends the log does not have. What fails stays owed, and the
+    /// next tick tries it again.
+    async fn record_ended(&mut self) -> Result<(), LogError> {
+        let mut result = Ok(());
+        for (id, parent) in self.owed(|owed| owed.ended.clone()) {
+            if self.views.delegations.get(&id).is_some() {
+                let note = NewEvent::new(
+                    self.args.committee.clone(),
+                    Kind::Note,
+                    Address::Committee,
+                    "Delegation ended after an ownership change.",
+                )
+                .in_thread(parent)
+                .with_meta(crate::meta::DELEGATION_REVOKED, serde_json::json!(id));
+                // The log may have it although the append failed.
+                if let Err(error) = self.commit(note).await
+                    && self.views.delegations.get(&id).is_some()
+                {
+                    tracing::warn!(
+                        committee = %self.args.committee,
+                        %error,
+                        "the end of a delegation was not recorded (tried again next tick)"
+                    );
+                    result = Err(error);
+                    continue;
+                }
+            }
+            self.owed(|owed| owed.ended.remove(&id));
         }
-        Ok(())
+        result
     }
 
     /// Select a single decision inside the writer. Fresh events have
@@ -1751,7 +1847,7 @@ impl CommitteeState {
 
     /// Archive or unarchive: one event from the server, unless the
     /// committee already is so. Archiving is refused while any agent is
-    /// connected to it (a stream or a recent heartbeat), naming them.
+    /// connected to it (a stream or a heartbeat within its lease), naming them.
     async fn set_archive(
         &mut self,
         change: CommitteeArchive,
@@ -1780,9 +1876,8 @@ impl CommitteeState {
             });
         }
         if change.archived {
-            let mut connected = self.args.presence.agents_on(&committee);
-            connected.sort();
-            connected.dedup();
+            let lease = self.leases.timing().lease;
+            let connected = self.args.presence.active_on(&committee, lease);
             if !connected.is_empty() {
                 let list = connected
                     .iter()
@@ -1790,7 +1885,9 @@ impl CommitteeState {
                     .collect::<Vec<_>>()
                     .join(", ");
                 return Err(LogError::Invalid(format!(
-                    "committee {committee} still has agents connected ({list}); stop their sessions first"
+                    "committee {committee} still has agents connected ({list}); stop their sessions first. \
+                     One that was killed counts until {} s after its last heartbeat",
+                    lease.as_secs()
                 )));
             }
         }
@@ -1818,14 +1915,20 @@ impl CommitteeState {
     async fn set_visibility(
         &mut self,
         mut change: CommitteeVisibility,
-        public_only: bool,
+        seen: Option<VisibilitySeen>,
         id: EventId,
         locale: Locale,
     ) -> Result<CommitteeVisibilityInfo, LogError> {
         let committee = self.args.committee.clone();
-        if public_only {
+        let stale = || {
+            Err(LogError::Invalid(format!(
+                "the visibility of {committee} {}",
+                crate::engine::authority::STALE
+            )))
+        };
+        if seen.is_none() {
             if self.views.visibility.is_private() {
-                return Err(LogError::Invalid("committee visibility changed".into()));
+                return stale();
             }
             change.owner = self.views.visibility.owner().cloned();
         }
@@ -1852,7 +1955,7 @@ impl CommitteeState {
             return Err(LogError::Invalid(APPEND_CONFLICT.into()));
         }
         let current = self.views.visibility.info(committee.clone());
-        if public_only
+        if seen.is_none()
             || prior.is_some()
             || (current.private == change.private
                 && current.owner == change.owner
@@ -1863,6 +1966,14 @@ impl CommitteeState {
                 seq: None,
                 ..current
             });
+        }
+        // Who may change it, and whom it would leave out, was decided on that.
+        let now = VisibilitySeen {
+            exists: self.fanned > Seq::ZERO,
+            changed_at: self.views.visibility.changed_at(),
+        };
+        if seen != Some(now) {
+            return stale();
         }
 
         receipt
@@ -1977,6 +2088,13 @@ impl CommitteeState {
             None
         };
         self.check_successor(&senator, basis.is_some())?;
+        // A service names its chair at every start. Only the first time is news.
+        if basis.is_none()
+            && let Some((chair, crate::ChairSource::Set)) = self.views.chair.chair()
+            && *chair == senator
+        {
+            return Ok(self.fanned);
+        }
         // The sitting chair gains authority: say so, though nobody moves.
         let confirmed = basis.is_some() && self.views.chair.appointment().is_none();
         let incoming = Address::senator(&senator);
@@ -2495,7 +2613,7 @@ impl CommitteeState {
     }
 
     fn sync_ticker(&mut self, myself: &ActorRef<CommitteeMsg>) {
-        if self.leases.needs_tick(!self.proxies.is_empty()) {
+        if self.leases.needs_tick(!self.proxies.is_empty()) || !self.owed(|owed| owed.is_empty()) {
             self.ticker.get_or_insert_with(|| {
                 myself.send_interval(self.leases.timing().tick(), || CommitteeMsg::PresenceTick)
             });
@@ -2639,8 +2757,13 @@ impl Actor for CommitteeActor {
         myself: ActorRef<Self::Msg>,
         state: &mut CommitteeState,
     ) -> Result<(), ActorProcessingErr> {
-        // What the downtime made due is written now, not a tick later.
-        state.recheck_owners().await?;
+        // What the downtime made due is written now, not a tick later. A log
+        // that takes no writes is no reason to stop: it can still be read, and
+        // the next writer would find the same.
+        let people = state.args.seats.snapshot();
+        state.owed(|owed| owed.check(people));
+        state.check_owners();
+        let _ = state.record_ended().await;
         state.check_leases().await;
         state.sync_ticker(&myself);
         Ok(())
@@ -2669,8 +2792,10 @@ impl Actor for CommitteeActor {
             // Dropping the message tells its caller that nothing is known.
             // Answering would rest on views that miss an event.
             tracing::warn!(committee = %state.args.committee, %error, "the log cannot be read; a request is dropped");
+            state.sync_ticker(&myself);
             return Ok(());
         }
+        state.check_owners();
         let message = if let CommitteeMsg::Guarded(proof, denied, inner) = message {
             if let Err(reason) = proof.check(|| state.args.seats.snapshot()).await {
                 // Signal before dropping the inner reply port.
@@ -2926,10 +3051,7 @@ impl Actor for CommitteeActor {
                                 )
                         })
                 {
-                    reply_or_log(
-                        reply,
-                        Err(LogError::Invalid(crate::engine::auth::GRANT_LAPSED.into())),
-                    );
+                    reply_or_log(reply, Err(state.service_missing(binding)));
                     return Ok(());
                 }
                 // An asynchronous verifier can consume the remainder of a lease.
@@ -3049,10 +3171,15 @@ impl Actor for CommitteeActor {
                 sender,
                 reply,
             } => {
+                // On a quiet committee no event finds out which are closed.
+                state.watchers.retain(|(_, _, open)| !open.is_closed());
                 state.watchers.push((conn, person, sender));
                 reply_or_log(reply, ());
             }
-            CommitteeMsg::PresenceTick => state.check_leases().await,
+            CommitteeMsg::PresenceTick => {
+                let _ = state.record_ended().await;
+                state.check_leases().await;
+            }
             CommitteeMsg::Heartbeat(heartbeat, reply) => {
                 reply_or_log(reply, state.heartbeat(heartbeat).await);
             }
@@ -3081,7 +3208,7 @@ impl Actor for CommitteeActor {
                 reply_or_log(reply, seats);
             }
             CommitteeMsg::RecheckOwners(reply) => {
-                reply_or_log(reply, state.recheck_owners().await);
+                reply_or_log(reply, state.record_ended().await);
             }
             CommitteeMsg::Delegation(seq, owner, reply) => {
                 reply_or_log(reply, state.delegation(seq, &owner).await);
@@ -3112,12 +3239,12 @@ impl Actor for CommitteeActor {
             }
             CommitteeMsg::SetVisibility {
                 change,
-                public_only,
+                seen,
                 id,
                 locale,
                 reply,
             } => {
-                let result = state.set_visibility(change, public_only, id, locale).await;
+                let result = state.set_visibility(change, seen, id, locale).await;
                 reply_or_log(reply, result);
             }
             CommitteeMsg::SeatPolicy(reply) => {

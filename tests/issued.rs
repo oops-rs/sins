@@ -70,6 +70,8 @@ enum Fault {
     Before,
     /// The write is durable and only its acknowledgement is lost.
     After,
+    /// The writer that asks for the operation fails with it.
+    Panic,
     /// Stop just before the operation until released.
     Pause(oneshot::Sender<()>, oneshot::Receiver<()>),
 }
@@ -79,6 +81,8 @@ struct Probe {
     inner: Arc<dyn LogStore>,
     faults: Mutex<Vec<(String, Fault)>>,
     done: Mutex<Vec<String>>,
+    /// While set, the events of this committee cannot be read.
+    unreadable: Mutex<Option<CommitteeId>>,
 }
 
 struct Paused {
@@ -92,6 +96,7 @@ impl Probe {
             inner,
             faults: Mutex::default(),
             done: Mutex::default(),
+            unreadable: Mutex::default(),
         })
     }
 
@@ -127,6 +132,7 @@ impl Probe {
         let lost = || LogError::Task("injected".into());
         match fault {
             Some(Fault::Before) => return Err(lost()),
+            Some(Fault::Panic) => panic!("injected"),
             Some(Fault::After) => {
                 op.await?;
                 self.done.lock().unwrap().push(label);
@@ -150,6 +156,7 @@ fn label(event: &NewEvent) -> String {
         (sins::meta::DELEGATION_USAGE, "usage"),
         (sins::meta::DELEGATION_BUDGET, "root"),
         (sins::meta::EXECUTION_AUTH, "child"),
+        (sins::meta::DELEGATION_REVOKED, "end"),
     ]
     .into_iter()
     .find(|(key, _)| event.meta.contains_key(*key))
@@ -179,6 +186,9 @@ impl LogStore for Probe {
             .await
     }
     async fn read(&self, c: &CommitteeId, after: Seq, limit: usize) -> Stored<Vec<Event>> {
+        if self.unreadable.lock().unwrap().as_ref() == Some(c) {
+            return Err(LogError::Task("unreadable".into()));
+        }
         self.inner.read(c, after, limit).await
     }
     async fn get(&self, c: &CommitteeId, seq: Seq) -> Stored<Option<Event>> {
@@ -192,7 +202,7 @@ impl LogStore for Probe {
         self.run("head".into(), self.inner.head(c)).await
     }
     async fn committees(&self) -> Stored<Vec<CommitteeId>> {
-        self.inner.committees().await
+        self.run("committees".into(), self.inner.committees()).await
     }
     async fn cursor(&self, c: &CommitteeId, o: &CursorOwner, n: &str) -> Stored<Option<Seq>> {
         self.inner.cursor(c, o, n).await
@@ -1162,12 +1172,7 @@ async fn a_lost_chair_reply_must_not_keep_the_old_tenure_alive() -> Result {
     let p = inner.pause("append chair");
     let (changed, read) = tokio::join!(d.seat_chair("worker"), async {
         p.reached.await.unwrap();
-        outer.take();
         let mut read = Box::pin(d.permit(noted("root")));
-        // It looks the committee up on another thread before it is queued.
-        while !outer.take().contains(&"head".into()) {
-            stays_pending(&mut read).await;
-        }
         stays_pending(&mut read).await;
         p.release.send(()).unwrap();
         read.await
@@ -1200,3 +1205,6 @@ async fn a_host_owns_the_log_until_shutdown_even_with_a_fault() -> Result {
     assert!(disk.free().await?);
     Ok(())
 }
+
+#[path = "issued/roster_changes.rs"]
+mod roster_changes;

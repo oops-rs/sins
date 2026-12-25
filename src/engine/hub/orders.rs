@@ -93,7 +93,7 @@ impl From<HubError> for OrderError {
 
 impl From<crate::storage::LogError> for OrderError {
     fn from(error: crate::storage::LogError) -> Self {
-        Self::Hub(HubError::Other(Box::new(error)))
+        Self::Hub(super::log_error(error))
     }
 }
 

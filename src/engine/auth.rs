@@ -145,6 +145,9 @@ pub(crate) fn rely(grant: Grant) {
 
 pub(crate) const REVOKED: &str = "bearer no longer identifies the admitted principal";
 pub(crate) const GRANT_LAPSED: &str = "the grant this write relied on is no longer current";
+/// Before the reason why a committee's writer does not take a service's work.
+/// Refused like [`GRANT_LAPSED`], and said only to a service that may read there.
+pub(crate) const SERVICE_REFUSED: &str = "service work was not accepted: ";
 
 tokio::task_local! {
     static REQUEST: OnceLock<Arc<Proof>>;
@@ -233,7 +236,7 @@ impl Proof {
         true
     }
 
-    pub(crate) async fn valid(&self, roster: impl FnOnce() -> crate::Roster) -> bool {
+    pub(crate) async fn valid(&self, roster: impl FnOnce() -> Arc<crate::Roster>) -> bool {
         self.check(roster).await.is_ok()
     }
 
@@ -242,7 +245,7 @@ impl Proof {
     /// [`GRANT_LAPSED`].
     pub(crate) async fn check(
         &self,
-        roster: impl FnOnce() -> crate::Roster,
+        roster: impl FnOnce() -> Arc<crate::Roster>,
     ) -> Result<(), &'static str> {
         // A remote verifier must not hold the serialized writer indefinitely.
         let check = self.verifier.authenticate(&self.token);

@@ -35,6 +35,7 @@ pub(crate) use append::Sender;
 pub use append::append;
 #[cfg(feature = "rpc")]
 pub(super) use append::append_inner;
+pub(crate) use error::STOPPED;
 pub use error::{ApiFailure, SeatRemedy};
 pub use feed::Frame;
 pub(crate) use governance::require_person;
@@ -466,14 +467,13 @@ pub async fn me(
         (all_archived, &mut archived),
     ] {
         for committee in source {
-            if !state
+            let Some(vis) = state
                 .hub
-                .can_access_committee(&person.0, &committee, caller)
+                .visibility_to(&person.0, &committee, caller)
                 .await?
-            {
+            else {
                 continue;
-            }
-            let vis = state.hub.committee_visibility(&committee).await?;
+            };
             if vis.private {
                 private.push(vis);
             }

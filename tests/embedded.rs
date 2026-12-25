@@ -878,7 +878,7 @@ async fn refused_after_the_stop(client: &EmbeddedClient, auth: &Directory) {
     let bob = Credentials::bearer(BOB);
     let checks = auth.checks.load(Ordering::SeqCst);
     let stopped = |failure: ApiFailure| {
-        assert_eq!((failure.status(), failure.code()), (503, "internal"));
+        assert_eq!((failure.status(), failure.code()), (503, "stopped"));
     };
     stopped(client.identify(&bob).await.unwrap_err());
     stopped(client.me(&bob).await.unwrap_err());
@@ -1001,7 +1001,7 @@ async fn held_across_shutdown(nth: usize, drop_owner: bool) {
         .unwrap()
         .unwrap()
         .unwrap_err();
-    assert_eq!((failure.status(), failure.code()), (503, "internal"));
+    assert_eq!((failure.status(), failure.code()), (503, "stopped"));
     assert_eq!(kept(store.as_ref()).await, before);
 }
 

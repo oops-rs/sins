@@ -103,7 +103,8 @@ impl ServerHub {
     /// Relay the answers in the forwarded thread `root` that came after the
     /// last one relayed, in order. One is left out for good if, after it was
     /// given, the asker's thread was answered or archived, or either committee
-    /// changed who may read it. While the asker's committee is archived it
+    /// changed who may read it. An answer given while either is private is
+    /// therefore never relayed. While the asker's committee is archived it
     /// waits.
     async fn relay_answers(&self, committee: &CommitteeId, root: Seq) -> Result<(), HubError> {
         let Some(question) = self.get(committee, root).await? else {
@@ -123,6 +124,13 @@ impl ServerHub {
         let Some(asked_on) = origin.locator.committee() else {
             return Ok(());
         };
+        // What is said in private stays there, and nothing comes in from outside.
+        if committee != asked_on
+            && (self.is_committee_private(committee).await?
+                || self.is_committee_private(asked_on).await?)
+        {
+            return Ok(());
+        }
         let mut answers = Vec::new();
         let thread = self.thread(committee, root).await?;
         for answer in thread.into_iter().rev().filter(is_given) {

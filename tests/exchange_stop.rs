@@ -1,14 +1,16 @@
 //! What a peer is told about a task that is stored, when the receiver fails
-//! before it can say so.
+//! before it can say so, and how a host tells a stopped Senate from a log that
+//! does not answer.
 #![cfg(all(feature = "rpc", feature = "log"))]
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sins::{
     Appended, CommitteeArchive, Kernel, MirrorRef, Name, Principal, RosterConfig, SeatedAgent, Seq,
-    api::Heartbeat,
+    api::{Heartbeat, code},
     engine::{ServerConfig, ServiceSpeakerPolicy, TokenConfig},
     prelude::*,
+    procedure::PutChair,
     roster::PrincipalKind,
     rpc::{Dispatcher, Route, TASK_EXCHANGE},
     storage::{self, CursorOwner, HeartbeatRecord, LogError, LogStore, ReceiptSupport},
@@ -20,6 +22,7 @@ use std::{
         atomic::{AtomicBool, Ordering::SeqCst},
     },
 };
+use tokio::sync::Notify;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Stored<T> = std::result::Result<T, LogError>;
@@ -33,6 +36,20 @@ enum Moment {
     Closing,
     /// The first look for a task comes just before a twin request stores it.
     Early(AtomicBool),
+    /// Once this is set, the next answer to where a log ends, or the next read
+    /// of one, comes late: it is announced and then waits.
+    Late(Arc<(AtomicBool, Notify, Notify)>),
+}
+
+impl Unlucky {
+    async fn wait_if_late(&self) {
+        if let Moment::Late(late) = &self.1
+            && late.0.swap(false, SeqCst)
+        {
+            late.1.notify_one();
+            late.2.notified().await;
+        }
+    }
 }
 
 #[async_trait]
@@ -79,13 +96,16 @@ impl LogStore for Unlucky {
         self.0.registry(prefix).await
     }
     async fn read(&self, c: &CommitteeId, after: Seq, limit: usize) -> Stored<Vec<Event>> {
+        self.wait_if_late().await;
         self.0.read(c, after, limit).await
     }
     async fn get(&self, c: &CommitteeId, seq: Seq) -> Stored<Option<Event>> {
         self.0.get(c, seq).await
     }
     async fn head(&self, c: &CommitteeId) -> Stored<Seq> {
-        self.0.head(c).await
+        let head = self.0.head(c).await;
+        self.wait_if_late().await;
+        head
     }
     async fn committees(&self) -> Stored<Vec<CommitteeId>> {
         self.0.committees().await
@@ -171,7 +191,16 @@ async fn start(store: Arc<dyn LogStore>) -> Result<Kernel> {
         .await?)
 }
 
-async fn call(kernel: &Kernel, method: &str, mut params: Value) -> Result<Value> {
+async fn call(kernel: &Kernel, method: &str, params: Value) -> Result<Value> {
+    dispatch(
+        &Dispatcher::new(kernel.client(), "receiver"),
+        method,
+        params,
+    )
+    .await
+}
+
+async fn dispatch(rpc: &Dispatcher, method: &str, mut params: Value) -> Result<Value> {
     let route = Route {
         peer: "caller".into(),
         destination: "review".into(),
@@ -181,7 +210,7 @@ async fn call(kernel: &Kernel, method: &str, mut params: Value) -> Result<Value>
     params["profile"] = TASK_EXCHANGE.into();
     params["request_id"] = "a".into();
     let call = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
-    let reply = Dispatcher::new(kernel.client(), "receiver")
+    let reply = rpc
         .dispatch(
             &Credentials::bearer("ci-token"),
             &route,
@@ -268,5 +297,79 @@ async fn a_request_refused_after_its_twin_was_accepted_gets_the_same_ticket() ->
     let kernel = start(Arc::new(store)).await?;
     assert_eq!(call(&kernel, "task.submit", task).await?, accepted);
     kernel.adjourn().await?;
+    Ok(())
+}
+
+/// A stopped Senate stays stopped, so its host need not try again. A peer
+/// cannot know that: what it sent may be stored, and the next Senate has it.
+#[tokio::test]
+async fn a_stop_has_its_own_code_and_settles_nothing_for_a_peer() -> Result {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("exchange.db");
+    let ci = Credentials::bearer("ci-token");
+    let store = open(&file).await?;
+    let epoch = store.epoch().await?;
+    let kernel = start(store).await?;
+    let client = kernel.client();
+    client.join_as_chair(&ci, "ios", "lead").await?;
+    let task = json!({"epoch": epoch, "destination": "review", "text": "Review"});
+    let accepted = call(&kernel, "task.submit", task.clone()).await?;
+    assert_eq!(accepted["result"]["status"], "accepted", "{accepted}");
+
+    let rpc = Dispatcher::new(client.clone(), "receiver");
+    kernel.adjourn().await?;
+
+    let read = client.events(&ci, &"ios".parse()?, Default::default());
+    let stopped = read.await.unwrap_err();
+    assert_eq!((stopped.status(), stopped.code()), (503, code::STOPPED));
+    for (method, params) in [
+        ("task.submit", task),
+        ("task.resolve", json!({"epoch": epoch})),
+    ] {
+        let reply = dispatch(&rpc, method, params).await?;
+        assert_eq!(reply["error"]["code"], -32005, "{method}: {reply}");
+    }
+
+    let kernel = start(open(&file).await?).await?;
+    let reply = call(&kernel, "task.resolve", json!({"epoch": epoch})).await?;
+    assert_eq!(reply["result"], accepted["result"]);
+    kernel.adjourn().await?;
+    Ok(())
+}
+
+/// A call that is under way when the Senate stops learns the same, whether it
+/// needs a committee's writer next or the log.
+#[tokio::test]
+async fn a_call_overtaken_by_the_stop_is_told_that_it_stopped() -> Result {
+    let dir = tempfile::tempdir()?;
+    for reads in [false, true] {
+        let late = Arc::new((AtomicBool::new(false), Notify::new(), Notify::new()));
+        let store = open(&dir.path().join("late.db")).await?;
+        let kernel = start(Arc::new(Unlucky(store.clone(), Moment::Late(late.clone())))).await?;
+        let client = kernel.client();
+        let ci = Credentials::bearer("ci-token");
+        client.join_as_chair(&ci, "ios", "lead").await?;
+        late.0.store(true, SeqCst);
+        let ios: CommitteeId = "ios".parse()?;
+        let put = PutChair {
+            committee: "web".parse()?,
+            senator: "lead".parse()?,
+            acted_by: None,
+        };
+        let call = tokio::spawn(async move {
+            if reads {
+                client.events(&ci, &ios, Default::default()).await.err()
+            } else {
+                client.invoke(&ci, put).await.err()
+            }
+        });
+        late.1.notified().await;
+        kernel.adjourn().await?;
+        store.close().await?;
+        late.2.notify_one();
+        let stopped = call.await?.unwrap();
+        let told = (stopped.status(), stopped.code());
+        assert_eq!(told, (503, code::STOPPED), "reads={reads}: {stopped}");
+    }
     Ok(())
 }

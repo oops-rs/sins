@@ -45,7 +45,30 @@ is lost. The caller gets that error and repeats the call with the same event ID.
 The committee's writer does not wait for it: it first reads from the log what it
 has not seen, in order. So every later answer counts the event, and open streams
 get it. While the log cannot be read, requests to that committee's writer fail
-with 503. Its streams stay open.
+with 503. Its streams stay open. While the log can be read and takes no writes,
+the writer goes on answering reads.
+
+When the people of a Senate change, each committee records which older
+delegations that ended. A delegation whose end could not be stored grants
+nothing, also if the people change back. Its writer tries again until the log
+has it. A change that came while the log could not be read is applied before the
+writer answers anything, also if a new writer had to be started. Only the record
+in the log outlasts a restart of the Senate, so a host repeats
+`Admin::set_principals` until it succeeds.
+
+A committee is not archived while an agent has an open stream on it or sent a
+heartbeat within its lease. An agent that is slow keeps this protection. One
+that was killed loses it when its lease runs out.
+
+Some events are followed by more writes. A root is triaged, and an unseat closes
+the questions to that seat and releases its aliases. The call does this itself.
+If its caller goes away, the writer times out or a write fails, one server task
+does the rest, and tries again every 15 seconds while it fails. A repeat of the
+call with the same event ID does it too, before it answers. Every note has an ID
+derived from its event, so it is stored once. After a restart the logs show
+which roots have no triage and which questions went to a gone seat. An unseat
+that releases aliases is recorded in the registry until it has. See
+[follow-ups](../src/engine/hub/follow_ups.rs).
 
 ## Trust boundary
 
@@ -388,6 +411,7 @@ cannot be mistaken for ones that honor a key.
 | Same, room adjourned | `Replayed`. Nothing is written |
 | Same key, other parameters | 409, without the room ID or its content |
 | The person may not act as the session or use a committee it names, or a calling or origin committee is private | 403, on every call |
+| The origin committee is absent, or private and the person may not access it | 400, on every call |
 | Invalid request, or a linked thread's committee is absent or private | 400. An existing room is `Replayed` when a linked committee became private |
 | Timeout or 5xx | Unknown. Repeat with the same key only |
 
@@ -439,8 +463,8 @@ names: an invite to a seat's, a decision to the origin, a report to a seat's
 and to a linked thread's. A person whose `Principal::committees` leaves one of
 them out cannot convene it and gets 403, whether or not that committee exists.
 A linked committee that is private answers like one that does not exist, also
-to its members. Another conference is no committee here: a seat or a link that
-names one gets 400.
+to its members. A private origin does so to everyone else. Another conference
+is no committee here: a seat or a link that names one gets 400.
 
 The server checks again before each write. When a committee has become private,
 or an earlier version stored a room that names one it may not, the room still

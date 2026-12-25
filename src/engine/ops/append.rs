@@ -73,14 +73,6 @@ pub(in crate::engine) async fn append_inner(
     {
         state.check_cross_committee_privacy(src, &committee).await?;
     }
-    if let Some(origin) = crate::Origin::of_new(&event)
-        && let Some(origin_committee) = origin.locator.committee()
-        && origin_committee != &committee
-    {
-        state
-            .check_cross_committee_privacy(origin_committee, &committee)
-            .await?;
-    }
     if event
         .meta
         .contains_key(crate::api::ThreadOperation::META_KEY)
@@ -142,6 +134,15 @@ pub(in crate::engine) async fn append_inner(
     );
     reject_server_provenance(&event, sender == Sender::Speaker || as_secretary)?;
     routing::reject_office_keys(&event, sender)?;
+    // Only now: a sender that may name no origin learns nothing about it.
+    if let Some(origin) = crate::Origin::of_new(&event)
+        && let Some(origin_committee) = origin.locator.committee()
+        && origin_committee != &committee
+    {
+        state
+            .check_cross_committee_privacy(origin_committee, &committee)
+            .await?;
+    }
     let roster = state.hub.roster().await?;
     match sender {
         Sender::Speaker => {
@@ -192,7 +193,7 @@ pub(in crate::engine) async fn append_inner(
     }
     let appended = receipt
         .scope(routing::append_intended(
-            state, person, &roster, sender, event,
+            state, person, caller, &roster, sender, event,
         ))
         .await?;
     if action_outcome {

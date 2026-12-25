@@ -3,7 +3,8 @@
 use serde_json::json;
 use sins::{
     Kernel, Name, Principal, RosterConfig,
-    engine::ServerConfig,
+    api::code,
+    engine::{ApiFailure, ServerConfig},
     prelude::*,
     storage::{LogStore, MemoryStore},
 };
@@ -122,5 +123,16 @@ async fn a_checkpoint_is_read_alone() -> Result {
     assert!(admin.checkpoint("host:mybot:cursor2").await.is_err());
     assert_eq!(admin.checkpoint("host:mybot:cursor").await?, Some(json!(7)));
     kernel.adjourn().await?;
+    Ok(())
+}
+
+/// Its administration tells a host the same as a client does.
+#[tokio::test]
+async fn an_administration_kept_past_the_stop_says_that_it_stopped() -> Result {
+    let (kernel, admin) = start(Arc::new(MemoryStore::default()), Administration::Services).await?;
+    kernel.adjourn().await?;
+    let refused = admin.save_checkpoint("host:mybot:cursor", None).await;
+    let refused = ApiFailure::from(refused.unwrap_err());
+    assert_eq!((refused.status(), refused.code()), (503, code::STOPPED));
     Ok(())
 }

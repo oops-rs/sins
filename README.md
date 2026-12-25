@@ -45,7 +45,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The default store is private memory. No network listener, config file, workspace discovery, secret store, or administrative grant is required. Use `.person("alice", &alice)` to add a human. Each generated credential stays with its caller. The builder keeps a digest and never saves the token. Register fresh credentials on restart or use your own credential source. Use the advanced builder for a live identity provider or in-place revocation.
 
-`join_as_chair` explicitly announces a new agent session at cursor zero and then names that agent as chair. Each operation checks authority. If naming the chair fails, the heartbeat stays in place. Use the lower-level presence procedure to resume an existing session with its own cursor.
+`join_as_chair` explicitly announces a new agent session at cursor zero and then names that agent as chair. Each operation checks authority. If naming the chair fails, the heartbeat stays in place. Naming the agent that was named last writes nothing, so a service may do it at every start. Use the lower-level presence procedure to resume an existing session with its own cursor.
 
 A chair named this way coordinates its committee. It has no authority to assign work. What it asks of other agents waits for approval like any other request, except where a [standing mandate](docs/architecture.md#standing-mandates) between two committees covers it. An agent run by a service cannot send a request that waits for approval at all. A service lets its chair hand out work with [`delegable_mandate`](#delegating-from-a-chair).
 

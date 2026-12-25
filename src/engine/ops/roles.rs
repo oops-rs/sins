@@ -124,7 +124,7 @@ pub async fn put_secretaries(
     let senator: SenatorName = raw
         .parse()
         .map_err(|e: crate::SenatorNameError| ApiFailure::bad_request(e.to_string()))?;
-    let senator = state.hub.primary_name(&senator, None).await?;
+    let senator = state.hub.primary_name_for(&senator, &person.0).await?;
     let SetSecretaries {
         mut secretaries,
         mut execution_proxies,
@@ -132,7 +132,7 @@ pub async fn put_secretaries(
     } = body?;
     let roster = state.hub.roster_now();
     for name in &mut secretaries {
-        *name = state.hub.primary_name(name, None).await?;
+        *name = state.hub.primary_name_for(name, &person.0).await?;
     }
     let itself = senator == person.0;
     let runs_it = roster.owner_of(&senator) == Some(&person.0);
@@ -159,7 +159,10 @@ pub async fn put_secretaries(
             ));
         }
         for grant in grants.iter_mut() {
-            grant.secretary = state.hub.primary_name(&grant.secretary, None).await?;
+            grant.secretary = state
+                .hub
+                .primary_name_for(&grant.secretary, &person.0)
+                .await?;
             if state.hub.built_in() == Some(&grant.secretary) {
                 return Err(ApiFailure::bad_request(
                     "the built-in session cannot hold a secretary execution proxy",

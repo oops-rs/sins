@@ -1014,7 +1014,14 @@ async fn a_private_committee_takes_no_part() -> Result {
     let hide = SetVisibility(at("web"), hide);
     invoke(&s.0.requests, &s.local(), None, hide).await?;
     assert!(s.accept(&copy, "web-lead").await.is_err());
-    assert!(s.send(across("ios", "ios-lead", "web")).await.is_err());
+    // From outside it is a committee that is not there: the desk's to answer.
+    let before = s.events("web").await?.len();
+    for gone in ["web", "nowhere"] {
+        let sent = s.send(across("ios", "ios-lead", gone)).await?;
+        assert_eq!(sent.to, [Address::Speaker]);
+        assert_eq!(Handoff::of(&sent), None);
+    }
+    assert_eq!(s.events("web").await?.len(), before);
     assert!(s.send(across("web", "web-lead", "ios")).await.is_err());
     // Its own secretary still works there.
     let inside = s.send(request("web", "clerk", "web-lead")).await?;

@@ -10,6 +10,9 @@ impl Client {
     /// This is no appointment. The chair coordinates, and gets no authority to
     /// assign work to other agents.
     ///
+    /// Naming the agent that was named last writes nothing, so a service may do
+    /// this at every start.
+    ///
     /// These steps are not atomic. If naming the chair fails, the heartbeat
     /// still stands. Use [SendHeartbeat] directly for an existing session
     /// with its own cursor or to refresh presence.

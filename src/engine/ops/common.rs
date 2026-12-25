@@ -1,6 +1,7 @@
 use super::seat_duty;
 use super::{ApiFailure, Context, Person, committee_id};
 use crate::api::*;
+use crate::engine::hub::{Sight, Viewer};
 use crate::{Address, Brief, CheckpointRecord, CommitteeId, SenatorName, alias::CommitteeAliases};
 
 // Keep host ownership and delayed path errors at the transport boundary.
@@ -135,9 +136,16 @@ pub async fn set_alias(
     {
         return Err(ApiFailure::forbidden(error.to_string()));
     }
+    let committee = match &request.committee {
+        Some(committee) => committee.clone(),
+        None => state.hub.only_committee_of(&primary, &person.0).await?,
+    };
+    state
+        .require_committee_access(&person, &committee, None)
+        .await?;
     let set = state
         .hub
-        .set_alias(&person.0, &primary, request, runs_it.is_ok())
+        .set_alias(&person.0, &primary, committee, request, runs_it.is_ok())
         .await?;
     Ok(set.alias)
 }
@@ -431,10 +439,7 @@ pub async fn latest_checkpoint(
     state
         .require_committee_access(&person, &committee, caller.as_ref())
         .await?;
-    let agent = state
-        .hub
-        .primary_name(&params?.agent, Some(&committee))
-        .await?;
+    let agent = state.hub.primary_name(&params?.agent, &committee).await?;
     state
         .hub
         .latest_checkpoint(&committee, &agent)
@@ -454,22 +459,12 @@ pub async fn resolve(
 ) -> Result<Resolved, ApiFailure> {
     person.check(&state)?;
     let params = params?;
-    let resolved = state
-        .hub
-        .resolve(&params.name, params.committee.as_ref())
-        .await?;
-    let resolved = match resolved {
-        Resolved::Here { ref committee, .. }
-            if !state
-                .hub
-                .can_access_committee(&person.0, committee, caller.as_ref())
-                .await? =>
-        {
-            Resolved::Unknown {
-                reason: format!("unknown committee {committee}"),
-            }
-        }
-        other => other,
+    let viewer = Viewer {
+        person: &person.0,
+        caller: caller.as_ref(),
     };
-    Ok(resolved)
+    Ok(state
+        .hub
+        .resolve(&params.name, params.committee.as_ref(), Sight::Of(viewer))
+        .await?)
 }

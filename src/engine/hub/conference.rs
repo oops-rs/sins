@@ -1058,17 +1058,27 @@ impl ServerHub {
                 )));
             }
         }
-        if let Some(origin) = &origin
-            && self.is_committee_private(origin).await?
-        {
-            return Err(ConferenceError::Forbidden(
-                self.locale
-                    .pick(
-                        "私密委员会不能发起跨委员会会议。",
-                        "Private committees cannot convene conferences.",
-                    )
-                    .to_string(),
-            ));
+        if let Some(origin) = &origin {
+            let private = self.is_committee_private(origin).await?;
+            // One answer for both, so that it does not tell them apart.
+            if crate::is_conference_stream(origin)
+                || !self.committee_exists(origin).await?
+                || (private && !self.can_access_committee(person, origin, None).await?)
+            {
+                return Err(ConferenceError::BadRequest(format!(
+                    "unknown convening committee {origin}"
+                )));
+            }
+            if private {
+                return Err(ConferenceError::Forbidden(
+                    self.locale
+                        .pick(
+                            "私密委员会不能发起跨委员会会议。",
+                            "Private committees cannot convene conferences.",
+                        )
+                        .to_string(),
+                ));
+            }
         }
         let mut seen = BTreeSet::new();
         Ok(ConferenceParams {
@@ -1138,13 +1148,6 @@ impl ServerHub {
         let deadline = review
             .due_at(created_at)
             .map_err(|e| ConferenceError::BadRequest(e.into()))?;
-        if let Some(origin) = &review.origin
-            && !committees.contains(origin)
-        {
-            return Err(ConferenceError::BadRequest(format!(
-                "unknown convening committee {origin}"
-            )));
-        }
         for LinkedThread { committee, .. } in &params.linked_threads {
             // One answer for both, so that it does not tell them apart.
             if !committees.contains(committee) || self.is_committee_private(committee).await? {

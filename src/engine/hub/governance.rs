@@ -62,7 +62,7 @@ impl ServerHub {
         read: impl FnOnce(&GovernanceFold) -> R,
     ) -> Result<R, HubError> {
         let cached = self.folded(&self.governance, committee).await?;
-        Ok(read(&cached.fold))
+        Ok(read(&cached))
     }
 
     /// Commit an event the server itself writes (a resolution, an agenda,

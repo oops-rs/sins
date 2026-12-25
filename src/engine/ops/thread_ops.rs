@@ -8,7 +8,7 @@ use crate::{
 
 use super::append::{asked_it, is_current_chair};
 use super::{ApiFailure, Context, Person};
-use crate::engine::hub::AppendReceipt;
+use crate::engine::hub::{AppendReceipt, Sight};
 
 pub(crate) async fn execute(
     state: &Context,
@@ -104,13 +104,10 @@ async fn apply(
     let from = command.from;
     let result = match operation {
         ThreadOperation::Forward { to, note, .. } => {
+            // The answer on a committee outside their scope names nobody
+            // there. A private one is resolved as an absent one.
             if let Some(there) = to.committee() {
-                state
-                    .require_committee_access(person, there, caller)
-                    .await?;
-                state
-                    .check_cross_committee_privacy(&root.committee, there)
-                    .await?;
+                state.require_read_committee(person, there)?;
             }
             let (there, to) = resolve_forward(state, &root.committee, &to).await?;
             state
@@ -371,7 +368,11 @@ async fn resolve_forward(
     from: &CommitteeId,
     target: &Locator,
 ) -> Result<(CommitteeId, Address), ApiFailure> {
-    match state.hub.resolve(target, Some(from)).await? {
+    match state
+        .hub
+        .resolve(target, Some(from), Sight::On(from, None))
+        .await?
+    {
         Resolved::Unknown { .. } if target.is_here() && target.address().as_senator().is_some() => {
             let name = target
                 .address()
@@ -392,7 +393,10 @@ async fn resolve(
     from: &CommitteeId,
     target: &Locator,
 ) -> Result<(CommitteeId, Address), ApiFailure> {
-    let result = state.hub.resolve(target, Some(from)).await?;
+    let result = state
+        .hub
+        .resolve(target, Some(from), Sight::On(from, None))
+        .await?;
     resolved_seat(state, target, result).await
 }
 

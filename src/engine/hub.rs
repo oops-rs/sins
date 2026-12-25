@@ -9,9 +9,8 @@
 //!
 //! `Admin::brief` keeps one [`BriefBuilder`] per committee and folds only the
 //! events committed since its last call, so a brief costs a read of what is
-//! new rather than a scan of the log. A builder remembers the epoch it was
-//! built under and is dropped if the store's differs. `Admin::tasks` and
-//! `Admin::latest_checkpoint` are cached the same way.
+//! new rather than a scan of the log. `Admin::tasks` and `Admin::latest_checkpoint`
+//! are cached the same way.
 //!
 //! Presence (`Admin::presence`, `Admin::mark_taken_over`, `Admin::reassign`) is answered by the
 //! committee's writer, which owns the leases; the brief's presence section is
@@ -48,7 +47,7 @@ use ractor::rpc::CallResult;
 use ractor::{ActorRef, MessagingErr};
 use tokio::sync::{broadcast, mpsc};
 
-use crate::engine::actors::committee::{Appoint, CommitteeMsg, HandoffState};
+use crate::engine::actors::committee::{Appoint, CommitteeMsg, HandoffState, VisibilitySeen};
 use crate::engine::actors::presence::{ConnId, Presence};
 use crate::engine::actors::proxy::ProxyMsg;
 use crate::engine::actors::supervisor::{Registry, SupervisorMsg};
@@ -61,6 +60,7 @@ mod actions;
 #[cfg(feature = "host")]
 mod closings;
 mod conference;
+mod follow_ups;
 mod governance;
 #[cfg(feature = "host")]
 pub mod intelligent_work;
@@ -98,8 +98,15 @@ pub const STREAM_BUFFER: usize = 1024;
 
 pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// What the SQLite store says once it is closed, or its Senate gave it up. Its
+/// errors carry only a text.
+const STORE_STOPPED: [&str; 2] = ["SQLite engine stopped", "SQLite store closed"];
+
 fn log_error(error: LogError) -> HubError {
     match error {
+        LogError::Invalid(message) if STORE_STOPPED.contains(&message.as_str()) => {
+            HubError::Unavailable(crate::engine::ops::STOPPED.into())
+        }
         LogError::Invalid(message) => HubError::Rejected(message),
         other => HubError::Other(Box::new(other)),
     }
@@ -167,6 +174,7 @@ pub struct ServerHub {
     /// What stored ends still owe to committee logs.
     #[cfg(feature = "host")]
     closings: closings::Closings,
+    follow_ups: follow_ups::FollowUps,
     conference_changes: tokio::sync::watch::Sender<()>,
     secretary_updates: Arc<tokio::sync::Mutex<()>>,
     secretary_gate: Arc<tokio::sync::Mutex<()>>,
@@ -333,21 +341,29 @@ impl Fold for SeatGrantFold {
     }
 }
 
-/// A committee's fold and the epoch of the log it folded. The async mutex
-/// around it is held while new events are read and folded, so two
-/// concurrent readers of one committee fold each event once.
-struct Cached<T> {
-    epoch: String,
-    fold: T,
-}
-
-type Caches<T> = Mutex<HashMap<CommitteeId, Arc<tokio::sync::Mutex<Cached<T>>>>>;
+/// Each committee's fold. The async mutex around it is held while new events
+/// are read and folded, so two concurrent readers of one committee fold each
+/// event once.
+type Caches<T> = Mutex<HashMap<CommitteeId, Arc<tokio::sync::Mutex<T>>>>;
 
 /// Who reads, and from which committee when it is an agent's session.
 #[derive(Clone, Copy)]
 pub(crate) struct Viewer<'a> {
     pub person: &'a Name,
     pub caller: Option<&'a CommitteeId>,
+}
+
+/// Whose view of the Senate a name is read with. A private committee outside
+/// it is as one that does not exist: it is neither found nor suggested, and
+/// neither are its aliases and the agents seated only there.
+#[derive(Clone, Copy)]
+pub(crate) enum Sight<'a> {
+    /// What this person may access.
+    Of(Viewer<'a>),
+    /// What a message on this committee may name: a private committee deals
+    /// with no other one. A person who writes it themselves still sees the
+    /// ones they may access, and is told that it cannot go there.
+    On(&'a CommitteeId, Option<Viewer<'a>>),
 }
 
 /// Threads copied from a board, and which of them were delivered to which
@@ -677,7 +693,7 @@ impl ServerHub {
         // Keep principal refresh from changing the grantor or delegate
         // between validation, persistence and publication.
         let principals = self.aliases.clone().read_owned().await;
-        let mut check = self.seats.snapshot();
+        let mut check = Roster::clone(&self.seats.snapshot());
         if execution_proxies.is_some() && !check.is_human_person(&principal) {
             return Err(HubError::Rejected(
                 "only a human principal may change execution proxy grants".into(),
@@ -752,22 +768,85 @@ impl ServerHub {
         self.aliases.read().await.clone()
     }
 
-    /// The agent `name` stands for, written from `committee` (the writer's
-    /// own, when there is one): the rule for callers that cannot ask a
-    /// person ([`AliasMatch::non_interactive`]). A name that is no alias
-    /// stands for itself; an alias several agents have, none of them on
-    /// `committee`, is refused with the qualified candidates.
+    /// The agent `name` stands for, written on `committee`: the rule for
+    /// callers that cannot ask a person ([`AliasMatch::non_interactive`]). A
+    /// name that is no alias stands for itself; an alias several agents have,
+    /// none of them on `committee`, is refused with the qualified candidates.
     pub(crate) async fn primary_name(
         &self,
         name: &SenatorName,
-        committee: Option<&CommitteeId>,
+        committee: &CommitteeId,
     ) -> Result<SenatorName, HubError> {
-        self.aliases
-            .read()
-            .await
-            .resolve_bare(name, committee)
+        let written = AliasName::bare(name.clone());
+        self.alias_match(&written, Some(committee), Sight::On(committee, None))
+            .await?
             .non_interactive(name)
             .map_err(|e| HubError::Rejected(e.to_string()))
+    }
+
+    /// The same for a name `person` gives outside any committee.
+    pub(crate) async fn primary_name_for(
+        &self,
+        name: &SenatorName,
+        person: &Name,
+    ) -> Result<SenatorName, HubError> {
+        let viewer = Viewer {
+            person,
+            caller: None,
+        };
+        self.alias_match(&AliasName::bare(name.clone()), None, Sight::Of(viewer))
+            .await?
+            .non_interactive(name)
+            .map_err(|e| HubError::Rejected(e.to_string()))
+    }
+
+    async fn sees(&self, sight: Sight<'_>, committee: &CommitteeId) -> Result<bool, HubError> {
+        match sight {
+            Sight::Of(Viewer { person, caller }) => {
+                self.can_access_committee(person, committee, caller).await
+            }
+            Sight::On(here, writer) => {
+                if here == committee || !self.is_committee_private(committee).await? {
+                    return Ok(true);
+                }
+                let Some(Viewer { person, caller }) = writer else {
+                    return Ok(false);
+                };
+                self.can_access_committee(person, committee, caller).await
+            }
+        }
+    }
+
+    /// [`CommitteeAliases::resolve`] among the aliases in `sight`. One the
+    /// writer's own committee has is that one, whoever has it elsewhere. Only
+    /// the committees that can change the answer are asked: any of them may be
+    /// slow.
+    async fn alias_match(
+        &self,
+        name: &AliasName,
+        writer: Option<&CommitteeId>,
+        sight: Sight<'_>,
+    ) -> Result<AliasMatch, HubError> {
+        let mut found = self.aliases.read().await.matches(&name.alias);
+        if let Some(decides) = name.committee.as_ref().or(writer)
+            && let Some(at) = found.iter().position(|q| q.committee == *decides)
+        {
+            let own = found.swap_remove(at);
+            if self.sees(sight, decides).await? {
+                return Ok(AliasMatch::One(own.primary));
+            }
+        }
+        if name.committee.is_some() {
+            return Ok(AliasMatch::NotAlias);
+        }
+        let mut seen = CommitteeAliases::new();
+        for q in found {
+            if self.sees(sight, &q.committee).await? {
+                seen.set(&q.committee, q.alias, q.primary)
+                    .map_err(|e| HubError::Rejected(e.to_string()))?;
+            }
+        }
+        Ok(seen.resolve(name, writer))
     }
 
     /// The committees `agent` sits in (`Admin::committee_agents`: seen
@@ -785,9 +864,31 @@ impl ServerHub {
         Ok(sits)
     }
 
-    /// Give `primary` the alias `request.alias` on a committee. An older
-    /// bridge names no committee: the agent's only committee is used, and
-    /// one that sits in several (or none) is told to upgrade. `runs_it`:
+    /// The committee an older bridge, which names none, sets an alias of
+    /// `primary` on: the only one it sits in that `person` may access. An
+    /// agent that sits in several (or none) is told to upgrade.
+    pub(crate) async fn only_committee_of(
+        &self,
+        primary: &SenatorName,
+        person: &Name,
+    ) -> Result<CommitteeId, HubError> {
+        let mut sits = Vec::new();
+        for committee in self.committees_of(primary).await? {
+            if self.can_access_committee(person, &committee, None).await? {
+                sits.push(committee);
+            }
+        }
+        match sits.as_slice() {
+            [only] => Ok(only.clone()),
+            _ => Err(HubError::Rejected(format!(
+                "aliases are now per committee and {primary} does not sit in exactly \
+                 one; upgrade this bridge so it names the committee"
+            ))),
+        }
+    }
+
+    /// Give `primary` the alias `request.alias` on `committee`, which the
+    /// caller has checked `person` may access. `runs_it`:
     /// `person` may act as `primary`, and is recorded as its owner; without
     /// it the caller acts for the Speaker's office (checked by the caller),
     /// and the agent keeps its owner.
@@ -795,21 +896,10 @@ impl ServerHub {
         &self,
         person: &Name,
         primary: &SenatorName,
+        committee: CommitteeId,
         request: crate::api::SetAlias,
         runs_it: bool,
     ) -> Result<QualifiedAlias, HubError> {
-        let committee = match request.committee {
-            Some(committee) => committee,
-            None => match self.committees_of(primary).await?.as_slice() {
-                [only] => only.clone(),
-                _ => {
-                    return Err(HubError::Rejected(format!(
-                        "aliases are now per committee and {primary} does not sit in exactly \
-                         one; upgrade this bridge so it names the committee"
-                    )));
-                }
-            },
-        };
         let _seats = self.seat_lock(&committee).await;
         let aliases = self.aliases.clone().write_owned().await;
         let roster = self.seats.snapshot();
@@ -1043,7 +1133,7 @@ impl ServerHub {
         &self,
         committee: &CommitteeId,
     ) -> Result<BTreeMap<SenatorName, String>, HubError> {
-        Ok(self.folded(&self.duties, committee).await?.fold.duties())
+        Ok(self.folded(&self.duties, committee).await?.duties())
     }
 
     /// The committee's chair, and how it was found ([`crate::chair`];
@@ -1051,13 +1141,13 @@ impl ServerHub {
     /// `ChairView`).
     pub async fn chair(&self, committee: &CommitteeId) -> Result<ChairInfo, HubError> {
         let cached = self.folded(&self.chairs, committee).await?;
-        let found = cached.fold.chair();
+        let found = cached.chair();
         Ok(ChairInfo {
             committee: committee.clone(),
             chair: found.map(|(s, _)| s.clone()),
             source: found.map(|(_, how)| how),
-            appointments: cached.fold.appointments().to_vec(),
-            secretaries: cached.fold.secretaries().appointments().to_vec(),
+            appointments: cached.appointments().to_vec(),
+            secretaries: cached.secretaries().appointments().to_vec(),
         })
     }
 
@@ -1245,7 +1335,7 @@ impl ServerHub {
         by: Address,
         appoint: Option<Appoint>,
     ) -> Result<Seq, HubError> {
-        let senator = self.primary_name(&senator, Some(committee)).await?;
+        let senator = self.primary_name(&senator, committee).await?;
         if !self.seats.snapshot().knows(&senator) {
             return Err(HubError::Rejected(format!(
                 "{} is not a senator of this Senate",
@@ -1319,10 +1409,12 @@ impl ServerHub {
     ///   Senate or an agent seated in it.
     /// - A default-secretary address resolved from a committee keeps that
     ///   committee as its origin.
-    pub async fn resolve(
+    /// - What is out of `sight` is answered as if it did not exist.
+    pub(crate) async fn resolve(
         &self,
         name: &Locator,
         committee: Option<&CommitteeId>,
+        sight: Sight<'_>,
     ) -> Result<Resolved, HubError> {
         let path = self.senate_path();
         let named_here = match name.senate() {
@@ -1336,7 +1428,7 @@ impl ServerHub {
             });
         };
         if let Some(origin) = committee
-            && let Some(address) = self.resolve_secretary_summon(name, origin).await
+            && let Some(address) = self.resolve_secretary_summon(name, origin, sight).await?
         {
             return Ok(Resolved::Here {
                 locator: Locator::at(path, origin.clone(), address.clone()),
@@ -1346,8 +1438,9 @@ impl ServerHub {
         }
         // A committee exists here once it has an event, or a seat: an agent
         // connected to it before anything was said.
+        let seen = self.sees(sight, &target).await?;
         let logged =
-            !crate::is_conference_stream(&target) && self.committee_exists(&target).await?;
+            seen && !crate::is_conference_stream(&target) && self.committee_exists(&target).await?;
         if logged && self.is_archived(&target).await? {
             return Ok(Resolved::Unknown {
                 reason: format!(
@@ -1356,12 +1449,18 @@ impl ServerHub {
                 ),
             });
         }
-        let exists =
-            Some(&target) == committee || logged || !self.presence.agents_on(&target).is_empty();
+        let exists = Some(&target) == committee
+            || logged
+            || (seen && !self.presence.agents_on(&target).is_empty());
         if !exists {
             return Ok(if named_here {
                 // Only this answer names other committees.
-                let (open, _) = self.committees_by_archive().await?;
+                let mut open = Vec::new();
+                for known in self.committees_by_archive().await?.0 {
+                    if self.sees(sight, &known).await? {
+                        open.push(known);
+                    }
+                }
                 Resolved::Unknown {
                     reason: crate::ids::no_committee(&path, &target, &open),
                 }
@@ -1378,10 +1477,8 @@ impl ServerHub {
                 alias: senator.clone(),
             };
             *senator = self
-                .aliases
-                .read()
-                .await
-                .resolve(&written, committee)
+                .alias_match(&written, committee, sight)
+                .await?
                 .non_interactive(senator)
                 .map_err(|e| HubError::Rejected(e.to_string()))?;
         }
@@ -1394,7 +1491,7 @@ impl ServerHub {
                     .read()
                     .await
                     .iter()
-                    .filter(|q| q.committee == target)
+                    .filter(|q| seen && q.committee == target)
                     .map(|q| q.alias)
                     .collect();
                 let written = senator.as_str().to_lowercase();
@@ -1407,8 +1504,20 @@ impl ServerHub {
                     }))
                     .cloned()
                     .collect();
-                for name in roster.named_like(senator.as_str(), 5) {
-                    if !like.contains(&name) {
+                // Another agent's name would tell that it sits elsewhere.
+                let seated = if logged {
+                    self.committee_agents(&target).await?
+                } else if seen {
+                    self.presence.agents_on(&target)
+                } else {
+                    Vec::new()
+                };
+                for name in roster.named_like(senator.as_str(), usize::MAX) {
+                    if like.len() >= 5 {
+                        break;
+                    }
+                    if !like.contains(&name) && (!roster.is_agent(&name) || seated.contains(&name))
+                    {
                         like.push(name);
                     }
                 }
@@ -1445,7 +1554,7 @@ impl ServerHub {
     }
 
     /// The roster as it is now, without the async `Admin::roster`.
-    pub fn roster_now(&self) -> Roster {
+    pub fn roster_now(&self) -> Arc<Roster> {
         self.seats.snapshot()
     }
 
@@ -1456,7 +1565,7 @@ impl ServerHub {
     /// about every seated agent (connected, presence, latest checkpoint,
     /// open threads).
     pub async fn docket(&self, committee: &CommitteeId) -> Result<DocketPage, HubError> {
-        let mut items = self.folded(&self.dockets, committee).await?.fold.items();
+        let mut items = self.folded(&self.dockets, committee).await?.items();
         let chair = self.chair(committee).await?.chair;
         if chair
             .as_ref()
@@ -1469,7 +1578,6 @@ impl ServerHub {
             items.extend(
                 self.folded(&self.chair_dockets, committee)
                     .await?
-                    .fold
                     .items()
                     .into_iter()
                     .filter(|item| {
@@ -1488,7 +1596,6 @@ impl ServerHub {
         items.extend(
             self.folded(&self.dockets, committee)
                 .await?
-                .fold
                 .of_children()
                 .filter(|(_, child)| {
                     children
@@ -1515,11 +1622,7 @@ impl ServerHub {
     /// dealt with, then the unanswered questions to away members, as for
     /// the desk ([`ServerHub::docket`]).
     pub async fn chair_docket(&self, committee: &CommitteeId) -> Result<DocketPage, HubError> {
-        let items = self
-            .folded(&self.chair_dockets, committee)
-            .await?
-            .fold
-            .items();
+        let items = self.folded(&self.chair_dockets, committee).await?.items();
         let chair = self.chair(committee).await?.chair;
         self.docket_page(committee, items, chair).await
     }
@@ -1559,7 +1662,7 @@ impl ServerHub {
                 .agents()
                 .iter()
                 .filter_map(|agent| {
-                    let c = cached.fold.latest(agent)?;
+                    let c = cached.latest(agent)?;
                     Some((
                         agent.clone(),
                         CheckpointFacts {
@@ -1682,38 +1785,32 @@ impl ServerHub {
         &self,
         caches: &Caches<T>,
         committee: &CommitteeId,
-    ) -> Result<tokio::sync::OwnedMutexGuard<Cached<T>>, HubError> {
+    ) -> Result<tokio::sync::OwnedMutexGuard<T>, HubError> {
         let cache = {
             let mut caches = caches.lock().unwrap_or_else(PoisonError::into_inner);
             caches
                 .entry(committee.clone())
                 .or_insert_with(|| {
-                    Arc::new(tokio::sync::Mutex::new(Cached {
-                        epoch: String::new(),
-                        fold: T::fresh(committee, &self.seats.snapshot()),
-                    }))
+                    let fold = T::fresh(committee, &self.seats.snapshot());
+                    Arc::new(tokio::sync::Mutex::new(fold))
                 })
                 .clone()
         };
-        let mut cached = cache.lock_owned().await;
-        let epoch = self.store.epoch().await.map_err(log_error)?;
-        if cached.epoch != epoch || !cached.fold.holds(&self.seats) {
-            *cached = Cached {
-                epoch,
-                fold: T::fresh(committee, &self.seats.snapshot()),
-            };
+        let mut fold = cache.lock_owned().await;
+        if !fold.holds(&self.seats) {
+            *fold = T::fresh(committee, &self.seats.snapshot());
         }
         loop {
-            let after = cached.fold.head();
+            let after = fold.head();
             let page = self.read(committee, after, SCAN_PAGE).await?;
             for event in &page {
-                cached.fold.observe(event);
+                fold.observe(event);
             }
             if page.len() < SCAN_PAGE {
                 break;
             }
         }
-        Ok(cached)
+        Ok(fold)
     }
 
     /// Start the writer of every committee in the log (see [`Server::start`]).
@@ -1744,7 +1841,7 @@ impl ServerHub {
             Ok(CallResult::Success(result)) => result.map_err(HubError::Unavailable),
             Ok(CallResult::Timeout) => Err(HubError::Unavailable("supervisor timed out".into())),
             Ok(CallResult::SenderError) | Err(_) => {
-                Err(HubError::Unavailable("the server is shutting down".into()))
+                Err(HubError::Unavailable(crate::engine::ops::STOPPED.into()))
             }
         }
     }
@@ -1901,8 +1998,16 @@ impl ServerHub {
     /// from somewhere other than configuration. Seated agents whose person
     /// is still listed stay seated; the named Speaker is kept. Refused,
     /// changing nothing, when the new people break the roster's rules.
-    pub async fn set_principals(&self, principals: Vec<Principal>) -> Result<(), HubError> {
-        let _guard = self.secretary_gate.lock().await;
+    ///
+    /// Every committee then records which delegations that ended. The new
+    /// people are in force also when one of them could not. This finishes
+    /// although its caller goes away: whoever is added again next must not
+    /// find an old delegation that no log says has ended.
+    pub async fn set_principals(
+        self: &Arc<Self>,
+        principals: Vec<Principal>,
+    ) -> Result<(), HubError> {
+        let guard = self.secretary_gate.clone().lock_owned().await;
         let aliases = self.aliases.clone().write_owned().await;
         if let Some(p) = principals.iter().find(|p| aliases.is_alias(&p.path())) {
             return Err(HubError::Rejected(format!(
@@ -1910,27 +2015,41 @@ impl ServerHub {
                 p.handle
             )));
         }
-        let preview = Seats::new(self.seats.snapshot());
+        let preview = Seats::new(Roster::clone(&self.seats.snapshot()));
         preview
             .replace_principals(principals.clone())
             .map_err(|e| HubError::Rejected(e.to_string()))?;
         let next_roster = preview.snapshot();
         let mut next = aliases.clone();
         next.retain(|primary| next_roster.owner_of(primary).is_some());
-        let _aliases = if next == *aliases {
-            aliases
-        } else {
-            self.put_aliases(aliases, next).await?
-        };
-        self.seats
-            .replace_principals(principals)
-            .map_err(|e| HubError::Rejected(e.to_string()))?;
-        for committee in self.committees().await? {
-            self.ask_writer(&committee, CommitteeMsg::RecheckOwners)
-                .await?
-                .map_err(log_error)?;
-        }
-        Ok(())
+        let committees = self.committees().await?;
+        let hub = self.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            let _aliases = if next == *aliases {
+                aliases
+            } else {
+                hub.put_aliases(aliases, next).await?
+            };
+            hub.seats
+                .replace_principals(principals)
+                .map_err(|e| HubError::Rejected(e.to_string()))?;
+            // Noted first: a writer that cannot be asked now must still learn
+            // of this change after the next one.
+            for committee in &committees {
+                let people = next_roster.clone();
+                hub.seats.owed(committee, |owed| owed.check(people));
+            }
+            let recheck = committees.iter().map(|committee| async {
+                hub.ask_writer(committee, CommitteeMsg::RecheckOwners)
+                    .await?
+                    .map_err(log_error)
+            });
+            let done = futures::future::join_all(recheck).await;
+            done.into_iter().collect()
+        })
+        .await
+        .map_err(|e| HubError::Other(Box::new(e)))?
     }
 
     /// Register a live stream of the committee's commits. With an `agent`,
@@ -2034,7 +2153,6 @@ impl ServerHub {
         Ok(self
             .folded(&self.briefs, committee)
             .await?
-            .fold
             .memory()
             .ranked(terms, limit, all, |p| p.ts))
     }
@@ -2141,12 +2259,13 @@ impl ServerHub {
     }
 
     /// Current visibility of `committee`. Returns default public without
-    /// spawning an actor if the committee has no log yet.
+    /// spawning an actor if the committee has no log yet. A live writer knows
+    /// that by itself, so the store is not read for every frame of a stream.
     pub async fn committee_visibility(
         &self,
         committee: &CommitteeId,
     ) -> Result<crate::api::CommitteeVisibilityInfo, HubError> {
-        if !self.committee_exists(committee).await? {
+        if self.registry.get(committee).is_none() && !self.committee_exists(committee).await? {
             return Ok(crate::api::CommitteeVisibilityInfo {
                 committee: committee.clone(),
                 private: false,
@@ -2163,16 +2282,18 @@ impl ServerHub {
     }
 
     /// Update visibility for `committee` (creating the committee's first event
-    /// atomically when making a brand-new committee private).
+    /// atomically when making a brand-new committee private). Refused when the
+    /// committee is no longer as the caller has `seen` it.
     pub(crate) async fn set_committee_visibility(
         &self,
         committee: &CommitteeId,
         change: crate::CommitteeVisibility,
+        seen: VisibilitySeen,
         id: EventId,
     ) -> Result<crate::api::CommitteeVisibilityInfo, HubError> {
         self.ask_writer(committee, |reply| CommitteeMsg::SetVisibility {
             change: change.clone(),
-            public_only: false,
+            seen: Some(seen),
             id: id.clone(),
             locale: self.locale,
             reply,
@@ -2196,7 +2317,7 @@ impl ServerHub {
                 owner: None,
                 by: by.clone(),
             },
-            public_only: true,
+            seen: None,
             id: id.clone(),
             locale: self.locale,
             reply,
@@ -2213,23 +2334,25 @@ impl ServerHub {
         committee: &CommitteeId,
         caller_committee: Option<&CommitteeId>,
     ) -> Result<bool, HubError> {
+        let seen = self.visibility_to(person, committee, caller_committee);
+        Ok(seen.await?.is_some())
+    }
+
+    /// The visibility of `committee` that lets `person` read it, or nothing.
+    pub(crate) async fn visibility_to(
+        &self,
+        person: &Name,
+        committee: &CommitteeId,
+        caller_committee: Option<&CommitteeId>,
+    ) -> Result<Option<crate::api::CommitteeVisibilityInfo>, HubError> {
         if !self.roster_now().can_read_committee(person, committee) {
-            return Ok(false);
+            return Ok(None);
         }
         let vis = self.committee_visibility(committee).await?;
-        if !vis.private {
-            return Ok(true);
-        }
-        let person_allowed = vis.members.contains(person) || vis.owner.as_ref() == Some(person);
-        if !person_allowed {
-            return Ok(false);
-        }
-        if let Some(caller) = caller_committee
-            && caller != committee
-        {
-            return Ok(false);
-        }
-        Ok(true)
+        let allowed = !vis.private
+            || (vis.members.contains(person) || vis.owner.as_ref() == Some(person))
+                && caller_committee.is_none_or(|caller| caller == committee);
+        Ok(allowed.then_some(vis))
     }
 
     /// Current seat admission & duplicate-duty policy for `committee`, combining
@@ -2387,10 +2510,9 @@ impl ServerHub {
             let senator_named = alias.as_ref().is_some_and(|alias| roster.knows(alias));
             let alias_taken = match &alias {
                 Some(alias) => {
-                    self.aliases
-                        .read()
-                        .await
-                        .resolve_bare(alias, Some(committee))
+                    let written = AliasName::bare(alias.clone());
+                    self.alias_match(&written, Some(committee), Sight::On(committee, None))
+                        .await?
                         != AliasMatch::NotAlias
                 }
                 None => false,
@@ -2488,6 +2610,14 @@ impl ServerHub {
         change: CommitteeSeatChange,
         request: crate::api::SetCommitteeSeat,
     ) -> Result<CommitteeSeatInfo, HubError> {
+        let unseat = request.action == crate::CommitteeSeatAction::Unseat;
+        let release = unseat && !request.keep_alias;
+        let owed = unseat.then(|| self.owed(committee, &request.id));
+        if release && self.new_seat_request(committee, &change, &request).await? {
+            registry::put_alias_release(self.store.as_ref(), committee, &request.id, true)
+                .await
+                .map_err(log_error)?;
+        }
         let (mut info, fresh) = self
             .ask_writer(committee, |reply| CommitteeMsg::SetSeat {
                 change: change.clone(),
@@ -2497,21 +2627,26 @@ impl ServerHub {
             })
             .await?
             .map_err(log_error)?;
-        if !info.duplicate {
-            if info.action == crate::CommitteeSeatAction::Join {
-                self.name_session(committee, &info.senator, None).await;
-                if fresh {
-                    let _ = self.joins.send((committee.clone(), info.senator.clone()));
-                }
-            } else if let Err(error) = self.close_gone_seat_questions(committee).await {
-                tracing::warn!(%committee, %error, "closing gone seat questions on unseat failed");
+        if !info.duplicate && !unseat {
+            self.name_session(committee, &info.senator, None).await;
+            if fresh {
+                let _ = self.joins.send((committee.clone(), info.senator.clone()));
             }
         }
-        // A lost commit acknowledgement can leave the original cleanup pending.
-        if request.action == crate::CommitteeSeatAction::Unseat && !request.keep_alias {
-            info.removed_aliases = self
-                .remove_all_aliases_on_committee(committee, &info.senator, &request.id)
-                .await?;
+        // Also for a repeat: the first call may have stopped here.
+        if let Some(owed) = owed {
+            let closed = self.close_gone_seat_questions(committee).await;
+            if release {
+                info.removed_aliases = self
+                    .release_aliases(committee, &info.senator, &request.id)
+                    .await?;
+            }
+            match closed {
+                Ok(_) => owed.settled(),
+                Err(error) => {
+                    tracing::warn!(%committee, %error, "closing gone seat questions on unseat failed");
+                }
+            }
         }
         Ok(info)
     }
@@ -2833,14 +2968,13 @@ impl ServerHub {
         let gone: Vec<(Seq, Address, String)> = {
             let guard = self.folded(&self.briefs, committee).await?;
             guard
-                .fold
                 .open_questions()
                 .filter_map(|q| {
                     crate::gone_seat_for_recipients(
                         &q.to,
                         q.intended.as_ref(),
                         |agent| roster.is_person(agent),
-                        |agent| guard.fold.is_unseated(agent),
+                        |agent| guard.is_unseated(agent),
                         &children,
                     )
                     .map(|seat| (q.seq, q.from.clone(), seat))
@@ -2919,7 +3053,7 @@ impl ServerHub {
     ) -> Result<crate::api::ThreadsPage, HubError> {
         let page = {
             let cached = self.folded(&self.discussions, committee).await?;
-            let board = &cached.fold.0;
+            let board = &cached.0;
             LinkedPage::of(
                 board,
                 board.committee_threads(
@@ -2995,7 +3129,6 @@ impl ServerHub {
     ) -> Result<usize, HubError> {
         let cached = self.folded(&self.discussions, committee).await?;
         Ok(cached
-            .fold
             .0
             .open_questions_by(author)
             .filter(|question| !question.answered_by.as_ref().is_some_and(&is_final_sender))
@@ -3318,17 +3451,12 @@ impl ServerHub {
             // An alias stands for its agent, resolved from the committee the
             // event is written on; one several agents have, none of them
             // here, is refused with its candidates.
-            let aliases = self.aliases.read().await;
             let mut changed = false;
             for recipient in &mut event.to {
                 if let Address::Senator(name) = recipient {
-                    let resolved = aliases.resolve_bare(name, Some(&event.committee));
-                    if resolved != AliasMatch::NotAlias {
-                        *name = resolved
-                            .non_interactive(name)
-                            .map_err(|e| HubError::Rejected(e.to_string()))?;
-                        changed = true;
-                    }
+                    let primary = self.primary_name(name, &event.committee).await?;
+                    changed |= primary != *name;
+                    *name = primary;
                 }
             }
             if changed || event.meta.contains_key(secretary::SUMMON) {
@@ -3355,10 +3483,19 @@ impl ServerHub {
         }
         check_may_change_state(&event).map_err(HubError::Rejected)?;
         let receipt = APPEND_RECEIPT.try_with(Arc::clone).ok();
-        let appended = self.commit_scoped(event, receipt).await?;
+        let owed = (event.thread.is_none()).then(|| self.owed(&event.committee, &event.id));
+        let appended = match self.commit_scoped(event, receipt).await {
+            Ok(appended) => appended,
+            Err(error) => {
+                if let (HubError::Rejected(_), Some(owed)) = (&error, owed) {
+                    owed.settled();
+                }
+                return Err(error);
+            }
+        };
         // Everything below is the server's own follow-up to a durable,
         // admitted event. It runs without the caller's bearer: revoking it
-        // now must not strand them: a retry skips most of them.
+        // now must not strand them.
         crate::engine::auth::consequence(async {
             if !appended.duplicate
                 && let Some(agent) = appended.event.from.as_senator()
@@ -3366,26 +3503,23 @@ impl ServerHub {
                 self.name_session(&appended.event.committee, agent, None)
                     .await;
             }
-            self.deliver_secretary_summon(&appended.event).await?;
-            if !appended.duplicate {
-                if self.office().is_some()
-                    && let Err(e) = self.triage_deterministic_root(&appended.event).await
-                {
-                    tracing::warn!(
+            // A repeat does what the first call could not.
+            if let Some(owed) = owed {
+                let followed = if appended.duplicate {
+                    self.follow_root_again(&appended.event).await
+                } else {
+                    self.follow_root(&appended.event).await
+                };
+                match followed {
+                    Ok(()) => owed.settled(),
+                    Err(e) => tracing::warn!(
                         committee = %appended.event.committee,
                         seq = %appended.event.seq,
-                        "deterministic root triage on append failed: {e}"
-                    );
-                }
-                if let Err(e) = self.note_offline_child_hold(&appended.event).await {
-                    tracing::warn!(
-                        committee = %appended.event.committee,
-                        seq = %appended.event.seq,
-                        "offline child hold notice on append failed: {e}"
-                    );
+                        "following up on a root failed: {e}"
+                    ),
                 }
             }
-            // A repeat relays what the first call could not.
+            self.deliver_secretary_summon(&appended.event).await?;
             if let Err(e) = self.relay_answer(&appended.event).await {
                 tracing::warn!(
                     committee = %appended.event.committee,
@@ -3435,7 +3569,7 @@ impl ServerHub {
         Ok(committees)
     }
 
-    pub(super) async fn roster(&self) -> Result<Roster, HubError> {
+    pub(super) async fn roster(&self) -> Result<Arc<Roster>, HubError> {
         Ok(self.seats.snapshot())
     }
 
@@ -3599,7 +3733,6 @@ impl ServerHub {
         Ok(self
             .folded(&self.briefs, committee)
             .await?
-            .fold
             .memory()
             .search(query, limit, all))
     }
@@ -3607,7 +3740,7 @@ impl ServerHub {
     /// Folds what the committee committed since the cached builder's head;
     /// the presence section is the writer's live view.
     pub(super) async fn brief(&self, committee: &CommitteeId) -> Result<Brief, HubError> {
-        let mut brief = self.folded(&self.briefs, committee).await?.fold.brief();
+        let mut brief = self.folded(&self.briefs, committee).await?.brief();
         match self.presence(committee).await {
             Ok(page) => brief.presence = page.agents,
             Err(e) => tracing::debug!(%committee, "brief with the logged presence: {e}"),
@@ -3622,7 +3755,8 @@ impl ServerHub {
         committee: &CommitteeId,
         read: impl FnOnce(&TaskBoard) -> R,
     ) -> Result<R, HubError> {
-        Ok(read(&self.folded(&self.tasks, committee).await?.fold))
+        let tasks = self.folded(&self.tasks, committee).await?;
+        Ok(read(&tasks))
     }
 
     /// A copy of the whole board, finished threads included, for
@@ -3635,11 +3769,7 @@ impl ServerHub {
         &self,
         committee: &CommitteeId,
     ) -> Result<SeatGrantFold, HubError> {
-        Ok(self
-            .folded(&self.seat_grants, committee)
-            .await?
-            .fold
-            .clone())
+        Ok(self.folded(&self.seat_grants, committee).await?.clone())
     }
 
     pub(super) async fn latest_checkpoint(
@@ -3648,7 +3778,7 @@ impl ServerHub {
         agent: &SenatorName,
     ) -> Result<Option<CheckpointRecord>, HubError> {
         let cached = self.folded(&self.checkpoints, committee).await?;
-        Ok(cached.fold.latest(agent).cloned())
+        Ok(cached.latest(agent).cloned())
     }
 
     pub(super) fn workspace_display_template(
@@ -3734,13 +3864,69 @@ mod tests {
         let hub = running.test_hub();
         let (from, quiet) = (CommitteeId::new("ios")?, CommitteeId::new("quiet")?);
         let name: Locator = "quiet::senator::worker".parse()?;
-        assert_eq!(hub.resolve(&name, Some(&from)).await?, Resolved::Elsewhere);
+        let sight = Sight::On(&from, None);
+        assert_eq!(
+            hub.resolve(&name, Some(&from), sight).await?,
+            Resolved::Elsewhere
+        );
         let (sender, _stream) = mpsc::channel(1);
         hub.presence.add(&quiet, &agent, 1, sender.downgrade());
-        let found = hub.resolve(&name, Some(&from)).await?;
+        let found = hub.resolve(&name, Some(&from), sight).await?;
         assert!(matches!(found, Resolved::Here { committee, .. } if committee == quiet));
         assert!(!hub.committee_exists(&quiet).await?);
         running.shutdown().await?;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_private_committee_without_a_writer_is_still_private()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let person = Name::new("alice")?;
+        let store = Arc::new(MemoryStore::new());
+        let config = ServerConfig::new(RosterConfig::default(), Vec::new());
+        let running = Server::builder(config, store).start_embedded().await?;
+        let hub = running.test_hub();
+        let (room, absent) = (CommitteeId::new("room")?, CommitteeId::new("absent")?);
+        let change = crate::CommitteeVisibility {
+            private: true,
+            members: Vec::new(),
+            owner: Some(person.clone()),
+            by: person,
+        };
+        let seen = VisibilitySeen {
+            exists: false,
+            changed_at: None,
+        };
+        hub.set_committee_visibility(&room, change, seen, EventId::new())
+            .await?;
+        let writer = hub.registry.get(&room).unwrap();
+        writer.stop_and_wait(None, None).await?;
+        assert!(hub.registry.get(&room).is_none());
+        assert!(hub.is_committee_private(&room).await?);
+        assert!(hub.registry.get(&room).is_some());
+        // A committee without a log is public, and gets no writer.
+        assert!(!hub.is_committee_private(&absent).await?);
+        assert!(hub.registry.get(&absent).is_none());
+        running.shutdown().await?;
+        Ok(())
+    }
+
+    /// A call that is under way at a stop finds the store gone.
+    #[cfg(feature = "log")]
+    #[tokio::test]
+    async fn a_store_that_its_senate_gave_up_is_called_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("log.db").display());
+        let store = crate::storage::connect(&url).await.unwrap();
+        let read = async |store: &dyn LogStore| {
+            let error = log_error(store.epoch().await.unwrap_err());
+            matches!(error, HubError::Unavailable(told) if told == crate::engine::ops::STOPPED)
+        };
+        let lease = store.acquire_engine().await.unwrap().unwrap();
+        let engine = lease.store();
+        lease.release().await;
+        assert!(read(engine.as_ref()).await);
+        store.close().await.unwrap();
+        assert!(read(store.as_ref()).await);
     }
 }

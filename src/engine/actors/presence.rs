@@ -193,14 +193,25 @@ impl Presence {
 
     /// Agents with a stream or a heartbeat on the committee.
     pub(crate) fn agents_on(&self, committee: &CommitteeId) -> Vec<SenatorName> {
+        self.active_on(committee, Duration::MAX)
+    }
+
+    /// Agents with a stream on the committee, or a heartbeat no older than
+    /// `lease`. One that was killed never says that it left.
+    pub(crate) fn active_on(&self, committee: &CommitteeId, lease: Duration) -> Vec<SenatorName> {
+        let now = Instant::now();
         let state = self.lock();
-        let mut out: Vec<SenatorName> = state
-            .streams
-            .iter()
+        let streams = state.streams.iter();
+        let beats = state.heartbeats.iter();
+        let mut out: Vec<SenatorName> = streams
             .filter(|(_, streams)| streams.iter().any(Stream::is_open))
-            .map(|(k, _)| k)
-            .chain(state.heartbeats.keys())
-            .filter(|(f, _)| f == committee)
+            .map(|(key, _)| key)
+            .chain(
+                beats
+                    .filter(|(_, (at, _))| now.saturating_duration_since(*at) <= lease)
+                    .map(|(key, _)| key),
+            )
+            .filter(|(on, _)| on == committee)
             .map(|(_, agent)| agent.clone())
             .collect();
         out.sort();
