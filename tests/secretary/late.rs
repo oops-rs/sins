@@ -189,31 +189,42 @@ async fn an_appointment_that_lands_late_does_not_outlive_a_move() {
     .await;
 }
 
-/// `clerk` covers ios and web. The end on ios is not answered, and `last`
-/// appoints the secretary there again. A change that names ios needs an answer
-/// from its writer before it is let in, so `last` is let in before the end is
-/// asked for. It is decided on no particular state.
+/// `clerk` covers ios and web. The end on ios, asked for by `first`, is not
+/// answered, and `last` appoints the secretary there again. `last` was let in
+/// before the writer fell silent, and is decided on no particular state. Its
+/// caller waits `patience` for it once `first` goes on.
 async fn appointed_over_a_late_end(
-    store: &Arc<Faulty>,
+    s: &Senate,
+    store: &Faulty,
     how: Left,
-    last: &EventId,
-) -> Result<Senate> {
-    let s = Senate::ready(store.clone()).await?;
+    [first, last]: [&EventId; 2],
+    patience: Duration,
+) -> Result<Option<Reply<SecretaryScope>>> {
     s.cover(&["ios", "web"]).await?;
     *store.hold.lock().unwrap() = Some(At::Scope);
-    let (first, second) = tokio::join!(s.cover(&["web"]), async {
+    let (first, second) = tokio::join!(s.set(first, "clerk", &["web"]), async {
         store.held.notified().await;
         let second = s.set(last, "clerk", &["ios", "web"]);
         let mut second = std::pin::pin!(second);
         let waits = tokio::time::timeout(Duration::from_secs(1), &mut second).await;
         assert!(waits.is_err(), "it waits for the first");
-        stop_answering(&s, store, how).await;
-        second.await
+        stop_answering(s, store, how).await;
+        tokio::time::timeout(patience, second).await.ok()
     });
     assert_eq!(pending(&first?), [("ios", true)]);
-    second?;
-    Ok(s)
+    Ok(second)
 }
+
+/// `last` was refused as if it had come later, so `first` stands and nothing
+/// of `last` is left behind.
+async fn refused(s: &Senate, first: &EventId, answer: Option<Reply<SecretaryScope>>) -> Result {
+    let refused = answer.ok_or("not answered")?.unwrap_err();
+    assert_eq!(refused.status(), 503, "{refused:?}");
+    assert_eq!(&listed(s).await?.change, first);
+    Ok(())
+}
+
+const LONG: Duration = Duration::from_secs(600);
 
 /// A change that names a committee whose writer does not answer is not let in:
 /// 503, and the change before it is still the latest.
@@ -234,29 +245,60 @@ async fn a_change_that_names_a_silent_committee_is_refused_and_not_stored() {
     .await;
 }
 
+/// The end lands and the change that asked for it stands, until a repeat of
+/// the later one makes a new appointment. The late end does not touch that one.
 #[tokio::test(start_paused = true)]
 async fn a_removal_that_lands_late_does_not_undo_a_new_appointment() {
     on_each(BOTH, async |store, how| {
-        let last = EventId::new();
-        let s = appointed_over_a_late_end(&store, how, &last).await?;
+        let s = Senate::ready(store.clone()).await?;
+        let [first, last] = [(); 2].map(|()| EventId::new());
+        let answer = appointed_over_a_late_end(&s, &store, how, [&first, &last], LONG).await?;
+        refused(&s, &first, answer).await?;
         release(&s, &store).await?;
-        let made = holds(&s, "ios").await?;
-        stands(s, &store, &last, &["ios", "web"]).await?;
-        made.then_some(()).ok_or("only a repeat made it".into())
+        assert!(!holds(&s, "ios").await? && holds(&s, "web").await?);
+        s.set(&last, "clerk", &["ios", "web"]).await?;
+        stands(s, &store, &last, &["ios", "web"]).await
     })
     .await;
 }
 
 /// The same, and the server stops: the end that the store began is written,
-/// and what was asked after it is gone.
+/// and one in the queue is gone. The next server asks for that one again.
 #[tokio::test(start_paused = true)]
 async fn a_new_appointment_after_a_late_removal_survives_a_stop() {
     on_each(BOTH, async |store, how| {
-        let last = EventId::new();
-        let s = appointed_over_a_late_end(&store, how, &last).await?;
+        let s = Senate::ready(store.clone()).await?;
+        let [first, last] = [(); 2].map(|()| EventId::new());
+        let answer = appointed_over_a_late_end(&s, &store, how, [&first, &last], LONG).await?;
+        refused(&s, &first, answer).await?;
         stop_and_release(s, &store).await?;
         let s = Senate::open(store.clone(), "alice").await?;
+        let scope = listed(&s).await?;
+        assert_eq!((covered(&scope), pending(&scope)), (vec!["web"], vec![]));
+        s.set(&last, "clerk", &["ios", "web"]).await?;
         stands(s, &store, &last, &["ios", "web"]).await
+    })
+    .await;
+}
+
+/// The caller goes away while its change waits for the writer. The change was
+/// not stored, so it is not made, and the one before it stands.
+#[tokio::test(start_paused = true)]
+async fn a_change_whose_caller_left_before_the_answer_is_not_made() {
+    on_each(BOTH, async |store, how| {
+        let s = Senate::ready(store.clone()).await?;
+        let [first, last] = [(); 2].map(|()| EventId::new());
+        // `first` takes 30 s, and then `last` waits up to 30 s more.
+        let patience = Duration::from_secs(45);
+        let answer = appointed_over_a_late_end(&s, &store, how, [&first, &last], patience).await?;
+        assert!(answer.is_none(), "{answer:?}");
+        let scope = listed(&s).await?;
+        assert_eq!(
+            (&scope.change, pending(&scope)),
+            (&first, vec![("ios", true)])
+        );
+        release(&s, &store).await?;
+        stands(s, &store, &first, &["web"]).await
     })
     .await;
 }
