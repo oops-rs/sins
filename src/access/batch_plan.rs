@@ -14,7 +14,7 @@
 //!   allowlist of typed [`BatchAction`]s, and a hard expiry.
 //! - A **revocation** is a person's `note` in the same thread carrying
 //!   [`meta::BATCH_PLAN_REVOKE`]. It ends the plan at once, for every
-//!   dispatch not yet judged.
+//!   dispatch not yet judged, and for good: also when that person leaves.
 //! - A **dispatch** is a root `request` from the calling seat to the
 //!   execution seat carrying [`meta::BATCH_DISPATCH`]: which plan, which
 //!   batch, which action, against which repo and base commit. Its id is
@@ -237,10 +237,12 @@ impl BatchPlanRevocation {
         serde_json::from_value(event.meta.get(meta::BATCH_PLAN_REVOKE)?.clone()).ok()
     }
 
-    /// The revocation `event` makes, when a person wrote it as themselves.
-    pub fn verified(event: &Event, people: &People) -> Option<Self> {
+    /// The revocation `event` makes, when its author wrote it as themselves.
+    /// The server stores one only from a person. They need not be among the
+    /// people listed now: a plan stays revoked when they leave.
+    pub fn verified(event: &Event, _people: &People) -> Option<Self> {
         let revoke = Self::of(event)?;
-        let author = event.from.as_senator().filter(|s| people.is_person(s))?;
+        let author = event.from.as_senator()?;
         (event.kind == Kind::Note
             && event.thread.is_some()
             && event.on_behalf_of.is_none()
