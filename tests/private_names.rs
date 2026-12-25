@@ -380,10 +380,14 @@ async fn a_member_still_finds_a_private_committee() {
             let found = told(w.call("alice", None, query).await);
             assert_eq!(found["address"], "senator::claude-ledger", "{found}");
         }
-        // An agent is suggested to who may see it sit somewhere.
-        for (who, told_so) in [("alice", true), ("dana", false)] {
-            let query = ResolveName(body(json!({"name": "open::senator::claude-led"})));
-            let found = told(w.call(who, None, query).await).to_string();
+        // An agent is suggested where it sits, to who may see that.
+        for (who, committee, told_so) in [
+            ("alice", "payroll", true),
+            ("alice", "open", false),
+            ("dana", "payroll", false),
+        ] {
+            let query = json!({"name": "senator::claude-led", "committee": committee});
+            let found = told(w.call(who, None, ResolveName(body(query))).await).to_string();
             assert_eq!(found.contains("claude-ledger"), told_so, "{who}: {found}");
         }
         let query = ResolveName(body(json!({"name": "/senate::payrol::chair"})));

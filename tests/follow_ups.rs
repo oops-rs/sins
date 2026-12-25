@@ -2,6 +2,7 @@
 //! What must follow a stored event when its caller goes away or a write fails:
 //! a root is triaged, and an unseat closes the questions to the seat and frees
 //! its aliases. While the server runs, on a repeat and after a restart.
+//! And what must not wait: a name is looked up while another committee is busy.
 //! Synthetic identities, an in-memory and a SQLite store.
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -14,7 +15,8 @@ use sins::{
         ApiFailure, Server, ServerConfig, TokenConfig,
         host::{self, procedure::invoke},
         procedure::{
-            AppendEvent, AssignAlias, ListCommitteeAliases, Procedure, SendHeartbeat, SetSeat,
+            AppendEvent, AssignAlias, ListCommitteeAliases, Procedure, ResolveName, SendHeartbeat,
+            SetSeat,
         },
     },
     meta,
@@ -335,6 +337,24 @@ impl World {
             }
         }
         self.gate.go_on.notify_one();
+    }
+
+    /// Do `meanwhile` while `call` is stopped at a write that matches.
+    async fn during<T>(
+        &self,
+        write: impl Fn(&Write<'_>) -> bool + Send + 'static,
+        call: impl Future,
+        meanwhile: impl Future<Output = T>,
+    ) -> T {
+        *self.gate.hold.lock().unwrap() = Some((When::Before, Box::new(write)));
+        let other = async {
+            self.gate.held.notified().await;
+            let done = tokio::time::timeout(Duration::from_secs(5), meanwhile).await;
+            self.gate.go_on.notify_one();
+            done
+        };
+        let (_, done) = tokio::join!(call, other);
+        done.expect("it waited for the busy committee")
     }
 
     async fn log(&self) -> Vec<Event> {
@@ -759,6 +779,56 @@ async fn an_unseat_that_was_never_stored_owes_nothing() {
         .await;
         soon("the record", async || w.owed().await == 0).await;
         assert_eq!(w.alias_of("codex-worker").await.as_deref(), Some("builder"));
+        Ok(())
+    })
+    .await;
+}
+
+// ---- Names ------------------------------------------------------------------
+
+/// `open` and `other` have an alias `main`, each for its own agent, and `other`
+/// is busy with a write. Only `other` has a `spare`.
+#[tokio::test]
+async fn a_name_does_not_wait_for_another_committee() {
+    on_both(async |w| {
+        let there = |body: &str| {
+            let from = senator("alice");
+            NewEvent::new(at("other"), Kind::Note, from, body)
+        };
+        w.say(there("hello")).await?;
+        for (agent, alias, committee) in [
+            ("codex-worker", "main", "open"),
+            ("codex-next", "main", "other"),
+            ("claude-third", "spare", "other"),
+        ] {
+            let set = serde_json::from_value(json!({"alias": alias, "committee": committee}))?;
+            w.call("alice", AssignAlias(seat(agent), set)).await?;
+        }
+        let find = async |name: &str| {
+            let query = json!({"name": name, "committee": "open"});
+            let query = ResolveName(serde_json::from_value(query).unwrap());
+            let found = w.call("bob", query).await.unwrap();
+            serde_json::to_string(&found).unwrap()
+        };
+        let slow = |w: &Write<'_>| matches!(w, Write::Append(e) if e.body == "slow");
+        let write = async || {
+            let sent = w.say(event(Kind::Note, "helper", "main")).await.unwrap();
+            assert_eq!(sent.to, [senator("codex-worker")]);
+        };
+        w.during(slow, w.say(there("slow")), write()).await;
+        for (name, says) in [
+            ("senator::main", "senator::codex-worker"),
+            ("open::senator::main", "senator::codex-worker"),
+            ("open::senator::spare", "has no senator spare"),
+            ("open::senator::zzz", "has no senator zzz"),
+            (
+                "open::senator::codex-w",
+                "did you mean [senator::codex-worker]?",
+            ),
+        ] {
+            let found = w.during(slow, w.say(there("slow")), find(name)).await;
+            assert!(found.contains(says), "{name}: {found}");
+        }
         Ok(())
     })
     .await;

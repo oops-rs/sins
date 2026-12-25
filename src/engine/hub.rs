@@ -801,14 +801,28 @@ impl ServerHub {
         }
     }
 
-    /// [`CommitteeAliases::resolve`] among the aliases in `sight`.
+    /// [`CommitteeAliases::resolve`] among the aliases in `sight`. One the
+    /// writer's own committee has is that one, whoever has it elsewhere. Only
+    /// the committees that can change the answer are asked: any of them may be
+    /// slow.
     async fn alias_match(
         &self,
         name: &AliasName,
         writer: Option<&CommitteeId>,
         sight: Sight<'_>,
     ) -> Result<AliasMatch, HubError> {
-        let found = self.aliases.read().await.matches(&name.alias);
+        let mut found = self.aliases.read().await.matches(&name.alias);
+        if let Some(decides) = name.committee.as_ref().or(writer)
+            && let Some(at) = found.iter().position(|q| q.committee == *decides)
+        {
+            let own = found.swap_remove(at);
+            if self.sees(sight, decides).await? {
+                return Ok(AliasMatch::One(own.primary));
+            }
+        }
+        if name.committee.is_some() {
+            return Ok(AliasMatch::NotAlias);
+        }
         let mut seen = CommitteeAliases::new();
         for q in found {
             if self.sees(sight, &q.committee).await? {
@@ -1468,7 +1482,13 @@ impl ServerHub {
                     .cloned()
                     .collect();
                 // Another agent's name would tell that it sits elsewhere.
-                let seated = self.seated_in_sight(sight).await?;
+                let seated = if logged {
+                    self.committee_agents(&target).await?
+                } else if seen {
+                    self.presence.agents_on(&target)
+                } else {
+                    Vec::new()
+                };
                 for name in roster.named_like(senator.as_str(), usize::MAX) {
                     if like.len() >= 5 {
                         break;
@@ -1508,17 +1528,6 @@ impl ServerHub {
             committee: target,
             address,
         })
-    }
-
-    /// The agents that sit on a committee in `sight`.
-    async fn seated_in_sight(&self, sight: Sight<'_>) -> Result<BTreeSet<SenatorName>, HubError> {
-        let mut seated = BTreeSet::new();
-        for committee in self.committees().await? {
-            if self.sees(sight, &committee).await? {
-                seated.extend(self.committee_agents(&committee).await?);
-            }
-        }
-        Ok(seated)
     }
 
     /// The roster as it is now, without the async `Admin::roster`.
