@@ -923,7 +923,7 @@ impl ServerHub {
         }
         // The caller asked before the two locks. That can be long ago.
         if !self.can_access_committee(person, &committee, None).await? {
-            return Err(HubError::Rejected(format!("unknown committee {committee}")));
+            return Err(HubError::NotFound(format!("unknown committee {committee}")));
         }
         // Serialize this fence check with cleanup of an unacknowledged unseat.
         if self.is_explicitly_unseated(&committee, primary).await? {

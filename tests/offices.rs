@@ -1132,8 +1132,10 @@ async fn who_may_no_longer_read_a_committee_takes_nothing_there() {
         w.log.go_on.notify_one();
         let (named, late) = tokio::join!(named, call);
         named?;
-        let why = late.expect_err("it was taken").to_string();
+        let late = late.expect_err("it was taken");
+        let why = late.to_string();
         assert!(why.ends_with("unknown committee ios"), "{why}");
+        assert_eq!(status(Err::<(), _>(late)), Some(404), "{why}");
         Ok(())
     }
     for way in [
