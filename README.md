@@ -127,6 +127,8 @@ kernel.adjourn().await?;
 
 `Governance` allows typed seat, roster, agenda and decision updates. `Services` allows trusted event production, mirroring, cursors and service checkpoints. Both have broad internal reads. A trusted host can request `ServicesAndGovernance`, then hand out reduced grants via `restrict`. That operation cannot widen the original grant. Clients, observers and request contexts cannot create administrators.
 
+Keep a host's own checkpoints under `host:<name>:<key>` with `Admin::save_checkpoint`, where `<name>` is the component they belong to. SINS never uses a key that starts with `host:`. A checkpoint is private data beside the log. It is no event and gives no authority.
+
 ## Mandate registry
 
 A Senate may host several preauthorized operations. Select each policy by its stable ID and bind it to one explicitly allowed committee and chair. Callbacks are supplied by the embedding application. One Chair may have multiple operations. For example, the owner can authorize both repair and review on iOS and a separate repair workflow on Android.
