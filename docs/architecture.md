@@ -385,6 +385,10 @@ answers 400 when that leaves nobody to remind. The check comes before the
 append, outside the receiving committee's writer, so a change racing with that
 one append can still see the record written.
 
+The convener's limit decides what the room may write to, not that of the
+others. A participant who adjourns it, limited or not, ends it for every
+committee it names, with their own summary.
+
 A post may not claim what an append by the same senator may not: a decision by
 an agent, a request by a service, an event kind or a key that only the server or
 the Speaker writes, or a bridge's origin from anyone but the machine's own

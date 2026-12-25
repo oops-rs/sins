@@ -598,6 +598,22 @@ async fn a_reminder_that_cannot_be_sent_does_not_hold_up_the_others() {
     .await;
 }
 
+/// The convener chose the committees and the participants.
+#[tokio::test]
+async fn the_conveners_committees_and_not_a_participants_bound_the_room() {
+    on_both(async |w: World| {
+        let seat = "open::senator::clerk";
+        let id = w.room("alice", &[seat], links("other")).await?;
+        let attend = json!({"action": "attend", "participant": "senator::clerk"});
+        w.rsvp("carol", &id, attend).await?;
+        let done = w.adjourn("carol", &id, json!({})).await?;
+        assert_eq!(unrecorded(&done), []);
+        assert_eq!(w.written_to("other").await.len(), 1);
+        Ok(())
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_delegation_tells_the_room_nothing_of_a_private_committee() {
     on_both(async |w: World| {
