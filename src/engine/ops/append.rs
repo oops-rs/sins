@@ -1170,8 +1170,16 @@ async fn check_seat_grant(
         revoke.check().map_err(|why| {
             ApiFailure::bad_request(format!("meta.{}: {why}", meta::SEAT_GRANT_REVOKE))
         })?;
-        let grants = state.hub.seat_grants(&event.committee).await?;
-        let Some(record) = grants.get(&revoke.grant_id) else {
+        // As it was stored: a grant to somebody who left counts again when
+        // they return, so it can be revoked in the meantime.
+        let stored = state
+            .hub
+            .get_by_id(&event.committee, &revoke.grant_id)
+            .await?;
+        let Some(grant) = stored
+            .and_then(|e| SeatGrant::of(&e))
+            .filter(|grant| grant.committee == event.committee)
+        else {
             return Err(ApiFailure::bad_request(format!(
                 "meta.{}: no seat grant {} exists on committee {}",
                 meta::SEAT_GRANT_REVOKE,
@@ -1179,15 +1187,15 @@ async fn check_seat_grant(
                 event.committee
             )));
         };
-        let is_grantor = &record.grant.granted_by == person;
-        let is_current_owner = roster.owner_of(&record.grant.target_seat) == Some(person);
-        let is_grantee = &record.grant.grantee == person;
+        let is_grantor = &grant.granted_by == person;
+        let is_current_owner = roster.owner_of(&grant.target_seat) == Some(person);
+        let is_grantee = &grant.grantee == person;
         if !(is_grantor || is_current_owner || is_grantee) {
             return Err(ApiFailure::forbidden(format!(
                 "meta.{}: only the seat owner ({}) or grantee ({}) may revoke grant {}",
                 meta::SEAT_GRANT_REVOKE,
-                record.grant.granted_by,
-                record.grant.grantee,
+                grant.granted_by,
+                grant.grantee,
                 revoke.grant_id
             )));
         }

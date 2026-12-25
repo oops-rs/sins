@@ -441,6 +441,12 @@ impl SeatGrantFold {
         self.head
     }
 
+    /// Whether it was made with exactly these people.
+    #[cfg(feature = "memory")]
+    pub(crate) fn is_for(&self, people: &People, human_people: &People) -> bool {
+        &self.people == people && &self.human_people == human_people
+    }
+
     pub fn observe(&mut self, event: &Event) {
         if event.seq <= self.head {
             return;

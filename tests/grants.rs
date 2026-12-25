@@ -379,3 +379,48 @@ async fn a_later_owners_revocation_ends_a_seat_grant_for_good() -> Result {
     }
     Ok(())
 }
+
+/// A grant counts for the people listed now, not for those listed when the
+/// committee's grants were first read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seat_grant_follows_the_roster_without_a_restart() -> Result {
+    let (_dir, stores) = stores().await?;
+    for store in stores {
+        let s = Senate::open(store.clone()).await?;
+        s.admin
+            .set_principals(principals(&["alice", "dana"]))
+            .await?;
+        assert!(s.grants().await.grants.is_empty());
+        s.admin.set_principals(principals(&PEOPLE)).await?;
+        let grant = s.send(seat_grant(false)).await?;
+        assert!(s.seat_grant_active().await);
+        assert_eq!(
+            s.judge(request("bob", "runner")).await?,
+            TriageVerdict::Agent
+        );
+
+        // Without Bob it is not in force, and with him it is again.
+        s.admin
+            .set_principals(principals(&["alice", "dana"]))
+            .await?;
+        assert!(s.grants().await.grants.is_empty());
+        s.admin.set_principals(principals(&PEOPLE)).await?;
+        assert!(s.seat_grant_active().await);
+
+        // It can be revoked while he is away, and then stays so.
+        s.admin
+            .set_principals(principals(&["alice", "dana"]))
+            .await?;
+        s.send(seat_revocation("alice", &grant.id)).await?;
+        s.admin.set_principals(principals(&PEOPLE)).await?;
+        assert!(!s.seat_grant_active().await);
+        s.close().await?;
+        let s = Senate::open(store).await?;
+        assert!(!s.seat_grant_active().await);
+        assert_eq!(
+            s.judge(request("bob", "runner")).await?,
+            TriageVerdict::NeedsHuman
+        );
+    }
+    Ok(())
+}

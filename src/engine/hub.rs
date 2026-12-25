@@ -195,6 +195,11 @@ trait Fold: Send + 'static {
     fn fresh(committee: &CommitteeId, roster: &Roster) -> Self;
     fn head(&self) -> Seq;
     fn observe(&mut self, event: &Event);
+    /// Whether what was folded still holds with the roster as it is now. A
+    /// fold for which it does not is made again from the log.
+    fn holds(&self, _: &Seats) -> bool {
+        true
+    }
 }
 
 impl Fold for BriefBuilder {
@@ -316,6 +321,11 @@ impl Fold for SeatGrantFold {
     }
     fn observe(&mut self, event: &Event) {
         SeatGrantFold::observe(self, event);
+    }
+    /// It leaves out a grant to or from somebody who is not listed.
+    fn holds(&self, seats: &Seats) -> bool {
+        let roster = seats.snapshot();
+        self.is_for(&roster.people(), &roster.human_people())
     }
 }
 
@@ -1676,7 +1686,7 @@ impl ServerHub {
         };
         let mut cached = cache.lock_owned().await;
         let epoch = self.store.epoch().await.map_err(log_error)?;
-        if cached.epoch != epoch {
+        if cached.epoch != epoch || !cached.fold.holds(&self.seats) {
             *cached = Cached {
                 epoch,
                 fold: T::fresh(committee, &self.seats.snapshot()),
