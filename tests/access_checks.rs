@@ -413,3 +413,27 @@ async fn a_person_is_told_the_committees_they_may_read() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn the_directory_of_a_committee_waits_for_no_other_writer() {
+    on_both(async |w| {
+        furnish(w).await?;
+        w.gate.hold.store(true, SeqCst);
+        let busy = async {
+            let sent = w.note("web", "alice", "slow").await;
+            sent.map_err(Into::into)
+        };
+        let asked = async {
+            w.gate.held.notified().await;
+            let one = json!({"query": null, "committee": "ios"});
+            let read = tokio::time::timeout(WAIT, w.directory("bob", None, one)).await;
+            w.gate.go_on.notify_one();
+            let found = read.map_err(|_| "waited for the writer of web")??;
+            assert_eq!(found["committees"][0]["id"], "ios");
+            Result::Ok(())
+        };
+        tokio::try_join!(busy, asked)?;
+        Ok(())
+    })
+    .await;
+}
