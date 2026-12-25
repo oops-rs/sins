@@ -135,7 +135,16 @@ fn product_version_is_not_an_offer() {
         let expected = std::env::var("SINS_LEGACY_VERSION").unwrap_or_else(|_| "0.1.0".into());
         assert!(matches!(
             expected.as_str(),
-            "0.1.0" | "0.2.0" | "0.3.0" | "0.4.0" | "0.5.0" | "0.6.0" | "0.6.1" | "0.6.2" | "0.7.0"
+            "0.1.0"
+                | "0.2.0"
+                | "0.3.0"
+                | "0.4.0"
+                | "0.5.0"
+                | "0.6.0"
+                | "0.6.1"
+                | "0.6.2"
+                | "0.7.0"
+                | "0.7.1"
         ));
         assert_eq!(old["version"], expected);
         values.push(old);

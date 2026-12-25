@@ -11,7 +11,7 @@ To also test the frozen Me responses of every published version, run the compati
 ```sh
 scratch=$(mktemp -d)
 python3 verification/compat/run.py --output "$scratch/compat"
-for version in 0.1.0 0.2.0 0.3.0 0.4.0 0.5.0 0.6.0 0.6.1 0.6.2 0.7.0; do
+for version in 0.1.0 0.2.0 0.3.0 0.4.0 0.5.0 0.6.0 0.6.1 0.6.2 0.7.0 0.7.1; do
   suffix=""
   if [ "$version" != 0.1.0 ]; then suffix="-$version"; fi
   SINS_LEGACY_HOST="$scratch/compat/published$suffix/target/debug/probe" \
