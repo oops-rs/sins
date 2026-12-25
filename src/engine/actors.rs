@@ -12,3 +12,5 @@ pub(crate) mod lease;
 pub(crate) mod presence;
 pub(crate) mod proxy;
 pub(crate) mod supervisor;
+#[cfg(test)]
+mod tests;

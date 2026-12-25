@@ -1987,8 +1987,16 @@ impl ServerHub {
     /// from somewhere other than configuration. Seated agents whose person
     /// is still listed stay seated; the named Speaker is kept. Refused,
     /// changing nothing, when the new people break the roster's rules.
-    pub async fn set_principals(&self, principals: Vec<Principal>) -> Result<(), HubError> {
-        let _guard = self.secretary_gate.lock().await;
+    ///
+    /// Every committee then records which delegations that ended. The new
+    /// people are in force also when one of them could not. This finishes
+    /// although its caller goes away: whoever is added again next must not
+    /// find an old delegation that no log says has ended.
+    pub async fn set_principals(
+        self: &Arc<Self>,
+        principals: Vec<Principal>,
+    ) -> Result<(), HubError> {
+        let guard = self.secretary_gate.clone().lock_owned().await;
         let aliases = self.aliases.clone().write_owned().await;
         if let Some(p) = principals.iter().find(|p| aliases.is_alias(&p.path())) {
             return Err(HubError::Rejected(format!(
@@ -2003,20 +2011,28 @@ impl ServerHub {
         let next_roster = preview.snapshot();
         let mut next = aliases.clone();
         next.retain(|primary| next_roster.owner_of(primary).is_some());
-        let _aliases = if next == *aliases {
-            aliases
-        } else {
-            self.put_aliases(aliases, next).await?
-        };
-        self.seats
-            .replace_principals(principals)
-            .map_err(|e| HubError::Rejected(e.to_string()))?;
-        for committee in self.committees().await? {
-            self.ask_writer(&committee, CommitteeMsg::RecheckOwners)
-                .await?
-                .map_err(log_error)?;
-        }
-        Ok(())
+        let committees = self.committees().await?;
+        let hub = self.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            let _aliases = if next == *aliases {
+                aliases
+            } else {
+                hub.put_aliases(aliases, next).await?
+            };
+            hub.seats
+                .replace_principals(principals)
+                .map_err(|e| HubError::Rejected(e.to_string()))?;
+            let roster = &Arc::new(next_roster);
+            let recheck = committees.iter().map(|committee| async {
+                let ask = |reply| CommitteeMsg::RecheckOwners(roster.clone(), reply);
+                hub.ask_writer(committee, ask).await?.map_err(log_error)
+            });
+            let done = futures::future::join_all(recheck).await;
+            done.into_iter().collect()
+        })
+        .await
+        .map_err(|e| HubError::Other(Box::new(e)))?
     }
 
     /// Register a live stream of the committee's commits. With an `agent`,

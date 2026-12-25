@@ -44,7 +44,13 @@ macro_rules! dispatch {
     };
 }
 impl Admin {
-    /// Host-only governance. The engine still owns seat and roster validation.
+    /// Replace the people of this Senate. The engine still owns seat and roster
+    /// validation: people it refuses change nothing.
+    ///
+    /// After any other error the new people may be in force while a committee
+    /// has not recorded which older delegations that ended. They grant nothing
+    /// and its writer keeps trying, but only the record outlasts a restart.
+    /// Repeat the call with the same people until it succeeds.
     pub async fn set_principals(&self, principals: Vec<crate::Principal>) -> Result<(), HubError> {
         self.govern()?;
         self.live

@@ -150,6 +150,7 @@ fn label(event: &NewEvent) -> String {
         (sins::meta::DELEGATION_USAGE, "usage"),
         (sins::meta::DELEGATION_BUDGET, "root"),
         (sins::meta::EXECUTION_AUTH, "child"),
+        (sins::meta::DELEGATION_REVOKED, "end"),
     ]
     .into_iter()
     .find(|(key, _)| event.meta.contains_key(*key))
@@ -192,7 +193,7 @@ impl LogStore for Probe {
         self.run("head".into(), self.inner.head(c)).await
     }
     async fn committees(&self) -> Stored<Vec<CommitteeId>> {
-        self.inner.committees().await
+        self.run("committees".into(), self.inner.committees()).await
     }
     async fn cursor(&self, c: &CommitteeId, o: &CursorOwner, n: &str) -> Stored<Option<Seq>> {
         self.inner.cursor(c, o, n).await
@@ -1200,3 +1201,6 @@ async fn a_host_owns_the_log_until_shutdown_even_with_a_fault() -> Result {
     assert!(disk.free().await?);
     Ok(())
 }
+
+#[path = "issued/roster_changes.rs"]
+mod roster_changes;

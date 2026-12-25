@@ -45,7 +45,14 @@ is lost. The caller gets that error and repeats the call with the same event ID.
 The committee's writer does not wait for it: it first reads from the log what it
 has not seen, in order. So every later answer counts the event, and open streams
 get it. While the log cannot be read, requests to that committee's writer fail
-with 503. Its streams stay open.
+with 503. Its streams stay open. While the log can be read and takes no writes,
+the writer goes on answering reads.
+
+When the people of a Senate change, each committee records which older
+delegations that ended. A delegation whose end could not be stored grants
+nothing, also if the people change back, and its writer tries again until the
+log has it. Only that record outlasts a restart, so a host repeats
+`Admin::set_principals` until it succeeds.
 
 Some events are followed by more writes. A root is triaged, and an unseat closes
 the questions to that seat and releases its aliases. The call does this itself.

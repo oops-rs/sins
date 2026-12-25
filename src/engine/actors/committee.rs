@@ -233,7 +233,7 @@ pub(crate) enum CommitteeMsg {
     /// heartbeat or a cursor; a write as the agent is its own seat). Replies
     /// once the seat is in the log, when it needed to be.
     Contact(SenatorName, RpcReplyPort<()>),
-    /// Re-evaluate every lease.
+    /// Re-evaluate every lease, and write what an earlier failure left owed.
     PresenceTick,
     /// Record activity and re-evaluate the lease in seat-change order.
     Heartbeat(Heartbeat, RpcReplyPort<Result<bool, LogError>>),
@@ -244,7 +244,9 @@ pub(crate) enum CommitteeMsg {
     Relays(RpcReplyPort<crate::engine::hub::relay::Relays>),
     /// Whether the committee is archived: the seq it was archived at.
     IsArchived(RpcReplyPort<Option<Seq>>),
-    RecheckOwners(RpcReplyPort<Result<(), LogError>>),
+    /// The people changed to these: end the delegations that relied on others.
+    /// By the time this is handled they may have changed back.
+    RecheckOwners(Arc<crate::Roster>, RpcReplyPort<Result<(), LogError>>),
     #[cfg(feature = "host")]
     /// Read behind any pending append, even if its RPC caller was cancelled.
     ReadEffect(Seq, RpcReplyPort<Result<Option<Event>, LogError>>),
@@ -363,6 +365,10 @@ pub(crate) struct CommitteeState {
     leases: Leases,
     /// What the log says about seats, chair, delegations and policy.
     views: CommitteeViews,
+    /// Delegations that a change of the people ended, by grant and with the
+    /// thread of each, until the log says so. None of them grants anything,
+    /// whoever the people are by then.
+    ended: BTreeMap<EventId, Seq>,
     /// Restored from durable heartbeats and explicit seats, independent of leases.
     joined: BTreeSet<SenatorName>,
     ticker: Option<JoinHandle<()>>,
@@ -1221,7 +1227,7 @@ impl CommitteeState {
         {
             return Ok(None);
         }
-        if self.views.delegations.get(&mandate.grant.id).is_none()
+        if self.assignments(&mandate.grant.id).is_none()
             || !self.current_personal(&mandate).await?
             || self.views.chair.since() > mandate.grant.seq
             || self.views.archive.archived().is_some()
@@ -1285,11 +1291,7 @@ impl CommitteeState {
         let parent: Seq = serde_json::from_value(parent.clone()).map_err(|_| lapsed())?;
         let history = self.args.store.thread(&self.args.committee, parent).await?;
         let mandate = crate::engine::delegation::Mandate::read(&history).ok_or_else(lapsed)?;
-        let assignments = self
-            .views
-            .delegations
-            .get(&mandate.grant.id)
-            .ok_or_else(lapsed)?;
+        let assignments = self.assignments(&mandate.grant.id).ok_or_else(lapsed)?;
         let worker = event
             .to
             .first()
@@ -1389,25 +1391,54 @@ impl CommitteeState {
         self.commit(note).await.map(|_| ())
     }
 
+    /// What was assigned under a grant that no log entry and no change of the
+    /// people ended.
+    fn assignments(&self, grant: &EventId) -> Option<&crate::engine::delegation::Assignments> {
+        self.views
+            .delegations
+            .get(grant)
+            .filter(|_| !self.ended.contains_key(grant))
+    }
+
     /// A change of roster is outside the committee log. Persist its effect
     /// so re-adding the person cannot revive their old assignments.
-    async fn recheck_owners(&mut self) -> Result<(), LogError> {
-        let changes = self
-            .views
-            .delegations
-            .changed_owners(&self.args.seats.snapshot());
-        for (parent, id) in changes {
-            let note = NewEvent::new(
-                self.args.committee.clone(),
-                Kind::Note,
-                Address::Committee,
-                "Delegation ended after an ownership change.",
-            )
-            .in_thread(parent)
-            .with_meta(crate::meta::DELEGATION_REVOKED, serde_json::json!(id));
-            self.commit(note).await?;
+    async fn recheck_owners(&mut self, roster: &crate::Roster) -> Result<(), LogError> {
+        let changes = self.views.delegations.changed_owners(roster);
+        self.ended
+            .extend(changes.into_iter().map(|(parent, id)| (id, parent)));
+        self.record_ended().await
+    }
+
+    /// Write the ends the log does not have. What fails stays owed, and the
+    /// next tick tries it again.
+    async fn record_ended(&mut self) -> Result<(), LogError> {
+        let mut result = Ok(());
+        for (id, parent) in self.ended.clone() {
+            if self.views.delegations.get(&id).is_some() {
+                let note = NewEvent::new(
+                    self.args.committee.clone(),
+                    Kind::Note,
+                    Address::Committee,
+                    "Delegation ended after an ownership change.",
+                )
+                .in_thread(parent)
+                .with_meta(crate::meta::DELEGATION_REVOKED, serde_json::json!(id));
+                // The log may have it although the append failed.
+                if let Err(error) = self.commit(note).await
+                    && self.views.delegations.get(&id).is_some()
+                {
+                    tracing::warn!(
+                        committee = %self.args.committee,
+                        %error,
+                        "the end of a delegation was not recorded (tried again next tick)"
+                    );
+                    result = Err(error);
+                    continue;
+                }
+            }
+            self.ended.remove(&id);
         }
-        Ok(())
+        result
     }
 
     /// Select a single decision inside the writer. Fresh events have
@@ -2462,7 +2493,7 @@ impl CommitteeState {
     }
 
     fn sync_ticker(&mut self, myself: &ActorRef<CommitteeMsg>) {
-        if self.leases.needs_tick(!self.proxies.is_empty()) {
+        if self.leases.needs_tick(!self.proxies.is_empty()) || !self.ended.is_empty() {
             self.ticker.get_or_insert_with(|| {
                 myself.send_interval(self.leases.timing().tick(), || CommitteeMsg::PresenceTick)
             });
@@ -2596,6 +2627,7 @@ impl Actor for CommitteeActor {
             watchers: Vec::new(),
             leases,
             views,
+            ended: BTreeMap::new(),
             ticker: None,
             seat_logged,
         })
@@ -2606,8 +2638,10 @@ impl Actor for CommitteeActor {
         myself: ActorRef<Self::Msg>,
         state: &mut CommitteeState,
     ) -> Result<(), ActorProcessingErr> {
-        // What the downtime made due is written now, not a tick later.
-        state.recheck_owners().await?;
+        // What the downtime made due is written now, not a tick later. A log
+        // that takes no writes is no reason to stop: it can still be read, and
+        // the next writer would find the same.
+        let _ = state.recheck_owners(&state.args.seats.snapshot()).await;
         state.check_leases().await;
         state.sync_ticker(&myself);
         Ok(())
@@ -3014,7 +3048,10 @@ impl Actor for CommitteeActor {
                 state.watchers.push((conn, person, sender));
                 reply_or_log(reply, ());
             }
-            CommitteeMsg::PresenceTick => state.check_leases().await,
+            CommitteeMsg::PresenceTick => {
+                let _ = state.record_ended().await;
+                state.check_leases().await;
+            }
             CommitteeMsg::Heartbeat(heartbeat, reply) => {
                 reply_or_log(reply, state.heartbeat(heartbeat).await);
             }
@@ -3042,8 +3079,8 @@ impl Actor for CommitteeActor {
                 seats.truncate(12);
                 reply_or_log(reply, seats);
             }
-            CommitteeMsg::RecheckOwners(reply) => {
-                reply_or_log(reply, state.recheck_owners().await);
+            CommitteeMsg::RecheckOwners(roster, reply) => {
+                reply_or_log(reply, state.recheck_owners(&roster).await);
             }
             CommitteeMsg::Delegation(seq, owner, reply) => {
                 reply_or_log(reply, state.delegation(seq, &owner).await);
