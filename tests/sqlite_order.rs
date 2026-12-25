@@ -3,7 +3,7 @@
 //! The SQLite store works through its calls in the order they were made,
 //! whatever becomes of the callers.
 
-use std::time::Duration;
+use std::{task::Poll, time::Duration};
 
 use sins::storage::{LogStore, SqliteStore};
 use sins::{Address, CommitteeId, Kind, NewEvent, Seq};
@@ -20,13 +20,13 @@ fn note(n: usize) -> Result<NewEvent> {
     Ok(NewEvent::new(room, Kind::Note, Address::Committee, body))
 }
 
-/// Make the call without waiting for its answer.
-async fn start<F: Future + Unpin>(call: &mut F) {
-    std::future::poll_fn(|cx| {
-        let _ = std::pin::Pin::new(&mut *call).poll(cx);
-        std::task::Poll::Ready(())
-    })
-    .await;
+/// Make the call without waiting for its answer. A quick one may have it
+/// already, and must not be polled again.
+async fn start<F: Future + Unpin>(call: &mut F) -> Option<F::Output> {
+    match futures::poll!(call) {
+        Poll::Ready(answer) => Some(answer),
+        Poll::Pending => None,
+    }
 }
 
 async fn stored(store: &dyn LogStore) -> Result<Vec<usize>> {
@@ -55,10 +55,11 @@ async fn calls_take_effect_in_the_order_they_were_made() -> Result {
         } else {
             engine.append(event)
         };
-        start(&mut call).await;
         // Every third caller leaves.
-        if n % 3 != 0 {
-            kept.push(call);
+        match start(&mut call).await {
+            Some(answer) => drop(answer?),
+            None if n % 3 != 0 => kept.push(call),
+            None => {}
         }
     }
     for call in kept {

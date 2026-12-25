@@ -846,13 +846,23 @@ mod tests {
             let note = NewEvent::new(room.clone(), Kind::Note, Address::Committee, "hay");
             db.append(note).await?;
         }
+        // Nothing runs until both calls are in the queue.
+        let (go_on, held) = std::sync::mpsc::channel::<()>();
+        let mut hold = Box::pin(db.run(move |_| Ok(held.recv().is_err())));
+        assert!(poll_once(&mut hold).await.is_pending());
         let mut search = db.search(&room, "needle", 1);
         assert!(poll_once(&mut search).await.is_pending());
         // The search reads newest first, so the oldest event is on its last
         // page. Only a call that runs before that page can change what it finds.
-        db.run(|conn| Ok(conn.execute("UPDATE events SET body = 'needle' WHERE seq = 1", [])?))
-            .await?;
-        assert_eq!(search.await?.len(), 1);
+        let mut change =
+            Box::pin(db.run(|conn| {
+                Ok(conn.execute("UPDATE events SET body = 'needle' WHERE seq = 1", [])?)
+            }));
+        assert!(poll_once(&mut change).await.is_pending());
+        drop(go_on);
+        assert!(hold.await?);
+        let (found, changed) = tokio::join!(search, change);
+        assert_eq!((found?.len(), changed?), (1, 1));
         Ok(())
     }
 
