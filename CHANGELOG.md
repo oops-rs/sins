@@ -2,9 +2,76 @@
 
 ## Unreleased
 
-- Security: only the owner of an agent can grant a batch plan that runs on it. Anyone in a committee could write a plan that named somebody else's agent as the execution seat, and requests under it reached that agent as approved without its owner being asked. Writing such a plan now answers 403. One that an earlier version stored releases nothing: a request under it waits for a person, like one without a plan. The calling seat may still be anybody's agent. A request that was released before the upgrade and is not yet delivered is not held back.
+No event format changes since 0.7.1, and no migration is needed. The registry holds some new entries and fields, see [compatibility](docs/compatibility.md). Several calls that used to succeed are now refused, and some answers have another status or code: see [Changed answers](#changed-answers).
+
+### Security
+
+- Only the owner of an agent can grant a batch plan that runs on it. Anyone in a committee could write a plan that named somebody else's agent as the execution seat, and requests under it reached that agent as approved without its owner being asked. Writing such a plan now answers 403. One that an earlier version stored releases nothing: a request under it waits for a person, like one without a plan. The calling seat may still be anybody's agent. A request that was released before the upgrade and is not yet delivered is not held back.
+- What was revoked stays revoked. A batch plan came back when the person who revoked it left the roster, and a seat grant when the agent returned to the owner who made it.
+- A batch plan with a field this version does not know grants nothing. The field was dropped and the plan granted without it, although it may be a limit. A new plan with one answers 400.
+- A batch plan releases nothing to an agent that was removed from the committee, and `ReadBatchContext` no longer lists such agents.
+- `SeatGrantsPage::delivery_grant` and `allows_delivery` no longer take a request that somebody else sends on a person's behalf, a simulated chat or a bot for the person's own, and release nothing when the verdict passed to them left the request to a person. A Speaker's relay counts as the person's own only with a real chat source, as on the server.
+- A change of what a secretary covers is no longer undone by an earlier one that lands late. The server waits 30 s for a committee's writer. After that the request could still be written, also after a later change had been reported complete: a withdrawn secretary came back into office for good, or one that was just appointed again was not in office. The server now remembers which committees have not answered. A later change that leaves one out asks it to end the appointment, and stays in `pending` until it answers.
+- The conference seat of a chair follows the office. After a chair change, the person of the former chair can no longer sign for the seat, hand it on or sit down again. An approval given in office stands. The reminder of an overdue sign-off goes to whoever can sign now.
+- A revoked standing order stays revoked, and two approvals get two revisions, also when the earlier call timed out or its caller went away.
+- No message is stored under a joint mandate after its end. A dissolution waits for messages that are being stored. A request that is still on its way when appointed authority is switched on is not stored either.
+- A delegation that ended because the people changed stays ended, also when the log could not be read or written at that moment and the people changed back.
 - A child Senate's office (`<child>::<committee>::speaker`) may write in a thread only if the child opened it or an event in it was addressed to that same office. Anything else answers 403, also where the thread does not exist. The stricter rule for a `status` does not change. A child registered under a new name can go on in its old threads while the old name is still registered with the same Speaker and the committee is the same.
-- `Admin::checkpoint` reads only the key it is asked for, not every key that starts with it.
+- Resolving a name, writing to an intended seat, sending a thread on, naming an alias and naming the origin of a conference no longer reveal a private committee, its seats, aliases or agents to people outside it. The answer is the same as for a committee that does not exist. The suggestions for an unknown senator name people, and only the agents and aliases of the committee it was looked up on. The list of configured triggers leaves out private committees, a secretary's notice shows the message it points to only while its reader may access that committee, and a private office no longer lends its secretary to other committees.
+- An answer given while the committee it was asked on, or the asker's committee, is private is no longer relayed to the other one.
+- An alias on a committee can be set only by a person who may access that committee. An agent can no longer take the alias of an external bot seated there, and default aliases skip such names.
+- A second founder can no longer take over a private committee. A change of visibility is refused with 409 `state_changed` if the committee was opened or its visibility changed in the meantime.
+- Pausing, resuming and revoking a standing order, changing an agenda, managing intake tokens, registering a bot and ending a run that another person claimed check who may do it after waiting for their turn, not before. A delivery with an intake token is refused if the token was revoked while it waited.
+
+### Fixed
+
+- A SQLite write whose caller had gone could land after a later, confirmed write of the same record and undo it. All calls of one SQLite store now take effect in the order in which they were made. Closing a store lets the calls made before it finish first.
+- A request or question is triaged also when its caller goes away or the triage cannot be written at first. Unseating an agent closes the questions to it and releases its aliases also then, or when the server restarts in between. A repeat of the call completes it too.
+- A seat grant follows the people of the Senate without a restart. After the grants of a committee had been read once, a grant to somebody added later was stored but not listed, released nothing and could not be revoked, and came into force at the next restart. A grant to somebody who is not in the roster now can be revoked too.
+- `max_seats_per_owner` and the rule against duplicate duties hold when several agents join, connect, send a heartbeat, use a cursor or declare a duty at the same time. Bots registered at the same time no longer share an alias or exceed their person's limit.
+- A conference seat that names another Senate is refused. It was taken for the local seat of the same name, and so was a mention.
+- `Admin::set_principals` finishes in every committee even if its caller goes away, and reports an error if a committee could not record the change. Repeat it until it succeeds.
+- A standing order or a configured trigger no longer stays silent until a far date after the server's clock was ahead for a while. A scheduled run that already took place early is not repeated. A run recorded as started in the future is given up six hours after the server first sees it.
+- A memory digest that was stopped between two of its points is completed when it is submitted again, also one that an earlier version left half written. A point is no longer lost when another event already holds its ID.
+- With `Kernel::builder`, a service policy that the store already holds no longer stops the kernel from starting once its deadline has passed. It grants nothing, and `MandateRegistry::expired`, which is new, lists it. `Senate::charter` still refuses such a policy: omit it there.
+- A retry of a service run that already ran returns its recorded status after the deadline, and with no chair in place, to the service that made it.
+- A task exchange receiver answers `-32001`, not `-32602`, when its own state refuses a correct request, and `-32005` when it stops while it handles one. `-32602` now always means that the document is wrong. Of two equal `task.submit` requests, the one refused because the committee was archived in between gets the ticket of the other.
+- A committee can be archived once the lease of an agent that was killed has run out. An agent that is only slow still prevents it.
+- Naming the sitting chair again writes nothing, so a service may call `join_as_chair` at every start.
+- Closed streams on a quiet committee no longer pile up in memory.
+- The directory of one committee no longer waits for the others, and no longer fails when another committee's writer does not answer.
+- The error about a service policy at startup names the policy, and a refused service run says why.
+
+### Faster
+
+- An open stream no longer reads the store each time it checks its reader, and a check of who somebody is no longer copies the roster. Appends to a committee with many streams, `me`, dockets, briefs and task lists make fewer store reads.
+- A long SQLite search no longer holds up all other calls until it ends. Its results and their order are unchanged. The search itself takes longer, most of all while others use the store.
+- All removals of a secretary's change are asked for at the same time, and then all additions. Committees that do not answer cost one timeout of 30 s, however many there are.
+- `Admin::checkpoint` reads only the key it is asked for, and listing intelligent tasks checks authority once for each committee and kind.
+
+### Added
+
+- The error code `stopped` (`api::code::STOPPED`).
+- `MandateRegistry::expired` lists the policies and budget windows whose deadline has passed.
+- A host with service authority can keep checkpoints of its own under `host:<name>:<key>` with `Admin::save_checkpoint`. SINS never uses keys that start with `host:`. The names accepted before still work.
+
+### Changed answers
+
+- A Senate that has stopped, or whose SQLite store was closed, answers 503 `stopped`. It answered 503 `internal` or 400. `internal` with 503 now means that a retry may help.
+- A batch dispatch from another agent than the plan's caller, or with a wrong recipient, repo, base commit, plan or plan thread, answers 400 and says what does not fit. It was stored and refused, which used up the only ID of that batch. The recipients that count are those it would be stored with. A batch or an action that is not on the plan still goes to a person.
+- The revocation of a batch plan must name a plan of the thread it is written in, and a seat grant, a batch plan or a revocation of either may not name a seat of another committee in `meta.intended`. Anything else answers 400. It was answered with success and did nothing. If you revoked a plan in another thread before, revoke it again.
+- A change of what a secretary covers that names a committee whose writer does not answer is refused with 503 and stores nothing. Send it again with the same ID. A withdrawal can take 30 s and answer with something in `pending`, if a committee has not answered an earlier change.
+- `SecretaryScope::pending` also lists, with `removal: true`, an appointment that the last change does not name. A repeat of that change ends it.
+- Resolving a name on a committee the person may not access, and writing to a seat there, answer as for an absent committee: 409 `elsewhere` or 400 instead of 404, and an agent's message goes to the Speaker's desk. A conference with such an origin answers 400 instead of 403.
+- Claiming, submitting or failing an unknown intelligent task answers 409 instead of 404. A cancelled one that nobody claimed is removed, and `include_closed` no longer lists it. A text that one memory digest repeats is stored as one point.
+- `deterministic_root_triage` needs the committee's agents for a batch dispatch too. An empty list refuses every dispatch. `BatchPlan` no longer deserializes with unknown fields.
+
+### Upgrading
+
+1. Look for code that matches 503 `internal` to notice a stopped Senate. It is now `stopped`.
+2. Plans for somebody else's agent stop working. Let the owner of the agent grant them.
+3. Compare the last list of committees you confirmed for each secretary with `SecretaryScope::committees`. Earlier versions could leave a complete change that names a committee where the secretary is not in office. The server cannot tell that from a seat that was removed on purpose, so nothing shows it.
+4. If you wrote your own `LogStore`: once a later write has answered, an earlier one whose caller left or that failed must be stored already or never be stored. `an_abandoned_write_never_lands_after_a_later_one` in `tests/conformance.rs` checks the dropped ones.
 
 ## 0.7.1 (2026-12-25)
 
