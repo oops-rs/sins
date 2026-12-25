@@ -3235,6 +3235,21 @@ impl ServerHub {
         &self,
         mut event: NewEvent,
     ) -> Result<Appended, HubError> {
+        self.resolve_wildcards(&mut event).await?;
+        self.append(event).await
+    }
+
+    /// The recipients [`Self::resolve_and_append`] would store `event` with.
+    pub(super) async fn stored_recipients(
+        &self,
+        mut event: NewEvent,
+    ) -> Result<Vec<Address>, HubError> {
+        self.resolve_wildcards(&mut event).await?;
+        self.settle_recipients(&mut event).await?;
+        Ok(event.to)
+    }
+
+    async fn resolve_wildcards(&self, event: &mut NewEvent) -> Result<(), HubError> {
         if event.to.iter().any(Address::is_wildcard) {
             let candidates = self.committee_agents(&event.committee).await?;
             event.to = self
@@ -3242,7 +3257,7 @@ impl ServerHub {
                 .await?
                 .resolve_recipients_among(&event.to, &candidates)?;
         }
-        self.append(event).await
+        Ok(())
     }
 
     /// Whether `owner` can be reached through an agent on the committee: a
@@ -3265,15 +3280,10 @@ impl ServerHub {
         Ok(DelegationPresence::Absent)
     }
 
-    /// A stored event names concrete senators, so one still holding
-    /// `senator::*` is rejected (use `Admin::resolve_and_append`),
-    /// and a sender that may not change state (a guest) cannot write a kind
-    /// or a meta key that does.
-    pub(super) async fn append(&self, mut event: NewEvent) -> Result<Appended, HubError> {
-        event.meta.remove(secretary::SUMMON);
-        event.meta.remove(secretary::DELIVERY);
-        self.sign_secretary_reply(&mut event).await?;
-        self.add_secretary_summon(&mut event).await;
+    /// Add a secretary the text calls, and put each agent in place of its
+    /// alias, once.
+    async fn settle_recipients(&self, event: &mut NewEvent) -> Result<(), HubError> {
+        self.add_secretary_summon(event).await;
         {
             // An alias stands for its agent, resolved from the committee the
             // event is written on; one several agents have, none of them
@@ -3296,6 +3306,18 @@ impl ServerHub {
                 event.to.retain(|address| seen.insert(address.clone()));
             }
         }
+        Ok(())
+    }
+
+    /// A stored event names concrete senators, so one still holding
+    /// `senator::*` is rejected (use `Admin::resolve_and_append`),
+    /// and a sender that may not change state (a guest) cannot write a kind
+    /// or a meta key that does.
+    pub(super) async fn append(&self, mut event: NewEvent) -> Result<Appended, HubError> {
+        event.meta.remove(secretary::SUMMON);
+        event.meta.remove(secretary::DELIVERY);
+        self.sign_secretary_reply(&mut event).await?;
+        self.settle_recipients(&mut event).await?;
         if !event.is_resolved() {
             return Err(HubError::Rejected(
                 "an address is still senator::*; resolve it before appending".into(),

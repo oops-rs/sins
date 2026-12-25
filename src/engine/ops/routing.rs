@@ -329,6 +329,13 @@ async fn append_local(
     event: NewEvent,
 ) -> Result<Appended, ApiFailure> {
     let event = put_to_pick(state, roster, event).await?;
+    if let Some(dispatch) = crate::BatchDispatch::of_new(&event) {
+        // Boxed: every append would carry its size otherwise.
+        Box::pin(super::append::check_dispatch_scope(
+            state, roster, &event, &dispatch,
+        ))
+        .await?;
+    }
     let appended = state.hub.resolve_and_append(event).await?;
     Ok(appended)
 }

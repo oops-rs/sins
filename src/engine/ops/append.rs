@@ -910,7 +910,10 @@ async fn stored_plan(
 /// A batch has one id. A dispatch that its plan can never grant is refused
 /// here, because once stored it would use that id up. What can change, and a
 /// batch or an action that is not on the plan, is left to the Speaker's check.
-async fn check_dispatch_scope(
+///
+/// `event` is as it is about to be stored, after [`meta::INTENDED`] was
+/// resolved, and is judged by the recipients it is stored with.
+pub(super) async fn check_dispatch_scope(
     state: &Context,
     roster: &Roster,
     event: &NewEvent,
@@ -929,17 +932,7 @@ async fn check_dispatch_scope(
     };
     let now = chrono::Utc::now();
     let mut judged = event.clone().into_event(crate::Seq::ZERO, now);
-    // An alias stands for its agent, as when the event is stored.
-    let aliases = state.hub.aliases().await;
-    for to in &mut judged.to {
-        if let Address::Senator(name) = to
-            && let Ok(primary) = aliases
-                .resolve_bare(name, Some(&event.committee))
-                .non_interactive(name)
-        {
-            *name = primary;
-        }
-    }
+    judged.to = state.hub.stored_recipients(event.clone()).await?;
     match crate::authorize_dispatch(&judged, [&plan], &roster.human_people(), |_| true, now) {
         Err(
             why @ (BatchRefusal::WrongCaller { .. }
@@ -1090,7 +1083,6 @@ async fn check_batch_plan(
                 dispatch.event_id()
             )));
         }
-        check_dispatch_scope(state, roster, event, &dispatch).await?;
     }
     if event.meta.contains_key(meta::BATCH_RECEIPT) {
         let receipt = crate::BatchReceipt::of_new(event).ok_or_else(|| {

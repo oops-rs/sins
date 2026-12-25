@@ -34,6 +34,9 @@ const AGENTS: [(&str, &str); 4] = [
     ("bob-agent", "bob"),
 ];
 
+/// An agent that may have an alias.
+const SESSION: &str = "codex-builder-1";
+
 /// A running Senate and who owns its agents.
 struct Senate {
     host: Host,
@@ -258,6 +261,20 @@ impl Senate {
             SetSeat(ios(), change),
         ))
         .await?;
+        Ok(())
+    }
+
+    /// Give `agent` a name of its own on the committee.
+    async fn alias(&self, agent: &str, alias: &str) -> Reply<()> {
+        let alias = SetAlias {
+            alias: seat(alias),
+            initial: false,
+            committee: Some(ios()),
+            acted_by: None,
+        };
+        let who = self.person("alice");
+        let assign = AssignAlias(seat(agent), alias);
+        Box::pin(invoke(&self.host.requests, &who, None, assign)).await?;
         Ok(())
     }
 
@@ -595,31 +612,73 @@ async fn a_mistaken_dispatch_does_not_use_up_its_batch() -> Result {
 /// The committee's alias of an agent stands for it in a dispatch too.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dispatch_may_name_its_agent_by_alias() -> Result {
-    const SESSION: &str = "codex-builder-1";
     let mut owners = Vec::from(AGENTS);
     owners.push((SESSION, "alice"));
     let (_dir, stores) = stores().await?;
     for store in stores {
         let s = Senate::open_as(store, &PEOPLE, owners.clone()).await?;
-        let alias = SetAlias {
-            alias: seat("builder"),
-            initial: false,
-            committee: Some(ios()),
-            acted_by: None,
-        };
-        let who = s.person("alice");
-        let assign = AssignAlias(seat(SESSION), alias);
-        Box::pin(invoke(&s.host.requests, &who, None, assign)).await?;
+        s.alias(SESSION, "builder").await?;
 
         let root = s.send(note("alice")).await?.seq;
         let (plan, event) = plan_for(SESSION, root);
         s.send(event).await?;
         let by_alias = |batch| dispatch_of("lead", "builder", &payload(&plan, batch));
         assert_eq!(s.judge(by_alias("a")).await?, TriageVerdict::Agent);
+        // Both names are one recipient.
+        let both = by_alias("b").to(addr(SESSION));
+        assert_eq!(s.judge(both).await?, TriageVerdict::Agent);
         // The alias of another agent does not stand for this one.
         let plan = s.plan().await?;
         let other = dispatch_of("lead", "builder", &payload(&plan, "a"));
         assert_eq!(status(s.send(other).await), 400);
+    }
+    Ok(())
+}
+
+/// A dispatch is judged by the recipients it is stored with: those that
+/// `meta.intended` and a mention in its text lead to, not those it was sent
+/// with.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dispatch_is_judged_by_where_it_goes() -> Result {
+    let mut owners = Vec::from(AGENTS);
+    owners.push((SESSION, "alice"));
+    let (_dir, stores) = stores().await?;
+    for store in stores {
+        let s = Senate::open_as(store, &PEOPLE, owners.clone()).await?;
+        let mut lab = note("alice");
+        lab.committee = CommitteeId::new("lab")?;
+        s.send(lab).await?;
+        let plan = s.plan().await?;
+        let intended = |event: NewEvent, seat: &str| event.with_meta(meta::INTENDED, seat.into());
+
+        let mut unaddressed = dispatch(&plan, "a");
+        unaddressed.to.clear();
+        assert_eq!(status(s.send(unaddressed.clone()).await), 400);
+        let there = intended(unaddressed, "ios::senator::runner");
+        assert_eq!(s.judge(there.clone()).await?, TriageVerdict::Agent);
+        assert!(s.append(there).await?.duplicate);
+
+        for elsewhere in [
+            "ios::senator::other",
+            "lab::senator::runner",
+            "lab::chair",
+            "far-away::ios::senator::runner",
+        ] {
+            let reply = s.send(intended(dispatch(&plan, "b"), elsewhere)).await;
+            assert_eq!(status(reply), 400, "{elsewhere}");
+        }
+        // Several agents could be meant, as in any request.
+        let mut anyone = dispatch(&plan, "b");
+        anyone.to = vec![Address::AnyAgent];
+        assert_eq!(status(s.send(anyone).await), 409);
+        assert_eq!(s.judge(dispatch(&plan, "b")).await?, TriageVerdict::Agent);
+
+        // The committee's secretary, named in the text, is one more recipient.
+        s.alias(SESSION, "secretary").await?;
+        let mut mention = dispatch(&plan, "c");
+        mention.body = "ask @secretary first".into();
+        assert_eq!(status(s.send(mention).await), 400);
+        assert_eq!(s.judge(dispatch(&plan, "c")).await?, TriageVerdict::Agent);
     }
     Ok(())
 }
