@@ -11,7 +11,11 @@ use sins::{
     api::{CommitteeVisibilityInfo, Heartbeat, SetCommitteeVisibility, code},
     engine::{
         ApiFailure, Server, ServerConfig, TokenConfig,
-        host::{self, procedure::invoke},
+        host::{
+            self,
+            ops::{conference, orders},
+            procedure::invoke,
+        },
         procedure::{AppendEvent, GetChair, Procedure, PutChair, ReadEvents, SetVisibility},
     },
     meta,
@@ -422,4 +426,23 @@ async fn naming_the_sitting_chair_again_writes_nothing() {
         Ok(())
     })
     .await;
+}
+
+/// The host closed the store while its Senate was still running.
+#[tokio::test]
+async fn every_call_says_so_when_the_store_was_closed() -> Result {
+    let w = World::on(true).await?;
+    let alice = w.host.local.as_ref().unwrap();
+    let alice = || alice.identify(&w.host.requests);
+    w.gate.inner.close().await?;
+    let events = ReadEvents(at("ios"), Default::default());
+    let events = w.call("alice", events).await.map(drop);
+    let rooms = conference::list(w.host.requests.clone(), alice()?).await;
+    let machine = Ok(serde_json::from_value(json!({"machine": "mbp"}))?);
+    let run = orders::claim(w.host.requests.clone(), alice()?, machine).await;
+    for told in [events, rooms.map(drop), run.map(drop)] {
+        let told = told.unwrap_err();
+        assert_eq!((told.status(), told.code()), (503, code::STOPPED), "{told}");
+    }
+    Ok(())
 }

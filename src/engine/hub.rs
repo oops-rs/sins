@@ -99,8 +99,15 @@ pub const STREAM_BUFFER: usize = 1024;
 
 pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// What the SQLite store says once it is closed, or its Senate gave it up. Its
+/// errors carry only a text.
+const STORE_STOPPED: [&str; 2] = ["SQLite engine stopped", "SQLite store closed"];
+
 fn log_error(error: LogError) -> HubError {
     match error {
+        LogError::Invalid(message) if STORE_STOPPED.contains(&message.as_str()) => {
+            HubError::Unavailable(crate::engine::ops::STOPPED.into())
+        }
         LogError::Invalid(message) => HubError::Rejected(message),
         other => HubError::Other(Box::new(other)),
     }
@@ -3810,5 +3817,24 @@ mod tests {
         assert!(!hub.committee_exists(&quiet).await?);
         running.shutdown().await?;
         Ok(())
+    }
+
+    /// A call that is under way at a stop finds the store gone.
+    #[cfg(feature = "log")]
+    #[tokio::test]
+    async fn a_store_that_its_senate_gave_up_is_called_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("log.db").display());
+        let store = crate::storage::connect(&url).await.unwrap();
+        let read = async |store: &dyn LogStore| {
+            let error = log_error(store.epoch().await.unwrap_err());
+            matches!(error, HubError::Unavailable(told) if told == crate::engine::ops::STOPPED)
+        };
+        let lease = store.acquire_engine().await.unwrap().unwrap();
+        let engine = lease.store();
+        lease.release().await;
+        assert!(read(engine.as_ref()).await);
+        store.close().await.unwrap();
+        assert!(read(store.as_ref()).await);
     }
 }
