@@ -373,7 +373,8 @@ names: an invite to a seat's, a decision to the origin, a report to a seat's
 and to a linked thread's. A person whose `Principal::committees` leaves one of
 them out cannot convene it and gets 403, whether or not that committee exists.
 A linked committee that is private answers like one that does not exist, also
-to its members.
+to its members. Another conference is no committee here: a seat or a link that
+names one gets 400.
 
 The server checks again before each write. When a committee has become private,
 or an earlier version stored a room that names one it may not, the room still
@@ -387,12 +388,15 @@ one append can still see the record written.
 
 The convener's limit decides what the room may write to, not that of the
 others. A participant who adjourns it, limited or not, ends it for every
-committee it names, with their own summary.
+committee it names, with their own summary. The limit is the one in the roster
+at the time of the write. A convener who is no longer in the roster has none, so
+that the records of a room do not depend on who has left.
 
 A post may not claim what an append by the same senator may not: a decision by
 an agent, a request by a service, an event kind or a key that only the server or
 the Speaker writes, or a bridge's origin from anyone but the machine's own
-bridge.
+bridge. Grants, batch plans, receipts and thread operations belong on a
+committee and are refused in a room from everyone.
 
 ## Late seats
 

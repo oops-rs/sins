@@ -756,7 +756,8 @@ impl ServerHub {
             return Ok(InviteDelivery::NotSent);
         }
         if let Some(committee) = &seat.committee
-            && (self.outside_scope(record, committee)
+            && (crate::is_conference_stream(committee)
+                || self.outside_scope(record, committee)
                 || self.is_committee_private(committee).await?)
         {
             return Ok(InviteDelivery::NotSent);
@@ -1073,6 +1074,14 @@ impl ServerHub {
         let committees = self.committees().await?;
         let mut seats = Vec::with_capacity(params.seats.len());
         for target in &params.seats {
+            // Another room is no committee, and its members are its own.
+            if let Some(committee) = target.committee()
+                && crate::is_conference_stream(committee)
+            {
+                return Err(ConferenceError::BadRequest(format!(
+                    "unknown seat committee {committee}"
+                )));
+            }
             let seat = self
                 .resolve_seat_initial(target, &params.convener, &roster, &committees)
                 .await?;
@@ -1470,11 +1479,15 @@ impl ServerHub {
                         }
                         addr
                     }
-                    None => holder.unwrap_or_else(|| {
-                        Address::Senator(
-                            SenatorName::new(person.clone()).expect("person Name is SenatorName"),
-                        )
-                    }),
+                    // The holder can be somebody else by now, such as a new chair.
+                    None => holder
+                        .filter(|holder| person_controls_address(&roster, person, holder))
+                        .unwrap_or_else(|| {
+                            Address::Senator(
+                                SenatorName::new(person.clone())
+                                    .expect("person Name is SenatorName"),
+                            )
+                        }),
                 };
                 record.seats[idx].status = SeatStatus::Seated {
                     participant: senator.clone(),
@@ -1486,7 +1499,7 @@ impl ServerHub {
                 let committee_context = match seat_committee.as_ref() {
                     // Everyone in the room reads this.
                     Some(c)
-                        if self.is_committee_private(c).await?
+                        if self.out_of_reach(&record, c).await?.is_some()
                             || !roster.can_read_committee(person, c) =>
                     {
                         None

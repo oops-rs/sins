@@ -817,3 +817,154 @@ async fn a_refused_claim_says_nothing_about_the_room() {
     })
     .await;
 }
+
+/// A seat may not name another room, as a link may not.
+#[tokio::test]
+async fn a_room_does_not_write_into_another_room_by_a_seat() {
+    on_both(async |w: World| {
+        let room = w.room("alice", &["open::senator::aide"], json!({})).await?;
+        let post = json!({"from": "senator::alice", "body": "why?", "kind": "question"});
+        let done =
+            conference::post_event(w.ctx(), w.who("alice"), Ok(room.to_string()), body(post));
+        Box::pin(done).await?;
+        w.adjourn("alice", &room, json!({})).await?;
+        let before = w.events(room.as_str()).await.len();
+        let made = w
+            .create("bob", &[&format!("{room}::senator::alice")], json!({}))
+            .await;
+        let written = w.events(room.as_str()).await.len() - before;
+        assert_eq!((made.err().map(|e| e.status()), written), (Some(400), 0));
+
+        // A room that an earlier version stored.
+        let id = w.create("bob", &[SCOUT], json!({})).await?;
+        let seats: Vec<_> = ["alice", "bob"]
+            .map(|who| {
+                json!({"target": format!("{room}::senator::{who}"), "committee": room,
+                "status": {"state": "absent"}})
+            })
+            .into();
+        w.stored_as(&id, json!({"seats": seats})).await?;
+        let delegate = json!({"action": "delegate", "senator": "senator::scout",
+            "target": format!("{room}::senator::bob")});
+        w.rsvp("bob", &id, delegate).await?;
+        assert_eq!(w.events(room.as_str()).await.len(), before);
+        let said = w.events(id.as_str()).await;
+        assert!(!said.iter().any(|e| e.body.contains("open questions")));
+        Ok(())
+    })
+    .await;
+}
+
+/// Bob may read `other`. Carol, who convened the room, may not.
+#[tokio::test]
+async fn a_delegation_tells_a_limited_convener_nothing_of_another_committee() {
+    on_both(async |w: World| {
+        let id = w
+            .create("carol", &["open::senator::clerk"], json!({}))
+            .await?;
+        let seats = json!([{"target": "other::senator::bob", "committee": "other",
+            "status": {"state": "pending"}}]);
+        w.stored_as(&id, json!({"seats": seats})).await?;
+        let delegate = json!({"action": "delegate", "senator": "senator::scout"});
+        w.rsvp("bob", &id, delegate).await?;
+        let said = w.events(id.as_str()).await;
+        assert!(said.iter().any(|e| e.body.contains("delegated seat")));
+        assert!(!said.iter().any(|e| e.body.contains("open questions")));
+        Ok(())
+    })
+    .await;
+}
+
+/// Bob's agent held the seat when it chaired `other`. Alice's agent does now.
+#[tokio::test]
+async fn a_delegation_does_not_name_the_new_chair_of_a_private_committee() {
+    on_both(async |w: World| {
+        let chair = async |senator: &str| {
+            let put = sins::engine::procedure::PutChair {
+                committee: at("other"),
+                senator: senator.parse().unwrap(),
+                acted_by: None,
+            };
+            let who = w.who("alice");
+            Box::pin(invoke(&w.h().requests, &who, None, put)).await
+        };
+        chair("scout").await?;
+        let id = w.room("bob", &["other::chair"], json!({})).await?;
+        let attend = json!({"action": "attend", "participant": "senator::scout"});
+        w.rsvp("bob", &id, attend).await?;
+        w.hide("other", true).await?;
+        chair("aide").await?;
+        let delegate = json!({"action": "delegate", "senator": "senator::scout"});
+        w.rsvp("bob", &id, delegate).await?;
+        let said = w.events(id.as_str()).await;
+        assert!(
+            !said.iter().any(|e| e.body.contains("aide")),
+            "{:?}",
+            said.last().unwrap().body
+        );
+        let by = w.record(&id).await["seats"][0]["status"]["delegated_by"].clone();
+        assert_ne!(by, "senator::aide");
+        Ok(())
+    })
+    .await;
+}
+
+/// An archived committee takes no reminder. The others still get theirs.
+#[tokio::test]
+async fn a_reminder_an_archived_committee_refuses_does_not_hold_up_the_others() {
+    on_both(async |w: World| {
+        let seats = ["other::senator::aide", "third::senator::aide"];
+        let id = w.room("bob", &seats, json!({"sla_secs": 0})).await?;
+        let sent = w.written_to("third").await.len();
+        let archive = sins::api::SetCommitteeArchive {
+            archived: true,
+            id: EventId::new(),
+        };
+        let archive = sins::engine::procedure::SetArchive(at("other"), archive);
+        let who = w.who("alice");
+        Box::pin(invoke(&w.h().requests, &who, None, archive)).await?;
+        let from = body(json!({"from": "senator::bob"}));
+        let done = conference::escalate(w.ctx(), w.who("bob"), Ok(id.to_string()), from);
+        let done = Box::pin(done).await.map(|_| ()).map_err(|e| e.to_string());
+        assert_eq!(
+            (done, w.written_to("third").await.len()),
+            (Ok(()), sent + 1)
+        );
+        Ok(())
+    })
+    .await;
+}
+
+/// What an append takes from a person only, an agent does not claim in a room.
+#[tokio::test]
+async fn an_agent_grants_nothing_in_a_room() {
+    on_both(async |w: World| {
+        let id = w.room("bob", &[SCOUT], json!({})).await?;
+        let attend = json!({"action": "attend", "participant": "senator::scout"});
+        w.rsvp("bob", &id, attend).await?;
+        let mut taken = Vec::new();
+        for key in [
+            "seat_grant",
+            "seat_grant_revoke",
+            "batch_plan",
+            "batch_plan_revoke",
+        ] {
+            let mut plain = note("open", "scout", "hello");
+            plain.meta.insert(key.into(), json!({}));
+            assert_eq!(
+                w.say("bob", plain).await.unwrap_err().status(),
+                403,
+                "{key}"
+            );
+            let post = json!({"from": "senator::scout", "body": "hello", "meta": {key: {}}});
+            let done =
+                conference::post_event(w.ctx(), w.who("bob"), Ok(id.to_string()), body(post));
+            if Box::pin(done).await.is_ok() {
+                taken.push(key);
+            }
+        }
+        assert!(taken.is_empty(), "{taken:?}");
+        Ok(())
+    })
+    .await;
+}

@@ -232,6 +232,24 @@ pub(crate) fn check_room_post(
     event.to = post.to.clone();
     event.meta = post.meta.clone();
     let roster = state.hub.roster_now();
+    // They rest on the threads and seats of a committee. A room has none.
+    if let Some(key) = [
+        crate::api::ThreadOperation::META_KEY,
+        meta::SEAT_GRANT,
+        meta::SEAT_GRANT_REVOKE,
+        meta::BATCH_PLAN,
+        meta::BATCH_PLAN_REVOKE,
+        meta::BATCH_DISPATCH,
+        meta::BATCH_RECEIPT,
+        meta::ACTION_RECEIPT,
+    ]
+    .iter()
+    .find(|key| event.meta.contains_key(**key))
+    {
+        return Err(ApiFailure::forbidden(format!(
+            "meta.{key} belongs on a committee, not in a conference"
+        )));
+    }
     reject_service_receipts(&event)?;
     crate::engine::rules::check_bridge_origin(&event, person.machine_local())
         .map_err(ApiFailure::forbidden)?;
