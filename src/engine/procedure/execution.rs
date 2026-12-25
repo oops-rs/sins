@@ -68,7 +68,8 @@ pub struct RunServiceTask {
     pub slot: u8,
 }
 
-/// A duplicate never retries side effects. An unfinished claim can mean
+/// A duplicate never retries side effects. The author of a run gets its status
+/// for as long as the policy is installed, also after the deadline. An unfinished claim can mean
 /// concurrent work or interruption. Only the winning caller gets output.
 #[derive(Debug)]
 pub struct ServiceRun {
@@ -76,6 +77,17 @@ pub struct ServiceRun {
     pub duplicate: bool,
     pub result: Option<Result<String, String>>,
     pub status: ServiceRunStatus,
+}
+
+impl ServiceRun {
+    fn recorded(mandate: &Mandate, receipt: &Receipt) -> Self {
+        Self {
+            id: mandate.execution_id(),
+            duplicate: true,
+            result: None,
+            status: receipt.status,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -342,6 +354,18 @@ async fn run(
     p: &ops::Person,
     caller: Option<&CommitteeId>,
 ) -> Result<ServiceRun, ApiFailure> {
+    p.check(ctx)?;
+    // A run on record is history, not a new use of the grant: its author may
+    // read it after the deadline or with no chair in place. Anybody else goes
+    // on to the same refusal as for an unknown policy.
+    if let Some(executor) = ctx.mandates.executor(&m.policy_id)
+        && ctx.hub.roster_now().owner_of(&executor.policy.chair) == Some(&p.0)
+        && let Some((receipt, saved)) =
+            lookup(ctx, p, caller, &executor.policy.committee, &m).await?
+        && saved == task
+    {
+        return Ok(ServiceRun::recorded(&m, &receipt));
+    }
     let executor = authorize(ctx, p, caller, &m, task.is_some()).await?;
     let policy = &executor.policy;
     let room = &policy.committee;
@@ -380,12 +404,7 @@ async fn run(
         if saved != task {
             return Err(mismatch());
         }
-        return Ok(ServiceRun {
-            id,
-            duplicate: true,
-            status: receipt.status,
-            result: None,
-        });
+        return Ok(ServiceRun::recorded(&m, &receipt));
     }
     // The claim is durable. Never hand it out again, including after a crash.
     p.check(ctx)?;

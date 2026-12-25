@@ -91,7 +91,11 @@ impl Log {
             execution_proxies: Default::default(),
             principals: vec![
                 service("ci"),
-                service("cd"),
+                // May not read the committee of these policies.
+                Principal {
+                    committees: Some(["android".parse().unwrap()].into()),
+                    ..service("cd")
+                },
                 Principal::new(Name::new("alice").unwrap()),
             ],
             agents: vec![SeatedAgent::new("lead".parse().unwrap(), ci.clone())],
@@ -358,6 +362,84 @@ async fn invalid_terms_are_refused_by_name() -> Out {
         let log = &Log::each()?[0];
         let error = refusal(log.start(&[&live(), &bad], &[], &Calls::default()).await);
         assert!(error.contains(&bad.id.to_string()), "{error}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_retry_after_the_deadline_returns_the_recorded_state_to_its_author() -> Out {
+    for log in Log::each()? {
+        let calls = Calls::default();
+        let (mut fixed, mut bound) = (live(), live());
+        let senate = log.start(&[&fixed], &[&bound], &calls).await?;
+        let c = senate.client();
+        c.join_as_chair(&who("ci"), "ios", "lead").await?;
+        let mut ran = Vec::new();
+        for slot in [0, 1] {
+            ran.push(c.run_service_task(&who("ci"), &fixed.id, slot).await?);
+        }
+        let mut tasks = Vec::new();
+        for slot in [0, 2] {
+            let submit = SubmitBoundTask {
+                id: EventId::new(),
+                mandate: Mandate {
+                    policy_id: bound.id.clone(),
+                    slot,
+                },
+            };
+            tasks.push(c.invoke(&who("ci"), submit).await?);
+        }
+        let first = c.invoke(&who("ci"), ExecuteTask(tasks[0].clone())).await?;
+        assert!(!first.duplicate);
+        let before = calls.lock().unwrap().len();
+        senate.shutdown().await?;
+
+        // An hour later the same two policies are past their deadline.
+        for (policy, is_bound) in [(&mut fixed, false), (&mut bound, true)] {
+            policy.expires_at -= chrono::Duration::hours(2);
+            log.accept(policy, is_bound).await?;
+        }
+        let senate = log.start(&[&fixed], &[&bound], &calls).await?;
+        let c = senate.client();
+        // Reading what was recorded needs no chair in place.
+        for (slot, run) in ran.iter().enumerate() {
+            let slot = u8::try_from(slot)?;
+            let retry = c.run_service_task(&who("ci"), &fixed.id, slot).await?;
+            assert!(retry.duplicate && retry.result.is_none());
+            assert_eq!((&retry.id, retry.status), (&run.id, run.status));
+        }
+        assert_eq!(ran[1].status, ServiceRunStatus::Failed);
+        let retry = c.invoke(&who("ci"), ExecuteTask(tasks[0].clone())).await?;
+        assert!(retry.duplicate && retry.result.is_none());
+        assert_eq!((retry.id, retry.status), (first.id, first.status));
+
+        // A bound task's record is not the answer to a fixed run.
+        let wrong = c.run_service_task(&who("ci"), &bound.id, 0).await;
+        assert_eq!(wrong.unwrap_err().status(), 403);
+
+        // Others learn nothing, not even that the policy or its committee exists.
+        for name in ["cd", "alice"] {
+            let mut said = Vec::new();
+            for id in [&fixed.id, &EventId::new()] {
+                let error = c.run_service_task(&who(name), id, 0).await.unwrap_err();
+                assert_eq!(error.status(), 403, "{name}");
+                said.push(error.message().replace(&id.to_string(), "ID"));
+            }
+            assert_eq!(said[0], said[1], "{name}");
+            let task = c.invoke(&who(name), ExecuteTask(tasks[0].clone())).await;
+            assert!(matches!(task.unwrap_err().status(), 403 | 404), "{name}");
+        }
+        let revoked = c.run_service_task(&who("nobody"), &fixed.id, 0).await;
+        assert_eq!(revoked.unwrap_err().status(), 401);
+
+        // What had not run stays refused.
+        c.join_as_chair(&who("ci"), "ios", "lead").await?;
+        let fresh = c.run_service_task(&who("ci"), &fixed.id, 2).await;
+        assert_eq!(fresh.unwrap_err().status(), 403);
+        let pending = c.invoke(&who("ci"), ExecuteTask(tasks[1].clone())).await;
+        assert_eq!(pending.unwrap_err().status(), 403);
+        assert_eq!(calls.lock().unwrap().len(), before);
+        senate.shutdown().await?;
     }
     Ok(())
 }
