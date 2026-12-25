@@ -3,7 +3,7 @@
 
 mod discovery;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::hub::SCAN_PAGE;
 use crate::memory::{
@@ -163,11 +163,39 @@ fn format_digest_body(points: &[DigestPoint]) -> String {
         .join("\n")
 }
 
+/// The ID of a memory point: its number among those of the digest that covers
+/// `through`.
+fn memory_point_id(committee: &CommitteeId, through: Seq, number: usize) -> EventId {
+    derived_event_id(&[
+        "memory",
+        committee.as_str(),
+        &through.to_string(),
+        &number.to_string(),
+    ])
+}
+
+/// The texts of the memory points an earlier try of the same digest stored,
+/// in force or not. They are numbered from 0 without a gap, unless another
+/// event took a number. Then the texts still in force are known all the same.
+fn stored_digest_points(item: &IntelligentTaskItem, memory: &MemoryFold) -> Vec<String> {
+    let points: BTreeMap<_, _> = memory
+        .history()
+        .filter_map(|hit| Some((hit.point.id?, hit.point.text)))
+        .collect();
+    (0..)
+        .map_while(|n| points.get(&memory_point_id(&item.committee, item.through_seq, n)))
+        .map(|text| text.to_lowercase())
+        .collect()
+}
+
+/// What may be stored of a digest. Drafts whose text is in `stored` stay, so
+/// that they count as they did in the try that stored them.
 fn checked_digest_drafts(
     points_in: Vec<DigestPoint>,
     memory_in: Vec<IntelligentMemoryDraft>,
     shown: &BTreeSet<Seq>,
     memory: &MemoryFold,
+    stored: &[String],
 ) -> (Vec<DigestPoint>, Vec<IntelligentMemoryDraft>) {
     let retired = retired_lines(memory);
     let cite = |refs: Vec<Seq>| -> Vec<Seq> {
@@ -187,41 +215,48 @@ fn checked_digest_drafts(
         .take(MAX_DIGEST_POINTS)
         .collect();
     let known: BTreeSet<String> = memory.facts().map(|p| p.text.to_lowercase()).collect();
-    let drafts: Vec<IntelligentMemoryDraft> = memory_in
-        .into_iter()
-        .filter_map(|draft| {
-            let text = one_line(&draft.text);
-            let refs = cite(draft.refs);
-            if text.is_empty()
-                || refs.is_empty()
-                || retired.contains(text.as_str())
-                || known.contains(&text.to_lowercase())
-                || refs.iter().any(|r| memory.is_deleted_ref(*r))
-            {
-                return None;
-            }
-            let by_person = |seq: &Seq| {
-                memory.is_in_force(*seq)
-                    && memory.get(*seq).is_some_and(|hit| hit.point.by_person())
-            };
-            if draft.supersedes.iter().any(by_person) {
-                return None;
-            }
-            let mut supersedes: Vec<Seq> = draft
-                .supersedes
-                .into_iter()
-                .filter(|seq| memory.is_in_force(*seq))
-                .collect();
-            supersedes.sort();
-            supersedes.dedup();
-            Some(IntelligentMemoryDraft {
+    let mut drafts: Vec<IntelligentMemoryDraft> = Vec::new();
+    for draft in memory_in {
+        let text = one_line(&draft.text);
+        let refs = cite(draft.refs);
+        let folded = text.to_lowercase();
+        if text.is_empty()
+            || refs.is_empty()
+            || retired.contains(text.as_str())
+            || (known.contains(&folded) && !stored.contains(&folded))
+            || refs.iter().any(|r| memory.is_deleted_ref(*r))
+        {
+            continue;
+        }
+        let by_person = |seq: &Seq| {
+            memory.is_in_force(*seq) && memory.get(*seq).is_some_and(|hit| hit.point.by_person())
+        };
+        if draft.supersedes.iter().any(by_person) {
+            continue;
+        }
+        let supersedes = draft.supersedes.into_iter();
+        let supersedes = supersedes.filter(|seq| memory.is_in_force(*seq));
+        // One text is one point, with all that its copies cite and replace.
+        let same = drafts.iter_mut().find(|d| d.text.to_lowercase() == folded);
+        if let Some(first) = same {
+            first.refs.extend(refs);
+            first.supersedes.extend(supersedes);
+        } else {
+            let supersedes = supersedes.collect();
+            drafts.push(IntelligentMemoryDraft {
                 text,
                 refs,
                 supersedes,
-            })
-        })
-        .take(MAX_NEW_POINTS)
-        .collect();
+            });
+        }
+    }
+    for draft in &mut drafts {
+        draft.refs.sort();
+        draft.refs.dedup();
+        draft.supersedes.sort();
+        draft.supersedes.dedup();
+    }
+    drafts.truncate(MAX_NEW_POINTS);
     (points, drafts)
 }
 
@@ -1356,7 +1391,7 @@ impl ServerHub {
                         .await?;
                 }
                 let had_input_points = !points.is_empty() || !memory.is_empty();
-                let (checked_points, checked_drafts) = {
+                let (checked_points, checked_drafts, stored) = {
                     let guard = self.folded(&self.briefs, &item.committee).await?;
                     let mem = guard.fold.memory();
                     if mem.last_human_edit() != item.input_revision {
@@ -1365,7 +1400,10 @@ impl ServerHub {
                                 .into(),
                         ));
                     }
-                    checked_digest_drafts(points, memory, &allowed_refs, mem)
+                    let stored = stored_digest_points(item, mem);
+                    let (points, drafts) =
+                        checked_digest_drafts(points, memory, &allowed_refs, mem, &stored);
+                    (points, drafts, stored)
                 };
                 if had_input_points && checked_points.is_empty() && checked_drafts.is_empty() {
                     return Err(SecretaryWorkError::Conflict(
@@ -1398,19 +1436,17 @@ impl ServerHub {
                 let digest_seq = write(digest_note, head).await?.event.seq;
                 // Replaying an existing note returns its original sequence.
                 let mut expected = head.max(digest_seq);
-                for (i, draft) in checked_drafts.into_iter().enumerate() {
+                let mut number = stored.len();
+                for draft in checked_drafts {
+                    if stored.contains(&draft.text.to_lowercase()) {
+                        continue;
+                    }
                     let point_note = NewEvent::new(
                         item.committee.clone(),
                         Kind::Note,
                         Address::Speaker,
                         draft.text,
                     )
-                    .with_id(derived_event_id(&[
-                        "memory",
-                        item.committee.as_str(),
-                        &key,
-                        &i.to_string(),
-                    ]))
                     .with_meta(
                         meta::MEMORY,
                         MemoryPayload::Point {
@@ -1421,7 +1457,16 @@ impl ServerHub {
                         .to_value(),
                     )
                     .with_meta(meta::ACTED_BY, serde_json::json!(actor));
-                    expected = expected.max(write(point_note, expected).await?.event.seq);
+                    // Another event may hold the ID. A duplicate stores nothing.
+                    loop {
+                        let id = memory_point_id(&item.committee, item.through_seq, number);
+                        number += 1;
+                        let written = write(point_note.clone().with_id(id), expected).await?;
+                        expected = expected.max(written.event.seq);
+                        if !written.duplicate {
+                            break;
+                        }
+                    }
                 }
                 Ok(Some(digest_seq))
             }
