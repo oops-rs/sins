@@ -1,6 +1,6 @@
 # Late appointments: the last change of what a secretary covers stands
 
-Status: built, not released. "0.7.0" below is the published crate. See [Decisions](#decisions) and [What differs from the proposal](#what-differs-from-the-proposal).
+Status: added after 0.7.1. "0.7.0" below is the published crate it was compared with. 0.7.1 did not change this code, so what is said of 0.7.0 holds for 0.7.1 too. See [Decisions](#decisions) and [What differs from the proposal](#what-differs-from-the-proposal).
 
 ## Conclusion
 
