@@ -15,8 +15,8 @@ use futures::FutureExt as _;
 use serde_json::{Value, json};
 use sins::{
     Address, Admin, Administration, Appended, CommitteeId, CommitteeSeatAction,
-    ConferenceCreateKey, ConferenceId, DutyPayload, Event, EventId, ExternalBotSeatChange, Kind,
-    MirrorRef, Name, NewEvent, Principal, RosterConfig, SeatedAgent, SenatorName, Seq,
+    ConferenceCreateKey, ConferenceId, DutyPayload, Event, EventId, Kind, MirrorRef, Name,
+    NewEvent, Principal, RosterConfig, SeatedAgent, SenatorName, Seq,
     api::{
         Cursor, CursorQuery, Heartbeat, OrderStateChange, ProposalAction, PutAgendaRequest,
         PutOrderStateRequest, ResolveProposalRequest, SetAlias, SetCommitteeSeat, StreamQuery,
@@ -1454,19 +1454,15 @@ async fn a_mandate_ends_after_a_delivery_that_timed_out() -> Result {
     Box::pin(a_delivery_comes_before_the_end(w, First::TimesOut)).await
 }
 
-/// `next` has written across and left. Its delivery has reached the writer of
-/// web and waits there behind another write, which is returned. That one is
-/// stored once the store goes on. On a very slow machine the delivery may not
-/// have come so far, and then there is nothing to deliver either.
+/// `next` has written across and left. Its delivery waits at the writer of web
+/// behind another write, which is returned. That one is stored once the store
+/// goes on. On a very slow machine the delivery may not have come so far, and
+/// then there is nothing to deliver either.
 async fn a_delivery_waits(w: &World, kind: Kind) -> Result<impl Future<Output = Result>> {
     w.mandate().await?;
     w.across(kind.clone()).await?;
     assert_eq!(w.delivered().await?.len(), 1, "while it stands");
-    let register = bot("b1", "helper");
-    let register = SetBotSeat(at("web"), register.1);
-    w.call("alice", register).await?;
 
-    let a_while = Duration::from_millis(50);
     // Web gets busy once the sender's own copy is being stored.
     w.log.hold(|e| e.meta.contains_key(meta::JOINT_RECIPIENT));
     let mut late = Box::pin(w.across(kind));
@@ -1476,43 +1472,25 @@ async fn a_delivery_waits(w: &World, kind: Kind) -> Result<impl Future<Output = 
         () = w.log.holds() => {}
     }
     w.log.hold(|e| e.body == "busy");
-    let mut first = Box::pin(w.say(event("web", Kind::Note, "alice", "busy")));
+    let mut busy = Box::pin(async move {
+        w.say(event("web", Kind::Note, "alice", "busy")).await?;
+        Result::Ok(())
+    });
     tokio::select! {
         biased;
-        _ = &mut first => panic!("answered"),
+        _ = &mut busy => panic!("answered"),
         () = w.log.holds() => {}
     }
-    // The first of the two goes on, and the delivery asks the writer of web.
+    // The first of the two goes on, and the delivery comes to the writer of
+    // web.
     w.log.go_on.notify_one();
     while w.sent().await? < 2 {
         let early = tokio::time::timeout(Duration::from_millis(5), &mut late).await;
         assert!(early.is_err(), "it does not wait: {early:?}");
     }
-    let early = tokio::time::timeout(a_while, &mut late).await;
+    let early = tokio::time::timeout(Duration::from_millis(50), &mut late).await;
     assert!(early.is_err(), "it does not wait: {early:?}");
-    // This one asks nothing before, so it is next in line. The writer
-    // answers the delivery's question and gets busy again.
-    let (web, alice) = (at("web"), name("alice"));
-    let leave = ExternalBotSeatChange::Unseat {
-        platform: "feishu".into(),
-        bot_id: "b1".into(),
-        by: alice,
-    };
-    let mut second = Box::pin(async move {
-        w.admin
-            .set_external_bot_seat(&web, leave, EventId::new())
-            .await?;
-        Result::Ok(())
-    });
-    let early = tokio::time::timeout(Duration::from_millis(5), &mut second).await;
-    assert!(early.is_err(), "it does not wait: {early:?}");
-    w.log.hold(|e| e.meta.contains_key(meta::EXTERNAL_BOT_SEAT));
-    w.log.go_on.notify_one();
-    first.await?;
-    w.log.holds().await;
-    let early = tokio::time::timeout(a_while, &mut late).await;
-    assert!(early.is_err(), "it does not wait: {early:?}");
-    Ok(second)
+    Ok(busy)
 }
 
 /// The mandate is dissolved while a delivery waits. Then nothing is stored in
