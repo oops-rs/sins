@@ -63,6 +63,15 @@ use crate::engine::personal;
 use crate::engine::seats::Seats;
 use crate::procedure::{DelegationLink, TaskRef};
 
+/// What a change of visibility was decided on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VisibilitySeen {
+    /// Whether the committee had a log.
+    pub exists: bool,
+    /// When its visibility last changed.
+    pub changed_at: Option<Seq>,
+}
+
 /// Snapshot of a committee's folded runtime seat policy override and initial binder.
 #[derive(Debug, Clone)]
 pub(crate) struct SeatPolicySnapshot {
@@ -267,10 +276,12 @@ pub(crate) enum CommitteeMsg {
     /// Current visibility (public vs private, owner, members).
     Visibility(RpcReplyPort<CommitteeVisibilityInfo>),
     /// Change visibility (public vs private, owner, members); evicts
-    /// unauthorized streams before writing the event.
+    /// unauthorized streams before writing the event. Refused when the
+    /// committee is no longer as `seen`. Without it nothing is changed: the
+    /// caller only confirms that the committee is public.
     SetVisibility {
         change: CommitteeVisibility,
-        public_only: bool,
+        seen: Option<VisibilitySeen>,
         id: EventId,
         locale: Locale,
         reply: RpcReplyPort<Result<CommitteeVisibilityInfo, LogError>>,
@@ -1818,14 +1829,20 @@ impl CommitteeState {
     async fn set_visibility(
         &mut self,
         mut change: CommitteeVisibility,
-        public_only: bool,
+        seen: Option<VisibilitySeen>,
         id: EventId,
         locale: Locale,
     ) -> Result<CommitteeVisibilityInfo, LogError> {
         let committee = self.args.committee.clone();
-        if public_only {
+        let stale = || {
+            Err(LogError::Invalid(format!(
+                "the visibility of {committee} {}",
+                crate::engine::authority::STALE
+            )))
+        };
+        if seen.is_none() {
             if self.views.visibility.is_private() {
-                return Err(LogError::Invalid("committee visibility changed".into()));
+                return stale();
             }
             change.owner = self.views.visibility.owner().cloned();
         }
@@ -1852,7 +1869,7 @@ impl CommitteeState {
             return Err(LogError::Invalid(APPEND_CONFLICT.into()));
         }
         let current = self.views.visibility.info(committee.clone());
-        if public_only
+        if seen.is_none()
             || prior.is_some()
             || (current.private == change.private
                 && current.owner == change.owner
@@ -1863,6 +1880,14 @@ impl CommitteeState {
                 seq: None,
                 ..current
             });
+        }
+        // Who may change it, and whom it would leave out, was decided on that.
+        let now = VisibilitySeen {
+            exists: self.fanned > Seq::ZERO,
+            changed_at: self.views.visibility.changed_at(),
+        };
+        if seen != Some(now) {
+            return stale();
         }
 
         receipt
@@ -3115,12 +3140,12 @@ impl Actor for CommitteeActor {
             }
             CommitteeMsg::SetVisibility {
                 change,
-                public_only,
+                seen,
                 id,
                 locale,
                 reply,
             } => {
-                let result = state.set_visibility(change, public_only, id, locale).await;
+                let result = state.set_visibility(change, seen, id, locale).await;
                 reply_or_log(reply, result);
             }
             CommitteeMsg::SeatPolicy(reply) => {

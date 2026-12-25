@@ -463,6 +463,10 @@ pub struct CommitteeArchiveInfo {
 
 /// `PUT /v1/committees/{committee}/visibility`: set a committee's public vs
 /// private visibility and allowlisted members.
+///
+/// Refused with [`code::STATE_CHANGED`] when the committee was opened or its
+/// visibility changed while the request was on its way. Another call is decided
+/// on the present state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetCommitteeVisibility {
     pub private: bool,

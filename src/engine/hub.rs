@@ -48,7 +48,7 @@ use ractor::rpc::CallResult;
 use ractor::{ActorRef, MessagingErr};
 use tokio::sync::{broadcast, mpsc};
 
-use crate::engine::actors::committee::{Appoint, CommitteeMsg, HandoffState};
+use crate::engine::actors::committee::{Appoint, CommitteeMsg, HandoffState, VisibilitySeen};
 use crate::engine::actors::presence::{ConnId, Presence};
 use crate::engine::actors::proxy::ProxyMsg;
 use crate::engine::actors::supervisor::{Registry, SupervisorMsg};
@@ -2265,16 +2265,18 @@ impl ServerHub {
     }
 
     /// Update visibility for `committee` (creating the committee's first event
-    /// atomically when making a brand-new committee private).
+    /// atomically when making a brand-new committee private). Refused when the
+    /// committee is no longer as the caller has `seen` it.
     pub(crate) async fn set_committee_visibility(
         &self,
         committee: &CommitteeId,
         change: crate::CommitteeVisibility,
+        seen: VisibilitySeen,
         id: EventId,
     ) -> Result<crate::api::CommitteeVisibilityInfo, HubError> {
         self.ask_writer(committee, |reply| CommitteeMsg::SetVisibility {
             change: change.clone(),
-            public_only: false,
+            seen: Some(seen),
             id: id.clone(),
             locale: self.locale,
             reply,
@@ -2298,7 +2300,7 @@ impl ServerHub {
                 owner: None,
                 by: by.clone(),
             },
-            public_only: true,
+            seen: None,
             id: id.clone(),
             locale: self.locale,
             reply,

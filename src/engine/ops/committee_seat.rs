@@ -5,6 +5,7 @@ use crate::api::{
     CommitteeVisibilityInfo, ExternalBotSeatInfo, ExternalBotSeatsPage, SetCommitteeArchive,
     SetCommitteeSeat, SetCommitteeSeatPolicy, SetCommitteeVisibility, SetExternalBotSeat,
 };
+use crate::engine::actors::committee::VisibilitySeen;
 use crate::{
     Address, CommitteeArchive, CommitteeSeatChange, CommitteeSeatPolicyChange, CommitteeVisibility,
     ExternalBotSeatChange, Name, SenatorKind, SenatorName,
@@ -387,6 +388,10 @@ pub(in crate::engine) async fn change_visibility(
     let speaker_in_person = is_speaker_in_person(state, person);
     let exists = state.hub.committee_exists(&committee).await?;
     let current = state.hub.committee_visibility(&committee).await?;
+    let seen = VisibilitySeen {
+        exists,
+        changed_at: current.seq,
+    };
 
     if let Some(ref list) = members {
         for member in list {
@@ -443,7 +448,7 @@ pub(in crate::engine) async fn change_visibility(
 
     Ok(state
         .hub
-        .set_committee_visibility(&committee, change, id)
+        .set_committee_visibility(&committee, change, seen, id)
         .await?)
 }
 
