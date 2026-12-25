@@ -172,15 +172,17 @@ A committee whose writer does not answer within 30 seconds may still write what
 it was asked. The server remembers which committees have not answered, and does
 not rely on their logs until they have. A later change that leaves such a
 committee out asks it to end the appointment, and lists it as pending until it
-answers. A later change that names it is refused with 503 while its writer is
-silent, and nothing of the change is stored: send it again. Additions wait while
-a removal is unanswered. A retry or the next startup makes them, not the late
-answer itself.
+answers. All removals are asked for at once and then all additions, so silent
+committees cost one timeout, however many there are. A later change that names
+it is refused with 503 while its writer is silent, and nothing of the change is
+stored: send it again. Additions wait while a removal is unanswered. A retry or
+the next startup makes them, not the late answer itself.
 
 An appointment that the last change does not name is listed as pending removal,
 also when that change was complete. A version before this rule can have left one,
-or a store that breaks the promise below. A retry of that change ends it,
-startup alone does not.
+or a store that breaks the promise below. A retry of that change ends it once
+the committee's writer has seen it: when it has stored another event, or after a
+restart. Startup alone does not end it.
 
 This rests on the store. When `LogStore::append` returns an error, the event is
 in the log by then or never will be, and a new server must not start before

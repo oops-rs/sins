@@ -646,6 +646,30 @@ async fn silent_committees_are_waited_for_together() -> Result {
     stands(s, &store, &last, &[]).await
 }
 
+/// An appointment the store wrote after it reported an error is unknown to the
+/// committee's writer, so there is nothing for it to end yet. The change stays
+/// pending until the writer has stored something else and read the log.
+#[tokio::test(start_paused = true)]
+async fn an_appointment_its_writer_has_not_seen_stays_pending() -> Result {
+    let store = Faulty::over(memory());
+    let s = Senate::ready(store.clone()).await?;
+    store.next(1, Act::ErrorThenStore, |w| appointment(w, "ios"));
+    assert_eq!(pending(&s.cover(&["ios"]).await?), [("ios", false)]);
+    let last = EventId::new();
+    assert_eq!(pending(&s.set(&last, "clerk", &[]).await?), []);
+    store.late.release.notify_one();
+    store.late.stored.notified().await;
+    for _ in 0..2 {
+        let scope = s.set(&last, "clerk", &[]).await?;
+        assert_eq!(pending(&scope), [("ios", true)]);
+    }
+    let note = NewEvent::new(at("ios"), Kind::Note, senator("worker"), "more");
+    s.send(note).await?;
+    let scope = s.set(&last, "clerk", &[]).await?;
+    assert_eq!((covered(&scope), pending(&scope)), (vec![], vec![]));
+    stands(s, &store, &last, &[]).await
+}
+
 /// A store that finishes an append after the writer that sent it has died, or
 /// after it reported an error. No later change can be behind such a write, and
 /// neither built-in store does this. The appointment is then one that no change
