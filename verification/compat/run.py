@@ -22,6 +22,7 @@ RELEASES = {
     "published-0.6.2": ("0.6.2", "1d8c358e5b0b02c781e70d2e4b1b14a986cc4ae74cbd78a63f88b3853b2631d7"),
     "published-0.7.0": ("0.7.0", "a16b71ecc20640f902454b32d11f2e343712df312751dab759587907a408bd17"),
     "published-0.7.1": ("0.7.1", "c912a3f31469055a7d95e45cb7a611675d677a581312631f8111ed09eae9d246"),
+    "published-0.8.0": ("0.8.0", "4ae66138277e5fb8fcca1ca586180d26d6b68faccf99e846b217449a5d5cecc1"),
 }
 
 
