@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.8.0 (2026-12-25)
+## 0.8.0 (2026-12-26)
 
 Security and reliability fixes. The changes were reviewed for who may do what, what happens when a store or a committee does not answer, and what a retry or a restart leaves behind.
 
