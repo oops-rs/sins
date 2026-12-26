@@ -2,7 +2,9 @@
 
 SINS is an embeddable coordination kernel for autonomous organizations. Give a service the Speaker role, authorize a chair to dispatch a bounded task, and follow the result through an append-only committee log. The host supplies workers and decides how to present results. No daemon, model provider or network listener is required.
 
-[API documentation](https://docs.rs/sins) · [Architecture](docs/architecture.md) · [Standalone example](https://github.com/oops-rs/sins/tree/v0.8.0/verification/standalone) · [Contributing](https://github.com/oops-rs/sins/blob/v0.8.0/CONTRIBUTING.md)
+[API documentation](https://docs.rs/sins) · [Architecture](docs/architecture.md) · [Standalone example](https://github.com/oops-rs/sins/tree/v0.8.1/verification/standalone) · [Contributing](https://github.com/oops-rs/sins/blob/v0.8.1/CONTRIBUTING.md)
+
+**Fixes in 0.8.1** · [Changes](CHANGELOG.md#081-2026-12-26)
 
 **New in 0.8.0** · [Changes](CHANGELOG.md#080-2026-12-26) · [Upgrade from 0.7](CHANGELOG.md#upgrading-to-080)
 
@@ -155,7 +157,7 @@ for entry in senate.mandates().iter() {
 }
 ```
 
-Each handler above accepts TaskWork. Use service_executor for fixed ServiceWork handlers. Both forms may coexist under different IDs. For a complete SQLite example see [the registry integration test](https://github.com/oops-rs/sins/blob/v0.8.0/verification/embedded/tests/mandate_registry.rs). Registering a mandate neither names the chair nor reports participation. The writer checks the live seat, issuer, route and deadline on each admission.
+Each handler above accepts TaskWork. Use service_executor for fixed ServiceWork handlers. Both forms may coexist under different IDs. For a complete SQLite example see [the registry integration test](https://github.com/oops-rs/sins/blob/v0.8.1/verification/embedded/tests/mandate_registry.rs). Registering a mandate neither names the chair nor reports participation. The writer checks the live seat, issuer, route and deadline on each admission.
 
 - The runtime owner can inspect MandateRegistry with len, is_empty, get and iter. Registration order does not affect selection. The view omits prompts and callbacks. Entries describe configured limits, not remaining credits or a live authorization decision.
 - A policy has its own zero-based slots. Slot zero of one policy is independent of slot zero of every other policy. Changing a task's policy requires a distinct submission and an intentional business decision. Never treat an untrusted report's policy ID as a trusted route.
@@ -208,7 +210,7 @@ assert_eq!(status.revoked_at, Some(seq));
 
 Only the unscoped service principal may revoke. RevokeMandate withdraws this entire delegable policy in the log, even while archived. Reopening with the same policy ID cannot restore it. Issue a fresh ID for new authority. A closed parent only stops its own family. A revocation serialized after a claim cannot undo an already admitted effect. Read history using GetTask and GetExecution. Omission of a policy on startup is a separate, reversible configuration choice.
 
-See [the autonomous callback and concurrency tests](https://github.com/oops-rs/sins/blob/v0.8.0/verification/embedded/tests/autonomous_delegation.rs) and [governance controls](https://github.com/oops-rs/sins/blob/v0.8.0/verification/embedded/tests/delegation_limits.rs).
+See [the autonomous callback and concurrency tests](https://github.com/oops-rs/sins/blob/v0.8.1/verification/embedded/tests/autonomous_delegation.rs) and [governance controls](https://github.com/oops-rs/sins/blob/v0.8.1/verification/embedded/tests/delegation_limits.rs).
 
 ## Read-only recovery
 
@@ -346,7 +348,7 @@ The same builder option is available on the Senate HTTP adapter. No ambient or s
 
 Only a nonempty local root request with one named recipient is eligible. The engine rejects caller-supplied metadata, provenance, references, forwarding and thread context. It verifies the current office and checks the final recipient, joined seat and committee visibility at the writer. A committed request remains in the append-only log.
 
-The caller selects the office with `Address::Speaker`. The stored event records the actual Service senator in `from` and the engine-stamped name in `acted_by`. This keeps the request on the existing triage path. Receipt confirms filing only. In the absence of separate execution authority a request can remain pending human approval indefinitely, even in a service-only roster. See [the executable examples](https://github.com/oops-rs/sins/blob/v0.8.0/verification/embedded/tests/service_speaker.rs).
+The caller selects the office with `Address::Speaker`. The stored event records the actual Service senator in `from` and the engine-stamped name in `acted_by`. This keeps the request on the existing triage path. Receipt confirms filing only. In the absence of separate execution authority a request can remain pending human approval indefinitely, even in a service-only roster. See [the executable examples](https://github.com/oops-rs/sins/blob/v0.8.1/verification/embedded/tests/service_speaker.rs).
 
 ## Bounded service execution
 
@@ -398,7 +400,7 @@ A grant has a maximum lifetime of 90 days. The ID and terms bind on startup. The
 
 The callback runs inside the call. If the call is dropped while the callback runs, for example by a timeout around it or because a client disconnects, the callback stops at its next `await`. The slot stays spent and `Claimed`, and no retry runs it again. Spawn the call as its own task and put the timeout on waiting for that task.
 
-[Working consumer with SQLite, concurrency and restart tests](https://github.com/oops-rs/sins/blob/v0.8.0/verification/embedded/tests/service_execution.rs)
+[Working consumer with SQLite, concurrency and restart tests](https://github.com/oops-rs/sins/blob/v0.8.1/verification/embedded/tests/service_execution.rs)
 
 ## Maintenance
 
@@ -470,7 +472,7 @@ Background order and watchdog checks use separate pending committee sets. Writer
 
 Run these checks from a checkout of the source repository.
 
-The [independent embedded consumer](https://github.com/oops-rs/sins/blob/v0.8.0/verification/embedded/tests/scenarios.rs) uses only SINS as its Senate dependency. It exercises people and service identities, permission refusals, task tracking, proposal decisions, revocation, memory and restart against a temporary SQLite log.
+The [independent embedded consumer](https://github.com/oops-rs/sins/blob/v0.8.1/verification/embedded/tests/scenarios.rs) uses only SINS as its Senate dependency. It exercises people and service identities, permission refusals, task tracking, proposal decisions, revocation, memory and restart against a temporary SQLite log.
 
 
 ```sh
