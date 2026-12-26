@@ -146,6 +146,7 @@ fn product_version_is_not_an_offer() {
                 | "0.7.0"
                 | "0.7.1"
                 | "0.8.0"
+                | "0.8.1"
         ));
         assert_eq!(old["version"], expected);
         values.push(old);
