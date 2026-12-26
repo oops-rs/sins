@@ -8,6 +8,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::json;
 use sins::api::Heartbeat;
@@ -962,6 +963,198 @@ async fn webhook_receipts_are_atomic_and_scoped(store: Arc<dyn LogStore>) {
     }
 }
 
+/// Start `call`, then give up on it before it has answered.
+async fn abandon<T>(call: impl Future<Output = T>) {
+    let mut call = std::pin::pin!(call);
+    std::future::poll_fn(|cx| {
+        let _ = call.as_mut().poll(cx);
+        std::task::Poll::Ready(())
+    })
+    .await;
+}
+
+/// All that `caller` wrote in the test below, one line for each kind of write.
+async fn written(store: &dyn LogStore, f: &CommitteeId, caller: &str) -> Vec<String> {
+    let owner = CursorOwner::Hub;
+    let saved = store.registry_value(&format!("saved:{caller}")).await;
+    let removed = store.registry_value(&format!("removed:{caller}")).await;
+    let claimed = store.registry_value(&format!("claimed:{caller}")).await;
+    let bound = store.registry_value(&format!("bound:{caller}")).await;
+    let cursor = store.cursor(f, &owner, "reader").await;
+    let heartbeat = store.last_heartbeat(f, &path("scout")).await;
+    let mirrors = store.mirrors_of_seq(f, Seq(1), "chat").await;
+    let events = store.read(f, Seq::ZERO, 1000).await.unwrap();
+    vec![
+        format!("saved {:?}", saved.unwrap()),
+        format!("removed {:?}", removed.unwrap()),
+        format!("claimed {:?}", claimed.unwrap()),
+        format!("bound {:?}", bound.unwrap()),
+        format!("cursor {:?}", cursor.unwrap()),
+        format!(
+            "heartbeat {:?}",
+            heartbeat.unwrap().map(|h| h.heartbeat.cursor)
+        ),
+        format!("mirrors {:?}", mirrors.unwrap()),
+        format!("events {:?}", bodies(&events)),
+    ]
+}
+
+/// Every caller starts a write, gives up on it, makes a later write of the
+/// same thing and waits for that one. From then on nothing may change: the
+/// abandoned write was stored before the later one, or it never is.
+///
+/// The same must hold for a write that failed. No store can be made to fail
+/// from here, so a store whose writes can time out needs a test of its own.
+///
+/// A store that breaks this rule does so by chance, so many callers try many
+/// times. A store that keeps it always passes.
+async fn an_abandoned_write_never_lands_after_a_later_one(store: Arc<dyn LogStore>) {
+    let callers: Vec<_> = (0..32)
+        .map(|caller| {
+            let store = store.clone();
+            tokio::spawn(async move {
+                let mut confirmed = Vec::new();
+                for round in 0..8 {
+                    let name = format!("c{caller}-{round}");
+                    let f = committee(&name);
+                    let owner = CursorOwner::Hub;
+                    let key = |kind: &str| format!("{kind}:{name}");
+                    let heartbeat = |cursor| Heartbeat {
+                        dir: None,
+                        branch: None,
+                        hosted: None,
+                        paused: false,
+                        agent: path("scout"),
+                        sessions: 1,
+                        cursor: Seq(cursor),
+                        left: false,
+                    };
+                    let mirror = |message: &str| MirrorRef {
+                        committee: f.clone(),
+                        seq: Seq(1),
+                        platform: "chat".into(),
+                        target: "room".into(),
+                        message_ref: message.into(),
+                        thread_ref: None,
+                    };
+                    let at = sins::storage::now();
+
+                    abandon(store.put_registry(&key("saved"), Some(json!("older")))).await;
+                    let newer = Some(json!("newer"));
+                    store.put_registry(&key("saved"), newer).await.unwrap();
+
+                    abandon(store.put_registry(&key("removed"), Some(json!("older")))).await;
+                    store.put_registry(&key("removed"), None).await.unwrap();
+
+                    abandon(store.insert_registry(&key("claimed"), json!("older"))).await;
+                    let newer = json!("newer");
+                    store.insert_registry(&key("claimed"), newer).await.unwrap();
+
+                    let bind = |value: &str| [(key("bound"), json!(value))];
+                    abandon(store.bind_registry(&bind("older"))).await;
+                    store.bind_registry(&bind("newer")).await.unwrap();
+
+                    abandon(store.set_cursor(&f, &owner, "reader", Seq(1))).await;
+                    let newer = store.set_cursor(&f, &owner, "reader", Seq(2));
+                    newer.await.unwrap();
+
+                    abandon(store.record_heartbeat(&f, heartbeat(1), at)).await;
+                    let newer = store.record_heartbeat(&f, heartbeat(2), at);
+                    newer.await.unwrap();
+
+                    abandon(store.put_mirror(mirror("older"))).await;
+                    store.put_mirror(mirror("newer")).await.unwrap();
+
+                    abandon(store.append(chat(&f, "older"))).await;
+                    store.append(chat(&f, "newer")).await.unwrap();
+
+                    // Each binds a key of its own, so that a conflict cannot
+                    // hide a late one. A store may do without this method.
+                    let reserve = |value: &str| [(key(value), json!(value))];
+                    let (older, newer) = (reserve("bound older"), reserve("bound newer"));
+                    abandon(store.append_bound(chat(&f, "bound older"), &older)).await;
+                    match store.append_bound(chat(&f, "bound newer"), &newer).await {
+                        Ok(stored) => assert!(stored.is_some()),
+                        Err(LogError::Invalid(_)) => {}
+                        Err(error) => panic!("{error}"),
+                    }
+
+                    let now = written(&*store, &f, &name).await;
+                    for newer in [
+                        "saved Some(String(\"newer\"))",
+                        "removed None",
+                        "cursor Some(Seq(2))",
+                        "heartbeat Some(Seq(2))",
+                    ] {
+                        assert!(now.iter().any(|line| line == newer), "{newer}: {now:?}");
+                    }
+                    confirmed.push((f, name, now));
+                }
+                confirmed
+            })
+        })
+        .collect();
+    let mut confirmed = Vec::new();
+    for caller in callers {
+        confirmed.extend(caller.await.unwrap());
+    }
+    // Leave a store that breaks the rule the time to do so.
+    let pause = || std::thread::sleep(Duration::from_millis(300));
+    tokio::task::spawn_blocking(pause).await.unwrap();
+    for (f, name, before) in confirmed {
+        assert_eq!(written(&*store, &f, &name).await, before, "{name}");
+    }
+}
+
+/// Long searches, checked against a plain scan of the same generated log.
+async fn long_searches_match_a_scan(store: Arc<dyn LogStore>) {
+    const WORDS: [&str; 6] = ["Refund", "limit", "退款", "%", "day_s", "window"];
+    let f = committee("refund-v2");
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut random = |below: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % below
+    };
+    for n in 0..2_600 {
+        // One word only at the far end, and otherwise a random few.
+        let mut body = String::from(if n == 0 { "oldest" } else { "" });
+        for _ in 0..random(4) {
+            body.push_str(WORDS[random(6) as usize]);
+            body.push_str(["", " ", "\n"][random(3) as usize]);
+        }
+        store.append(chat(&f, &body)).await.unwrap();
+        if random(3) == 0 {
+            let other = committee("search");
+            store.append(chat(&other, "refund limit")).await.unwrap();
+        }
+    }
+    let mut events = store.read(&f, Seq::ZERO, 5_000).await.unwrap();
+    events.reverse();
+    assert_eq!(events.len(), 2_600);
+    for query in [
+        "refund",
+        "LIMIT refund",
+        "退款 %",
+        "y_s",
+        "oldest",
+        "absent",
+    ] {
+        let terms = search_terms(query);
+        let exact: Vec<_> = events
+            .iter()
+            .filter(|e| matches_terms(&e.body, &terms))
+            .cloned()
+            .collect();
+        for limit in [1, 2, 500, 999, 1_000, 1_001, 5_000, usize::MAX] {
+            let expected = &exact[..exact.len().min(limit)];
+            let hits = store.search(&f, query, limit).await.unwrap();
+            assert!(hits == expected, "{query:?} limited to {limit}");
+        }
+    }
+}
+
 macro_rules! conformance {
     ($($case:ident),* $(,)?) => {
         mod memory {
@@ -1007,6 +1200,8 @@ conformance!(
     thread_returns_the_root_then_its_replies,
     bindings_list_every_committees_binding_events,
     search_matches_every_term_newest_first,
+    long_searches_match_a_scan,
+    an_abandoned_write_never_lands_after_a_later_one,
     heartbeats_keep_the_latest_per_agent,
 );
 

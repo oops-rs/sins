@@ -7,18 +7,26 @@ use std::{
 };
 use tokio::sync::Notify;
 
-#[derive(Default)]
-pub(super) struct WorkSet {
-    pending: Mutex<BTreeSet<CommitteeId>>,
+pub(super) struct WorkSet<T = CommitteeId> {
+    pending: Mutex<BTreeSet<T>>,
     notify: Notify,
 }
 
-impl WorkSet {
-    fn pending(&self) -> MutexGuard<'_, BTreeSet<CommitteeId>> {
+impl<T> Default for WorkSet<T> {
+    fn default() -> Self {
+        Self {
+            pending: Mutex::default(),
+            notify: Notify::default(),
+        }
+    }
+}
+
+impl<T: Ord + Clone> WorkSet<T> {
+    fn pending(&self) -> MutexGuard<'_, BTreeSet<T>> {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn mark(&self, id: &CommitteeId) {
+    pub(super) fn mark(&self, id: &T) {
         let mut pending = self.pending();
         let wake = pending.is_empty();
         pending.insert(id.clone());
@@ -30,7 +38,7 @@ impl WorkSet {
 
     // An active timer or failed check needs another turn at the existing
     // cadence. Its consumer is already awake.
-    pub(super) fn retain(&self, id: &CommitteeId) {
+    pub(super) fn retain(&self, id: &T) {
         self.pending().insert(id.clone());
     }
 
@@ -42,7 +50,7 @@ impl WorkSet {
 
     // Drain before reading the log so a concurrent commit cannot be cleared
     // when an earlier pass decides that the committee is now idle.
-    pub(super) fn take(&self) -> BTreeSet<CommitteeId> {
+    pub(super) fn take(&self) -> BTreeSet<T> {
         std::mem::take(&mut *self.pending())
     }
 }
@@ -112,7 +120,7 @@ mod tests {
     #[tokio::test]
     async fn invalidation_during_scan_survives_an_idle_result() {
         let id: CommitteeId = "one".parse().unwrap();
-        let w = WorkSet::default();
+        let w: WorkSet = WorkSet::default();
         let mut parked = Box::pin(w.ready());
         assert!(parked.as_mut().now_or_never().is_none());
         w.mark(&id);

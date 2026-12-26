@@ -124,13 +124,17 @@ impl World {
     }
 
     async fn hide(&self, committee: &str, private: bool) -> Reply<()> {
+        self.hide_as("alice", committee, private).await
+    }
+
+    async fn hide_as(&self, who: &str, committee: &str, private: bool) -> Reply<()> {
         let change = SetCommitteeVisibility {
             private,
             members: None,
             id: EventId::new(),
         };
         let change = SetVisibility(at(committee), change);
-        let who = self.who("alice");
+        let who = self.who(who);
         let done = invoke(&self.h().requests, &who, None, change);
         Box::pin(done).await?;
         Ok(())
@@ -289,11 +293,13 @@ async fn a_private_committees_thread_is_linked_no_more_than_an_absent_ones() {
 }
 
 #[tokio::test]
-async fn a_room_does_not_write_into_another_room_by_a_link() {
+async fn a_room_does_not_write_into_another_room() {
     on_both(async |w: World| {
         let id = w.room("alice", &["open::senator::aide"], json!({})).await?;
-        let refused = w.create("bob", &[SCOUT], links(id.as_str())).await;
-        assert_eq!(refused.unwrap_err().status(), 400);
+        for reach in [links(id.as_str()), json!({"origin": id})] {
+            let refused = w.create("bob", &[SCOUT], reach).await;
+            assert_eq!(refused.unwrap_err().status(), 400);
+        }
         Ok(())
     })
     .await;
@@ -302,10 +308,28 @@ async fn a_room_does_not_write_into_another_room_by_a_link() {
 #[tokio::test]
 async fn a_private_committee_convenes_nothing_with_or_without_a_key() {
     on_both(async |w: World| {
+        // The seat is wrong too: the origin is refused before it.
+        for seat in [SCOUT, "open::speaker"] {
+            let mut answers = Vec::new();
+            for committee in ["payroll", "nowhere"] {
+                let origin = json!({"origin": committee});
+                for refused in [
+                    w.create("bob", &[seat], origin.clone()).await.err(),
+                    w.keyed("bob", &[seat], origin.clone()).await.err(),
+                ] {
+                    let refused = refused.ok_or("the room was made")?;
+                    let text = refused.to_string().replace(committee, "it");
+                    answers.push((refused.status(), text));
+                }
+            }
+            assert_eq!(answers[0].0, 400);
+            assert!(answers.iter().all(|a| a == &answers[0]), "{answers:?}");
+        }
+        // A member is told why.
         let origin = json!({"origin": "payroll"});
-        let plain = w.create("bob", &[SCOUT], origin.clone()).await;
+        let plain = w.create("alice", &[SCOUT], origin.clone()).await;
         assert_eq!(plain.unwrap_err().status(), 403);
-        let keyed = w.keyed("bob", &[SCOUT], origin).await;
+        let keyed = w.keyed("alice", &[SCOUT], origin).await;
         assert_eq!(keyed.unwrap_err().status(), 403);
         assert_eq!(w.rooms().await, 0);
         Ok(())
@@ -682,9 +706,14 @@ async fn an_intended_seat_does_not_take_a_person_out_of_their_committees() {
             assert_eq!(refused.unwrap_err().status(), 403);
         }
         assert_eq!(w.events("other").await.len(), before);
-        // A private committee is still one nobody knows.
-        let hidden = routed("carol", "payroll::chair", Kind::Note);
-        assert_eq!(w.say("carol", hidden).await.unwrap_err().status(), 404);
+        // A private committee is one that does not exist.
+        let mut refused = Vec::new();
+        for committee in ["payroll", "nowhere"] {
+            let hidden = routed("carol", &format!("{committee}::chair"), Kind::Note);
+            let hidden = w.say("carol", hidden).await.unwrap_err();
+            refused.push((hidden.code(), hidden.to_string().replace(committee, "it")));
+        }
+        assert_eq!(refused[0], refused[1]);
 
         let here = routed("carol", "open::chair", Kind::Note);
         assert_eq!(w.say("carol", here).await?.committee, at("open"));
@@ -693,6 +722,58 @@ async fn an_intended_seat_does_not_take_a_person_out_of_their_committees() {
         Ok(())
     })
     .await;
+}
+
+// ---- New committees ---------------------------------------------------------
+
+#[tokio::test]
+async fn a_limited_person_opens_no_committee_outside_their_limit() {
+    on_both(async |w: World| {
+        let mut refused = Vec::new();
+        // One that exists, and one that would begin with this event.
+        for committee in ["other", "nowhere"] {
+            for from in ["carol", "clerk"] {
+                let text = w.say("carol", note(committee, from, "PLANTED")).await;
+                let text = text.err().ok_or("the event was taken")?;
+                assert_eq!(text.status(), 403);
+                refused.push(text.to_string().replace(committee, "it"));
+            }
+        }
+        assert!(
+            refused.iter().all(|text| text == &refused[0]),
+            "{refused:?}"
+        );
+        let hidden = w.hide_as("carol", "nowhere", true).await;
+        let hidden = hidden.err().ok_or("a private committee was opened")?;
+        assert_eq!(hidden.status(), 403);
+        assert_eq!(hidden.to_string().replace("nowhere", "it"), refused[0]);
+        assert_eq!(w.events("nowhere").await, []);
+
+        // Everybody else still opens one by writing to it.
+        for (who, from, committee) in [
+            ("bob", "bob", "bobs"),
+            ("bob", "scout", "scouts"),
+            ("robot", "robot", "robots"),
+        ] {
+            let opened = w.say(who, note(committee, from, "first")).await?;
+            assert_eq!(opened.seq, Seq(1));
+        }
+        w.hide_as("bob", "hideout", true).await?;
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_limited_person_opens_a_committee_within_their_limit() {
+    let log = sins::storage::connect("memory:").await.unwrap();
+    let w = World {
+        host: Some(launch(log.clone()).await.unwrap()),
+        log,
+        _dir: tempfile::tempdir().unwrap(),
+    };
+    let first = w.say("carol", note("open", "carol", "first")).await;
+    assert_eq!(first.unwrap().seq, Seq(1));
 }
 
 // ---- Posts to a room --------------------------------------------------------
@@ -895,15 +976,13 @@ async fn a_delegation_does_not_name_the_new_chair_of_a_private_committee() {
         w.hide("other", true).await?;
         chair("aide").await?;
         let delegate = json!({"action": "delegate", "senator": "senator::scout"});
-        w.rsvp("bob", &id, delegate).await?;
+        let before = w.record(&id).await;
+        let refused = w.rsvp("bob", &id, delegate).await.unwrap_err();
+        assert_eq!(refused.status(), 403);
+        assert!(!format!("{refused:?}").contains("aide"), "{refused:?}");
         let said = w.events(id.as_str()).await;
-        assert!(
-            !said.iter().any(|e| e.body.contains("aide")),
-            "{:?}",
-            said.last().unwrap().body
-        );
-        let by = w.record(&id).await["seats"][0]["status"]["delegated_by"].clone();
-        assert_ne!(by, "senator::aide");
+        assert!(!said.iter().any(|e| e.body.contains("aide")));
+        assert_eq!(w.record(&id).await, before);
         Ok(())
     })
     .await;

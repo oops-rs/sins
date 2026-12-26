@@ -82,6 +82,8 @@ impl ServerHub {
         if beat.is_none() && (template.contains("{dir}") || template.contains("{branch}")) {
             return Ok(());
         }
+        // Asked before the lock: it holds up the names of every committee.
+        let bots = self.external_bot_seats(committee).await?;
         let aliases = self.aliases.clone().write_owned().await;
         if self.presence.is_unseated(committee, agent)
             || aliases.alias_of(committee, agent).is_some()
@@ -107,8 +109,10 @@ impl ServerHub {
             return Ok(());
         };
         let children = self.children();
+        let now = chrono::Utc::now();
         let Some(alias) = candidate(&base, &roster, |name| {
             aliases.get(committee, name).is_some()
+                || bots.by_alias(name.as_str(), now).is_some()
                 || children
                     .iter()
                     .flat_map(|c| &c.seats)

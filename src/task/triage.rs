@@ -220,6 +220,13 @@ fn request_triage(matched: Option<Vec<MatchedSeatGrant>>, locale: Locale) -> Tri
 /// (`own_agent`, `batch_plan`, `seat_grant`, or `request`), and `None` only
 /// when `event` is not a triage candidate or is a cross-principal
 /// [`Kind::Question`] that requires optional semantic judgment.
+///
+/// `committee_agents`: neither a seat grant nor a batch plan releases a request
+/// to any other agent. For a batch dispatch the server passes the agents of the
+/// Senate that are not removed from the committee, as in
+/// [`BatchContext::agents`](crate::BatchContext), and for any other request the
+/// agents seated on it, as `Admin::committee_agents` lists them.
+/// `Admin::triage_deterministic_root` chooses between them.
 pub fn deterministic_root_triage(
     event: &Event,
     roster: &Roster,
@@ -253,9 +260,17 @@ pub fn deterministic_root_triage(
                 event,
                 plan_thread,
                 &human_people,
-                |seat| roster.is_agent(seat),
+                |seat| roster.is_agent(seat) && committee_agents.contains(seat),
                 now,
             ) {
+                // Earlier versions stored plans for somebody else's agent, and
+                // an agent can change hands. The request then waits for its
+                // person like one without a plan.
+                Ok(grant)
+                    if roster.owner_of(&grant.execution_seat) != Some(&grant.authorized_by) =>
+                {
+                    request_triage(None, locale)
+                }
                 Ok(grant) => grant.triage(locale),
                 Err(refusal) => refusal.triage(locale),
             },
@@ -332,6 +347,11 @@ pub fn triage_note_event(
     note
 }
 
+/// The ID of [`park_on_owner_event`]'s status for a root.
+pub(crate) fn owner_park_id(committee: &crate::CommitteeId, root: crate::Seq) -> crate::EventId {
+    derived_event_id(&["needs-human", committee.as_str(), &root.to_string()])
+}
+
 /// Construct the idempotent Speaker `status` (`Suspended`, `escalated_to` the
 /// first unapproved addressed agent's human owner) when `triage.verdict == NeedsHuman`.
 pub fn park_on_owner_event(
@@ -384,11 +404,7 @@ pub fn park_on_owner_event(
         Address::Speaker,
         reason,
     )
-    .with_id(derived_event_id(&[
-        "needs-human",
-        root.committee.as_str(),
-        &root.seq.to_string(),
-    ]))
+    .with_id(owner_park_id(&root.committee, root.seq))
     .in_thread(root.seq)
     .with_meta(meta::STATUS, status.value());
     if let Some(actor) = acted_by {

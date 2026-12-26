@@ -1,6 +1,6 @@
 //! Instance-bound handles for the trusted program that starts an engine.
 //! No conversion exists from a client, observer, or request context.
-use super::hub::ServerHub;
+use super::{hub::ServerHub, registry};
 use crate::{
     Appended, Brief, CheckpointRecord, CommitteeId, DelegationPresence, Event, HubError, MemoryHit,
     MirrorRef, Name, NewEvent, Office, Roster, SenatePath, SenatorName, Seq, SpeakerSeat,
@@ -44,7 +44,14 @@ macro_rules! dispatch {
     };
 }
 impl Admin {
-    /// Host-only governance. The engine still owns seat and roster validation.
+    /// Replace the people of this Senate. The engine still owns seat and roster
+    /// validation: people it refuses change nothing.
+    ///
+    /// After any other error the new people may be in force while a committee
+    /// has not recorded which older delegations that ended. They grant nothing,
+    /// also after another change, and are recorded once its log can be read and
+    /// written. Only the record outlasts a restart.
+    /// Repeat the call with the same people until it succeeds.
     pub async fn set_principals(&self, principals: Vec<crate::Principal>) -> Result<(), HubError> {
         self.govern()?;
         self.live
@@ -146,7 +153,7 @@ impl Admin {
     fn check(&self) -> Result<(), HubError> {
         self.active()
             .then_some(())
-            .ok_or_else(|| HubError::Unavailable("kernel stopped".into()))
+            .ok_or_else(|| HubError::Unavailable(crate::engine::ops::STOPPED.into()))
     }
     fn service(&self) -> Result<(), HubError> {
         self.check()?;
@@ -258,7 +265,7 @@ impl Admin {
             let Some(engine) = self.live.as_ref() else {
                 return Ok(Roster::default());
             };
-            engine.roster().await
+            engine.roster().await.map(Arc::unwrap_or_clone)
         })
     }
     pub fn is_agent_connected(
@@ -726,7 +733,7 @@ impl Admin {
         }
         self.live
             .as_ref()
-            .map(|s| s.roster_now())
+            .map(|s| Arc::unwrap_or_clone(s.roster_now()))
             .unwrap_or_default()
     }
     pub fn committees_by_archive(
@@ -760,21 +767,28 @@ impl Admin {
     }
     fn state_key(&self, key: &str) -> Result<(), HubError> {
         self.service()?;
-        if [
-            "speaker:direct-approval:v1:",
-            "presence-card:",
-            "uplink:",
-            "gateway:bind:v1:",
-            "gateway:pending-bind:v1:",
-        ]
-        .iter()
-        .any(|p| key.starts_with(p))
+        let host = key
+            .strip_prefix(registry::HOST)
+            .and_then(|rest| rest.split_once(':'))
+            .is_some_and(|(name, _)| !name.is_empty());
+        if host
+            || [
+                "speaker:direct-approval:v1:",
+                "presence-card:",
+                "uplink:",
+                "gateway:bind:v1:",
+                "gateway:pending-bind:v1:",
+            ]
+            .iter()
+            .any(|p| key.starts_with(p))
         {
             Ok(())
         } else {
             Err(HubError::Rejected("not a service checkpoint".into()))
         }
     }
+    /// Checkpoints whose key starts with `prefix`. See
+    /// [`save_checkpoint`](Self::save_checkpoint) for the keys allowed.
     pub fn checkpoints(
         &self,
         prefix: &str,
@@ -791,6 +805,12 @@ impl Admin {
             engine.registry(prefix).await
         })
     }
+    /// Keep `value` beside the log, or remove it with `None`. It is no event
+    /// and carries no authority.
+    ///
+    /// Name a checkpoint of your own `host:<name>:<key>`, where `<name>` is the
+    /// component it belongs to. SINS never uses keys that start with `host:`.
+    /// Any other key is refused, except a few names from earlier versions.
     pub fn save_checkpoint(
         &self,
         key: &str,
@@ -808,17 +828,22 @@ impl Admin {
             engine.put_registry(key, value).await
         })
     }
+    /// The checkpoint under exactly `key`. No other key is read.
     pub fn checkpoint(
         &self,
         key: &str,
     ) -> impl std::future::Future<Output = Result<Option<Value>, HubError>> + Send {
         Box::pin(async move {
-            Ok(self
-                .checkpoints(key)
-                .await?
-                .into_iter()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v))
+            self.state_key(key)?;
+            #[cfg(feature = "fixture")]
+            if let Some(mock) = &self.fixture {
+                let entries = mock.registry(key).await?;
+                return Ok(entries.into_iter().find(|(k, _)| k == key).map(|(_, v)| v));
+            }
+            let Some(engine) = self.live.as_ref() else {
+                return Err(HubError::Unavailable("no running kernel".into()));
+            };
+            engine.registry_value(key).await
         })
     }
 }

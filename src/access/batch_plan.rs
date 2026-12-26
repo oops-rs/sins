@@ -8,18 +8,25 @@
 //!   for (its `parent_root`), carrying [`meta::BATCH_PLAN`]. The note's own
 //!   id is the plan's id. Only a person writes one, as themselves, and
 //!   `authorized_by` must name them: never a model, an agent, a secretary or
-//!   the Speaker. Its scope is exact: one committee, one repo at one base
+//!   the Speaker. They must own the execution seat, because the plan stands in
+//!   for their consent to each run. The calling seat may be anybody's. Its scope is exact: one committee, one repo at one base
 //!   commit, one calling seat, one execution seat (both primary
 //!   [`SenatorName`]s, never an alias), an allowlist of batch ids, an
 //!   allowlist of typed [`BatchAction`]s, and a hard expiry.
 //! - A **revocation** is a person's `note` in the same thread carrying
 //!   [`meta::BATCH_PLAN_REVOKE`]. It ends the plan at once, for every
-//!   dispatch not yet judged.
+//!   dispatch not yet judged, and for good: also when that person leaves.
 //! - A **dispatch** is a root `request` from the calling seat to the
 //!   execution seat carrying [`meta::BATCH_DISPATCH`]: which plan, which
 //!   batch, which action, against which repo and base commit. Its id is
 //!   derived from (plan, batch, action) ([`BatchDispatch::event_id`]), so a
 //!   retry or a restart appends the same event, which the log stores once.
+//!   A dispatch with another caller, recipient, repo or base commit than the
+//!   plan's is therefore refused before it is stored. The recipients that
+//!   count are those it would be stored with, after [`meta::INTENDED`] and
+//!   aliases are resolved. Somebody on the committee who means to block a
+//!   batch can still give its id to another event. That batch then needs a new
+//!   plan.
 //!
 //! [`authorize_dispatch`] is the only thing that turns a dispatch into a
 //! grant. Free text (the body, a goal), thread membership and aliases never
@@ -30,8 +37,9 @@
 //! A bridge runs the same check again, against the plan's thread and the
 //! roster as the server has them then ([`BatchContext`],
 //! [`delivery_check`]), just before it hands a granted dispatch to the
-//! execution seat: a plan that expired, was revoked or lost a seat since
-//! the Speaker judged it releases nothing, whatever the bridge cached.
+//! execution seat: a plan that expired, was revoked, lost a seat or whose
+//! execution seat has another owner since the Speaker judged it releases
+//! nothing, whatever the bridge cached.
 //!
 //! # Granted is not done
 //!
@@ -100,7 +108,11 @@ impl BatchAction {
 }
 
 /// `meta["batch_plan"]`: a person's typed, scoped grant ([module docs](self)).
+///
+/// One with a field this version does not know does not parse and grants
+/// nothing: the field may limit the plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BatchPlan {
     /// The id of the `note` that carries the plan.
     pub plan_id: EventId,
@@ -237,10 +249,12 @@ impl BatchPlanRevocation {
         serde_json::from_value(event.meta.get(meta::BATCH_PLAN_REVOKE)?.clone()).ok()
     }
 
-    /// The revocation `event` makes, when a person wrote it as themselves.
-    pub fn verified(event: &Event, people: &People) -> Option<Self> {
+    /// The revocation `event` makes, when its author wrote it as themselves.
+    /// The server stores one only from a person. They need not be among the
+    /// people listed now: a plan stays revoked when they leave.
+    pub fn verified(event: &Event, _people: &People) -> Option<Self> {
         let revoke = Self::of(event)?;
-        let author = event.from.as_senator().filter(|s| people.is_person(s))?;
+        let author = event.from.as_senator()?;
         (event.kind == Kind::Note
             && event.thread.is_some()
             && event.on_behalf_of.is_none()
@@ -408,7 +422,16 @@ pub enum BatchRefusal {
 impl BatchRefusal {
     /// One line for the triage note and the person it is parked on.
     pub fn reason(&self, l: Locale) -> String {
-        let why = match (self, l) {
+        let why = self.mismatch(l);
+        match l {
+            Locale::Zh => format!("批次请求未获自动授权，需要本人：{why}"),
+            Locale::En => format!("Batch dispatch not authorized, needs a person: {why}"),
+        }
+    }
+
+    /// Only what is wrong, for a sender whose dispatch was not stored.
+    pub(crate) fn mismatch(&self, l: Locale) -> String {
+        match (self, l) {
             (Self::Malformed(e), Locale::Zh) => format!("批次请求格式不对：{e}"),
             (Self::Malformed(e), Locale::En) => format!("the batch request is malformed: {e}"),
             (Self::IdMismatch, _) => l
@@ -448,11 +471,11 @@ impl BatchRefusal {
                 "sent by [{got}]; the plan allows only the seat [senator::{expected}] to dispatch"
             ),
             (Self::WrongSeat { expected, got }, Locale::Zh) => format!(
-                "发给了 {}，计划只允许执行席位 [senator::{expected}]（按主名，不认别名）",
+                "发给了 {}，计划只允许执行席位 [senator::{expected}]",
                 list(got)
             ),
             (Self::WrongSeat { expected, got }, Locale::En) => format!(
-                "addressed to {}; the plan allows only the execution seat [senator::{expected}] (by primary name, never an alias)",
+                "addressed to {}; the plan allows only the execution seat [senator::{expected}]",
                 list(got)
             ),
             (Self::SeatGone { seat }, Locale::Zh) => {
@@ -496,10 +519,6 @@ impl BatchRefusal {
                     action.wire()
                 )
             }
-        };
-        match l {
-            Locale::Zh => format!("批次请求未获自动授权，需要本人：{why}"),
-            Locale::En => format!("Batch dispatch not authorized, needs a person: {why}"),
         }
     }
 
@@ -533,8 +552,8 @@ fn list(addresses: &[Address]) -> String {
 /// - `plan_thread`: the events of the plan's thread (its root and replies);
 ///   only a person's grant ([`BatchPlan::grant_of`]) and a person's
 ///   revocation ([`BatchPlanRevocation::verified`]) in it count.
-/// - `is_seated`: whether a primary seat is seated now; a replaced seat is
-///   not, and its replacement has another name.
+/// - `is_seated`: whether a primary seat is seated on the committee now; a
+///   replaced or removed seat is not, and a replacement has another name.
 /// - `now`: when it is judged. A dispatch written after expiry is refused
 ///   whenever it is judged.
 pub fn authorize_dispatch<'a>(

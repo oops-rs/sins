@@ -1,0 +1,735 @@
+#![cfg(feature = "host")]
+//! In which threads a child Senate's office may write in the Senate above it.
+//! Statuses have their own, older rule, which these tests hold still.
+//!
+//! The legitimate writes are shaped like those of a deployed child: answers,
+//! notes about permission prompts, waits on a person and their end, notices
+//! that a committee is archived, and questions its desk passes up.
+//!
+//! Every case runs on an in-memory store and on a SQLite one.
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use futures::FutureExt as _;
+use serde_json::{Value, json};
+use sins::{
+    Address, Appended, CommitteeId, Event, EventId, Kind, MirrorRef, Name, NewEvent, Principal,
+    RosterConfig, SeatedAgent, SenatorName, Seq, StatusPayload, StatusState,
+    api::{AppendResponse, Heartbeat, RegisterChild, SetCommitteeVisibility},
+    engine::{
+        ApiFailure, Server, ServerConfig, TokenConfig,
+        host::{self, ops::roles, procedure::invoke},
+        procedure::{AppendEvent, SetVisibility},
+    },
+    meta,
+    storage::{CursorOwner, HeartbeatRecord, LogError, LogStore},
+};
+use std::{
+    panic::AssertUnwindSafe,
+    sync::{Arc, Mutex},
+};
+
+type Host = host::Hosted<(), ()>;
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+type Reply<T> = std::result::Result<T, ApiFailure>;
+type Stored<T> = std::result::Result<T, LogError>;
+
+const REFUSED: &str = "may only write in threads it opened or that were addressed to it";
+
+fn at(committee: &str) -> CommitteeId {
+    CommitteeId::new(committee).unwrap()
+}
+
+fn name(name: &str) -> Name {
+    Name::new(name).unwrap()
+}
+
+fn person(who: &str) -> Address {
+    Address::senior(&name(who))
+}
+
+/// `<child>::<committee>::speaker`.
+fn office(child: &str, committee: &str) -> Address {
+    Address::child(name(child), at(committee))
+}
+
+fn event(kind: Kind, from: Address, body: &str) -> NewEvent {
+    NewEvent::new(at("plans"), kind, from, body)
+}
+
+/// What a child's seat wrote below, as the child passes it up.
+fn passed_up(kind: Kind, from: &Address, root: Seq, body: &str) -> NewEvent {
+    event(kind, from.clone(), body)
+        .to(person("alice"))
+        .in_thread(root)
+        .with_meta(
+            meta::ANSWERED_BY,
+            json!("/acme/north::ledger::senator::codex"),
+        )
+}
+
+fn status(from: &Address, root: Seq, payload: &StatusPayload) -> NewEvent {
+    event(Kind::Status, from.clone(), "")
+        .in_thread(root)
+        .with_meta(meta::STATUS, payload.value())
+}
+
+/// Forwards to a log and keeps the root of every thread that was read whole.
+struct Watched {
+    inner: Arc<dyn LogStore>,
+    threads: Mutex<Vec<Seq>>,
+}
+
+struct World {
+    host: Option<Host>,
+    log: Arc<Watched>,
+    _dir: tempfile::TempDir,
+}
+
+/// Alice is the Speaker of `acme` and owns the agent `scout`. Bob and carol
+/// run child Senates.
+async fn launch(log: Arc<dyn LogStore>) -> Result<Host> {
+    let roster = RosterConfig {
+        principals: ["alice", "bob", "carol"]
+            .map(|who| Principal::new(name(who)))
+            .into(),
+        agents: vec![SeatedAgent::new("scout".parse()?, name("alice"))],
+        speaker: Some("senator::alice".parse()?),
+        ..Default::default()
+    };
+    let tokens = vec![TokenConfig::with_token(name("alice"), "test-only")];
+    let mut config = ServerConfig::new(roster, tokens);
+    config.name = Some(name("acme"));
+    let launched = host::launch(
+        Server::builder(config, log),
+        Some(name("alice")),
+        ["bob", "carol"].map(name).into(),
+        |_| Ok(()),
+        async { Ok(()) },
+    );
+    Ok(Box::pin(launched).await?)
+}
+
+impl World {
+    /// Bob's child `north` and carol's `south` are registered.
+    async fn new(sqlite: bool) -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let url = if sqlite {
+            format!("sqlite:{}", dir.path().join("log.db").display())
+        } else {
+            "memory:".into()
+        };
+        let log = Arc::new(Watched {
+            inner: sins::storage::connect(&url).await?,
+            threads: Mutex::default(),
+        });
+        let w = Self {
+            host: Some(launch(log.clone()).await?),
+            log,
+            _dir: dir,
+        };
+        w.register("bob", "north").await?;
+        w.register("carol", "south").await?;
+        Ok(w)
+    }
+
+    fn h(&self) -> &Host {
+        self.host.as_ref().unwrap()
+    }
+
+    fn who(&self, person: &str) -> host::ops::Person {
+        let id = match person {
+            "alice" => self.h().local.as_ref().unwrap(),
+            other => &self.h().managed[&name(other)],
+        };
+        id.identify(&self.h().requests).unwrap()
+    }
+
+    async fn restart(&mut self) -> Result {
+        self.host.take().unwrap().runtime.shutdown().await?;
+        self.host = Some(launch(self.log.clone()).await?);
+        Ok(())
+    }
+
+    async fn register(&self, who: &str, child: &str) -> Reply<()> {
+        let speaker = format!("/acme::senator::{who}").parse().unwrap();
+        let ctx = self.h().requests.clone();
+        let body = Ok(RegisterChild { speaker });
+        let done = roles::put_child(ctx, self.who(who), Ok(child.into()), body);
+        Box::pin(done).await?;
+        Ok(())
+    }
+
+    async fn append(&self, who: &str, event: NewEvent) -> Reply<AppendResponse> {
+        let who = self.who(who);
+        Box::pin(invoke(&self.h().requests, &who, None, AppendEvent(event))).await
+    }
+
+    async fn say(&self, who: &str, event: NewEvent) -> Reply<Event> {
+        Ok(self.append(who, event).await?.event)
+    }
+
+    /// Alice opens a thread to `to`.
+    async fn opened(&self, kind: Kind, to: Address) -> Reply<Seq> {
+        let root = event(kind, person("alice"), "how far is it?").to(to);
+        Ok(self.say("alice", root).await?.seq)
+    }
+
+    async fn stored(&self, committee: &str) -> Vec<Event> {
+        let log = &self.log.inner;
+        log.read(&at(committee), Seq::ZERO, 500).await.unwrap()
+    }
+
+    /// `event` is refused as one in a thread that is none of the child's,
+    /// and nothing of it is kept.
+    async fn refused(&self, who: &str, event: NewEvent) {
+        let (id, committee) = (event.id.clone(), event.committee.clone());
+        let what = format!("{} in {:?}: {}", event.from, event.thread, event.body);
+        let from = event.from.clone();
+        let error = match self.append(who, event).await {
+            Ok(stored) => panic!("{what} was stored: {:?}", stored.event),
+            Err(error) => error,
+        };
+        assert_eq!(error.status(), 403, "{what}: {error:?}");
+        assert_eq!(error.message(), format!("{from} {REFUSED}"), "{what}");
+        let kept = self.log.inner.get_by_id(&committee, &id).await.unwrap();
+        assert!(kept.is_none(), "{what} was stored");
+    }
+}
+
+async fn on_both(case: impl AsyncFn(World) -> Result) {
+    let mut failed = Vec::new();
+    for sqlite in [false, true] {
+        let world = World::new(sqlite).await.unwrap();
+        // The cases are deep: keep them off the test thread's stack.
+        match AssertUnwindSafe(Box::pin(case(world))).catch_unwind().await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => failed.push(format!("sqlite={sqlite}: {error}")),
+            Err(_) => failed.push(format!("sqlite={sqlite}: panicked, see above")),
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// Everything a child says in a thread that concerns `from`, one of its
+/// offices. `task`: the root is a question or a request to that office.
+async fn says_everything(w: &World, who: &str, from: &Address, root: Seq, task: bool) -> Result {
+    let up = |kind, body: &str| passed_up(kind, from, root, body);
+    w.say(who, up(Kind::Answer, "half way")).await?;
+    // A permission prompt below, and its end.
+    for body in ["Waiting for approval: build", "Approved: build (by bob)"] {
+        let prompt = up(Kind::Note, body).with_meta(meta::APPROVAL_WAIT, json!(true));
+        w.say(who, prompt).await?;
+    }
+    // A seat waits on a person: a status, or a note where none is taken.
+    let mut wait = StatusPayload::new(StatusState::Suspended);
+    wait.escalated_to = Some(name("bob"));
+    wait.reason = Some("which one?".into());
+    let waits = w.append(who, status(from, root, &wait)).await;
+    if task {
+        waits?;
+        let mut over = StatusPayload::new(StatusState::Processing);
+        over.withdraw = true;
+        w.say(who, status(from, root, &over)).await?;
+    } else {
+        assert!(waits.is_err(), "a status in a thread that is no task");
+    }
+    let asks = up(Kind::Note, "[senator::bob]: which one?")
+        .with_meta(meta::RELAY_ASKED_PERSON, "bob".into());
+    w.say(who, asks).await?;
+    // Its committee is archived.
+    w.say(who, up(Kind::Note, "The committee is archived."))
+        .await?;
+    // An answer after a later item, by somebody else.
+    let later = event(Kind::Note, person("alice"), "and the rest?").in_thread(root);
+    w.say("alice", later).await?;
+    w.say(who, up(Kind::Answer, "all of it")).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_child_writes_in_threads_put_to_it() {
+    on_both(async |w| {
+        for kind in [Kind::Question, Kind::Request, Kind::Note] {
+            let task = kind != Kind::Note;
+            // One child has an office for each committee.
+            for committee in ["ledger", "plans"] {
+                let north = office("north", committee);
+                let root = w.opened(kind.clone(), north.clone()).await?;
+                says_everything(&w, "bob", &north, root, task).await?;
+            }
+        }
+        // By its qualified name: the Senate itself addresses the office.
+        let named = event(Kind::Question, person("alice"), "and this?")
+            .with_meta(meta::INTENDED, json!("north::ledger::speaker"));
+        let root = w.say("alice", named).await?;
+        assert_eq!(root.to, [office("north", "ledger")]);
+        says_everything(&w, "bob", &office("north", "ledger"), root.seq, true).await
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_child_writes_in_a_thread_that_reached_it_in_the_middle() {
+    on_both(async |w| {
+        let (ledger, plans) = (office("north", "ledger"), office("north", "plans"));
+        let root = w.opened(Kind::Note, person("scout")).await?;
+        let early = passed_up(Kind::Answer, &ledger, root, "too early");
+        w.refused("bob", early.clone()).await;
+        let put = |to: &Address| {
+            event(Kind::Question, person("alice"), "what about you?")
+                .to(person("scout"))
+                .to(to.clone())
+                .in_thread(root)
+        };
+        w.say("alice", put(&ledger)).await?;
+        // The refusal did not use up the ID.
+        w.say("bob", early).await?;
+        says_everything(&w, "bob", &ledger, root, false).await?;
+        // Only that office was asked, until the other one is as well.
+        w.refused("bob", passed_up(Kind::Answer, &plans, root, "no"))
+            .await;
+        w.say("alice", put(&plans)).await?;
+        says_everything(&w, "bob", &plans, root, false).await?;
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_child_writes_in_threads_it_opened() {
+    on_both(async |w| {
+        // The desk below passes a question up.
+        let forward = event(Kind::Question, office("north", "ledger"), "may we?")
+            .to(person("scout"))
+            .with_meta(
+                meta::ORIGIN,
+                json!({"locator": "/acme/north::ledger::senator::codex", "thread": 4}),
+            )
+            .with_meta(meta::ACTED_BY, json!("senator::bob"));
+        let root = w.say("bob", forward).await?.seq;
+        // The child opened it, so each of its offices may go on in it.
+        for committee in ["ledger", "plans"] {
+            let more = passed_up(Kind::Note, &office("north", committee), root, "please");
+            w.say("bob", more).await?;
+        }
+        let other = passed_up(Kind::Answer, &office("south", "ledger"), root, "yes");
+        w.refused("carol", other).await;
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_child_does_not_write_in_threads_of_others() {
+    on_both(async |w| {
+        let north = office("north", "ledger");
+        let foreign = [
+            w.opened(Kind::Question, person("scout")).await?,
+            w.opened(Kind::Note, person("bob")).await?,
+            w.opened(Kind::Question, office("south", "ledger")).await?,
+            w.opened(Kind::Question, office("north", "plans")).await?,
+            // Not stored: the same words as for a thread that is.
+            Seq(9_000),
+        ];
+        for root in foreign {
+            for kind in [Kind::Answer, Kind::Note, Kind::Question, Kind::Request] {
+                w.refused("bob", passed_up(kind, &north, root, "PLANTED"))
+                    .await;
+            }
+            // A name that resolves to a seat on the same committee, and one
+            // that resolves to another child.
+            for named in ["senator::scout", "south::ledger::speaker"] {
+                let named = passed_up(Kind::Note, &north, root, "PLANTED")
+                    .with_meta(meta::INTENDED, json!(named));
+                w.refused("bob", named).await;
+            }
+        }
+        // To be named in the text, or as the one meant, is not to be addressed.
+        let root = w.opened(Kind::Note, person("scout")).await?;
+        let about = event(
+            Kind::Note,
+            person("alice"),
+            "[north::ledger::speaker] knows",
+        );
+        w.say("alice", about.in_thread(root)).await?;
+        w.refused("bob", passed_up(Kind::Note, &north, root, "PLANTED"))
+            .await;
+        // Nor does what the child wrote elsewhere open that thread to it.
+        let own = w.opened(Kind::Question, north.clone()).await?;
+        w.say("bob", passed_up(Kind::Answer, &north, own, "here"))
+            .await?;
+        w.refused("bob", passed_up(Kind::Note, &north, root, "PLANTED"))
+            .await;
+        Ok(())
+    })
+    .await;
+}
+
+/// A name may lead to another committee. There the message opens a thread of
+/// its own, so the one it was written in does not matter.
+#[tokio::test]
+async fn the_thread_that_counts_is_the_one_it_is_stored_in() {
+    on_both(async |w| {
+        let hello = NewEvent::new(at("other"), Kind::Note, person("alice"), "hello");
+        w.say("alice", hello).await?;
+        let foreign = w.opened(Kind::Note, person("scout")).await?;
+        let elsewhere = passed_up(Kind::Note, &office("north", "ledger"), foreign, "for you")
+            .with_meta(meta::INTENDED, json!("other::senator::alice"));
+        let stored = w.say("bob", elsewhere).await?;
+        assert_eq!((stored.committee, stored.thread), (at("other"), None));
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_renamed_child_goes_on_in_its_old_threads() {
+    on_both(async |mut w| {
+        let (old, new) = (office("north", "ledger"), office("north2", "ledger"));
+        let asked = w.opened(Kind::Question, old.clone()).await?;
+        let middle = w.opened(Kind::Note, person("scout")).await?;
+        let put = event(Kind::Note, person("alice"), "you too").to(old.clone());
+        w.say("alice", put.in_thread(middle)).await?;
+        let forward = event(Kind::Question, old.clone(), "may we?").to(person("scout"));
+        let forwarded = w.say("bob", forward).await?.seq;
+        let mine = [asked, middle, forwarded];
+
+        w.register("bob", "north2").await?;
+        for restarted in [false, true] {
+            if restarted {
+                w.restart().await?;
+            }
+            for root in mine {
+                for kind in [Kind::Answer, Kind::Note] {
+                    w.say("bob", passed_up(kind, &new, root, "still here"))
+                        .await?;
+                }
+                // The committee must be the same one.
+                let other = office("north2", "plans");
+                w.refused("bob", passed_up(Kind::Answer, &other, root, "no"))
+                    .await;
+                // Another account does not inherit them.
+                let south = office("south", "ledger");
+                w.refused("carol", passed_up(Kind::Answer, &south, root, "no"))
+                    .await;
+            }
+            // A status still needs a task put to this very office.
+            let done = StatusPayload::new(StatusState::Processing);
+            let refused = w.say("bob", status(&new, asked, &done)).await.unwrap_err();
+            assert_eq!(refused.status(), 403);
+        }
+        // Nor does a name that belongs to somebody else lead to its threads.
+        let theirs = w.opened(Kind::Question, office("south", "ledger")).await?;
+        w.refused("bob", passed_up(Kind::Answer, &new, theirs, "no"))
+            .await;
+        Ok(())
+    })
+    .await;
+}
+
+/// The old name can be somebody else's by now: the store of the Senate above
+/// was set back, and another machine registered first.
+#[tokio::test]
+async fn an_old_name_that_changed_hands_opens_nothing() {
+    on_both(async |mut w| {
+        let root = w.opened(Kind::Question, office("north", "ledger")).await?;
+        w.register("bob", "north2").await?;
+        let new = office("north2", "ledger");
+        w.say("bob", passed_up(Kind::Answer, &new, root, "yes"))
+            .await?;
+
+        for owner in [Some("carol"), None] {
+            w.host.take().unwrap().runtime.shutdown().await?;
+            let record = owner.map(|who| json!({"name": "north", "speaker": who}));
+            w.log.inner.put_registry("child:north", record).await?;
+            w.host = Some(launch(w.log.clone()).await?);
+            w.refused("bob", passed_up(Kind::Answer, &new, root, "no"))
+                .await;
+        }
+        Ok(())
+    })
+    .await;
+}
+
+/// The rule is newer than the log: what an earlier version stored stays, and
+/// its author, who lost the reply, still gets it.
+#[tokio::test]
+async fn a_retry_gets_its_first_answer() {
+    on_both(async |mut w| {
+        let north = office("north", "ledger");
+        let own = w.opened(Kind::Question, north.clone()).await?;
+        let foreign = w.opened(Kind::Question, person("scout")).await?;
+        let answer = passed_up(Kind::Answer, &north, own, "done");
+        let first = w.append("bob", answer.clone()).await?;
+        let again = w.append("bob", answer).await?;
+        assert!(!first.duplicate && again.duplicate);
+        assert_eq!(first.event, again.event);
+
+        let before = passed_up(Kind::Answer, &north, foreign, "from before");
+        w.host.take().unwrap().runtime.shutdown().await?;
+        let stored = w.log.inner.append(before.clone()).await?.event;
+        w.host = Some(launch(w.log.clone()).await?);
+        let again = w.append("bob", before.clone()).await?;
+        assert!(again.duplicate);
+        assert_eq!(again.event, stored);
+        // The same ID with other words is a conflict, as before.
+        let mut changed = before;
+        changed.body = "PLANTED".into();
+        let conflict = w.append("bob", changed).await.unwrap_err();
+        assert_eq!(conflict.status(), 409);
+        // It opens nothing, neither the thread it is in nor one of its own.
+        for root in [foreign, stored.seq] {
+            w.refused("bob", passed_up(Kind::Answer, &north, root, "new"))
+                .await;
+        }
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_private_committee_answers_as_if_it_did_not_exist() {
+    on_both(async |w| {
+        let hide = SetCommitteeVisibility {
+            private: true,
+            members: None,
+            id: EventId::new(),
+        };
+        let alice = w.who("alice");
+        let hide = SetVisibility(at("payroll"), hide);
+        Box::pin(invoke(&w.h().requests, &alice, None, hide)).await?;
+        let salaries = NewEvent::new(at("payroll"), Kind::Note, person("alice"), "salaries");
+        let there = w.say("alice", salaries).await?.seq;
+        for root in [there, Seq(9_000)] {
+            let mut planted = passed_up(Kind::Note, &office("north", "ledger"), root, "PLANTED");
+            planted.committee = at("payroll");
+            let error = w.say("bob", planted).await.unwrap_err();
+            assert_eq!(
+                (error.status(), error.message()),
+                (404, "unknown committee payroll")
+            );
+        }
+        assert!(
+            w.stored("payroll")
+                .await
+                .iter()
+                .all(|e| e.body != "PLANTED")
+        );
+        Ok(())
+    })
+    .await;
+}
+
+/// A private committee keeps to itself: what is said on it goes to no child
+/// Senate, named in `to` or in `meta.intended`, in a new thread or an old one.
+#[tokio::test]
+async fn a_private_committee_writes_to_no_child() {
+    on_both(async |w| {
+        let north = office("north", "ledger");
+        let before = event(Kind::Question, person("alice"), "how far is it?").to(north.clone());
+        let first = w.append("alice", before.clone()).await?;
+        let meant = event(Kind::Question, person("alice"), "and there?")
+            .with_meta(meta::INTENDED, json!("north::ledger::speaker"));
+        let meant_first = w.append("alice", meant.clone()).await?;
+        let set = async |private| {
+            let change = SetCommitteeVisibility {
+                private,
+                members: private.then(|| vec![name("alice"), name("bob")]),
+                id: EventId::new(),
+            };
+            let change = SetVisibility(at("plans"), change);
+            Box::pin(invoke(&w.h().requests, &w.who("alice"), None, change)).await
+        };
+        set(true).await?;
+        let to_child = |kind| event(kind, person("alice"), "PLANTED").to(north.clone());
+        let intended = event(Kind::Note, person("alice"), "PLANTED")
+            .with_meta(meta::INTENDED, json!("north::ledger::speaker"));
+        for said in [
+            to_child(Kind::Question),
+            to_child(Kind::Note).in_thread(first.event.seq),
+            to_child(Kind::Note).to(person("bob")),
+            intended,
+        ] {
+            let error = w.say("alice", said).await.unwrap_err();
+            assert_eq!(
+                (error.status(), error.message()),
+                (
+                    403,
+                    "private committees cannot communicate with other committees or child Senates"
+                )
+            );
+        }
+        // Whoever lost the reply from before still gets it.
+        for (sent, first) in [(before, &first), (meant, &meant_first)] {
+            let again = w.append("alice", sent).await?;
+            assert!(again.duplicate);
+            assert_eq!(again.event, first.event);
+        }
+        // Its members go on among themselves, and a child after it is public.
+        let own = event(Kind::Note, person("alice"), "for us").in_thread(first.event.seq);
+        w.say("alice", own.to(person("bob"))).await?;
+        assert!(w.stored("plans").await.iter().all(|e| e.body != "PLANTED"));
+        set(false).await?;
+        w.say("alice", to_child(Kind::Question)).await?;
+        Ok(())
+    })
+    .await;
+}
+
+/// The rule for a status is as it was: the root must be put to that office.
+#[tokio::test]
+async fn a_status_still_needs_a_task_of_that_office() {
+    on_both(async |w| {
+        let (ledger, plans) = (office("north", "ledger"), office("north", "plans"));
+        let task = w.opened(Kind::Question, person("scout")).await?;
+        let put = event(Kind::Note, person("alice"), "you too").to(ledger.clone());
+        w.say("alice", put.in_thread(task)).await?;
+        let of_plans = w.opened(Kind::Question, plans).await?;
+        for root in [task, of_plans] {
+            for state in [StatusState::Processing, StatusState::Archived] {
+                let report = status(&ledger, root, &StatusPayload::new(state));
+                let error = w.say("bob", report).await.unwrap_err();
+                assert_eq!(error.status(), 403);
+                assert_eq!(
+                    error.message(),
+                    "north::ledger::speaker may only report on threads addressed to it"
+                );
+            }
+        }
+        Ok(())
+    })
+    .await;
+}
+
+/// The root alone settles most writes, however long the thread is. The rest
+/// of the thread is read once where the root does not.
+#[tokio::test]
+async fn a_long_thread_is_read_only_when_its_root_does_not_settle_it() {
+    on_both(async |w| {
+        let north = office("north", "ledger");
+        let own = w.opened(Kind::Note, north.clone()).await?;
+        let foreign = w.opened(Kind::Note, person("scout")).await?;
+        let reads = async |who, event: NewEvent| {
+            w.log.threads.lock().unwrap().clear();
+            let done = w.append(who, event).await.is_ok();
+            (done, w.log.threads.lock().unwrap().len())
+        };
+        let alices = event(Kind::Note, person("alice"), "a word");
+        let (_, usual) = reads("alice", alices.in_thread(own)).await;
+        let word = |root| passed_up(Kind::Note, &north, root, "a word");
+        assert_eq!(reads("bob", word(own)).await, (true, usual));
+        assert_eq!(reads("bob", word(foreign)).await, (false, 1));
+        let put = event(Kind::Note, person("alice"), "you too").to(north.clone());
+        w.say("alice", put.in_thread(foreign)).await?;
+        assert_eq!(reads("bob", word(foreign)).await, (true, usual + 1));
+        Ok(())
+    })
+    .await;
+}
+
+#[async_trait]
+impl LogStore for Watched {
+    fn supports_organization_id(&self) -> bool {
+        self.inner.supports_organization_id()
+    }
+    async fn close(&self) -> Stored<()> {
+        self.inner.close().await
+    }
+    async fn append(&self, event: NewEvent) -> Stored<Appended> {
+        self.inner.append(event).await
+    }
+    async fn append_bound(
+        &self,
+        event: NewEvent,
+        bindings: &[(String, Value)],
+    ) -> Stored<Option<Appended>> {
+        self.inner.append_bound(event, bindings).await
+    }
+    async fn put_registry(&self, key: &str, value: Option<Value>) -> Stored<()> {
+        self.inner.put_registry(key, value).await
+    }
+    async fn insert_registry(&self, key: &str, value: Value) -> Stored<bool> {
+        self.inner.insert_registry(key, value).await
+    }
+    async fn bind_registry(&self, entries: &[(String, Value)]) -> Stored<bool> {
+        self.inner.bind_registry(entries).await
+    }
+    async fn registry(&self, prefix: &str) -> Stored<Vec<(String, Value)>> {
+        self.inner.registry(prefix).await
+    }
+    async fn registry_value(&self, key: &str) -> Stored<Option<Value>> {
+        self.inner.registry_value(key).await
+    }
+    async fn read(&self, c: &CommitteeId, after: Seq, limit: usize) -> Stored<Vec<Event>> {
+        self.inner.read(c, after, limit).await
+    }
+    async fn get(&self, c: &CommitteeId, seq: Seq) -> Stored<Option<Event>> {
+        self.inner.get(c, seq).await
+    }
+    async fn get_by_id(&self, c: &CommitteeId, id: &EventId) -> Stored<Option<Event>> {
+        self.inner.get_by_id(c, id).await
+    }
+    async fn head(&self, c: &CommitteeId) -> Stored<Seq> {
+        self.inner.head(c).await
+    }
+    async fn committees(&self) -> Stored<Vec<CommitteeId>> {
+        self.inner.committees().await
+    }
+    async fn cursor(&self, c: &CommitteeId, o: &CursorOwner, name: &str) -> Stored<Option<Seq>> {
+        self.inner.cursor(c, o, name).await
+    }
+    async fn set_cursor(
+        &self,
+        c: &CommitteeId,
+        o: &CursorOwner,
+        name: &str,
+        seq: Seq,
+    ) -> Stored<()> {
+        self.inner.set_cursor(c, o, name, seq).await
+    }
+    async fn epoch(&self) -> Stored<String> {
+        self.inner.epoch().await
+    }
+    async fn thread(&self, c: &CommitteeId, root: Seq) -> Stored<Vec<Event>> {
+        self.threads.lock().unwrap().push(root);
+        self.inner.thread(c, root).await
+    }
+    async fn bindings(&self) -> Stored<Vec<Event>> {
+        self.inner.bindings().await
+    }
+    async fn search(&self, c: &CommitteeId, query: &str, limit: usize) -> Stored<Vec<Event>> {
+        self.inner.search(c, query, limit).await
+    }
+    async fn put_mirror(&self, mirror: MirrorRef) -> Stored<()> {
+        self.inner.put_mirror(mirror).await
+    }
+    async fn mirrors_of_seq(
+        &self,
+        c: &CommitteeId,
+        seq: Seq,
+        platform: &str,
+    ) -> Stored<Vec<MirrorRef>> {
+        self.inner.mirrors_of_seq(c, seq, platform).await
+    }
+    async fn mirror_of_message(&self, platform: &str, id: &str) -> Stored<Option<MirrorRef>> {
+        self.inner.mirror_of_message(platform, id).await
+    }
+    async fn record_heartbeat(
+        &self,
+        c: &CommitteeId,
+        beat: Heartbeat,
+        at: DateTime<Utc>,
+    ) -> Stored<()> {
+        self.inner.record_heartbeat(c, beat, at).await
+    }
+    async fn heartbeats(&self, c: &CommitteeId) -> Stored<Vec<HeartbeatRecord>> {
+        self.inner.heartbeats(c).await
+    }
+    async fn last_heartbeat(
+        &self,
+        c: &CommitteeId,
+        agent: &SenatorName,
+    ) -> Stored<Option<HeartbeatRecord>> {
+        self.inner.last_heartbeat(c, agent).await
+    }
+}

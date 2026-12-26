@@ -195,7 +195,7 @@ async fn status(
     Ok(MandateStatus {
         reserved_slots,
         revoked_at,
-        expired: crate::storage::now() >= policy.expires_at,
+        expired: executor.expired(),
         max_runs: policy.max_runs,
     })
 }

@@ -66,6 +66,8 @@ struct Faulty {
     /// No log can be read, though single events can.
     unreadable: AtomicBool,
     late: Arc<Late>,
+    /// Decides about every write instead of the above.
+    script: Option<late::model::Script>,
 }
 
 enum Write<'a> {
@@ -79,7 +81,7 @@ struct Fault {
     times: usize,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Act {
     /// It is not stored.
     Fail,
@@ -88,9 +90,13 @@ enum Act {
     /// It is stored once released, also when its caller has gone away: SQLite
     /// finishes a write it began.
     Late,
+    /// Its caller waits for the store until told to go on. Then it is stored.
+    Hold,
     /// As [`Act::Late`], and the append panics, which ends the committee's
     /// writer while the write is on its way.
     Die,
+    /// The writer gets an error, and it is stored once released.
+    ErrorThenStore,
 }
 
 #[derive(Default)]
@@ -121,6 +127,10 @@ enum At {
 
 impl Faulty {
     fn over(inner: Arc<dyn LogStore>) -> Arc<Self> {
+        Self::scripted(inner, None)
+    }
+
+    fn scripted(inner: Arc<dyn LogStore>, script: Option<late::model::Script>) -> Arc<Self> {
         Arc::new(Self {
             inner,
             failing: Default::default(),
@@ -134,6 +144,7 @@ impl Faulty {
             fault: Default::default(),
             unreadable: Default::default(),
             late: Default::default(),
+            script,
         })
     }
 
@@ -187,6 +198,9 @@ impl LogStore for Faulty {
         self.inner.close().await
     }
     async fn append(&self, event: NewEvent) -> Stored<Appended> {
+        if let Some(script) = &self.script {
+            return script.append(self.inner.as_ref(), event).await;
+        }
         match self.fault(Write::Append(&event)) {
             Some(Act::Fail) => return injected(),
             Some(Act::LoseReply) => {
@@ -194,6 +208,20 @@ impl LogStore for Faulty {
                 return injected();
             }
             Some(Act::Late) => unreachable!("only a registry write is late"),
+            Some(Act::Hold) => {
+                self.held.notify_one();
+                self.go_on.notified().await;
+            }
+            Some(Act::ErrorThenStore) => {
+                let (inner, late) = (self.inner.clone(), self.late.clone());
+                tokio::spawn(async move {
+                    late.release.notified().await;
+                    let stored = inner.append(event).await;
+                    late.stored.notify_one();
+                    stored
+                });
+                return injected();
+            }
             Some(Act::Die) => {
                 let (inner, late) = (self.inner.clone(), self.late.clone());
                 tokio::spawn(async move {
@@ -237,7 +265,7 @@ impl LogStore for Faulty {
     }
     async fn read(&self, c: &CommitteeId, after: Seq, limit: usize) -> Stored<Vec<Event>> {
         self.reads.fetch_add(1, Relaxed);
-        if self.unreadable.load(Relaxed) {
+        if self.unreadable.load(Relaxed) || self.script.as_ref().is_some_and(|s| s.unreadable(c)) {
             return injected();
         }
         let page = self.inner.read(c, after, limit).await;
@@ -337,13 +365,16 @@ impl LogStore for Faulty {
         self.inner.bind_registry(entries).await
     }
     async fn put_registry(&self, key: &str, value: Option<serde_json::Value>) -> Stored<()> {
+        if let Some(script) = &self.script {
+            return script.put_registry(self.inner.as_ref(), key, value).await;
+        }
         match self.fault(Write::Put(key, value.as_ref())) {
             Some(Act::Fail) => return injected(),
             Some(Act::LoseReply) => {
                 self.inner.put_registry(key, value).await?;
                 return injected();
             }
-            Some(Act::Die) => unreachable!("only an append ends its writer"),
+            Some(Act::Die | Act::Hold | Act::ErrorThenStore) => unreachable!("only for an append"),
             Some(Act::Late) => {
                 self.held.notify_one();
                 let (inner, late, key) = (self.inner.clone(), self.late.clone(), key.to_owned());
@@ -983,7 +1014,14 @@ async fn a_private_committee_takes_no_part() -> Result {
     let hide = SetVisibility(at("web"), hide);
     invoke(&s.0.requests, &s.local(), None, hide).await?;
     assert!(s.accept(&copy, "web-lead").await.is_err());
-    assert!(s.send(across("ios", "ios-lead", "web")).await.is_err());
+    // From outside it is a committee that is not there: the desk's to answer.
+    let before = s.events("web").await?.len();
+    for gone in ["web", "nowhere"] {
+        let sent = s.send(across("ios", "ios-lead", gone)).await?;
+        assert_eq!(sent.to, [Address::Speaker]);
+        assert_eq!(Handoff::of(&sent), None);
+    }
+    assert_eq!(s.events("web").await?.len(), before);
     assert!(s.send(across("web", "web-lead", "ios")).await.is_err());
     // Its own secretary still works there.
     let inside = s.send(request("web", "clerk", "web-lead")).await?;
@@ -2854,3 +2892,6 @@ mod recovery;
 
 #[path = "secretary/order_runs.rs"]
 mod order_runs;
+
+#[path = "secretary/late.rs"]
+mod late;

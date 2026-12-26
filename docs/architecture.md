@@ -45,7 +45,30 @@ is lost. The caller gets that error and repeats the call with the same event ID.
 The committee's writer does not wait for it: it first reads from the log what it
 has not seen, in order. So every later answer counts the event, and open streams
 get it. While the log cannot be read, requests to that committee's writer fail
-with 503. Its streams stay open.
+with 503. Its streams stay open. While the log can be read and takes no writes,
+the writer goes on answering reads.
+
+When the people of a Senate change, each committee records which older
+delegations that ended. A delegation whose end could not be stored grants
+nothing, also if the people change back. Its writer tries again until the log
+has it. A change that came while the log could not be read is applied before the
+writer answers anything, also if a new writer had to be started. Only the record
+in the log outlasts a restart of the Senate, so a host repeats
+`Admin::set_principals` until it succeeds.
+
+A committee is not archived while an agent has an open stream on it or sent a
+heartbeat within its lease. An agent that is slow keeps this protection. One
+that was killed loses it when its lease runs out.
+
+Some events are followed by more writes. A root is triaged, and an unseat closes
+the questions to that seat and releases its aliases. The call does this itself.
+If its caller goes away, the writer times out or a write fails, one server task
+does the rest, and tries again every 15 seconds while it fails. A repeat of the
+call with the same event ID does it too, before it answers. Every note has an ID
+derived from its event, so it is stored once. After a restart the logs show
+which roots have no triage and which questions went to a gone seat. An unseat
+that releases aliases is recorded in the registry until it has. See
+[follow-ups](../src/engine/hub/follow_ups.rs).
 
 ## Trust boundary
 
@@ -54,6 +77,33 @@ with 503. Its streams stay open.
 - `host` enables transport operations and host-specific workflows. `assembly` enables explicit grants at startup. `fixture` is for tests. Cargo features do not identify a principal.
 - Callbacks run in the embedding process. SINS cannot undo external effects or sandbox callback code. Apply application-specific isolation, resource limits and idempotency outside the kernel.
 - Local cross-organization locators and scoped queries do not establish a network trust relationship. A deployment must negotiate compatibility and authorization independently.
+
+## Child Senates
+
+A Senate can register with the one above it as its child. Its Speaker there is a
+person or service of the Senate above, and only that account writes as the
+child's office for a committee, `<child>::<committee>::speaker`.
+
+The office writes only in threads that concern it:
+
+- A `status` needs a task whose root was put to that same office.
+- Anything else needs a thread that the child opened, or one with an event
+  addressed to that same office. Otherwise the Senate above answers 403, in the
+  same words whether the thread exists or not.
+
+A child may register under a new name and go on in its old threads. The office
+under the old name counts as the same one while both names are registered with
+the same Speaker and the committee is the same. This does not apply to a
+`status`.
+
+The rule limits mistakes, such as an answer sent to a thread number from an
+earlier log. It does not protect against a stolen credential: whoever holds the
+Speaker's account can also write as that person.
+
+The check reads the thread's root. If the root does not settle it, the check
+reads the whole thread once. A thread that concerns the child only from its
+middle therefore costs one read of the thread for each event the child writes
+in it.
 
 ## Compatibility
 
@@ -73,8 +123,9 @@ to the delivery check. A caller-supplied list is never evidence of authority.
 
 A new receiver checks the recipient mapping and the exact grant for the
 seat being delivered to against current state. Revoking one grant stops
-delivery to that seat. A person can still be matched directly. The list
-neither grants execution rights nor replaces live ownership and expiry checks.
+delivery to that seat. A person can still be matched directly, unless the
+decision supplied for the request left it to a person. The list neither grants
+execution rights nor replaces live ownership and expiry checks.
 
 Only an absent field selects legacy reason matching for an agent. Explicit
 null and malformed entries fail decoding. Empty or inconsistent evidence
@@ -168,10 +219,25 @@ and ask again. An appointment that ends after this check, while the change is
 being written, stays ended too. The change is still made on the other
 committees, and the reply shows what the secretary covers.
 
-One gap remains: a committee whose writer does not answer within 30 seconds is
-listed as pending, but may still record that addition later. If a later change
-has left the committee out by then, the secretary is appointed there all the
-same. `list_secretary_scopes` shows it, and one more change removes it.
+A committee whose writer does not answer within 30 seconds may still write what
+it was asked. The server remembers which committees have not answered, and does
+not rely on their logs until they have. A later change that leaves such a
+committee out asks it to end the appointment, and lists it as pending until it
+answers. All removals are asked for at once and then all additions, so silent
+committees cost one timeout, however many there are. A later change that names
+it is refused with 503 while its writer is silent, and nothing of the change is
+stored: send it again. Additions wait while a removal is unanswered. A retry or
+the next startup makes them, not the late answer itself.
+
+An appointment that the last change does not name is listed as pending removal,
+also when that change was complete. A version before this rule can have left one,
+or a store that breaks the promise below. A retry of that change ends it once
+the committee's writer has seen it: when it has stored another event, or after a
+restart. Startup alone does not end it.
+
+This rests on the store. When `LogStore::append` returns an error, the event is
+in the log by then or never will be, and a new server must not start before
+every append of the last one has ended. Both built-in stores keep this.
 
 When a secretary is removed, the chairs it appointed stay, and
 `SecretaryScope::chairs` lists them for review. When the Speaker changes, a
@@ -233,6 +299,29 @@ authorized.
 Each committee decides on its own log. The receiving committee does not see that
 the secretary was removed only at the sending one after the request was
 delivered. Nor does a committee see that a worker is a secretary elsewhere.
+
+## Standing mandates
+
+A `JointMandate` is opened by a person at the machine and names the committees
+it joins. Agents of one may then write to agents of another without asking the
+Speaker's desk: questions and notes, and with the scope `execute`, the default,
+requests too.
+
+`participants: chairs`, the default, does not make this safe by itself. A chair
+is whoever is named chair at that moment, and any person who has access to a
+member committee can name one, an agent of their own included. While appointed
+authority is off, a request sent under such a mandate is authorized by the
+mandate, for any seat it covers. Opening it with the scope `execute` therefore
+trusts everybody with access to one of its committees to have work done in the
+others. If that is too much, use the scope `discuss`, or turn appointed
+authority on: each request then goes to an appointed chair, who decides.
+
+The writer of the receiving committee checks the mandate once more in the step
+that stores a message. Nothing is stored in the name of a mandate after its
+end, also not a message that was waiting for that writer. A dissolution waits
+for the messages that are being stored, and its time is later than theirs. A
+sender whose message was not delivered has its own copy in its committee and
+gets an error.
 
 ## Tasks a secretary may do
 
@@ -322,6 +411,7 @@ cannot be mistaken for ones that honor a key.
 | Same, room adjourned | `Replayed`. Nothing is written |
 | Same key, other parameters | 409, without the room ID or its content |
 | The person may not act as the session or use a committee it names, or a calling or origin committee is private | 403, on every call |
+| The origin committee is absent, or private and the person may not access it | 400, on every call |
 | Invalid request, or a linked thread's committee is absent or private | 400. An existing room is `Replayed` when a linked committee became private |
 | Timeout or 5xx | Unknown. Repeat with the same key only |
 
@@ -373,8 +463,8 @@ names: an invite to a seat's, a decision to the origin, a report to a seat's
 and to a linked thread's. A person whose `Principal::committees` leaves one of
 them out cannot convene it and gets 403, whether or not that committee exists.
 A linked committee that is private answers like one that does not exist, also
-to its members. Another conference is no committee here: a seat or a link that
-names one gets 400.
+to its members. A private origin does so to everyone else. Another conference
+is no committee here: a seat or a link that names one gets 400.
 
 The server checks again before each write. When a committee has become private,
 or an earlier version stored a room that names one it may not, the room still
@@ -397,6 +487,40 @@ an agent, a request by a service, an event kind or a key that only the server or
 the Speaker writes, or a bridge's origin from anyone but the machine's own
 bridge. Grants, batch plans, receipts and thread operations belong on a
 committee and are refused in a room from everyone.
+
+## The seat of an office
+
+A seat for `<committee>::chair` is the office's, not the agent's who holds it.
+An invite goes to the chair of the moment. The person who runs the chair may
+sit down as the chair, in person, or as another agent of theirs, and may send
+somebody else.
+
+When the office changes hands, the seat goes with it. The person of the former
+chair can no longer sign for the seat, hand it on or sit down again, unless they
+run the new chair too. A seat in their own agent's name stays theirs. The new
+chair's person takes the seat by attending. While nobody holds the office,
+nobody can.
+
+Until the seat is taken, the former chair's person still takes part in the room.
+They can read it, post in it and, like everybody there, adjourn it. That ends
+the room without the new chair's sign-off. Only the convener can record a
+decision when adjourning.
+
+A reminder of an overdue seat goes to whoever can sign for it at that moment.
+For the seat of an office it is sent once to each of them, so a new chair gets
+one after the former chair did.
+
+An approval given in office stands, also when the room adjourns later. The
+former chair cannot take it back. If the new chair's person takes the seat
+before that, the room waits for their sign-off instead.
+
+The server looks up the chair when it is asked, outside the writer of that
+committee, so a change racing with one sign-off can still see it stored.
+
+A seat names a committee of this Senate. Its full name, with the path of this
+Senate, is accepted. The name of another Senate gets 400, and a mention of
+somebody in another Senate does not give the floor to a local agent of the same
+name.
 
 ## Late seats
 

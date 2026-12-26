@@ -97,6 +97,13 @@ jobs:
             SINS_LEGACY_VERSION="$version" \
               cargo test --locked --manifest-path verification/exchange/Cargo.toml
           done
+      - name: Exchange tasks with a peer that contains no SINS code
+        if: runner.os == 'Linux'
+        run: |
+          (cd verification/peer && python3 -I -m unittest)
+          SINS_EXCHANGE_HOST_CMD="[\"python3\",\"-I\",\"$PWD/verification/peer/peer.py\"]" \
+            cargo test --locked --manifest-path verification/exchange/Cargo.toml \
+              --test loopback --test ablations
       - name: Read older authorizations across releases
         run: python3 verification/tenure/older.py "$RUNNER_TEMP/tenure"
         env: *probe

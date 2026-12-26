@@ -1,6 +1,6 @@
 # Federation and GreatSeal
 
-This guide covers SINS 0.2.0. The 0.1.0 release predates federation.
+This guide describes the version it ships with. SINS 0.1.0 has no federation.
 Enable `federation` to use the JSON-RPC exchange through an explicit
 organization agreement. Add `embedded` for persistent SQLite state.
 The kernel does not install a service, read a Keychain, write a private
@@ -133,6 +133,10 @@ independent assessment of the public terms.
    [task exchange recovery rules](rpc.md) to lost replies. Do not automatically
    fall back to a direct Dispatcher or a legacy method after any rejection.
 
+A ticket read over a treaty always has the status `accepted`.
+`federation.dispatch` builds its own dispatcher and takes no `with_status`
+projection. Tell the peer about progress over a channel of your own.
+
 The receiver's local mapping and its hash are private. An opaque commitment
 does not disclose the route directly, but is no substitute for confidentiality.
 The host must protect the channel, authenticate the responder, limit inputs and
@@ -147,7 +151,7 @@ or secret material to callers.
 | Rotate the root | The current and successor roots sign the same transition. Apply in order to each receiver. Revision advances. Reissue operational credentials. Existing agreements and tickets remain valid under the new trust chain. |
 | Lost root | A trusted operator independently verifies the replacement. Call `rebind` locally on each peer, then ratify fresh treaty IDs. Old credentials, treaties and receipt access do not carry over. Prior business IDs remain reserved. |
 | Withdraw | Call `withdraw(peer, treaty_id)`. This is terminal for that ID. It stops new admissions and invalidates pending permits before storage handoff. Committed work and local execution have their own lifecycle. |
-| Disconnected peer | No automatic propagation is promised. A receiver can act on a signed change only after receiving it. Limit exposure through expiry and explicit local suspension or withdrawal. |
+| Disconnected peer | No automatic propagation is promised. A receiver can act on a signed change only after receiving it. Limit exposure through short terms and explicit local withdrawal. |
 
 Read-only treaties allow discovery, resolution and reads within the same
 organization and route. They can read receipts for that route under the same
@@ -164,6 +168,6 @@ They use synthetic key handles and in-process exchanges with JSON round trips.
 They exercise independent organizations, withdrawal during a blocked verifier,
 replay, rotation, restart and recovery. The host is responsible for secure
 random key generation, local approval, private storage, remote deployment,
-clock integrity and backup history. This release has no universal
+clock integrity and backup history. SINS has no universal
 trust directory, background federation service, network enrollment or global
 revocation channel.

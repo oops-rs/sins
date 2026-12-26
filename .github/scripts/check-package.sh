@@ -44,4 +44,8 @@ for app in standalone embedded exchange; do
     exit 1
   fi
   cargo test --locked --manifest-path "$manifest" --all-targets
+  # It has no tests. The program itself asserts what the README promises.
+  if [[ "$app" == standalone ]]; then
+    cargo run --locked --manifest-path "$manifest"
+  fi
 done

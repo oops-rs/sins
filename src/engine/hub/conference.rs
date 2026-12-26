@@ -331,8 +331,24 @@ fn person_controls_address(roster: &Roster, person: &Name, addr: &Address) -> bo
     actor_senator(addr).is_some_and(|s| person_controls_senator(roster, person, s))
 }
 
+/// Whether `seat` is an office's and `person` does not run its `holder` of
+/// now: they took it before the office changed hands. They still take part
+/// in the room, and what they approved in office stands, but the seat is not
+/// theirs to use.
+#[cfg(feature = "host")]
+fn left_office(
+    seat: &InvitedSeat,
+    holder: Option<&Address>,
+    person: &Name,
+    roster: &Roster,
+) -> bool {
+    seat.target.address() == &Address::Chair
+        && !holder.is_some_and(|holder| person_controls_address(roster, person, holder))
+}
+
 #[cfg(feature = "host")]
 fn extract_mentions(
+    here: &crate::SenatePath,
     body: &str,
     explicit_to: &[Address],
     seated_agents: &[Address],
@@ -348,7 +364,10 @@ fn extract_mentions(
             if !out.contains(&addr) {
                 out.push(addr);
             }
-        } else if let Mention::Locator(locator) = found.mention {
+        } else if let Mention::Locator(locator) = found.mention
+            // Somebody of that name here is not who was meant.
+            && locator.senate().is_none_or(|senate| here.ends_with(senate))
+        {
             let addr = locator.address().clone();
             if !out.contains(&addr) {
                 out.push(addr);
@@ -503,6 +522,14 @@ impl ServerHub {
         roster: &Roster,
         committees: &[CommitteeId],
     ) -> Result<InvitedSeat, ConferenceError> {
+        if locator
+            .senate()
+            .is_some_and(|senate| !self.senate_path().ends_with(senate))
+        {
+            return Err(ConferenceError::BadRequest(format!(
+                "{locator} is not a seat in this Senate"
+            )));
+        }
         match locator.address() {
             Address::Chair if locator.committee().is_none() => {
                 return Err(ConferenceError::BadRequest(format!(
@@ -1031,17 +1058,27 @@ impl ServerHub {
                 )));
             }
         }
-        if let Some(origin) = &origin
-            && self.is_committee_private(origin).await?
-        {
-            return Err(ConferenceError::Forbidden(
-                self.locale
-                    .pick(
-                        "私密委员会不能发起跨委员会会议。",
-                        "Private committees cannot convene conferences.",
-                    )
-                    .to_string(),
-            ));
+        if let Some(origin) = &origin {
+            let private = self.is_committee_private(origin).await?;
+            // One answer for both, so that it does not tell them apart.
+            if crate::is_conference_stream(origin)
+                || !self.committee_exists(origin).await?
+                || (private && !self.can_access_committee(person, origin, None).await?)
+            {
+                return Err(ConferenceError::BadRequest(format!(
+                    "unknown convening committee {origin}"
+                )));
+            }
+            if private {
+                return Err(ConferenceError::Forbidden(
+                    self.locale
+                        .pick(
+                            "私密委员会不能发起跨委员会会议。",
+                            "Private committees cannot convene conferences.",
+                        )
+                        .to_string(),
+                ));
+            }
         }
         let mut seen = BTreeSet::new();
         Ok(ConferenceParams {
@@ -1111,13 +1148,6 @@ impl ServerHub {
         let deadline = review
             .due_at(created_at)
             .map_err(|e| ConferenceError::BadRequest(e.into()))?;
-        if let Some(origin) = &review.origin
-            && !committees.contains(origin)
-        {
-            return Err(ConferenceError::BadRequest(format!(
-                "unknown convening committee {origin}"
-            )));
-        }
         for LinkedThread { committee, .. } in &params.linked_threads {
             // One answer for both, so that it does not tell them apart.
             if !committees.contains(committee) || self.is_committee_private(committee).await? {
@@ -1391,20 +1421,27 @@ impl ServerHub {
             ConferenceRsvpAction::Delegate { target, .. } => target.as_ref(),
         };
 
-        let mut matched_idx = None;
+        let mut matched = None;
         for (idx, seat) in record.seats.iter().enumerate() {
             if let Some(t) = requested_target
                 && &seat.target != t
             {
                 continue;
             }
-            if self.can_person_access_seat(seat, person, &roster).await? {
-                matched_idx = Some(idx);
+            if !self.can_person_access_seat(seat, person, &roster).await? {
+                continue;
+            }
+            // Looked up once: the office can change hands at any time.
+            let holder = self.resolve_seat_holder(seat, &roster).await?;
+            if record.state == ConferenceState::Adjourned
+                || !left_office(seat, holder.as_ref(), person, &roster)
+            {
+                matched = Some((idx, holder));
                 break;
             }
         }
 
-        let Some(idx) = matched_idx else {
+        let Some((idx, holder)) = matched else {
             return Err(ConferenceError::Forbidden(format!(
                 "{person} does not hold an invited seat matching this RSVP on conference {id}"
             )));
@@ -1419,9 +1456,6 @@ impl ServerHub {
         let previous = record.seats[idx].status.clone();
         let seat_target = record.seats[idx].target.clone();
         let seat_committee = record.seats[idx].committee.clone();
-        let holder = self
-            .resolve_seat_holder(&record.seats[idx], &roster)
-            .await?;
 
         let note_body = match action {
             ConferenceRsvpAction::Attend { participant, .. } => {
@@ -1479,7 +1513,7 @@ impl ServerHub {
                         }
                         addr
                     }
-                    // The holder can be somebody else by now, such as a new chair.
+                    // An agent named in the invite can have another owner by now.
                     None => holder
                         .filter(|holder| person_controls_address(&roster, person, holder))
                         .unwrap_or_else(|| {
@@ -1669,7 +1703,12 @@ impl ServerHub {
             .filter(|participant| actor_senator(participant).is_some_and(|s| !roster.is_person(s)))
             .collect();
 
-        let mentioned = extract_mentions(&request.body, &request.to, &seated_agents);
+        let mentioned = extract_mentions(
+            &self.senate_path(),
+            &request.body,
+            &request.to,
+            &seated_agents,
+        );
         let push_targets =
             record
                 .floor

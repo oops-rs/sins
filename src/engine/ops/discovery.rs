@@ -48,7 +48,15 @@ pub async fn directory(
         .trim()
         .to_lowercase();
     let hub = &state.hub;
-    let (open, archived) = hub.committees_by_archive().await?;
+    // One committee waits for no other's writer.
+    let (open, archived) = match &params.committee {
+        None => hub.committees_by_archive().await?,
+        Some(id) if crate::is_conference_stream(id) || !hub.committee_exists(id).await? => {
+            Default::default()
+        }
+        Some(id) if hub.is_archived(id).await? => (Vec::new(), vec![id.clone()]),
+        Some(id) => (vec![id.clone()], Vec::new()),
+    };
     let roster = hub.roster_now();
     let caller_is_private = match &caller {
         Some(c) => hub.is_committee_private(c).await?,
@@ -56,9 +64,6 @@ pub async fn directory(
     };
     let mut visible_open = Vec::new();
     for id in open {
-        if params.committee.as_ref().is_some_and(|c| c != &id) {
-            continue;
-        }
         if caller_is_private && caller.as_ref() != Some(&id) {
             continue;
         }

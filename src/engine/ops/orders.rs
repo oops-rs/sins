@@ -89,13 +89,13 @@ pub async fn put_state(
         .require_committee_access(&person, &committee, caller.as_ref())
         .await?;
     require_person(&state, &person)?;
+    let _gate = state.hub.governance_lock(&committee).await?;
     if !state.hub.may_enact_rules(&person.0, &committee).await? {
         return Err(ApiFailure::forbidden(format!(
             "{} may not change standing orders on {committee}",
             person.0
         )));
     }
-    let _gate = state.hub.governance_gate.lock().await;
     let current = state
         .hub
         .with_governance(&committee, |g| g.orders().get(&name).cloned())
@@ -178,12 +178,6 @@ pub async fn tokens(
         .require_committee_access(&person, &committee, caller.as_ref())
         .await?;
     require_person(&state, &person)?;
-    if !state.hub.may_enact_rules(&person.0, &committee).await? {
-        return Err(ApiFailure::forbidden(format!(
-            "{} may not manage intake tokens on {committee}",
-            person.0
-        )));
-    }
     Ok(orders.tokens(&committee, &name, &person.0, admin).await?)
 }
 pub async fn claim(
@@ -216,11 +210,7 @@ pub async fn complete(
     state
         .require_committee_access(&person, &committee, caller.as_ref())
         .await?;
-    let may_override = state
-        .hub
-        .may_govern_committee(&person.0, &committee)
-        .await?;
     Ok(orders
-        .complete(&committee, &name, &run_id, &person.0, may_override, request)
+        .complete(&committee, &name, &run_id, &person.0, request)
         .await?)
 }

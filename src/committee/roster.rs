@@ -192,6 +192,7 @@ pub struct Principal {
     #[serde(default)]
     pub accounts: Vec<Account>,
     /// Optional committee read/write scope. `None` allows all committees (legacy default).
+    /// A person cannot open a new committee outside it either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub committees: Option<BTreeSet<crate::CommitteeId>>,
 }

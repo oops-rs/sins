@@ -174,6 +174,8 @@ impl Actor for SenateSupervisor {
                 }
                 tracing::error!(%committee, %error, "committee writer failed; restarting from the log");
                 state.args.registry.remove_if(&committee, id);
+                // It may have stored a change that it did not get to publish.
+                state.args.presence.forget_visibility(&committee);
                 if let Err(error) = state.spawn_writer(&myself, &committee).await {
                     // Left unregistered: the next request spawns it again.
                     tracing::error!(%committee, %error, "restarting the committee writer failed");

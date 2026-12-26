@@ -35,6 +35,7 @@ pub(crate) use append::Sender;
 pub use append::append;
 #[cfg(feature = "rpc")]
 pub(super) use append::append_inner;
+pub(crate) use error::STOPPED;
 pub use error::{ApiFailure, SeatRemedy};
 pub use feed::Frame;
 pub(crate) use governance::require_person;
@@ -466,14 +467,13 @@ pub async fn me(
         (all_archived, &mut archived),
     ] {
         for committee in source {
-            if !state
+            let Some(vis) = state
                 .hub
-                .can_access_committee(&person.0, &committee, caller)
+                .visibility_to(&person.0, &committee, caller)
                 .await?
-            {
+            else {
                 continue;
-            }
-            let vis = state.hub.committee_visibility(&committee).await?;
+            };
             if vis.private {
                 private.push(vis);
             }
@@ -617,9 +617,12 @@ pub async fn subscribe(
         }
         None => None,
     };
-    if let Some(agent) = &agent {
-        seat_duty::check_seat(state, &committee, agent, None).await?;
-    }
+    let _seat = match &agent {
+        Some(agent) => {
+            seat_duty::check_seat(state, person, caller, &committee, agent, None).await?
+        }
+        None => None,
+    };
     let after = request.last_event_id?.unwrap_or(params.after);
     // Before attaching, so a refused stream never counts toward presence.
     reject_cursor_ahead(state, &committee, after).await?;

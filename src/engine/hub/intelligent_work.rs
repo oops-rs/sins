@@ -3,7 +3,7 @@
 
 mod discovery;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::hub::SCAN_PAGE;
 use crate::memory::{
@@ -141,10 +141,6 @@ fn basis_ended() -> SecretaryWorkError {
     )
 }
 
-fn missing_task(id: &EventId) -> HubError {
-    HubError::NotFound(format!("no intelligent task {id}"))
-}
-
 fn format_top_lines(raw: &str) -> String {
     raw.lines()
         .map(str::trim)
@@ -163,11 +159,25 @@ fn format_digest_body(points: &[DigestPoint]) -> String {
         .join("\n")
 }
 
+/// The ID of a memory point: its number among those of the digest that covers
+/// `through`.
+fn memory_point_id(committee: &CommitteeId, through: Seq, number: usize) -> EventId {
+    derived_event_id(&[
+        "memory",
+        committee.as_str(),
+        &through.to_string(),
+        &number.to_string(),
+    ])
+}
+
+/// What may be stored of a digest. Drafts whose text is in `stored` stay, so
+/// that they count as they did in the try that stored them.
 fn checked_digest_drafts(
     points_in: Vec<DigestPoint>,
     memory_in: Vec<IntelligentMemoryDraft>,
     shown: &BTreeSet<Seq>,
     memory: &MemoryFold,
+    stored: &[String],
 ) -> (Vec<DigestPoint>, Vec<IntelligentMemoryDraft>) {
     let retired = retired_lines(memory);
     let cite = |refs: Vec<Seq>| -> Vec<Seq> {
@@ -187,41 +197,48 @@ fn checked_digest_drafts(
         .take(MAX_DIGEST_POINTS)
         .collect();
     let known: BTreeSet<String> = memory.facts().map(|p| p.text.to_lowercase()).collect();
-    let drafts: Vec<IntelligentMemoryDraft> = memory_in
-        .into_iter()
-        .filter_map(|draft| {
-            let text = one_line(&draft.text);
-            let refs = cite(draft.refs);
-            if text.is_empty()
-                || refs.is_empty()
-                || retired.contains(text.as_str())
-                || known.contains(&text.to_lowercase())
-                || refs.iter().any(|r| memory.is_deleted_ref(*r))
-            {
-                return None;
-            }
-            let by_person = |seq: &Seq| {
-                memory.is_in_force(*seq)
-                    && memory.get(*seq).is_some_and(|hit| hit.point.by_person())
-            };
-            if draft.supersedes.iter().any(by_person) {
-                return None;
-            }
-            let mut supersedes: Vec<Seq> = draft
-                .supersedes
-                .into_iter()
-                .filter(|seq| memory.is_in_force(*seq))
-                .collect();
-            supersedes.sort();
-            supersedes.dedup();
-            Some(IntelligentMemoryDraft {
+    let mut drafts: Vec<IntelligentMemoryDraft> = Vec::new();
+    for draft in memory_in {
+        let text = one_line(&draft.text);
+        let refs = cite(draft.refs);
+        let folded = text.to_lowercase();
+        if text.is_empty()
+            || refs.is_empty()
+            || retired.contains(text.as_str())
+            || (known.contains(&folded) && !stored.contains(&folded))
+            || refs.iter().any(|r| memory.is_deleted_ref(*r))
+        {
+            continue;
+        }
+        let by_person = |seq: &Seq| {
+            memory.is_in_force(*seq) && memory.get(*seq).is_some_and(|hit| hit.point.by_person())
+        };
+        if draft.supersedes.iter().any(by_person) {
+            continue;
+        }
+        let supersedes = draft.supersedes.into_iter();
+        let supersedes = supersedes.filter(|seq| memory.is_in_force(*seq));
+        // One text is one point, with all that its copies cite and replace.
+        let same = drafts.iter_mut().find(|d| d.text.to_lowercase() == folded);
+        if let Some(first) = same {
+            first.refs.extend(refs);
+            first.supersedes.extend(supersedes);
+        } else {
+            let supersedes = supersedes.collect();
+            drafts.push(IntelligentMemoryDraft {
                 text,
                 refs,
                 supersedes,
-            })
-        })
-        .take(MAX_NEW_POINTS)
-        .collect();
+            });
+        }
+    }
+    for draft in &mut drafts {
+        draft.refs.sort();
+        draft.refs.dedup();
+        draft.supersedes.sort();
+        draft.supersedes.dedup();
+    }
+    drafts.truncate(MAX_NEW_POINTS);
     (points, drafts)
 }
 
@@ -247,6 +264,59 @@ impl ServerHub {
             return Ok(None);
         };
         read_task_record(value).map(Some)
+    }
+
+    /// The task a worker names. One that is gone was withdrawn before anybody
+    /// claimed it, and whoever listed it before that is told so.
+    async fn issued_task(
+        &self,
+        person: &Name,
+        actor: &crate::SenatorName,
+        id: &EventId,
+    ) -> Result<IntelligentTaskRecord, SecretaryWorkError> {
+        self.verify_intelligent_caller(person, actor)?;
+        self.load_task_record(id).await?.ok_or_else(|| {
+            SecretaryWorkError::Conflict("intelligent task inputs are no longer current".into())
+        })
+    }
+
+    /// The texts of the memory points that earlier tries of the same digest
+    /// stored, in force or not, by their numbers. Another event may hold a
+    /// number, and every number before the first free one is in use.
+    async fn stored_digest_points(
+        &self,
+        item: &IntelligentTaskItem,
+    ) -> Result<Vec<String>, HubError> {
+        let mut stored = Vec::new();
+        for number in 0.. {
+            let id = memory_point_id(&item.committee, item.through_seq, number);
+            let Some(event) = self.get_by_id(&item.committee, &id).await? else {
+                break;
+            };
+            if let Some(MemoryPayload::Point { .. }) = MemoryPayload::of(&event) {
+                stored.push(event.body.to_lowercase());
+            }
+        }
+        Ok(stored)
+    }
+
+    /// Cancel a task. A worker that claimed it may still ask about it. If
+    /// nobody did, no record stays, and this returns `false`.
+    async fn withdraw_task(&self, record: &mut IntelligentTaskRecord) -> Result<bool, HubError> {
+        if record.item.attempts == 0 {
+            self.store
+                .put_registry(&task_key(&record.item.id), None)
+                .await
+                .map_err(log_error)?;
+            return Ok(false);
+        }
+        if record.item.state != IntelligentTaskState::Cancelled {
+            record.item.state = IntelligentTaskState::Cancelled;
+            record.item.claim = None;
+            record.item.updated_at = crate::storage::now();
+            self.save_task_record(record).await?;
+        }
+        Ok(true)
     }
 
     // Under secretary_gate, before cancellation, lease expiry or a retry.
@@ -531,7 +601,6 @@ impl ServerHub {
     ) -> Result<(IntelligentTaskItem, bool), HubError> {
         spec.input_refs.sort();
         spec.input_refs.dedup();
-        let now = crate::storage::now();
         let rows = self.store.registry(TASK_PREFIX).await.map_err(log_error)?;
         let mut duplicate = None;
         for (_, value) in rows {
@@ -565,10 +634,7 @@ impl ServerHub {
                     .as_deref()
                     .is_some_and(|k| k.starts_with(prefix) && Some(k) != spec.dedup_key.as_deref())
             {
-                record.item.state = IntelligentTaskState::Cancelled;
-                record.item.claim = None;
-                record.item.updated_at = now;
-                self.save_task_record(&record).await?;
+                self.withdraw_task(&mut record).await?;
             }
         }
         if let Some(existing) = duplicate {
@@ -671,8 +737,8 @@ impl ServerHub {
     ) -> Result<Vec<IntelligentTaskItem>, HubError> {
         let (digested_through, previous, revision, edits, top_basis, decision_seqs, needs_top) = {
             let guard = self.folded(&self.briefs, committee).await?;
-            let mem = guard.fold.memory();
-            let brief = guard.fold.brief();
+            let mem = guard.memory();
+            let brief = guard.brief();
             let needs_top = !brief.decisions.is_empty()
                 && (brief.top.is_none() || brief.top.as_ref().is_some_and(|t| t.stale));
             let decision_seqs: Vec<Seq> = brief.decisions.iter().map(|d| d.seq).collect();
@@ -817,19 +883,25 @@ impl ServerHub {
         let mut inputs = self.discover_locked(person, actor, committee, kind).await?;
         let now = crate::storage::now();
         let rows = self.store.registry(TASK_PREFIX).await.map_err(log_error)?;
+        // Asked once for each committee and kind, after the tasks were read.
+        let mut allowed = BTreeMap::new();
+        let mut may_see = async |committee: &CommitteeId, kind| {
+            let scope = (committee.clone(), kind);
+            if let Some(known) = allowed.get(&scope) {
+                return Ok(*known);
+            }
+            let now = self
+                .worker_authorized_for_task(person, actor, committee, Some(kind))
+                .await?;
+            allowed.insert(scope, now);
+            Ok::<_, SecretaryWorkError>(now)
+        };
         let mut out = Vec::new();
         for (_, value) in rows {
             let record = read_task_record(value)?;
             if committee.is_some_and(|c| c != &record.item.committee)
                 || kind.is_some_and(|k| k != record.item.kind)
-                || !self
-                    .worker_authorized_for_task(
-                        person,
-                        actor,
-                        &record.item.committee,
-                        Some(record.item.kind),
-                    )
-                    .await?
+                || !may_see(&record.item.committee, record.item.kind).await?
             {
                 continue;
             }
@@ -841,18 +913,18 @@ impl ServerHub {
             {
                 completed_bursts.insert((record.item.committee.clone(), record.item.through_seq));
             }
-            if record.item.state != IntelligentTaskState::Cancelled
-                && let Some(key) = record.discovery_key()
-                && inputs.remove(key).is_none()
+            let cancelled = record.item.state == IntelligentTaskState::Cancelled;
+            let stale = !cancelled
+                && record
+                    .discovery_key()
+                    .is_some_and(|key| inputs.remove(key).is_none())
                 && matches!(
                     record.item.state,
                     IntelligentTaskState::Pending | IntelligentTaskState::Claimed
-                )
-            {
-                record.item.state = IntelligentTaskState::Cancelled;
-                record.item.claim = None;
-                record.item.updated_at = now;
-                self.save_task_record(&record).await?;
+                );
+            // An earlier version kept a cancelled task nobody had claimed.
+            if (cancelled || stale) && !self.withdraw_task(&mut record).await? {
+                continue;
             }
             if record.item.state == IntelligentTaskState::Claimed
                 && record
@@ -884,10 +956,7 @@ impl ServerHub {
             {
                 continue;
             }
-            if self
-                .worker_authorized_for_task(person, actor, &spec.committee, Some(spec.kind))
-                .await?
-            {
+            if may_see(&spec.committee, spec.kind).await? {
                 out.push(self.insert_task_locked(spec).await?);
             }
         }
@@ -907,10 +976,7 @@ impl ServerHub {
         op_id: EventId,
         lease_secs: Option<u64>,
     ) -> Result<(IntelligentTaskItem, bool), SecretaryWorkError> {
-        let record = self
-            .load_task_record(task_id)
-            .await?
-            .ok_or_else(|| missing_task(task_id))?;
+        let record = self.issued_task(person, actor, task_id).await?;
         let Some(basis) = self
             .task_basis(
                 person,
@@ -992,10 +1058,7 @@ impl ServerHub {
         attempt: u32,
         error: String,
     ) -> Result<(IntelligentTaskItem, bool), SecretaryWorkError> {
-        let record = self
-            .load_task_record(task_id)
-            .await?
-            .ok_or_else(|| missing_task(task_id))?;
+        let record = self.issued_task(person, actor, task_id).await?;
         let Some(basis) = self
             .task_basis(
                 person,
@@ -1051,10 +1114,7 @@ impl ServerHub {
         attempt: u32,
         submission: IntelligentTaskSubmission,
     ) -> Result<(IntelligentTaskItem, bool), SecretaryWorkError> {
-        let record = self
-            .load_task_record(task_id)
-            .await?
-            .ok_or_else(|| missing_task(task_id))?;
+        let record = self.issued_task(person, actor, task_id).await?;
         // Include authority changes on the committee in the writer fence.
         let head = self.head(&record.item.committee).await?;
         let Some(basis) = self
@@ -1356,16 +1416,17 @@ impl ServerHub {
                         .await?;
                 }
                 let had_input_points = !points.is_empty() || !memory.is_empty();
+                let stored = self.stored_digest_points(item).await?;
                 let (checked_points, checked_drafts) = {
                     let guard = self.folded(&self.briefs, &item.committee).await?;
-                    let mem = guard.fold.memory();
+                    let mem = guard.memory();
                     if mem.last_human_edit() != item.input_revision {
                         return Err(SecretaryWorkError::Conflict(
                             "committee memory was edited by a person after this task snapshot"
                                 .into(),
                         ));
                     }
-                    checked_digest_drafts(points, memory, &allowed_refs, mem)
+                    checked_digest_drafts(points, memory, &allowed_refs, mem, &stored)
                 };
                 if had_input_points && checked_points.is_empty() && checked_drafts.is_empty() {
                     return Err(SecretaryWorkError::Conflict(
@@ -1398,19 +1459,24 @@ impl ServerHub {
                 let digest_seq = write(digest_note, head).await?.event.seq;
                 // Replaying an existing note returns its original sequence.
                 let mut expected = head.max(digest_seq);
-                for (i, draft) in checked_drafts.into_iter().enumerate() {
+                let sent: Vec<_> = checked_drafts
+                    .iter()
+                    .map(|draft| draft.text.to_lowercase())
+                    .collect();
+                // If the point stored at a place is not sent again, the draft
+                // there is taken for the same point in other words.
+                let left = checked_drafts.into_iter().enumerate().filter(|(place, _)| {
+                    !stored.contains(&sent[*place])
+                        && stored.get(*place).is_none_or(|text| sent.contains(text))
+                });
+                let mut number = stored.len();
+                for (_, draft) in left.take(MAX_NEW_POINTS.saturating_sub(stored.len())) {
                     let point_note = NewEvent::new(
                         item.committee.clone(),
                         Kind::Note,
                         Address::Speaker,
                         draft.text,
                     )
-                    .with_id(derived_event_id(&[
-                        "memory",
-                        item.committee.as_str(),
-                        &key,
-                        &i.to_string(),
-                    ]))
                     .with_meta(
                         meta::MEMORY,
                         MemoryPayload::Point {
@@ -1421,7 +1487,16 @@ impl ServerHub {
                         .to_value(),
                     )
                     .with_meta(meta::ACTED_BY, serde_json::json!(actor));
-                    expected = expected.max(write(point_note, expected).await?.event.seq);
+                    // Another event may hold the ID. A duplicate stores nothing.
+                    loop {
+                        let id = memory_point_id(&item.committee, item.through_seq, number);
+                        number += 1;
+                        let written = write(point_note.clone().with_id(id), expected).await?;
+                        expected = expected.max(written.event.seq);
+                        if !written.duplicate {
+                            break;
+                        }
+                    }
                 }
                 Ok(Some(digest_seq))
             }
@@ -1432,7 +1507,7 @@ impl ServerHub {
                 }
                 {
                     let guard = self.folded(&self.briefs, &item.committee).await?;
-                    let mem = guard.fold.memory();
+                    let mem = guard.memory();
                     if mem.last_human_edit() != item.input_revision {
                         return Err(SecretaryWorkError::Conflict(
                             "committee memory was edited by a person after this task snapshot"
@@ -1557,11 +1632,16 @@ impl ServerHub {
                     ]))
                     .with_meta(meta::CHILD_OFFLINE, serde_json::json!(child.name))
                     .with_meta(meta::ACTED_BY, serde_json::json!(actor));
+                    // Nothing said on a private committee goes to a child,
+                    // which may also be the one that asked.
+                    let private = self.is_committee_private(&item.committee).await?;
                     let asker = root.on_behalf_of.as_ref().unwrap_or(&root.from);
-                    if *asker != Address::Speaker {
-                        answer = answer.to(asker.clone());
+                    for to in [asker, &desk] {
+                        if *to != Address::Speaker && !(private && to.as_child().is_some()) {
+                            answer = answer.to(to.clone());
+                        }
                     }
-                    return commit(answer.on_behalf_of(desk.clone()).to(desk)).await;
+                    return commit(answer.on_behalf_of(desk)).await;
                 }
                 let provisional =
                     NewEvent::new(item.committee.clone(), Kind::Answer, Address::Speaker, text)

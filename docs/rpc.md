@@ -75,7 +75,7 @@ All parameters are strings. Request IDs and destination names use 1–128 UTF-8 
 {"jsonrpc":"2.0","id":"a","method":"task.submit","params":{"profile":"task-exchange/1","epoch":"log-A","request_id":"case-19","destination":"review","text":"Review this change."}}
 ```
 
-The result contains only `epoch`, `request_id`, `ticket` and `status`. Default status is `accepted`, meaning a recoverable task root exists. A host can supply a nonblocking, read-only `with_status` projection for `in_progress`, `completed`, `failed` or `unknown`. Completion requires an explicit persisted application decision. An unknown future status decodes as unknown. The adapter does not execute tasks, grant worker authority, or include raw callbacks or artifacts.
+The result contains only `epoch`, `request_id`, `ticket` and `status`. Default status is `accepted`, meaning a recoverable task root exists. A host that builds its own `Dispatcher` can supply a nonblocking, read-only `with_status` projection for `in_progress`, `completed`, `failed` or `unknown`. A dispatch over a [treaty](federation.md) has none and always reports `accepted`. Completion requires an explicit persisted application decision. An unknown future status decodes as unknown. The adapter does not execute tasks, grant worker authority, or include raw callbacks or artifacts.
 
 | Code | Meaning |
 | --- | --- |
@@ -89,6 +89,14 @@ The result contains only `epoch`, `request_id`, `ticket` and `status`. Default s
 
 A receiver derives a scoped lookup key from receiver, epoch, authenticated peer and business request ID. The immutable binding records the request ID, local event ID and fingerprints of route and content. The ordinary event and the mapping use one atomic storage commit. Resolve checks that the binding still matches the local route and uses the authenticated task lookup to validate the root. A concurrent retry can recover the winner. A different intent cannot take over a reservation. Resolve returning null is not proof that a concurrent submission cannot complete. Keep the same pinned intent and reconcile before further action. No exactly-once guarantee is made for external work.
 
-A receiver refuses a destination that is not exported to the authenticated peer before any write. SINS checks the route before the binding and answers `-32001`, even for a request ID it already bound under another destination. Another conforming receiver may answer `-32002` for an ID it already bound. Either way no root is added. A sender treats both as terminal for that intent and does not retry it under another identity or destination.
+A receiver refuses a destination that is not exported to the authenticated peer before any write. SINS checks the route before the binding and answers `-32001`, even for a request ID it already bound under another destination. Another conforming receiver may answer `-32002` for an ID it already bound. Either way no root is added. A sender never sends that intent again under another identity or destination.
+
+`-32001` means that the receiver does not take the request now, and it never says why. The cause can be the peer's route or the receiver's own state: the chair has not joined yet, another chair is in place, or the committee is archived. So it can pass. The sender may send the same pinned intent to the same receiver and destination again later, which never adds a second root. A `-32001` also does not prove that an earlier attempt, or this one, left nothing behind: resolve the request ID before giving it up.
+
+`-32002` means that the receiver already bound this request ID to another text or route. So an earlier request with this ID was accepted, and its task exists. It can even be the same intent, if the receiver's owner has since pointed the destination at another committee or chair. Do not use the ID for other work, and do not send the work again under a new ID before you settle with the receiver what became of the first request.
+
+`-32005` means that the receiver cannot tell, for example because it is stopping. The task may be stored. Resolve the request ID once the receiver is back.
+
+`-32602` always means that the document itself is wrong. SINS up to 0.7.1 also answered it when the receiver's own state refused a correct request, for example in an archived committee, or when it stopped just after it stored the task. After a `-32602` from such a receiver, resolve the request ID before giving it up.
 
 See the [compatibility plan](compatibility.md) and the verification hosts in the source repository: `verification/exchange` (SINS hosts, the shared host contract and the S6.3 and ablation suites) and `verification/peer` (an independent receiver).

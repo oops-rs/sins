@@ -49,7 +49,7 @@ pub async fn work(
             _ => None,
         };
         if let Some(to) = to {
-            *to = state.hub.primary_name(to, None).await?;
+            *to = state.hub.primary_name_for(to, &person.0).await?;
         }
     }
     Ok(state.hub.secretary_work(&person.0, request).await?)

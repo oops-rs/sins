@@ -35,7 +35,7 @@ pub async fn threads(
             .await?);
     }
     let agent = match &params.agent {
-        Some(agent) => Some(state.hub.primary_name(agent, Some(&committee)).await?),
+        Some(agent) => Some(state.hub.primary_name(agent, &committee).await?),
         None => None,
     };
     Ok(state

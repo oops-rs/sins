@@ -48,21 +48,24 @@ evidence and its absence in older records. This fixture checks decoding only.
 
 ## Standing-order runs
 
-`verification/compat/order_runs.sh <scratch directory>` builds
-`tests/secretary.rs` against the published 0.6.2 in a scratch package and lets
-that build and the checkout take turns on one SQLite file, each running one
-ignored step of `tests/secretary/order_runs.rs` (`versions`). It covers a run in
-flight across the upgrade and an order entry that holds `staged` across a
-downgrade. See [standing-order runs](../../docs/compatibility.md#standing-order-runs).
+`verification/compat/order_runs.sh <scratch directory> [<version>]` builds
+`tests/secretary.rs` against a published release, 0.6.2 unless another is named,
+in a scratch package and lets that build and the checkout take turns on one
+SQLite file, each running one ignored step of `tests/secretary/order_runs.rs`
+(`versions`). It covers a run in flight across the upgrade and an order entry
+that holds `staged` across a downgrade. Run it with 0.6.2, which ignores
+`staged`, and with 0.7.0, which finishes it. See [standing-order runs](../../docs/compatibility.md#standing-order-runs).
 To run the whole file against 0.6.2, use `cargo test --offline --test secretary
-order_runs` in the scratch directory's `old` package.
+order_runs` in the package `0.6.2/old` of the scratch directory.
 
 ## Closing records
 
-`verification/compat/closings.sh <scratch directory>` does the same with
-`tests/closings.rs` and its module `versions`. It covers an adjournment and a
-last approval that 0.6.2 left unfinished, a dissolution of 0.6.2 that lost a
-note, and entries with `refused` or `owed` that 0.6.2 reads or stores. See
+`verification/compat/closings.sh <scratch directory> [<version>]` does the same
+with `tests/closings.rs` and its module `versions`. With 0.6.2 it covers an
+adjournment and a last approval that 0.6.2 left unfinished, a dissolution of
+0.6.2 that lost a note, and entries with `refused` or `owed` that 0.6.2 reads or
+stores. With 0.7.0 each side finishes the adjournment and writes the note that
+the other left owed, and keeps a refusal. See
 [closing records](../../docs/compatibility.md#closing-records). With `released`
-as a second argument it runs the whole file against 0.6.2, where the tests of
-a fault of 0.6.2 fail.
+as the last argument it runs the whole file against that release, where the
+tests of a fault it has fail.

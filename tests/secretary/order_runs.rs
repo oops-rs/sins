@@ -1269,7 +1269,7 @@ async fn what_each_change_writes() {
 // ---- across versions ----
 
 /// The steps of `verification/compat/order_runs.sh`, which runs them in turn
-/// on the released 0.6.2 and on this checkout, over one SQLite file.
+/// on a released version and on this checkout, over one SQLite file.
 mod versions {
     use super::*;
 

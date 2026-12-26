@@ -140,6 +140,9 @@ enum Callback {
 pub(super) struct ServiceExecutor {
     pub(super) policy: ServiceExecutionPolicy,
     pub(super) window: Option<std::sync::Arc<super::BudgetWindow>>,
+    /// The deadline had passed when this Senate started. Kept apart from the
+    /// clock, so that setting the clock back cannot revive the grant.
+    pub(super) lapsed: bool,
     callback: Callback,
 }
 
@@ -152,6 +155,7 @@ impl ServiceExecutor {
         Self {
             policy,
             window: None,
+            lapsed: false,
             callback: Callback::Fixed(Box::new(move |work| Box::pin(callback(work)))),
         }
     }
@@ -164,6 +168,7 @@ impl ServiceExecutor {
         Self {
             policy,
             window: None,
+            lapsed: false,
             callback: Callback::Bound(Box::new(move |work| Box::pin(callback(work)))),
         }
     }
@@ -191,6 +196,7 @@ impl ServiceExecutor {
         Ok(Self {
             policy,
             window: None,
+            lapsed: false,
             callback: Callback::Delegable {
                 workers: allowed,
                 run: Box::new(move |work| Box::pin(callback(work))),
@@ -211,11 +217,23 @@ impl ServiceExecutor {
             .map_or(&self.policy.id, |w| &w.family_id)
     }
 
-    pub(super) fn in_window(&self) -> bool {
-        let now = chrono::Utc::now();
+    /// The end of the whole grant. A scheduled policy ends with its series.
+    pub(super) fn end(&self) -> chrono::DateTime<chrono::Utc> {
         self.window
             .as_ref()
-            .map_or(now < self.policy.expires_at, |w| w.contains(now))
+            .map_or(self.policy.expires_at, |w| w.series_end)
+    }
+
+    pub(super) fn expired(&self) -> bool {
+        self.lapsed || crate::storage::now() >= self.policy.expires_at
+    }
+
+    pub(super) fn in_window(&self) -> bool {
+        !self.expired()
+            && self
+                .window
+                .as_ref()
+                .is_none_or(|w| w.contains(chrono::Utc::now()))
     }
 
     pub(super) fn task_bound(&self) -> bool {
@@ -284,15 +302,11 @@ impl ServiceExecutor {
                 "service execution requires a positive run budget within the configured limit ({service_run_limit})"
             )));
         }
-        // Earlier windows are retained for historical reads on reopen.
-        let end = self
-            .window
-            .as_ref()
-            .map_or(policy.expires_at, |w| w.series_end);
-        let remaining = end - crate::storage::now();
-        if remaining <= chrono::Duration::zero() || remaining > crate::max_grant_ttl() {
+        // The registry judges a deadline in the past: a store may already
+        // hold the policy.
+        if self.end() - crate::storage::now() > crate::max_grant_ttl() {
             return Err(ConfigError::Invalid(format!(
-                "service execution must expire in the future within {} days",
+                "service execution must expire within {} days",
                 crate::MAX_GRANT_DAYS
             )));
         }

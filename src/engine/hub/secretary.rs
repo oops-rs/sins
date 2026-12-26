@@ -77,46 +77,54 @@ impl ServerHub {
         &self,
         name: &Locator,
         origin: &CommitteeId,
-    ) -> Option<Address> {
-        let alias = name.address().as_senator()?;
+        sight: Sight<'_>,
+    ) -> Result<Option<Address>, HubError> {
+        let Some(alias) = name.address().as_senator() else {
+            return Ok(None);
+        };
         if alias.as_str() != ALIAS || name.committee().is_some_and(|c| c.as_str() != OFFICE) {
-            return None;
+            return Ok(None);
+        }
+        // An origin out of sight is one without an alias or a log.
+        if self.sees(sight, origin).await? {
+            let local = self.aliases.read().await.get(origin, alias).cloned();
+            if name.committee().is_none() && local.is_some() {
+                return Ok(local.map(|local| Address::senator(&local)));
+            }
+            if self.is_committee_private(origin).await? {
+                return Ok(None);
+            }
+        }
+        if !self.sees(sight, &office_committee()).await? {
+            return Ok(None);
         }
         let aliases = self.aliases.read().await;
-        if name.committee().is_none()
-            && let Some(local) = aliases.get(origin, alias)
-        {
-            return Some(Address::senator(local));
-        }
-        if self.is_committee_private(origin).await.unwrap_or(true) {
-            return None;
-        }
-        default_secretary(&aliases, &self.roster_now()).map(|worker| Address::senator(&worker))
+        Ok(default_secretary(&aliases, &self.roster_now()).map(|worker| Address::senator(&worker)))
     }
 
-    pub(super) async fn add_secretary_summon(&self, event: &mut NewEvent) {
+    /// An error means that nobody could say whether the secretary is called.
+    /// The message must then not be stored: a repeat would no longer be the
+    /// same message.
+    pub(super) async fn add_secretary_summon(&self, event: &mut NewEvent) -> Result<(), HubError> {
         // Never turn text from an external bot into an implicit office summons.
         if event.source.as_ref().is_some_and(|s| s.sender_is_bot) {
-            return;
+            return Ok(());
         }
         if !message(&event.kind) || event.from == Address::Committee {
-            return;
+            return Ok(());
         }
-        if self
-            .is_committee_private(&event.committee)
-            .await
-            .unwrap_or(true)
-        {
-            return;
-        }
-        let roster = self.roster_now();
+        let Ok(alias) = ALIAS.parse() else {
+            return Ok(());
+        };
+        let office = office_committee();
+        // Most often nobody has the alias. Then no committee is asked.
         let aliases = self.aliases.read().await;
-        let Ok(alias) = ALIAS.parse() else { return };
-        let local = aliases.get(&event.committee, &alias);
-        let default = default_secretary(&aliases, &roster);
-        if local.is_none() && default.is_none() {
-            return;
+        if [&event.committee, &office].map(|c| aliases.get(c, &alias)) == [None; 2] {
+            return Ok(());
         }
+        let direct = default_secretary(&aliases, &self.roster_now())
+            .is_some_and(|worker| event.to.contains(&Address::senator(&worker)));
+        drop(aliases);
         let address = Address::senator(&alias);
         let mut bare = event.to.contains(&address) || at_mention(&event.body, "@secretary");
         let mut qualified = at_mention(&event.body, "@office::secretary");
@@ -126,6 +134,24 @@ impl ServerHub {
                 bare |= loc.committee().is_none();
                 qualified |= loc.committee().is_some_and(|c| c.as_str() == OFFICE);
             }
+        }
+        // Other messages must not depend on whether the office answers.
+        if !(bare || qualified || direct) {
+            return Ok(());
+        }
+        if self.known_visibility(&event.committee).await?.private {
+            return Ok(());
+        }
+        // A private office takes no message from another committee.
+        let office = self
+            .sees(Sight::On(&event.committee, None), &office)
+            .await?;
+        let roster = self.roster_now();
+        let aliases = self.aliases.read().await;
+        let local = aliases.get(&event.committee, &alias);
+        let default = default_secretary(&aliases, &roster).filter(|_| office);
+        if local.is_none() && default.is_none() {
+            return Ok(());
         }
         if bare && let Some(target) = local.or(default.as_ref()) {
             let recipient = Address::senator(target);
@@ -152,6 +178,7 @@ impl ServerHub {
             event.meta.insert(SUMMON.into(), serde_json::json!(worker));
             event.meta.insert(DELIVERY.into(), serde_json::json!(human));
         }
+        Ok(())
     }
 
     /// A copy of the notification uses a deterministic ID. A retry of the
@@ -230,7 +257,11 @@ impl ServerHub {
         {
             return Ok(());
         }
-        // Recheck current authorization after the log and registry awaits.
+        // Recheck current authorization after the log and registry awaits. The
+        // rest of the office's log must not wait for the source's writer.
+        if !self.may_see(person, &source.committee, None).await? {
+            return Ok(());
+        }
         let roster = self.roster_now();
         let aliases = self.aliases.read().await;
         if roster.owner_of(worker) != Some(person)

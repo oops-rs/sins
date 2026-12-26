@@ -18,6 +18,10 @@ pub const AMBIGUOUS_NAME: &str = "ambiguous_name";
 /// Senate above.
 pub const ELSEWHERE: &str = "elsewhere";
 pub const INTERNAL: &str = "internal";
+/// This Senate has stopped or is stopping. A handle to it never works again, so
+/// do not retry on it. One that is started later on the same log may answer,
+/// and only that one can say what became of a request that was under way.
+pub const STOPPED: &str = "stopped";
 /// Too many requests (an order intake grant over its rate, or a full
 /// pending pool); `Retry-After` says when to try again.
 pub const RATE_LIMITED: &str = "rate_limited";

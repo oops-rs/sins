@@ -5,6 +5,7 @@ use crate::api::{
     CommitteeVisibilityInfo, ExternalBotSeatInfo, ExternalBotSeatsPage, SetCommitteeArchive,
     SetCommitteeSeat, SetCommitteeSeatPolicy, SetCommitteeVisibility, SetExternalBotSeat,
 };
+use crate::engine::actors::committee::VisibilitySeen;
 use crate::{
     Address, CommitteeArchive, CommitteeSeatChange, CommitteeSeatPolicyChange, CommitteeVisibility,
     ExternalBotSeatChange, Name, SenatorKind, SenatorName,
@@ -79,10 +80,7 @@ pub(in crate::engine) async fn read_seat(
     params: Result<SeatQuery, ApiFailure>,
 ) -> Result<CommitteeSeatStatus, ApiFailure> {
     let committee = path.access(state, person, caller).await?;
-    let senator = state
-        .hub
-        .primary_name(&params?.senator, Some(&committee))
-        .await?;
+    let senator = state.hub.primary_name(&params?.senator, &committee).await?;
     let unseated = state
         .hub
         .is_explicitly_unseated(&committee, &senator)
@@ -102,10 +100,7 @@ pub(in crate::engine) async fn change_seat(
     let committee = path.access(state, person, caller).await?;
     let mut request = body?;
     let action = request.action;
-    let mut senator = state
-        .hub
-        .primary_name(&request.senator, Some(&committee))
-        .await?;
+    let mut senator = state.hub.primary_name(&request.senator, &committee).await?;
     let roster = state.hub.roster_now();
     // An unseat by alias releases that alias on the first call. If the client
     // retries with the same `id` and alias name, recover the primary senator
@@ -161,7 +156,7 @@ pub(in crate::engine) async fn change_seat(
         .filter(|_| owns && join)
         .map(crate::normalize_duty)
         .filter(|duty| !duty.is_empty());
-    if join
+    let _seat = if join
         && state
             .hub
             .new_seat_request(&committee, &change, &request)
@@ -169,12 +164,16 @@ pub(in crate::engine) async fn change_seat(
     {
         crate::engine::ops::seat_duty::check_seat(
             state,
+            person,
+            caller,
             &committee,
             &change.senator,
             request.duty.as_deref(),
         )
-        .await?;
-    }
+        .await?
+    } else {
+        None
+    };
     Ok(state
         .hub
         .set_seat_request(&committee, change, request)
@@ -393,6 +392,10 @@ pub(in crate::engine) async fn change_visibility(
     let speaker_in_person = is_speaker_in_person(state, person);
     let exists = state.hub.committee_exists(&committee).await?;
     let current = state.hub.committee_visibility(&committee).await?;
+    let seen = VisibilitySeen {
+        exists,
+        changed_at: current.seq,
+    };
 
     if let Some(ref list) = members {
         for member in list {
@@ -423,6 +426,9 @@ pub(in crate::engine) async fn change_visibility(
                 person.0
             )));
         }
+        if !exists {
+            state.require_read_committee(person, &committee)?;
+        }
         private_visibility(person, person.0.clone(), members.unwrap_or_default())
     } else {
         let is_owner = current.owner.as_ref() == Some(&person.0);
@@ -449,7 +455,7 @@ pub(in crate::engine) async fn change_visibility(
 
     Ok(state
         .hub
-        .set_committee_visibility(&committee, change, id)
+        .set_committee_visibility(&committee, change, seen, id)
         .await?)
 }
 

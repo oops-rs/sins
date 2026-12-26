@@ -1,6 +1,7 @@
 use super::seat_duty;
 use super::{ApiFailure, Context, Person, committee_id};
 use crate::api::*;
+use crate::engine::hub::{Sight, Viewer};
 use crate::{Address, Brief, CheckpointRecord, CommitteeId, SenatorName, alias::CommitteeAliases};
 
 // Keep host ownership and delayed path errors at the transport boundary.
@@ -135,9 +136,16 @@ pub async fn set_alias(
     {
         return Err(ApiFailure::forbidden(error.to_string()));
     }
+    let committee = match &request.committee {
+        Some(committee) => committee.clone(),
+        None => state.hub.only_committee_of(&primary, &person.0).await?,
+    };
+    state
+        .require_committee_access(&person, &committee, None)
+        .await?;
     let set = state
         .hub
-        .set_alias(&person.0, &primary, request, runs_it.is_ok())
+        .set_alias(&person.0, &primary, committee, request, runs_it.is_ok())
         .await?;
     Ok(set.alias)
 }
@@ -184,12 +192,25 @@ pub async fn batch_context(
         .require_committee_access(&person, &committee, caller.as_ref())
         .await?;
     let params = params?;
+    let plan_thread = state.hub.thread(&committee, params.plan_root).await?;
+    let dispatch_thread = state.hub.thread(&committee, params.dispatch).await?;
     let roster = state.hub.roster().await?;
+    let mut agents = state.hub.batch_seats(&committee);
+    // The receiver knows no owners. A plan of somebody else than the owner
+    // releases nothing, so its execution seat is not one it can use.
+    let dispatch = dispatch_thread.iter().find_map(crate::BatchDispatch::of);
+    if let Some(plan) = dispatch.and_then(|dispatch| {
+        let mut plans = plan_thread.iter().filter_map(crate::BatchPlan::of);
+        plans.find(|plan| plan.plan_id == dispatch.plan_id)
+    }) && roster.owner_of(&plan.execution_seat) != Some(&plan.authorized_by)
+    {
+        agents.retain(|agent| *agent != plan.execution_seat);
+    }
     Ok(crate::BatchContext {
-        plan_thread: state.hub.thread(&committee, params.plan_root).await?,
-        dispatch_thread: state.hub.thread(&committee, params.dispatch).await?,
+        plan_thread,
+        dispatch_thread,
         people: roster.human_people(),
-        agents: roster.agents(),
+        agents,
     })
 }
 pub(in crate::engine) async fn read_handoff(
@@ -307,7 +328,9 @@ pub async fn get_cursor(
         owner
     } else {
         let owner = state.act_as_or_self(&person, params.senator).await?;
-        seat_duty::check_seat(&state, &committee, &owner, None).await?;
+        let _seat =
+            seat_duty::check_seat(&state, &person, caller.as_ref(), &committee, &owner, None)
+                .await?;
         state.hub.take_seat(&committee, &owner).await;
         owner
     };
@@ -329,8 +352,10 @@ pub async fn put_cursor(
         .await?;
     let owner = state.act_as_or_self(&person, params?.senator).await?;
     let cursor = body?;
-    seat_duty::check_seat(&state, &committee, &owner, None).await?;
+    let seat =
+        seat_duty::check_seat(&state, &person, caller.as_ref(), &committee, &owner, None).await?;
     state.hub.take_seat(&committee, &owner).await;
+    drop(seat);
     state
         .hub
         .set_owned_cursor(&committee, &owner, &name, cursor.seq)
@@ -357,10 +382,13 @@ pub async fn heartbeat(
         )));
     }
     state.connect_as(&person, &beat.agent).await?;
-    if !beat.left {
-        // Leaving takes no seat.
-        seat_duty::check_seat(&state, &committee, &beat.agent, None).await?;
-    }
+    // Leaving takes no seat.
+    let _seat = if beat.left {
+        None
+    } else {
+        let agent = &beat.agent;
+        seat_duty::check_seat(&state, &person, caller.as_ref(), &committee, agent, None).await?
+    };
     state.hub.record_heartbeat(&committee, beat).await?;
     Ok(())
 }
@@ -428,10 +456,7 @@ pub async fn latest_checkpoint(
     state
         .require_committee_access(&person, &committee, caller.as_ref())
         .await?;
-    let agent = state
-        .hub
-        .primary_name(&params?.agent, Some(&committee))
-        .await?;
+    let agent = state.hub.primary_name(&params?.agent, &committee).await?;
     state
         .hub
         .latest_checkpoint(&committee, &agent)
@@ -451,22 +476,12 @@ pub async fn resolve(
 ) -> Result<Resolved, ApiFailure> {
     person.check(&state)?;
     let params = params?;
-    let resolved = state
-        .hub
-        .resolve(&params.name, params.committee.as_ref())
-        .await?;
-    let resolved = match resolved {
-        Resolved::Here { ref committee, .. }
-            if !state
-                .hub
-                .can_access_committee(&person.0, committee, caller.as_ref())
-                .await? =>
-        {
-            Resolved::Unknown {
-                reason: format!("unknown committee {committee}"),
-            }
-        }
-        other => other,
+    let viewer = Viewer {
+        person: &person.0,
+        caller: caller.as_ref(),
     };
-    Ok(resolved)
+    Ok(state
+        .hub
+        .resolve(&params.name, params.committee.as_ref(), Sight::Of(viewer))
+        .await?)
 }

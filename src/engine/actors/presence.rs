@@ -26,6 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::api::CommitteeVisibilityInfo;
 use crate::{CommitteeId, Event, SenatorName, Seq};
 
 use tokio::sync::mpsc::WeakSender;
@@ -54,6 +55,7 @@ struct State {
     /// delivered cursor it reported.
     heartbeats: HashMap<Key, (Instant, Seq)>,
     unseated: HashSet<Key>,
+    visibility: HashMap<CommitteeId, CommitteeVisibilityInfo>,
 }
 
 pub(crate) struct Presence {
@@ -168,6 +170,25 @@ impl Presence {
             .contains(&(committee.clone(), agent.clone()))
     }
 
+    /// The committee's writer says who may read it: when it starts, before
+    /// it answers a change, and when it has read what it missed.
+    pub(crate) fn set_visibility(&self, info: CommitteeVisibilityInfo) {
+        self.lock().visibility.insert(info.committee.clone(), info);
+    }
+
+    /// The writer failed, or missed events and got an error when it read them.
+    /// Who wants to know has to ask it, and it tries again first. While a store
+    /// does not answer at all, what the writer said last still counts.
+    pub(crate) fn forget_visibility(&self, committee: &CommitteeId) {
+        self.lock().visibility.remove(committee);
+    }
+
+    /// What its writer said last. `None`: it had none since the start, or it
+    /// does not know.
+    pub(crate) fn visibility(&self, committee: &CommitteeId) -> Option<CommitteeVisibilityInfo> {
+        self.lock().visibility.get(committee).cloned()
+    }
+
     /// The later of the agent's last heartbeat and the opening of its
     /// newest open stream on the committee: what its lease runs from
     /// ([`super::lease`]). Its last reported cursor comes with it.
@@ -193,14 +214,25 @@ impl Presence {
 
     /// Agents with a stream or a heartbeat on the committee.
     pub(crate) fn agents_on(&self, committee: &CommitteeId) -> Vec<SenatorName> {
+        self.active_on(committee, Duration::MAX)
+    }
+
+    /// Agents with a stream on the committee, or a heartbeat no older than
+    /// `lease`. One that was killed never says that it left.
+    pub(crate) fn active_on(&self, committee: &CommitteeId, lease: Duration) -> Vec<SenatorName> {
+        let now = Instant::now();
         let state = self.lock();
-        let mut out: Vec<SenatorName> = state
-            .streams
-            .iter()
+        let streams = state.streams.iter();
+        let beats = state.heartbeats.iter();
+        let mut out: Vec<SenatorName> = streams
             .filter(|(_, streams)| streams.iter().any(Stream::is_open))
-            .map(|(k, _)| k)
-            .chain(state.heartbeats.keys())
-            .filter(|(f, _)| f == committee)
+            .map(|(key, _)| key)
+            .chain(
+                beats
+                    .filter(|(_, (at, _))| now.saturating_duration_since(*at) <= lease)
+                    .map(|(key, _)| key),
+            )
+            .filter(|(on, _)| on == committee)
             .map(|(_, agent)| agent.clone())
             .collect();
         out.sort();

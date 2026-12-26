@@ -4,11 +4,12 @@
 
 use crate::api::{ChildSenate, Resolved};
 use crate::{
-    Address, Appended, Kind, Locator, Name, NewEvent, PickPayload, ResolveError, Roster,
-    SenatePath, meta,
+    Address, Appended, CommitteeId, Kind, Locator, Name, NewEvent, PickPayload, ResolveError,
+    Roster, SenatePath, meta,
 };
 
 use super::{ApiFailure, Context, Person, Sender, chair_discussion};
+use crate::engine::hub::{Sight, Viewer};
 
 /// Keys only the Speaker's office (or a child's) writes: who acted for it,
 /// where a forwarded message started, where it was forwarded, who answered
@@ -106,19 +107,42 @@ pub(crate) fn check_child_write(event: &NewEvent) -> Result<(), ApiFailure> {
 }
 
 /// `to: <child>::<committee>::speaker` reaches only a child Senate
-/// registered here.
-pub(crate) fn check_children_addressed(
+/// registered here, and nothing said on a private committee goes to one.
+pub(crate) async fn check_children_addressed(
     state: &Context,
     event: &NewEvent,
 ) -> Result<(), ApiFailure> {
+    let mut addressed = false;
     for address in &event.to {
-        if let Some((senate, _)) = address.as_child()
-            && state.hub.child(senate).is_none()
-        {
+        let Some((senate, _)) = address.as_child() else {
+            continue;
+        };
+        if state.hub.child(senate).is_none() {
             return Err(ApiFailure::bad_request(format!(
                 "{address}: {senate} is not a child Senate registered here"
             )));
         }
+        addressed = true;
+    }
+    if addressed {
+        check_child_reach(state, event).await?;
+    }
+    Ok(())
+}
+
+/// Nothing said on a private committee goes to a child Senate. A message
+/// stored before may be a retry: the append judges it.
+async fn check_child_reach(state: &Context, event: &NewEvent) -> Result<(), ApiFailure> {
+    if state.hub.is_committee_private(&event.committee).await?
+        && state
+            .hub
+            .get_by_id(&event.committee, &event.id)
+            .await?
+            .is_none()
+    {
+        return Err(ApiFailure::forbidden(
+            "private committees cannot communicate with other committees or child Senates",
+        ));
     }
     Ok(())
 }
@@ -159,6 +183,7 @@ fn child_named(state: &Context, path: &SenatePath, locator: &Locator) -> Option<
 pub(crate) async fn append_intended(
     state: &Context,
     person: &Person,
+    caller: Option<&CommitteeId>,
     roster: &Roster,
     sender: Sender,
     mut event: NewEvent,
@@ -201,11 +226,7 @@ pub(crate) async fn append_intended(
     };
 
     if let Some(child) = child_named(state, &path, &intended) {
-        if state.hub.is_committee_private(&event.committee).await? {
-            return Err(ApiFailure::forbidden(
-                "private committees cannot communicate with other committees or child Senates",
-            ));
-        }
+        check_child_reach(state, &event).await?;
         let committee = intended
             .committee()
             .cloned()
@@ -219,7 +240,19 @@ pub(crate) async fn append_intended(
         return append_local(state, roster, event).await;
     }
 
-    let event = match state.hub.resolve(&intended, Some(&event.committee)).await? {
+    let writer = direct.then_some(Viewer {
+        person: &person.0,
+        caller,
+    });
+    let event = match state
+        .hub
+        .resolve(
+            &intended,
+            Some(&event.committee),
+            Sight::On(&event.committee, writer),
+        )
+        .await?
+    {
         Resolved::Here {
             locator,
             committee,
@@ -235,6 +268,24 @@ pub(crate) async fn append_intended(
                     .await?;
                 if direct {
                     state.require_read_committee(person, &committee)?;
+                    // They are about their own committee. On another one a
+                    // grant gives nothing and a revocation ends nothing, and
+                    // a duty would pass that committee's own rules by.
+                    if let Some(key) = [
+                        meta::SEAT_GRANT,
+                        meta::SEAT_GRANT_REVOKE,
+                        meta::BATCH_PLAN,
+                        meta::BATCH_PLAN_REVOKE,
+                        meta::DUTY,
+                    ]
+                    .iter()
+                    .find(|key| event.meta.contains_key(**key))
+                    {
+                        return Err(ApiFailure::bad_request(format!(
+                            "meta.{key} belongs on {}, not on {committee}",
+                            event.committee
+                        )));
+                    }
                     event.committee = committee;
                     // A thread is a root's on its own committee: on another
                     // one the message is a new root.
@@ -312,7 +363,30 @@ async fn append_local(
     roster: &Roster,
     event: NewEvent,
 ) -> Result<Appended, ApiFailure> {
+    if event.from.as_child().is_some() {
+        // Boxed: every append would carry its size otherwise.
+        Box::pin(super::append::check_child_thread(state, &event)).await?;
+    }
     let event = put_to_pick(state, roster, event).await?;
+    if event.kind == Kind::Request {
+        // Again: `meta.intended`, an alias or `senator::*` may stand for the
+        // sender. A secretary that its own text mentions is not meant, unless
+        // the request goes to nobody else.
+        let mut named = event.clone();
+        if !named.to.is_empty() {
+            named.body.clear();
+        }
+        // Boxed: every append would carry its size otherwise.
+        let to = Box::pin(state.hub.stored_recipients(named)).await?;
+        super::append::check_self_request(state, &event, &to).await?;
+    }
+    if let Some(dispatch) = crate::BatchDispatch::of_new(&event) {
+        // Boxed: every append would carry its size otherwise.
+        Box::pin(super::append::check_dispatch_scope(
+            state, roster, &event, &dispatch,
+        ))
+        .await?;
+    }
     let appended = state.hub.resolve_and_append(event).await?;
     Ok(appended)
 }

@@ -18,7 +18,7 @@
 //! earlier change left staged, and a failure, a lost reply or a caller that
 //! went away between the writes repeats nothing.
 
-use chrono::{DateTime, TimeDelta, Timelike, Utc};
+use chrono::{DateTime, Datelike, TimeDelta, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, PoisonError};
@@ -58,6 +58,9 @@ const GRANT_PREFIX: &str = "order-intake-grant:";
 const TICK: Duration = Duration::from_secs(15);
 /// A run nobody completed in this long is given up as failed.
 const RUN_TIMEOUT: TimeDelta = TimeDelta::hours(6);
+/// A clock that goes back by less than this makes no time in the state look
+/// wrong.
+const CLOCK_SLACK: TimeDelta = TimeDelta::minutes(5);
 /// Deliveries remembered per order, for idempotent retries.
 #[cfg(feature = "host")]
 const MAX_DELIVERIES: usize = 2_000;
@@ -90,7 +93,7 @@ impl From<HubError> for OrderError {
 
 impl From<crate::storage::LogError> for OrderError {
     fn from(error: crate::storage::LogError) -> Self {
-        Self::Hub(HubError::Other(Box::new(error)))
+        Self::Hub(super::log_error(error))
     }
 }
 
@@ -130,6 +133,10 @@ struct ActiveRun {
     scope: OrderScope,
     #[serde(default)]
     claimed_by: Option<Name>,
+    /// The earliest look at a run whose start is still to come, by a clock
+    /// that was wrong then or is wrong now. Until that start it counts instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seen_at: Option<DateTime<Utc>>,
 }
 
 /// What a change of an order's state decided to write to the log, stored
@@ -172,6 +179,11 @@ struct Runtime {
     last_outcome: Option<OrderRunOutcome>,
     #[serde(default)]
     next_tick: Option<DateTime<Utc>>,
+    /// What `next_tick` was before [`correct_next`] cleared it, until a tick
+    /// runs: the ticks before it have run or were counted as missed, unless
+    /// the clock was ahead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    counted: Option<DateTime<Utc>>,
     /// What `next_tick` was computed from; a change recomputes it.
     #[serde(default)]
     calendar: Option<String>,
@@ -244,6 +256,40 @@ impl Grant {
             label: self.label.clone(),
         }
     }
+}
+
+/// Correct a `next` time that a clock ahead of `now` stored: the calendar has
+/// an earlier one, even after [`CLOCK_SLACK`]. `next` is cleared then, for the
+/// caller to compute it again, and kept in `counted`. If it was `now` that was
+/// wrong, `next` is taken back from there once the clock is right again. That
+/// is not before the `last` run, or a tick that a clock ahead counted as missed
+/// would be lost. Returns whether anything changed.
+pub(super) fn correct_next(
+    next: &mut Option<DateTime<Utc>>,
+    counted: &mut Option<DateTime<Utc>>,
+    last: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    next_after: impl FnOnce(DateTime<Utc>) -> Option<DateTime<Utc>>,
+) -> bool {
+    // A clock that was never set reads a year long before this code. A time
+    // stored by it would be overdue as soon as the clock is right.
+    if now.year() < 2026 {
+        return false;
+    }
+    let now = now + CLOCK_SLACK;
+    let Some(latest) = next_after(now) else {
+        return false;
+    };
+    if last <= Some(now) && counted.is_some_and(|at| at <= latest) {
+        *next = counted.take();
+        return true;
+    }
+    if next.is_none_or(|at| at <= latest) {
+        return false;
+    }
+    *counted = counted.or(*next);
+    *next = None;
+    true
 }
 
 fn state_key(committee: &CommitteeId, order: &Name) -> String {
@@ -409,6 +455,7 @@ impl OrderEngine {
                         matters: staged.matters,
                         scope: run.scope,
                         claimed_by: None,
+                        seen_at: None,
                     });
                     runtime.last_run_at = Some(event.ts);
                     settled.run = Some(Ok(event.seq));
@@ -441,6 +488,9 @@ impl OrderEngine {
         event: &NewEvent,
         trigger: Option<&RunTrigger>,
     ) -> Result<std::result::Result<Event, HubError>> {
+        // A client chooses the ids of its events, and can work out a tick's.
+        let is_run =
+            |held: &Event| held.meta.get(meta::ORDER_RUN) == event.meta.get(meta::ORDER_RUN);
         auth::consequence(async {
             let refusal = if let Some(trigger) = trigger
                 && !self.may_start(committee, name, trigger).await?
@@ -451,7 +501,8 @@ impl OrderEngine {
                 HubError::Rejected(format!("standing order {name} may no longer start a run"))
             } else {
                 match self.hub.commit_server(event.clone()).await {
-                    Ok(appended) => return Ok(Ok(appended.event)),
+                    Ok(appended) if is_run(&appended.event) => return Ok(Ok(appended.event)),
+                    Ok(_) => HubError::Rejected(format!("event id {} is taken", event.id)),
                     // The writer refuses before it looks for the id, so this
                     // says nothing of an earlier attempt.
                     Err(refusal @ HubError::Rejected(_)) => refusal,
@@ -459,7 +510,7 @@ impl OrderEngine {
                 }
             };
             let held = self.hub.store.get_by_id(committee, &event.id).await?;
-            Ok(held.ok_or(refusal))
+            Ok(held.filter(is_run).ok_or(refusal))
         })
         .await
     }
@@ -585,10 +636,38 @@ impl OrderEngine {
         out
     }
 
+    /// The id for the run of the tick due at `at`, or `None` if the log holds
+    /// that run. It follows from the tick, so that a clock that goes back
+    /// makes no tick run twice. Everybody can work it out and store another
+    /// event under it, so there is always a next one.
+    async fn tick_run(
+        &self,
+        committee: &CommitteeId,
+        name: &Name,
+        at: DateTime<Utc>,
+    ) -> Result<Option<EventId>> {
+        let mut salt = format!("order:{committee}:{name}");
+        loop {
+            let id = EventId::derived(at.timestamp_millis() as u64, &salt);
+            let Some(held) = self.hub.store.get_by_id(committee, &id).await? else {
+                return Ok(Some(id));
+            };
+            if let Some(OrderRunPayload::Dispatched(run)) = OrderRunPayload::of(&held)
+                && run.order == *name
+                && run.trigger == (RunTrigger::Schedule { at })
+            {
+                return Ok(None);
+            }
+            salt = format!("order:{committee}:{name}:{id}");
+        }
+    }
+
     /// Decide one run carrying `matters` (already chosen): its dispatch is
     /// staged under the id it keeps. Nothing is written here.
+    #[allow(clippy::too_many_arguments)]
     fn dispatch(
         &self,
+        run_id: EventId,
         committee: &CommitteeId,
         order: &StandingOrderRecord,
         rejections: Vec<OrderRejectionNote>,
@@ -610,7 +689,8 @@ impl OrderEngine {
             },
             order_sender(&spec.name),
             body,
-        );
+        )
+        .with_id(run_id);
         if spec.scope == OrderScope::Advisory {
             event = event.to(Address::Chair);
         }
@@ -802,8 +882,28 @@ impl OrderEngine {
         };
         let mut changed = false;
         // A run nobody completed is given up.
+        let started_at = runtime.active.as_mut().map(|run| {
+            if run.started_at <= now + CLOCK_SLACK {
+                changed = run.seen_at.take().is_some();
+                return run.started_at;
+            }
+            let seen = run.seen_at.map_or(now, |at| at.min(now));
+            changed = run.seen_at.replace(seen) != Some(seen);
+            seen
+        });
+        let gave_up = runtime.active.as_ref().and_then(|run| {
+            let waits =
+                run.claimed_by.is_none() && matches!(run.scope, OrderScope::Worktree { .. });
+            if waits && order.spec.state == OrderState::Revoked {
+                Some("the order was revoked before a machine claimed the run")
+            } else if started_at.is_some_and(|at| now - at > RUN_TIMEOUT) {
+                Some("timed out: no completion was reported")
+            } else {
+                None
+            }
+        });
         if let Some(run) = &runtime.active
-            && now - run.started_at > RUN_TIMEOUT
+            && let Some(why) = gave_up
         {
             let completion = OrderRunCompletion {
                 run_id: run.run_id.clone(),
@@ -813,7 +913,7 @@ impl OrderEngine {
                 proposal_seq: None,
                 commit_sha: None,
                 handled_matters: Vec::new(),
-                error: Some("timed out: no completion was reported".into()),
+                error: Some(why.into()),
                 recovered: false,
                 by: Name::new("senate").unwrap_or_else(|_| name.clone()),
             };
@@ -829,7 +929,18 @@ impl OrderEngine {
                 schedule.tz.as_deref().unwrap_or("UTC"),
                 order.revision
             );
-            if runtime.calendar.as_ref() != Some(&calendar) || runtime.next_tick.is_none() {
+            if runtime.calendar.as_ref() != Some(&calendar) {
+                runtime.next_tick = None;
+                runtime.counted = None;
+            }
+            changed |= correct_next(
+                &mut runtime.next_tick,
+                &mut runtime.counted,
+                runtime.last_run_at,
+                now,
+                |t| schedule.next_after(t),
+            );
+            if runtime.next_tick.is_none() {
                 let minute = now
                     .with_second(0)
                     .and_then(|t| t.with_nanosecond(0))
@@ -838,7 +949,18 @@ impl OrderEngine {
                 runtime.calendar = Some(calendar);
                 changed = true;
             }
-            if let Some(due) = runtime.next_tick.filter(|due| *due <= now) {
+            let due = loop {
+                let Some(at) = runtime.next_tick.filter(|at| *at <= now) else {
+                    break None;
+                };
+                if let Some(run_id) = self.tick_run(committee, name, at).await? {
+                    break Some((at, run_id));
+                }
+                // It ran before its time, by a clock that was ahead.
+                runtime.next_tick = schedule.next_after(at);
+                changed = true;
+            };
+            if let Some((due, run_id)) = due {
                 let runs =
                     !runtime.busy() && !(order.spec.is_backlog() && runtime.pending.is_empty());
                 if runs && !self.takes_runs(committee).await? {
@@ -848,10 +970,12 @@ impl OrderEngine {
                     runtime.next_tick = schedule.next_after(now);
                     changed = true;
                     if runs {
+                        runtime.counted = None;
                         let matters = Self::batch(&order, &runtime);
                         let trigger = RunTrigger::Schedule { at: due };
                         let rejections = rejections.clone();
                         self.dispatch(
+                            run_id,
                             committee,
                             &order,
                             rejections,
@@ -874,6 +998,7 @@ impl OrderEngine {
                 let matters = Self::batch(&order, &runtime);
                 let trigger = RunTrigger::FollowUp;
                 self.dispatch(
+                    EventId::new(),
                     committee,
                     &order,
                     rejections,
@@ -1027,6 +1152,7 @@ impl OrderEngine {
             person: person.clone(),
         };
         self.dispatch(
+            EventId::new(),
             committee,
             &order,
             rejections,
@@ -1049,15 +1175,14 @@ impl OrderEngine {
 
 #[cfg(feature = "host")]
 impl OrderEngine {
-    /// Report how a run ended. `may_override`: the caller governs the
-    /// committee, so it may complete a run another machine claimed.
+    /// Report how a run ended. Who governs the committee may complete a run
+    /// another person claimed.
     pub(crate) async fn complete(
         &self,
         committee: &CommitteeId,
         name: &Name,
         run_id: &EventId,
         person: &Name,
-        may_override: bool,
         request: CompleteOrderRunRequest,
     ) -> Result<CompleteOrderRunResponse> {
         for (field, text) in [("summary", &request.summary), ("error", &request.error)] {
@@ -1083,7 +1208,7 @@ impl OrderEngine {
         };
         if let Some(claimant) = &run.claimed_by
             && claimant != person
-            && !may_override
+            && !self.hub.may_govern_committee(person, committee).await?
         {
             return Err(OrderError::Forbidden(format!(
                 "run {run_id} was claimed by {claimant}"
@@ -1107,6 +1232,7 @@ impl OrderEngine {
             let matters = Self::batch(&order, &runtime);
             let trigger = RunTrigger::FollowUp;
             self.dispatch(
+                EventId::new(),
                 committee,
                 &order,
                 rejections,
@@ -1124,8 +1250,41 @@ impl OrderEngine {
         })
     }
 
+    /// The order as it was approved for `run`, and the rejections that run
+    /// carries. `None`: that revision was revoked, or the order is now.
+    async fn order_of(
+        &self,
+        committee: &CommitteeId,
+        name: &Name,
+        run: &ActiveRun,
+    ) -> Result<Option<(StandingOrderRecord, Vec<OrderRejectionNote>)>> {
+        let goes_on = |order: &StandingOrderRecord| order.spec.state != OrderState::Revoked;
+        let current = self.order(committee, name).await?;
+        let Some((order, rejections)) = current.filter(|(order, _)| goes_on(order)) else {
+            return Ok(None);
+        };
+        if order.revision == run.order_rev {
+            return Ok(Some((order, rejections)));
+        }
+        let dispatch = self.hub.get(committee, run.run_seq).await?;
+        let Some(OrderRunPayload::Dispatched(dispatch)) =
+            dispatch.as_ref().and_then(OrderRunPayload::of)
+        else {
+            return Ok(None);
+        };
+        // An approval and every change of its state are in one thread.
+        let thread = self.hub.thread(committee, dispatch.proposal).await?;
+        let approved = thread
+            .iter()
+            .filter_map(StandingOrderRecord::of)
+            .rfind(|order| order.spec.name == *name && order.revision == run.order_rev);
+        Ok(approved
+            .filter(goes_on)
+            .map(|order| (order, dispatch.rejections)))
+    }
+
     /// Claim the oldest unclaimed worktree run for `machine` on a committee
-    /// `person` may access.
+    /// `person` may access. A run of a revoked order is not handed out.
     pub(crate) async fn claim(
         &self,
         machine: &Name,
@@ -1166,11 +1325,11 @@ impl OrderEngine {
             {
                 continue;
             }
-            let Some((order, rejections)) = self.order(&committee, &name).await? else {
-                continue;
-            };
             let mut runtime = self.runtime(&committee, &name).await?;
             let Some(run) = runtime.active.as_mut().filter(|r| r.claimed_by.is_none()) else {
+                continue;
+            };
+            let Some((order, rejections)) = self.order_of(&committee, &name, run).await? else {
                 continue;
             };
             run.claimed_by = Some(person.clone());
@@ -1308,6 +1467,8 @@ impl OrderEngine {
         let digest = sha256_hex(format!("{matter}\0{body}").as_bytes());
 
         let gate = self.lock().await;
+        // Again: a revocation may have answered since.
+        self.authorize(token, committee, name).await?;
         let mut runtime = self.settled(&gate, committee, name).await?;
         let (order, rejections) = self.known_order(committee, name).await?;
         if order.spec.intake.is_none() {
@@ -1378,6 +1539,7 @@ impl OrderEngine {
             let matters = Self::batch(&order, &runtime);
             let trigger = RunTrigger::Intake;
             self.dispatch(
+                EventId::new(),
                 committee,
                 &order,
                 rejections,
@@ -1400,7 +1562,13 @@ impl OrderEngine {
         admin: OrderTokenAdmin,
     ) -> Result<OrderTokenResponse> {
         let _gate = self.gate.lock().await;
+        if !self.hub.may_enact_rules(person, committee).await? {
+            return Err(OrderError::Forbidden(format!(
+                "{person} may not manage intake tokens on {committee}"
+            )));
+        }
         let (order, _) = self.known_order(committee, name).await?;
+        auth::admit(&self.hub).await?;
         let issue = async |label: Option<String>| -> Result<(Grant, String)> {
             if order.spec.intake.is_none() {
                 return Err(OrderError::Conflict(format!(

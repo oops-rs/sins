@@ -1,6 +1,6 @@
 //! A daemon-owned message source. The committee writer is the durable
 //! idempotency boundary; the registry holds only the last status per trigger.
-use super::ServerHub;
+use super::{ServerHub, orders::correct_next};
 use crate::engine::config::ConfigError;
 use crate::{
     Address, EventId, NewEvent,
@@ -24,6 +24,9 @@ struct Status {
     success: Option<DateTime<Utc>>,
     outcome: Option<String>,
     next: Option<DateTime<Utc>>,
+    /// See [`correct_next`]. Cleared when a tick posts something new.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    counted: Option<DateTime<Utc>>,
     calendar: Option<String>,
 }
 
@@ -125,14 +128,9 @@ impl Triggers {
         id: EventId,
     ) -> anyhow::Result<crate::Appended> {
         let recipient = match &t.to {
-            Address::Senator(name) => Address::Senator(
-                self.hub
-                    .aliases
-                    .read()
-                    .await
-                    .resolve_bare(name, Some(&t.committee))
-                    .non_interactive(name)?,
-            ),
+            Address::Senator(name) => {
+                Address::Senator(self.hub.primary_name(name, &t.committee).await?)
+            }
             addr => addr.clone(),
         };
         let event = NewEvent::new(
@@ -144,9 +142,11 @@ impl Triggers {
         .with_id(id)
         .to(recipient)
         .with_meta("trigger", stamp);
+        let owed = self.hub.owed(&event.committee, &event.id);
         let appended = self.hub.commit(event).await?;
         self.hub.triage_deterministic_root(&appended.event).await?;
         self.hub.note_offline_child_hold(&appended.event).await?;
+        owed.settled();
         Ok(appended)
     }
 
@@ -158,10 +158,10 @@ impl Triggers {
         manual: bool,
     ) -> anyhow::Result<&'static str> {
         let now = Utc::now();
-        if state
-            .success
-            .is_some_and(|last| now - last < TimeDelta::seconds(s.dedupe_window_secs.into()))
-        {
+        // A success far in the future was stored by a wrong clock.
+        if state.success.is_some_and(|last| {
+            (now - last).abs() < TimeDelta::seconds(s.dedupe_window_secs.into())
+        }) {
             state.last = Some(now);
             state.outcome = Some("cooldown".into());
             return Ok("cooldown");
@@ -191,6 +191,9 @@ impl Triggers {
         state.outcome = Some(if result.is_ok() { "posted" } else { "failed" }.into());
         let appended = result?;
         state.success = Some(appended.event.ts);
+        if !manual && !appended.duplicate {
+            state.counted = None;
+        }
         Ok("posted")
     }
 
@@ -199,7 +202,18 @@ impl Triggers {
         let name = &s.target.name;
         let mut status = self.status("schedule", name).await?;
         let calendar = format!("{} {} {}", s.cron, s.timezone, s.target.committee);
-        let reset = status.calendar.as_ref() != Some(&calendar) || status.next.is_none();
+        if status.calendar.as_ref() != Some(&calendar) {
+            status.next = None;
+            status.counted = None;
+        }
+        let corrected = correct_next(
+            &mut status.next,
+            &mut status.counted,
+            status.success,
+            now,
+            |t| cron.next(t, s.timezone),
+        );
+        let reset = status.next.is_none();
         if reset {
             let minute = now
                 .with_second(0)
@@ -217,7 +231,7 @@ impl Triggers {
             }
             self.save("schedule", name, &status).await?;
             result?;
-        } else if reset {
+        } else if reset || corrected {
             self.save("schedule", name, &status).await?;
         }
         Ok(())
@@ -298,6 +312,7 @@ impl Triggers {
         match cmd {
             Admin::List => {
                 let mut rows = Vec::new();
+                let mut left_out = false;
                 for (source, t, definition) in self
                     .schedules
                     .iter()
@@ -310,12 +325,24 @@ impl Triggers {
                         )
                     }))
                 {
+                    // Not in reach, whoever else may read it.
                     if !self
                         .hub
                         .roster_now()
                         .can_read_committee(person, &t.committee)
                     {
                         continue;
+                    }
+                    match self.hub.may_see(person, &t.committee, None).await {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        // One committee that cannot say who may read it does
+                        // not hide the triggers of the others.
+                        Err(error) => {
+                            tracing::warn!(trigger = %t.name, committee = %t.committee, %error, "trigger left out of the list");
+                            left_out = true;
+                            continue;
+                        }
                     }
                     let state = self.status(source, &t.name).await?;
                     rows.push(Row {
@@ -329,6 +356,13 @@ impl Triggers {
                         outcome: state.outcome,
                         next: state.next.filter(|_| t.enabled),
                     });
+                }
+                // An empty list would say that there are none.
+                if left_out && rows.is_empty() {
+                    anyhow::bail!(l.pick(
+                        "暂时无法读取触发器列表，请稍后重试",
+                        "the triggers cannot be listed now; try again later"
+                    ));
                 }
                 Ok(serde_json::to_value(rows)?)
             }

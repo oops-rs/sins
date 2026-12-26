@@ -131,6 +131,8 @@ struct Faulty {
     once: AtomicBool,
     /// A closing event for this committee is not stored.
     down: Mutex<Option<CommitteeId>>,
+    /// How many were not.
+    refused: AtomicU64,
     writes: AtomicU64,
     /// Closing writes to let through before one is held. Negative: none is.
     hold: AtomicI64,
@@ -167,6 +169,7 @@ impl Faulty {
             lose_reply: false.into(),
             once: false.into(),
             down: Mutex::default(),
+            refused: AtomicU64::new(0),
             writes: AtomicU64::new(0),
             hold: AtomicI64::new(-1),
             late: Arc::default(),
@@ -311,6 +314,7 @@ impl LogStore for Faulty {
             self.waiting.lock().unwrap().remove(&event.committee);
         }
         if ours && self.down.lock().unwrap().as_ref() == Some(&event.committee) {
+            self.refused.fetch_add(1, SeqCst);
             return injected();
         }
         if self.holds(ours) {
@@ -1349,11 +1353,21 @@ async fn the_task_tries_an_unknown_result_again_by_itself() {
         let id = room(&w).await?;
         *w.store.down.lock().unwrap() = Some("ios".parse()?);
         assert!(adjourn(&w, &id).await.is_err());
-        // The call tried, and the task right after it.
-        until("the task's first try", async || {
-            Ok(w.store.handed("ios") >= 2)
-        })
-        .await?;
+        // The call tries and the task may look twice right after it. Leave
+        // the log down until those are done: from then on there is only the
+        // task's own turn. A task that never paused would ask a log that is
+        // down all the time, and this would not end.
+        let tries = || w.store.refused.load(SeqCst);
+        let done = async {
+            let mut seen = 0;
+            while seen == 0 || seen != tries() {
+                seen = tries();
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), done)
+            .await
+            .map_err(|_| format!("tried {} times at once", tries()))?;
         w.store.heal();
         let started = tokio::time::Instant::now();
         while !room_faults(&w, &id).await?.is_empty() {
@@ -1363,7 +1377,6 @@ async fn the_task_tries_an_unknown_result_again_by_itself() {
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        assert!(started.elapsed() > Duration::from_secs(5), "tried at once");
         w.stop().await
     })
     .await;
@@ -1846,7 +1859,7 @@ async fn a_call_and_the_task_write_each_record_once() {
     .await;
 }
 
-// ---- D. The released 0.6.2 and this version on one SQLite file --------------
+// ---- D. A released version and this one on one SQLite file ------------------
 
 /// One step each, run by `verification/compat/closings.sh` in turn by the
 /// two versions on the log that `CLOSINGS_DB` names. The same code runs on
@@ -1968,6 +1981,7 @@ mod versions {
         w.turn().await;
         let room = detail(&w, &id).await?;
         assert_eq!(room["unrecorded"][0]["committee"], "ios");
+        assert!(room["owed"].is_null());
         assert!(!records(&w, &id).await?.contains_key("ios report"));
         w.stop().await
     }
