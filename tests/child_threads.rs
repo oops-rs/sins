@@ -12,9 +12,9 @@ use chrono::{DateTime, Utc};
 use futures::FutureExt as _;
 use serde_json::{Value, json};
 use sins::{
-    Address, Appended, CommitteeId, Event, EventId, Kind, MirrorRef, Name, NewEvent, Principal,
-    RosterConfig, SeatedAgent, SenatorName, Seq, StatusPayload, StatusState,
-    api::{AppendResponse, Heartbeat, RegisterChild, SetCommitteeVisibility},
+    Address, Appended, CommitteeId, Event, EventId, Kind, Locator, MirrorRef, Name, NewEvent,
+    Origin, Principal, RosterConfig, SeatedAgent, SenatorName, Seq, StatusPayload, StatusState,
+    api::{AppendResponse, Heartbeat, RegisterChild, SetCommitteeVisibility, ThreadOperation},
     engine::{
         ApiFailure, Server, ServerConfig, TokenConfig,
         host::{self, ops::roles, procedure::invoke},
@@ -25,7 +25,10 @@ use sins::{
 };
 use std::{
     panic::AssertUnwindSafe,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 type Host = host::Hosted<(), ()>;
@@ -77,6 +80,29 @@ fn status(from: &Address, root: Seq, payload: &StatusPayload) -> NewEvent {
 struct Watched {
     inner: Arc<dyn LogStore>,
     threads: Mutex<Vec<Seq>>,
+    /// Leave behind what versions up to 0.8.0 did of a thread that a child
+    /// opened and that is sent on: an origin they could not read, no receipt.
+    older: AtomicBool,
+}
+
+impl Watched {
+    fn as_stored(&self, mut event: NewEvent) -> Stored<NewEvent> {
+        if self.older.load(Ordering::SeqCst) {
+            if event.meta.contains_key(meta::FORWARDED_TO) {
+                return Err(LogError::Invalid("an older version stops here".into()));
+            }
+            if let Some(origin) = event.meta.get_mut(meta::ORIGIN) {
+                let writer = origin["locator"].as_str().unwrap();
+                let writer = writer.strip_suffix("speaker").unwrap();
+                let child = origin["child"].as_str().unwrap();
+                *origin = json!({
+                    "locator": format!("{writer}{child}"),
+                    "thread": origin["thread"],
+                });
+            }
+        }
+        Ok(event)
+    }
 }
 
 struct World {
@@ -121,6 +147,7 @@ impl World {
         let log = Arc::new(Watched {
             inner: sins::storage::connect(&url).await?,
             threads: Mutex::default(),
+            older: AtomicBool::default(),
         });
         let w = Self {
             host: Some(launch(log.clone()).await?),
@@ -487,6 +514,244 @@ async fn a_retry_gets_its_first_answer() {
     .await;
 }
 
+/// The office `north::ledger` asks alice something on `plans`, and there is a
+/// second committee, `trips`.
+async fn asked(w: &World) -> Result<Event> {
+    let open = NewEvent::new(at("trips"), Kind::Note, person("alice"), "hello");
+    w.say("alice", open).await?;
+    let question = event(Kind::Question, office("north", "ledger"), "how far is it?");
+    Ok(w.say("bob", question.to(person("alice"))).await?)
+}
+
+/// Alice sends that thread on to scout on `trips`.
+fn sent_on(root: &Event, id: &EventId) -> NewEvent {
+    let to = "trips::senator::scout".parse().unwrap();
+    let (authorize, note) = (false, None);
+    let forward = ThreadOperation::Forward {
+        to,
+        authorize,
+        note,
+    };
+    forward.append_command(at("plans"), person("alice"), root.seq, id.clone())
+}
+
+fn origin(root: &Event) -> Origin {
+    let acme = "/acme".parse().unwrap();
+    Origin {
+        locator: Locator::at(acme, root.committee.clone(), root.from.clone()),
+        thread: root.seq,
+    }
+}
+
+/// How versions up to 0.8.0 wrote that origin, and could not read it.
+fn unreadable(root: &Event) -> Value {
+    json!({"locator": format!("/acme::plans::{}", root.from), "thread": root.seq})
+}
+
+/// One forward of `root`, and one receipt in its thread.
+async fn sent_once(w: &World, root: &Event) -> Event {
+    let there = w.stored("trips").await;
+    let mut sent = there.into_iter().filter(|e| e.kind == Kind::Question);
+    let forward = sent.next().unwrap();
+    assert!(sent.next().is_none(), "sent on twice");
+    assert_eq!(Origin::of(&forward), Some(origin(root)));
+    let here = w.stored("plans").await;
+    let receipts = (here.iter())
+        .filter(|e| e.thread == Some(root.seq) && e.meta.contains_key(meta::FORWARDED_TO));
+    assert_eq!(receipts.count(), 1);
+    forward
+}
+
+#[tokio::test]
+async fn a_question_of_a_child_can_be_sent_on() {
+    on_both(async |mut w| {
+        let root = asked(&w).await?;
+        let command = sent_on(&root, &EventId::new());
+        let first = w.say("alice", command.clone()).await?;
+        assert_eq!(sent_once(&w, &root).await, first);
+        // A version up to 0.8.0 reads where it is from, without the child.
+        let origin = &first.meta[meta::ORIGIN];
+        assert_eq!(origin["locator"], json!("/acme::plans::speaker"));
+        assert_eq!(w.say("alice", command.clone()).await?, first);
+        w.restart().await?;
+        assert_eq!(w.say("alice", command).await?, first);
+        sent_once(&w, &root).await;
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn sending_on_that_an_older_version_left_half_done_is_finished() {
+    on_both(async |mut w| {
+        let root = asked(&w).await?;
+        let command = sent_on(&root, &EventId::new());
+        w.log.older.store(true, Ordering::SeqCst);
+        let error = w.say("alice", command.clone()).await.unwrap_err();
+        assert_eq!(error.status(), 409, "{error:?}");
+        w.log.older.store(false, Ordering::SeqCst);
+        w.restart().await?;
+        let there = w.stored("trips").await;
+        let older = there.iter().find(|e| e.kind == Kind::Question).unwrap();
+        assert_eq!(older.meta[meta::ORIGIN], unreadable(&root));
+        assert_eq!(&w.say("alice", command).await?, older);
+        assert_eq!(&sent_once(&w, &root).await, older);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_answer_goes_back_to_the_child_that_asked() {
+    on_both(async |mut w| {
+        let root = asked(&w).await?;
+        let answer = |to: &Event, body: &str| {
+            NewEvent::new(at("trips"), Kind::Answer, person("alice"), body).in_thread(to.seq)
+        };
+        // Sent on and answered under an older version, which relayed nothing.
+        w.host.take().unwrap().runtime.shutdown().await?;
+        let log = w.log.inner.clone();
+        let older = log
+            .append(asked_again("trips", unreadable(&root)))
+            .await?
+            .event;
+        log.append(answer(&older, "a mile")).await?;
+        w.host = Some(launch(w.log.clone()).await?);
+        let newer = asked_again("trips", origin(&root).value());
+        let newer = w.say("alice", newer).await?;
+        w.say("alice", answer(&newer, "two miles")).await?;
+        let mut given = Vec::new();
+        for _ in 0..200 {
+            given = w.stored("plans").await;
+            given.retain(|e| e.kind == Kind::Answer);
+            if given.len() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let bodies: Vec<_> = given.iter().map(|e| e.body.as_str()).collect();
+        assert_eq!(bodies, ["a mile", "two miles"]);
+        for answer in given {
+            assert_eq!(answer.thread, Some(root.seq));
+            assert_eq!(answer.to, [office("north", "ledger")]);
+        }
+        Ok(())
+    })
+    .await;
+}
+
+/// Alice makes `committee` private, for herself and bob.
+async fn close_to_others(w: &World, committee: &str) -> Reply<()> {
+    let change = SetCommitteeVisibility {
+        private: true,
+        members: Some(vec![name("alice"), name("bob")]),
+        id: EventId::new(),
+    };
+    let change = SetVisibility(at(committee), change);
+    Box::pin(invoke(&w.h().requests, &w.who("alice"), None, change)).await?;
+    Ok(())
+}
+
+/// The Speaker's office asks what `root` asks again, on `committee`.
+fn asked_again(committee: &str, origin: Value) -> NewEvent {
+    NewEvent::new(at(committee), Kind::Question, Address::Speaker, "how far?")
+        .to(person("scout"))
+        .with_meta(meta::ORIGIN, origin)
+        .with_meta(meta::ACTED_BY, json!("alice"))
+}
+
+#[tokio::test]
+async fn both_forms_of_an_origin_are_one_request() {
+    on_both(async |w| {
+        let root = asked(&w).await?;
+        let (older, newer) = (unreadable(&root), origin(&root).value());
+        assert_ne!(older, newer);
+        for (first, second) in [(&older, &newer), (&newer, &older)] {
+            let first = asked_again("trips", first.clone());
+            let again = first.clone().with_meta(meta::ORIGIN, second.clone());
+            let stored = w.say("alice", first).await?;
+            assert_eq!(w.say("alice", again.clone()).await?, stored);
+            for other in [
+                "/acme::plans::speaker",
+                "/acme::plans::south::ledger::speaker",
+            ] {
+                let other = json!({"locator": other, "thread": root.seq});
+                let other = again.clone().with_meta(meta::ORIGIN, other);
+                assert_eq!(w.say("alice", other).await.unwrap_err().status(), 409);
+            }
+        }
+        // The digests that version 0.8.0 stored for these two requests.
+        for (id, origin, digest) in [
+            (
+                "01JGFJJZ000000000000000001",
+                &older,
+                "5e73c92944840a562ef234706dfcbac161d6cb2d9203c2266d4af88b4dda6039",
+            ),
+            (
+                "01JGFJJZ000000000000000002",
+                &json!({"locator": "/acme::plans::speaker", "thread": 1}),
+                "da770ecf3919cdf88b08ab16386423220d2f296ea80e24e5a08408025d8f01ca",
+            ),
+        ] {
+            let id: EventId = id.parse()?;
+            let request = asked_again("trips", origin.clone()).with_id(id.clone());
+            w.say("alice", request).await?;
+            let key = format!("append-receipt:trips:{id}");
+            let stored = w.log.inner.registry_value(&key).await?.unwrap();
+            assert_eq!(stored["v1"], json!(digest));
+        }
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_answer_on_a_private_committee_goes_to_no_child() {
+    on_both(async |mut w| {
+        let root = asked(&w).await?;
+        let again = asked_again("plans", origin(&root).value());
+        let again = w.say("alice", again).await?;
+        close_to_others(&w, "plans").await?;
+        let answer = event(Kind::Answer, person("alice"), "secret").in_thread(again.seq);
+        w.say("alice", answer).await?;
+        w.restart().await?;
+        // The start looks for answers to send back. This one comes after it.
+        let more = event(Kind::Answer, person("alice"), "secret too").in_thread(again.seq);
+        w.say("alice", more).await?;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let stored = w.stored("plans").await;
+        let to_child = |e: &&Event| e.to.contains(&office("north", "ledger"));
+        assert_eq!(stored.iter().find(to_child), None);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_private_committee_does_not_stand_for_one_of_another_senate() {
+    on_both(async |w| {
+        asked(&w).await?;
+        let open = NewEvent::new(at("ledger"), Kind::Note, person("alice"), "hello");
+        w.say("alice", open).await?;
+        close_to_others(&w, "ledger").await?;
+        let asks = |locator: &str| {
+            event(Kind::Question, office("north", "ledger"), "may we?")
+                .to(person("scout"))
+                .with_meta(meta::ORIGIN, json!({"locator": locator, "thread": 1}))
+        };
+        for below in ["senator::codex", "west::x::speaker"] {
+            w.say("bob", asks(&format!("/acme/north::ledger::{below}")))
+                .await?;
+        }
+        for here in ["/acme::ledger::speaker", "ledger::speaker"] {
+            let error = w.append("bob", asks(here)).await.unwrap_err();
+            assert_eq!(error.status(), 403, "{here}: {error:?}");
+        }
+        Ok(())
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_private_committee_answers_as_if_it_did_not_exist() {
     on_both(async |w| {
@@ -636,13 +901,14 @@ impl LogStore for Watched {
         self.inner.close().await
     }
     async fn append(&self, event: NewEvent) -> Stored<Appended> {
-        self.inner.append(event).await
+        self.inner.append(self.as_stored(event)?).await
     }
     async fn append_bound(
         &self,
         event: NewEvent,
         bindings: &[(String, Value)],
     ) -> Stored<Option<Appended>> {
+        let event = self.as_stored(event)?;
         self.inner.append_bound(event, bindings).await
     }
     async fn put_registry(&self, key: &str, value: Option<Value>) -> Stored<()> {

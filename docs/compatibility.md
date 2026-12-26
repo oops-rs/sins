@@ -321,6 +321,29 @@ needed.
   `Admin::save_checkpoint`. Releases up to 0.7.1 leave them as they are, but
   refuse to read or write them.
 
+### Origins from a child Senate
+
+`meta.origin` names who wrote the message that was sent on. If that was the
+office of a child Senate, versions up to 0.8.0 stored a name that they could not
+read, and took the message for one without an origin:
+
+```json
+{"locator": "/acme::plans::north::ledger::speaker", "thread": 3}
+```
+
+Later versions read it, and store the office in a field of its own:
+
+```json
+{"locator": "/acme::plans::speaker", "thread": 3, "child": "north::ledger::speaker"}
+```
+
+- Versions up to 0.8.0 ignore `child`. They take the question for one that the
+  Speaker's office asked in that thread, and address the answer to that office.
+- A request with one form is a retry of the same request with the other, so a
+  retry can come after an upgrade. An older version that gets a retry of a
+  message stored by a later one refuses it with 409.
+- Every other origin is stored as before.
+
 ### Older authorizations
 
 Earlier versions issued child budgets on a person's approval, execution proxies

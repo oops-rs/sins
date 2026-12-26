@@ -3212,6 +3212,10 @@ impl AppendReceipt {
         use sha2::{Digest, Sha256};
         let mut input =
             serde_json::to_value((principal, request)).map_err(|e| HubError::Other(Box::new(e)))?;
+        // One digest for both forms of an origin: a retry can come after an upgrade.
+        if let Some(older) = Origin::of_new(request).and_then(|o| o.older_value()) {
+            input[1]["meta"][meta::ORIGIN] = older;
+        }
         // Also stable if a downstream consumer enables serde_json/preserve_order.
         input.sort_all_objects();
         let bytes = serde_json::to_vec(&input).map_err(|e| HubError::Other(Box::new(e)))?;
@@ -3332,6 +3336,14 @@ impl AppendReceipt {
             && let Some(pin) = stored.meta.get(meta::CHAIR_DISCUSSION)
         {
             *marker = pin.clone();
+        }
+        // An origin with a child's office has two forms.
+        if let Some(origin) = Origin::of_new(&expected)
+            && origin.older_value().is_some()
+            && Origin::of(stored).as_ref() == Some(&origin)
+            && let Some(form) = stored.meta.get(meta::ORIGIN)
+        {
+            expected.meta.insert(meta::ORIGIN.into(), form.clone());
         }
         expected.into_event(stored.seq, stored.ts) == *stored
     }

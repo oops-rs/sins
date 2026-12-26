@@ -141,7 +141,9 @@ pub(in crate::engine) async fn append_inner(
     reject_server_provenance(&event, sender == Sender::Speaker || as_secretary)?;
     routing::reject_office_keys(&event, sender)?;
     // Only now: a sender that may name no origin learns nothing about it.
+    // A committee of another Senate may have the name of one here.
     if let Some(origin) = crate::Origin::of_new(&event)
+        && (origin.locator.senate()).is_none_or(|s| state.hub.senate_path().ends_with(s))
         && let Some(origin_committee) = origin.locator.committee()
         && origin_committee != &committee
     {
