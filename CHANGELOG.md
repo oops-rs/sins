@@ -1,14 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.8.1 (2026-12-26)
 
-### Fixed
+Fixes for questions that come from a child Senate. No public item changes since 0.8.0, and no migration is needed. The stored origin of such a question names the child's office in a new field, `child`, which 0.8.0 and earlier ignore: see [compatibility](docs/compatibility.md#origins-from-a-child-senate). Everything else is stored as before.
 
 - Sending on a question that a child Senate's office asked no longer answers 409 `forward id already names a different event` after the forward was stored. The receipt in the thread was missing too. Repeat the call with the same ID to complete such a forward from an earlier version. A new ID sends the question a second time.
 - An answer to such a question, when the Speaker's office sent it on, goes back to the child that asked. One that an earlier version stored and did not send back follows at the next start, under the rules for every late answer: not if the question was answered or archived since, or if one of the two committees is private.
 - A child's question that names where it came from is no longer refused with 403 because a private committee here has the name of the one below.
-
-`Origin` keeps the child's office in a new field, `child`. See [compatibility](docs/compatibility.md#origins-from-a-child-senate).
 
 ## 0.8.0 (2026-12-26)
 
