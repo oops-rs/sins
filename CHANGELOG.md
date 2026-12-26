@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Sending on a question that a child Senate's office asked no longer answers 409 `forward id already names a different event` after the forward was stored. The receipt in the thread was missing too. Repeat the call with the same ID to complete such a forward from an earlier version. A new ID sends the question a second time.
+- An answer to such a question, when the Speaker's office sent it on, goes back to the child that asked. One that an earlier version stored and did not send back follows at the next start, under the rules for every late answer: not if the question was answered or archived since, or if one of the two committees is private.
+- A child's question that names where it came from is no longer refused with 403 because a private committee here has the name of the one below.
+
+`Origin` keeps the child's office in a new field, `child`. See [compatibility](docs/compatibility.md#origins-from-a-child-senate).
+
 ## 0.8.0 (2026-12-26)
 
 Security and reliability fixes. The changes were reviewed for who may do what, what happens when a store or a committee does not answer, and what a retry or a restart leaves behind.

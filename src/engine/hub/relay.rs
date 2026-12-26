@@ -125,7 +125,8 @@ impl ServerHub {
             return Ok(());
         };
         // What is said in private stays there, and nothing comes in from outside.
-        if committee != asked_on
+        // The office of a child is outside also where it asked.
+        if (committee != asked_on || origin.locator.address().as_child().is_some())
             && (self.is_committee_private(committee).await?
                 || self.is_committee_private(asked_on).await?)
         {

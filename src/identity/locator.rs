@@ -223,10 +223,77 @@ impl Locator {
 /// Where a message started, when that is not where it is stored
 /// ([`meta::ORIGIN`](crate::meta::ORIGIN)): the seat that wrote it, as a
 /// complete qualified name, and the root of its thread there.
+///
+/// A child Senate's office that wrote in the log of the Senate above is not a
+/// [`Locator`] that can be parsed: it is written as the Speaker of that
+/// committee, with the office in `child`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "StoredOrigin", into = "StoredOrigin")]
 pub struct Origin {
     pub locator: Locator,
     pub thread: crate::ids::Seq,
+}
+
+/// [`Origin`] as it is stored and sent. Versions up to 0.8.0 ignore `child`.
+#[derive(Serialize, Deserialize)]
+struct StoredOrigin {
+    locator: String,
+    thread: crate::ids::Seq,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    child: Option<Address>,
+}
+
+impl From<Origin> for StoredOrigin {
+    fn from(origin: Origin) -> Self {
+        let Origin {
+            mut locator,
+            thread,
+        } = origin;
+        let child = locator.address.as_child().is_some();
+        let child = child.then(|| std::mem::replace(&mut locator.address, Address::Speaker));
+        Self {
+            locator: locator.to_string(),
+            thread,
+            child,
+        }
+    }
+}
+
+impl TryFrom<StoredOrigin> for Origin {
+    type Error = LocatorParseError;
+    fn try_from(stored: StoredOrigin) -> Result<Self, Self::Error> {
+        let StoredOrigin {
+            locator: name,
+            thread,
+            child,
+        } = stored;
+        let (locator, child) = match (name.parse::<Locator>(), child) {
+            (Ok(locator), child) => (locator, child),
+            // Versions up to 0.8.0 wrote the office into the name itself.
+            (Err(error), None) => {
+                let (writer, child) = name
+                    .rmatch_indices(SEPARATOR)
+                    .nth(2)
+                    .map(|(end, _)| (&name[..end], &name[end + SEPARATOR.len()..]))
+                    .ok_or_else(|| error.clone())?;
+                let speaker = format!("{writer}{SEPARATOR}{}", Address::Speaker);
+                let locator = speaker.parse().map_err(|_| error)?;
+                (locator, Some(child.parse()?))
+            }
+            (Err(error), Some(_)) => return Err(error),
+        };
+        let locator = match child {
+            None => locator,
+            Some(child) if child.as_child().is_some() && locator.address == Address::Speaker => {
+                Locator {
+                    address: child,
+                    ..locator
+                }
+            }
+            Some(_) => return Err(LocatorParseError::NoAddress(name)),
+        };
+        Ok(Self { locator, thread })
+    }
 }
 
 impl Origin {
@@ -236,6 +303,16 @@ impl Origin {
 
     pub fn value(&self) -> serde_json::Value {
         serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
+    }
+
+    /// The origin of a child's thread as versions up to 0.8.0 wrote it. What
+    /// they stored, and the digests of their requests, have it in this form.
+    #[cfg(any(feature = "memory", test))]
+    pub(crate) fn older_value(&self) -> Option<serde_json::Value> {
+        self.locator
+            .address
+            .as_child()
+            .map(|_| serde_json::json!({"locator": self.locator, "thread": self.thread}))
     }
 
     /// [`Origin::of`] for an event not stored yet.
@@ -467,6 +544,72 @@ mod tests {
             Locator::from(Address::Speaker),
             Locator::here(Address::Speaker)
         );
+    }
+
+    #[test]
+    fn an_origin_keeps_the_office_of_a_child() {
+        let read = |value| serde_json::from_value::<Origin>(value);
+        let origin = |locator| Origin {
+            locator,
+            thread: crate::Seq(3),
+        };
+        let child: Address = "north::ledger::speaker".parse().unwrap();
+        let plans = CommitteeId::new("plans").unwrap();
+        for (senate, prefix) in [("/acme", "/acme::"), ("acme/west", "acme/west::"), ("", "")] {
+            let locator = Locator {
+                senate: (!senate.is_empty()).then(|| senate.parse().unwrap()),
+                committee: Some(plans.clone()),
+                address: child.clone(),
+            };
+            let origin = origin(locator);
+            let stored = serde_json::json!({
+                "locator": format!("{prefix}plans::speaker"),
+                "thread": 3,
+                "child": "north::ledger::speaker",
+            });
+            assert_eq!(origin.value(), stored);
+            assert_eq!(read(stored).unwrap(), origin);
+            let older = format!("{prefix}plans::north::ledger::speaker");
+            let older = serde_json::json!({"locator": older, "thread": 3});
+            assert_eq!(origin.older_value().as_ref(), Some(&older));
+            assert_eq!(read(older).unwrap(), origin);
+        }
+        // Every other name is stored as before.
+        for name in [
+            "acme::plans::speaker",
+            "/acme::plans::senator::codex",
+            "acme::plans::guest::web/a::b",
+            "north::ledger::speaker",
+        ] {
+            let stored = serde_json::json!({"locator": name, "thread": 3});
+            let origin = origin(loc(name));
+            assert_eq!(origin.value(), stored);
+            assert_eq!(origin.older_value(), None);
+            assert_eq!(read(stored).unwrap(), origin);
+        }
+        for (name, child) in [
+            ("acme::plans::senator::codex", "north::ledger::speaker"),
+            ("acme::plans::speaker", "speaker"),
+            ("acme::plans::speaker", "north"),
+            (
+                "acme::plans::north::ledger::speaker",
+                "north::ledger::speaker",
+            ),
+        ] {
+            let stored = serde_json::json!({"locator": name, "thread": 3, "child": child});
+            assert!(read(stored).is_err(), "{name} {child}");
+        }
+        for name in [
+            "",
+            "codex",
+            "a::b::c::d::north::ledger::speaker",
+            "a::b::c::senator::codex",
+            "speaker::north::ledger::speaker",
+            "/acme::north::ledger::speaker",
+        ] {
+            let stored = serde_json::json!({"locator": name, "thread": 3});
+            assert!(read(stored).is_err(), "{name}");
+        }
     }
 
     #[test]
