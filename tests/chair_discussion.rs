@@ -699,11 +699,12 @@ async fn a_retry_keeps_its_first_answer() {
             for (side, other) in [(&here, &there), (&there, &here)] {
                 // Stored here only, as earlier versions did.
                 let next = w.events(side.committee()).await.last().unwrap().seq.0 + 4;
+                let mut kept = Vec::new();
                 for earlier in [
                     side.reply(Kind::Answer, "early").with_meta("x", 1.into()),
                     side.reply(Kind::Answer, "early")
                         .with_meta(meta::SEEN, "lots".into()),
-                    // The thread has reached what it named in the meantime.
+                    // The thread reaches what it named with the next one.
                     side.reply(Kind::Answer, "early")
                         .with_meta(meta::SEEN, next.into()),
                     side.by_secretary("early")
@@ -712,7 +713,8 @@ async fn a_retry_keeps_its_first_answer() {
                     let stored = w.admin.append(earlier.clone()).await?.event;
                     let before = w.all().await;
                     let again = w.send_as("alice", earlier.clone()).await?;
-                    assert_eq!(again, (stored, true));
+                    assert_eq!(again, (stored.clone(), true));
+                    kept.push((earlier.clone(), stored));
                     let mut changed = earlier;
                     changed.body = "other words".into();
                     assert_eq!(w.send(changed.clone()).await.unwrap_err().status(), 409);
@@ -720,6 +722,14 @@ async fn a_retry_keeps_its_first_answer() {
                     assert_eq!(w.send(changed).await.unwrap_err().status(), 409);
                     assert_eq!(w.all().await, before);
                 }
+                // Also the one that would be delivered by now.
+                let reached = w.log.get(&side.root.committee, Seq(next)).await?;
+                assert_eq!(reached.unwrap().thread, Some(side.root.seq));
+                let before = w.all().await;
+                for (earlier, stored) in kept {
+                    assert_eq!(w.send_as("alice", earlier).await?, (stored, true));
+                }
+                assert_eq!(w.all().await, before);
                 // One that was delivered.
                 let reply = side.reply(Kind::Answer, "delivered");
                 let receipt = w.delivered(reply.clone(), other).await;
