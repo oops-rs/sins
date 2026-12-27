@@ -159,7 +159,8 @@ fn child_named(state: &Context, path: &SenatePath, locator: &Locator) -> Option<
 /// A message carrying [`meta::INTENDED`] (a qualified name, as a tool
 /// writes it) is meant for a seat outside the committee it is written on.
 ///
-/// - Here, on this committee: addressed to it.
+/// - Here, on this committee: addressed to it. A participant's reply in a
+///   discussion between two chairs is refused instead: it would stay here.
 /// - Here, on another committee: a person's message (and the Speaker's
 ///   office's, or a child's) is delivered there directly, a new root
 ///   addressed to it; any other sender's (an agent's, a team's or a
@@ -261,7 +262,8 @@ pub(crate) async fn append_intended(
             if committee == event.committee {
                 event.to = vec![address];
                 set_intended(&mut event, &locator);
-                Ok(event)
+                // A reply to another committee's chair must not end here.
+                return append_routed(state, roster, sender, event).await;
             } else {
                 state
                     .check_cross_committee_privacy(&event.committee, &committee)
@@ -338,9 +340,10 @@ pub(crate) async fn append_intended(
     append_local(state, roster, event).await
 }
 
-/// Append a message that names no [`meta::INTENDED`] seat: to its own
-/// committee, and for a reply in a discussion between two chairs also to the
-/// other one's.
+/// Append a message that is meant for no seat elsewhere: to its own
+/// committee, and for a participant's reply in a discussion between two chairs
+/// also to the other one's. Such a reply is refused if it cannot go there
+/// ([`chair_discussion::reply_peer`]).
 pub(crate) async fn append_routed(
     state: &Context,
     roster: &Roster,

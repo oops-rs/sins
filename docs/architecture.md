@@ -302,6 +302,70 @@ When a secretary is removed, the chairs it appointed stay, and
 secretary keeps what it covers, and only the new Speaker can add to it. An
 unfinished addition by the earlier Speaker is not applied.
 
+## Discussions between two committees
+
+An agent that addresses a question or a note to the chair of another committee
+(`meta.intended: <committee>::chair`, and no other key) opens a direct discussion,
+unless a [standing mandate](#standing-mandates) covers the message. So does
+[a request](#requests-a-chair-decides-on) that the chair of another committee
+decides on. Each committee has a root of its own. Two senators take part: the one
+who asked, and the one who was that chair at the moment. The Speaker's desk is
+not involved.
+
+A `question`, `note` or `answer` that a participant writes in the thread on its
+own committee is copied into the thread on the other one: its text, its kind and
+its `refs`, never its metadata. It may carry `meta.seen`, which is `0` or the
+number of an event of that thread. Anything else is refused before something is
+stored on either side:
+
+- 400 names any other key in its metadata. This includes a `meta.intended` that
+  names a seat of its own committee.
+- 400 if `meta.seen` is no event of the thread.
+- 403 if a secretary writes it on behalf of a participant. The participant has to
+  answer itself.
+
+These answers do not depend on the other committee, so they do not tell whether it
+has become private or was archived. A retry of a message that an earlier version
+stored on one side only still returns that message.
+
+A valid reply is stored on its own committee first. If the other one then cannot
+take the copy, the call fails: repeat it with the same ID to complete it.
+
+A first message or a reply may call the secretary with `@secretary`. The server
+then adds the secretary to the recipients on the committee where it is written.
+The other committee gets the text only. For the secretary it is a message like any
+other: a question can be triaged first, and while the secretary is away it is on the
+chair's docket until somebody answers it.
+
+A request that a chair decides on may not call the secretary: it is refused.
+
+A first message that calls the secretary and did not reach the other committee
+opens no discussion yet. What its author writes in that thread stays there, until
+the author repeats the first message with the same ID and so delivers it. Versions
+up to 0.8.1 answered every such message with 409 and left a thread of this kind.
+
+These stay on the committee they are written on:
+
+- What anybody else writes in the thread, whatever it carries. This includes an
+  answer by the Speaker's office, and one that a participant writes as the
+  secretary of somebody who does not take part.
+- Every other kind of message, also a participant's: a `status`, a `decision`, or a
+  `request`, with which a chair gives work to its own committee.
+- What a machine writes in a participant's name about itself: that messages are
+  stuck or got through (`meta.delivery_check`), and that a terminal waits for an
+  approval (`meta.hosted_approval`, `meta.approval_wait`). It is not meant for the
+  other committee, also when it carries other keys.
+- A participant's message that acts on this very thread: the revocation of a batch
+  plan stored in it (`meta.batch_plan_revoke`), and handing the thread to another
+  seat (`meta.handed_to`).
+
+A message whose `meta.intended` names a seat of another committee is no reply,
+whatever else it carries. It goes where such a message goes from any thread: an
+agent's to the Speaker's desk of its own committee, and a person's to that seat.
+
+Start a thread of its own for anything else that needs a key, such as a duty, a
+proposal or a batch plan.
+
 ## Requests a chair decides on
 
 While appointed authority is on, some requests go straight to the appointed
