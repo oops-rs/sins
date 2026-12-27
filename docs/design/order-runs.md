@@ -82,7 +82,7 @@ Added after 0.7.1. A worktree run goes out twice: the dispatch is stored, and la
 
 #### Run-Now over a held run
 
-Added after 0.8.1. A person's Run-Now ends the run that a pause holds back, and starts the person's own.
+Added in 0.9.0. A person's Run-Now ends the run that a pause holds back, and starts the person's own.
 
 - **Which run is held** is one rule, `OrderEngine::held`, which `claim` and Run-Now share: the order is paused, the run is a worktree run that no machine has claimed, and its dispatch names no person who started it. Everything else still gets 409: a claimed run, a person's own Run-Now (also one from before the pause, so repeating a call whose reply was lost starts no second run), a run of an active order that only waits for its machine, and an advisory run.
 - **If the dispatch cannot be read**, `claim` passes the run over. Run-Now fails with that error and changes nothing. If the log was read and holds no dispatch at that seq, nothing names a person, so the pause holds the run back and Run-Now replaces it.
@@ -133,7 +133,7 @@ Registry writes of the order's state, counted by `what_each_change_writes`.
 | A look with nothing to do, or at a run in flight | 0 | 0 |
 | Dispatch (tick, delivery, Run-Now) | 1 | 2 |
 | Completion with a note, with or without a follow-up | 1 | 2 |
-| Run-Now over a held run (since 0.8.1) | none | 2 |
+| Run-Now over a held run (since 0.9.0) | none | 2 |
 | Completion without a note, a delivery that waits, claim, dismiss | 1 | 1 |
 
 A change that could start a run also asks the committee's writer whether it is archived, which reads nothing from the store. Since the id of a scheduled run follows from its tick, a due tick costs one read by id (`LogStore::get_by_id`), and one more for each event that took such an id. A tick that is due on an archived committee asks every 15 seconds and writes nothing.
@@ -194,7 +194,7 @@ In [`tests/secretary/order_runs.rs`](../../tests/secretary/order_runs.rs), each 
 | `a_report_on_an_archived_committee_ends_its_run` | fails: 400 after the note is written | passes |
 | `a_run_that_never_reached_an_archived_committee_is_dropped`, `…_the_log_of_a_stopped_order_is_dropped`, `a_decided_run_now_goes_out_on_a_paused_order_only`, `a_decided_completion_note_is_written_for_a_stopped_order`, `a_decided_run_is_dispatched_whatever_the_next_caller_may_do`, `a_run_its_caller_left_in_the_queue_…` | fail, for want of a staged entry: they test the new state, not an old fault | pass |
 | `what_each_change_writes` | fails: it pins the new cost | passes |
-| `a_refused_run_now_leaves_the_held_run`, `a_decided_replacement_ends_the_held_run_whatever_becomes_of_the_other` (after 0.8.1) | fail: Run-Now over a held run answers 409 | pass |
+| `a_refused_run_now_leaves_the_held_run`, `a_decided_replacement_ends_the_held_run_whatever_becomes_of_the_other` (since 0.9.0) | fail: Run-Now over a held run answers 409 | pass |
 | `a_tick_dropped_for_a_pause_runs_once_on_resume`, `a_tick_due_on_an_archived_committee_waits_and_stores_nothing`, `a_lapsed_bearer_starts_no_run`, `a_tick_missed_while_paused_runs_once_on_resume`, `a_restart_looks_at_the_orders_without_being_asked`, `a_second_report_of_a_run_is_a_conflict`, `a_settled_entry_is_what_0_6_2_stores` | pass | pass: guards for what must stay |
 | `a_claim_with_a_lost_reply_can_be_made_again` (ignored, decision 3) | fails | fails |
 | `a_dispatch_that_lands_after_its_writer_died_is_held` (ignored, limit 8) | fails | fails |
