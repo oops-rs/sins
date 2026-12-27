@@ -63,17 +63,10 @@ pub(in crate::engine) async fn append_inner(
             event.committee
         )));
     }
-    // Also for a committee that this event would create. Only a service may
-    // still begin one outside its list.
-    let roster = state.hub.roster_now();
-    let is_service = roster
-        .principal(&person.0)
-        .is_some_and(|p| p.kind == crate::PrincipalKind::Service);
-    if !is_service || state.hub.committee_exists(&committee).await? {
-        state
-            .require_committee_access(person, &committee, caller)
-            .await?;
-    }
+    // Also for a committee that this event would create.
+    state
+        .require_committee_access(person, &committee, caller)
+        .await?;
     if let Some(src) = caller
         && src != &committee
     {
