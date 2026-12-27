@@ -17,7 +17,7 @@ use sins::{
     ThreadSummary, WaitsOn,
     api::{AppendResponse, Heartbeat, RegisterChild, SetCommitteeVisibility, ThreadOperation},
     engine::{
-        ApiFailure, Server, ServerConfig, TokenConfig,
+        ApiFailure, Server, ServerBuilder, ServerConfig, TokenConfig,
         host::{self, ops::roles, procedure::invoke},
         procedure::{AppendEvent, ReadThreads, SetVisibility},
     },
@@ -135,25 +135,33 @@ struct World {
     _dir: tempfile::TempDir,
 }
 
+fn people() -> Vec<Principal> {
+    vec![
+        Principal::new(name("alice")),
+        Principal::new(name("bob")),
+        Principal::new(name("carol")),
+        Principal::new(name("dave")).with_committees([at("trips")]),
+    ]
+}
+
 /// Alice is the Speaker of `acme` and owns the agent `scout`. Bob and carol
 /// run child Senates. Dave may not use `plans`.
-async fn launch(log: Arc<dyn LogStore>) -> Result<Host> {
+fn server(log: Arc<dyn LogStore>) -> ServerBuilder {
     let roster = RosterConfig {
-        principals: vec![
-            Principal::new(name("alice")),
-            Principal::new(name("bob")),
-            Principal::new(name("carol")),
-            Principal::new(name("dave")).with_committees([at("trips")]),
-        ],
-        agents: vec![SeatedAgent::new("scout".parse()?, name("alice"))],
-        speaker: Some("senator::alice".parse()?),
+        principals: people(),
+        agents: vec![SeatedAgent::new("scout".parse().unwrap(), name("alice"))],
+        speaker: Some("senator::alice".parse().unwrap()),
         ..Default::default()
     };
     let tokens = vec![TokenConfig::with_token(name("alice"), "test-only")];
     let mut config = ServerConfig::new(roster, tokens);
     config.name = Some(name("acme"));
+    Server::builder(config, log)
+}
+
+async fn launch(log: Arc<dyn LogStore>) -> Result<Host> {
     let launched = host::launch(
-        Server::builder(config, log),
+        server(log),
         Some(name("alice")),
         ["bob", "carol"].map(name).into(),
         |_| Ok(()),
@@ -204,6 +212,23 @@ impl World {
         self.host.take().unwrap().runtime.shutdown().await?;
         self.host = Some(launch(self.log.clone()).await?);
         Ok(())
+    }
+
+    /// Starts again, with the handle that only a trusted host has.
+    #[cfg(feature = "assembly")]
+    async fn assembled(&mut self) -> Result<Arc<sins::Admin>> {
+        self.host.take().unwrap().runtime.shutdown().await?;
+        let launched = sins::engine::assembly::launch(
+            server(self.log.clone()),
+            sins::Administration::ServicesAndGovernance,
+            Some(name("alice")),
+            ["bob", "carol"].map(name).into(),
+            |_| Ok(()),
+            async { Ok(()) },
+        );
+        let (host, admin) = Box::pin(launched).await?;
+        self.host = Some(host);
+        Ok(admin)
     }
 
     async fn register(&self, who: &str, child: &str) -> Reply<()> {
@@ -1075,6 +1100,35 @@ async fn an_office_that_was_asked_later_leaves_what_awaits_acceptance() {
             let owner = person("alice");
             assert_eq!(task.waits(), Some(WaitsOn::Acceptance { owner }));
         }
+        Ok(())
+    })
+    .await;
+}
+
+/// Whom it may name can change after it was stored. A retry is still that
+/// event, and another one under its ID is not.
+#[cfg(feature = "assembly")]
+#[tokio::test]
+async fn a_stored_question_gets_its_answer_when_the_person_lost_access() {
+    on_both(async |mut w| {
+        let admin = w.assembled().await?;
+        let plans = office("north", "plans");
+        let root = w.opened(Kind::Question, person("scout")).await?;
+        w.put_to(root, &plans).await?;
+        let asks = waits_on(&plans, root, "carol");
+        let first = w.append("bob", asks.clone()).await?;
+        let mut fewer = people();
+        fewer[2] = Principal::new(name("carol")).with_committees([at("trips")]);
+        admin.set_principals(fewer).await?;
+
+        let again = w.append("bob", asks.clone()).await?;
+        assert!(again.duplicate);
+        assert_eq!(again.event, first.event);
+        let other = waits_on(&plans, root, "alice").with_id(asks.id);
+        assert_eq!(w.append("bob", other).await.unwrap_err().status(), 409);
+        let more = waits_on(&plans, root, "carol");
+        w.turned_down("bob", more, 403, "carol is none of them")
+            .await;
         Ok(())
     })
     .await;

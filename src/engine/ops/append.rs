@@ -1427,6 +1427,12 @@ async fn check_child_status(
     payload: &StatusPayload,
 ) -> Result<(), ApiFailure> {
     if !root.to.contains(&event.from) {
+        // A retry of what is stored gets its first answer from the writer,
+        // also when it may no longer name that person.
+        let stored = state.hub.get_by_id(&event.committee, &event.id).await?;
+        if stored.is_some() {
+            return Ok(());
+        }
         // Boxed: every append would carry its size otherwise.
         Box::pin(check_late_child_status(state, event, root, senate, payload)).await?;
     }
@@ -1483,11 +1489,6 @@ async fn check_late_child_status(
     senate: &Name,
     payload: &StatusPayload,
 ) -> Result<(), ApiFailure> {
-    // A retry of what is stored gets its first answer from the writer.
-    let stored = state.hub.get_by_id(&event.committee, &event.id).await?;
-    if stored.is_some() {
-        return Ok(());
-    }
     let speaker_of = |senate: &Name| state.hub.child(senate).map(|child| child.speaker);
     let own = |address: &Address| {
         address
