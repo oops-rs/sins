@@ -21,7 +21,7 @@ VERSIONS = dict(RELEASES.values())
 FIRST = "0.6.0"  # The first release with appointments.
 
 
-def build(out: Path, version: str | None) -> Path:
+def build(out: Path, version: str | None, fetch: bool) -> Path:
     """Build the probe against one release, or against this checkout."""
     out.mkdir()
     source = f'version = "={version}"' if version else f"path = {json.dumps(str(ROOT))}"
@@ -33,6 +33,8 @@ def build(out: Path, version: str | None) -> Path:
     shutil.copyfile(HERE / "probe.rs", out / "probe.rs")
     # The checkout's lock pins every dependency. Only SINS itself is replaced.
     shutil.copyfile(ROOT / "Cargo.lock", out / "Cargo.lock")
+    if fetch:
+        subprocess.run(["cargo", "fetch", "--quiet"], cwd=out, check=True)
     features = [] if since(version, FIRST) else ["--features", "old"]
     subprocess.run(["cargo", "build", "--offline", "--quiet", "--target-dir", out / "target",
                     *features], cwd=out, check=True)
@@ -77,9 +79,9 @@ def check(name: str, act: str, seen: tuple[dict, dict], want: tuple[dict, dict])
         raise RuntimeError("history was lost")
 
 
-def main(out: Path):
+def main(out: Path, fetch: bool):
     with ThreadPoolExecutor(3) as pool:
-        jobs = {v: pool.submit(build, out / f"build-{v or 'checkout'}", v)
+        jobs = {v: pool.submit(build, out / f"build-{v or 'checkout'}", v, fetch)
                 for v in (*VERSIONS, None)}
         binaries = {v: job.result() for v, job in jobs.items()}
     seeds = {v: out / f"seed-{v or 'checkout'}" for v in binaries if since(v, FIRST)}
@@ -111,6 +113,8 @@ def main(out: Path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="new directory for the builds and logs")
-    output = parser.parse_args().output.resolve()
+    parser.add_argument("--fetch", action="store_true", help="fetch published dependencies before building")
+    args = parser.parse_args()
+    output = args.output.resolve()
     output.mkdir()
-    main(output)
+    main(output, args.fetch)
