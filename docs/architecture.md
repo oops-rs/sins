@@ -308,15 +308,15 @@ An agent that addresses a question or a note to the chair of another committee
 (`meta.intended: <committee>::chair`, and no other key) opens a direct discussion,
 unless a [standing mandate](#standing-mandates) covers the message. So does
 [a request](#requests-a-chair-decides-on) that the chair of another committee
-decides on. Each committee has a root of its own. Two senators take part: the one who asked, and the one the
-request was put to or who was chair at that moment. The Speaker's desk is not
-involved.
+decides on. Each committee has a root of its own. Two senators take part: the one
+who asked, and the one who was that chair at the moment. The Speaker's desk is
+not involved.
 
 A `question`, `note` or `answer` that a participant writes in the thread on its
 own committee is copied into the thread on the other one: its text, its kind and
 its `refs`, never its metadata. It may carry `meta.seen`, which is `0` or the
-number of an event of that thread. If it cannot be copied, it is refused, and
-nothing is stored on either side:
+number of an event of that thread. Anything else is refused before something is
+stored on either side:
 
 - 400 names any other key in its metadata. This includes a `meta.intended` that
   names a seat of its own committee.
@@ -327,6 +327,9 @@ nothing is stored on either side:
 These answers do not depend on the other committee, so they do not tell whether it
 has become private or was archived. A retry of a message that an earlier version
 stored on one side only still returns that message.
+
+A valid reply is stored on its own committee first. If the other one then cannot
+take the copy, the call fails: repeat it with the same ID to complete it.
 
 These stay on the committee they are written on:
 
