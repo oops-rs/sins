@@ -234,7 +234,10 @@ pub(crate) fn pinned_chair(root: &Event) -> Option<Locator> {
 
 /// What a participant's message in a discussion carries to stay on its own
 /// committee, whatever else it carries. It is stored there like any other
-/// message, and nothing of it reaches the other side.
+/// message, and nothing of it reaches the other side. A [`meta::INTENDED`] that
+/// names a seat of another committee does not move it there: a person's stays in
+/// the thread ([`is_local_notice`]), an agent's is put to the Speaker's desk on
+/// its own committee.
 ///
 /// A machine writes the first three in the name of the seat it runs: that a
 /// message is stuck there or got through, and that a terminal waits for an
@@ -258,6 +261,8 @@ pub(crate) struct ReplyPeer {
     pub(crate) committee: CommitteeId,
     recipient: Address,
     thread: PeerThread,
+    /// Who takes part on this side.
+    who: Address,
 }
 
 enum PeerThread {
@@ -269,32 +274,62 @@ enum PeerThread {
 
 /// Who takes part besides `who`. `None` when `who` does not take part, or when
 /// the root does not say where the other side is.
-fn peer_of(root: Event, who: &Address) -> Option<ReplyPeer> {
+fn peer_of(root: &Event, who: &Address) -> Option<ReplyPeer> {
     if &root.from == who {
-        let pinned = pinned_chair(&root)?;
+        let pinned = pinned_chair(root)?;
         return Some(ReplyPeer {
             committee: pinned.committee()?.clone(),
             recipient: pinned.address().clone(),
-            thread: PeerThread::CopyOf(Box::new(root)),
+            thread: PeerThread::CopyOf(Box::new(root.clone())),
+            who: who.clone(),
         });
     }
     if root.from != Address::Committee || root.to.as_slice() != std::slice::from_ref(who) {
         return None;
     }
-    let origin = Origin::of(&root)?;
+    let origin = Origin::of(root)?;
     Some(ReplyPeer {
         committee: origin.locator.committee()?.clone(),
         recipient: origin.locator.address().clone(),
         thread: PeerThread::Asked(origin.thread),
+        who: who.clone(),
     })
+}
+
+/// The other side of the discussion that `event` is written in, when somebody
+/// who takes part writes it or it is written on behalf of one.
+async fn peer(hub: &ServerHub, event: &NewEvent) -> Result<Option<ReplyPeer>, ApiFailure> {
+    let Some(thread) = event.thread else {
+        return Ok(None);
+    };
+    let root = hub.get(&event.committee, thread).await?;
+    let root = root.filter(|r| r.thread.is_none() && r.is_chair_discussion());
+    Ok(root.and_then(|root| {
+        // The append took `on_behalf_of` only from a registered secretary.
+        std::iter::once(&event.from)
+            .chain(&event.on_behalf_of)
+            .find_map(|who| peer_of(&root, who))
+    }))
+}
+
+fn stays_local(event: &NewEvent) -> bool {
+    LOCAL_KEYS.iter().any(|key| event.meta.contains_key(*key))
+}
+
+/// Whether `event` stays in its thread although it names a seat elsewhere: a
+/// participant's message in a discussion with one of [`LOCAL_KEYS`].
+pub(crate) async fn is_local_notice(hub: &ServerHub, event: &NewEvent) -> Result<bool, ApiFailure> {
+    Ok(stays_local(event) && peer(hub, event).await?.is_some())
 }
 
 /// Where a copy of `event` goes. `None` leaves it on its own committee: a
 /// numbered thread can be read and written by others, but only the two
-/// participants talk to the other committee, and a status or one of
-/// [`LOCAL_KEYS`] is not for it.
+/// participants talk to the other committee. Of theirs, one with a key of
+/// [`LOCAL_KEYS`] is not for it, nor is any other kind: a status, a decision, or
+/// a request, with which a chair gives work to its own committee.
 ///
-/// Any other question, note or answer of a participant is delivered or refused.
+/// A question, note or answer that a participant writes, or that is written on
+/// behalf of one, is otherwise delivered or refused.
 /// Stored here alone, it would look delivered to its author. Nothing is written
 /// before that is decided, and the refusals rest on this committee's log alone:
 /// they do not depend on what became of the other one.
@@ -305,24 +340,13 @@ pub(crate) async fn reply_peer(
     let Some(thread) = event.thread else {
         return Ok(None);
     };
-    if !matches!(event.kind, Kind::Question | Kind::Note | Kind::Answer)
-        || LOCAL_KEYS.iter().any(|key| event.meta.contains_key(*key))
-    {
+    if !matches!(event.kind, Kind::Question | Kind::Note | Kind::Answer) || stays_local(event) {
         return Ok(None);
     }
-    let Some(root) = hub
-        .get(&event.committee, thread)
-        .await?
-        .filter(|r| r.thread.is_none() && r.is_chair_discussion())
-    else {
+    let Some(peer) = peer(hub, event).await? else {
         return Ok(None);
     };
-    // The append took `on_behalf_of` only from a registered secretary.
-    let speaker = event.on_behalf_of.as_ref().unwrap_or(&event.from);
-    let Some(peer) = peer_of(root, speaker) else {
-        return Ok(None);
-    };
-    let refusal = refusal(hub, event, thread).await?;
+    let refusal = refusal(hub, event, thread, &peer.who).await?;
     // Earlier versions stored here what is refused now. A retry gets its first
     // answer, and other content under a stored ID is a conflict: the ordinary
     // append decides both.
@@ -334,15 +358,21 @@ pub(crate) async fn reply_peer(
     refusal.map_or(Ok(Some(peer)), Err)
 }
 
-/// Why a participant's reply in `thread` cannot be delivered.
+/// Why a reply in `thread`, in which `who` takes part, cannot be delivered.
 async fn refusal(
     hub: &ServerHub,
     event: &NewEvent,
     thread: Seq,
+    who: &Address,
 ) -> Result<Option<ApiFailure>, ApiFailure> {
-    if let Some(participant) = &event.on_behalf_of {
+    if event.on_behalf_of.is_some() {
+        let how = if &event.from == who {
+            "in its own name"
+        } else {
+            "itself"
+        };
         return Ok(Some(ApiFailure::forbidden(format!(
-            "{participant} takes part in this discussion with another committee and has to answer itself: nothing was stored"
+            "{who} takes part in this discussion with another committee and has to answer {how}: nothing was stored"
         ))));
     }
     if let Some(key) = other_key(event, meta::SEEN) {

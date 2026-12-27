@@ -14,8 +14,8 @@ use sins::{
     Locator, Name, NewEvent, Origin, Principal, RosterConfig, SeatedAgent, SenatorName, Seq,
     StatusPayload, StatusState,
     api::{
-        AppointChair, Heartbeat, SetCommitteeArchive, SetCommitteeVisibility, SetSecretaryScope,
-        ThreadOperation,
+        AppointChair, Heartbeat, SetAlias, SetCommitteeArchive, SetCommitteeVisibility,
+        SetSecretaryScope, ThreadOperation,
     },
     engine::{
         ApiFailure, Server, ServerConfig, TokenConfig, assembly,
@@ -24,7 +24,9 @@ use sins::{
             ops::roles::{appoint_chair, set_secretary_scope},
             procedure::invoke,
         },
-        procedure::{AppendEvent, SendHeartbeat, SetArchive, SetVisibility},
+        procedure::{
+            AppendEvent, AssignAlias, ReplaceSecretaries, SendHeartbeat, SetArchive, SetVisibility,
+        },
     },
     meta,
     storage::{self, LogStore},
@@ -109,6 +111,8 @@ impl World {
             ("web-lead", "alice"),
             ("worker", "alice"),
             ("next", "alice"),
+            ("codex-office", "alice"),
+            ("codex-local", "alice"),
             ("bob-agent", "bob"),
             ("carol-agent", "carol"),
         ];
@@ -353,13 +357,28 @@ impl World {
         Ok(())
     }
 
+    /// `agent` is who `@secretary` calls on `committee`, or from everywhere
+    /// when that is the office.
+    async fn call_secretary(&self, agent: &str, committee: &str) -> Result {
+        let alias = SetAlias {
+            alias: seat("secretary"),
+            initial: false,
+            committee: Some(at(committee)),
+            acted_by: None,
+        };
+        let alias = AssignAlias(seat(agent), alias);
+        let alice = self.person("alice");
+        Box::pin(invoke(&self.host.requests, &alice, None, alias)).await?;
+        Ok(())
+    }
+
     /// A root on ios whose copy never reached web.
-    async fn cut_off(&self) -> Result<Side> {
+    async fn cut_off(&self, body: &str) -> Result<Side> {
         let pinned: Locator = "web::senator::web-lead".parse()?;
         let path = self.admin.senate_path().expect("a running Senate");
         let pinned = Locator::at(path.clone(), at("web"), pinned.address().clone());
         let intended = Locator::at(path, at("web"), Address::Chair);
-        let root = say("ios", "ios-lead", "cut off")
+        let root = say("ios", "ios-lead", body)
             .with_meta(meta::INTENDED, intended.to_string().into())
             .with_meta(meta::CHAIR_DISCUSSION, pinned.to_string().into());
         let root = self.admin.append(root).await?.event;
@@ -499,6 +518,154 @@ async fn a_secretary_does_not_answer_for_a_participant() {
     .await;
 }
 
+/// It would look delivered to the participant who wrote it.
+#[tokio::test]
+async fn a_participant_does_not_answer_there_for_somebody_else() {
+    on_both(async |w: World| {
+        w.admin.set_chair(&at("lab"), seat("next")).await?;
+        for (asker, target, who) in [("ios-lead", "lab", "next"), ("next", "web", "web-lead")] {
+            for kind in [Kind::Question, Kind::Note] {
+                let mut ask = say("ios", asker, "shall we?")
+                    .with_meta(meta::INTENDED, format!("{target}::chair").into());
+                ask.kind = kind;
+                let root = w.send(ask).await?;
+                let copy = w.copy(target, &root).await.expect("delivered");
+                let here = Side { root, who: asker };
+                let there = Side { root: copy, who };
+                let (side, other) = if who == "next" {
+                    (&there, &here)
+                } else {
+                    (&here, &there)
+                };
+                for kind in REPLIES {
+                    let reply = || {
+                        let reply = side.reply(kind.clone(), "for him");
+                        reply.on_behalf_of(senator("bob"))
+                    };
+                    for reply in [reply(), reply().with_meta("x", 1.into())] {
+                        let (status, why) = w.refused(reply).await;
+                        assert_eq!(status, 403, "{why}");
+                        assert!(why.contains("senator::next takes part"), "{why}");
+                        assert!(why.contains("in its own name"), "{why}");
+                    }
+                    let notice = reply().with_meta(meta::DELIVERY_CHECK, json!({}));
+                    w.stays(notice).await;
+                    // As an earlier version stored it.
+                    let earlier = reply();
+                    let stored = w.admin.append(earlier.clone()).await?.event;
+                    assert_eq!(w.send_as("alice", earlier).await?, (stored, true));
+                    w.delivered(side.reply(kind, "itself"), other).await;
+                }
+            }
+        }
+        Ok(())
+    })
+    .await;
+}
+
+/// The server adds the secretary that the text calls to the recipients of the
+/// message. It is no less a message to the other committee.
+#[tokio::test]
+async fn a_message_that_calls_the_secretary_is_delivered_too() {
+    on_both(async |w: World| {
+        let set = serde_json::from_value(json!({"secretaries": ["codex-office"]}))?;
+        let set = ReplaceSecretaries(seat("alice"), set);
+        Box::pin(invoke(&w.host.requests, &w.person("alice"), None, set)).await?;
+        // The office's secretary, then one of each committee.
+        for local in [false, true] {
+            if local {
+                w.call_secretary("codex-local", "ios").await?;
+                w.call_secretary("codex-local", "web").await?;
+            } else {
+                w.call_secretary("codex-office", "office").await?;
+            }
+            let called = [senator(if local { "codex-local" } else { "codex-office" })];
+            for kind in [Kind::Question, Kind::Note] {
+                let mut ask = say("ios", "ios-lead", "shall we, @secretary?")
+                    .with_meta(meta::INTENDED, "web::chair".into());
+                ask.kind = kind;
+                let root = w.send(ask.clone()).await?;
+                assert_eq!(root.to, called);
+                assert!(root.is_chair_discussion(), "{root:?}");
+                let copy = w.copy("web", &root).await.expect("delivered");
+                let before = w.all().await;
+                assert_eq!(w.send_as("alice", ask).await?, (root.clone(), true));
+                assert_eq!(w.all().await, before);
+
+                let here = Side {
+                    root,
+                    who: "ios-lead",
+                };
+                let there = Side {
+                    root: copy,
+                    who: "web-lead",
+                };
+                for (side, other) in [(&here, &there), (&there, &here)] {
+                    for kind in REPLIES {
+                        let reply = side.reply(kind.clone(), "@secretary, take a note");
+                        let receipt = w.delivered(reply.clone(), other).await;
+                        assert_eq!(receipt.to, called);
+                        let before = w.all().await;
+                        assert_eq!(w.send_as("alice", reply).await?, (receipt, true));
+                        assert_eq!(w.all().await, before);
+                        // Its copy was lost: the same ID completes it.
+                        let lost = side.reply(kind.clone(), "@secretary, and this one");
+                        let peer = Locator::at(
+                            w.admin.senate_path().unwrap(),
+                            other.root.committee.clone(),
+                            senator(other.who),
+                        );
+                        let marked = lost
+                            .clone()
+                            .with_meta(meta::INTENDED, peer.to_string().into())
+                            .with_meta(meta::CHAIR_DISCUSSION, true.into());
+                        let stored = w.admin.append(marked).await?.event;
+                        assert_eq!(w.delivered(lost, other).await, stored);
+                        let keyed = side.reply(kind, "@secretary").with_meta("x", 1.into());
+                        assert_eq!(w.refused(keyed).await.0, 400);
+                    }
+                }
+            }
+            // A request to that chair may not call anybody else.
+            let ask = say("ios", "ios-lead", "do it, @secretary")
+                .with_meta(meta::INTENDED, "web::chair".into());
+            let ask = NewEvent {
+                kind: Kind::Request,
+                ..ask
+            };
+            let (_, why) = w.refused(ask).await;
+            assert!(why.contains("is put to one appointed chair"), "{why}");
+            // The first message was cut off: the next one completes it.
+            let side = w.cut_off("still there, @secretary?").await?;
+            assert_eq!(side.root.to, called);
+            w.send(side.reply(Kind::Note, "hello?")).await?;
+            let copy = w.copy("web", &side.root).await.expect("finished");
+            let last = w.events("web").await.pop().unwrap();
+            assert_eq!(
+                (last.body.as_str(), last.thread),
+                ("hello?", Some(copy.seq))
+            );
+        }
+        // Before the server reserved the mark, a client could write it on a
+        // message that the desk holds. It opens nothing.
+        let path = w.admin.senate_path().unwrap();
+        let chair = |a| Locator::at(path.clone(), at("web"), a).to_string();
+        let old = say("ios", "ios-lead", "old, @secretary")
+            .to(Address::Speaker)
+            .with_meta(meta::INTENDED, chair(Address::Chair).into())
+            .with_meta(meta::CHAIR_DISCUSSION, chair(senator("web-lead")).into());
+        let root = w.admin.append(old).await?.event;
+        assert!(!root.is_chair_discussion());
+        let old = Side {
+            root,
+            who: "ios-lead",
+        };
+        w.stays(old.reply(Kind::Note, "aside")).await;
+        Ok(())
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn what_others_say_and_a_status_stay_where_they_are() {
     on_both(async |w: World| {
@@ -535,6 +702,16 @@ async fn what_others_say_and_a_status_stay_where_they_are() {
                 );
                 if side.who == "ios-lead" {
                     w.stays(status).await;
+                }
+                let more = side.reply(Kind::Request, "do it").to(senator("worker"));
+                let keyed = more.clone().with_id(EventId::new());
+                for more in [more, keyed.with_meta("x", 1.into())] {
+                    let before = w.all().await;
+                    assert!(!w.send(more).await?.is_chair_discussion());
+                    for (before, now) in before.iter().zip(w.all().await) {
+                        let here = now[0].committee == side.root.committee;
+                        assert_eq!(now.len(), before.len() + usize::from(here));
+                    }
                 }
             }
         }
@@ -612,6 +789,90 @@ async fn what_a_machine_says_of_itself_never_reaches_the_other_side() {
     .await;
 }
 
+/// A person's message goes where it names a seat, but not this one.
+#[tokio::test]
+async fn a_machine_notice_does_not_follow_the_seat_it_names() {
+    on_both(async |w: World| {
+        let path = w.admin.senate_path().unwrap();
+        let [_, lab] = w.discuss(Kind::Question, "lab").await?;
+        for key in NOTICES {
+            for kind in REPLIES {
+                for name in ["ios::chair", "ios::senator::ios-lead", "web::chair"] {
+                    let notice = || {
+                        lab.reply(kind.clone(), "the terminal of this machine waits")
+                            .to(Address::Chair)
+                            .with_meta(key, json!({"thread": lab.root.seq}))
+                            .with_meta(meta::INTENDED, name.into())
+                    };
+                    let there = name.split_once("::").unwrap().0;
+                    let sent = notice();
+                    let before = w.all().await;
+                    let stored = w.send(sent.clone()).await?;
+                    let full: Locator = name.parse()?;
+                    let full = Locator::at(path.clone(), at(there), full.address().clone());
+                    assert_eq!(
+                        (&stored.committee, stored.thread, &stored.to),
+                        (&at("lab"), Some(lab.root.seq), &sent.to)
+                    );
+                    assert_eq!(stored.meta[meta::INTENDED], full.to_string());
+                    let after = w.all().await;
+                    assert_eq!(after[..2], before[..2], "{key} {name}");
+                    assert_eq!(w.send_as("bob", sent).await?, (stored, true));
+                    assert_eq!(w.all().await, after);
+
+                    // An earlier version sent it there. A retry finds it.
+                    let earlier = notice();
+                    let mut moved = earlier.clone();
+                    moved.committee = at(there);
+                    moved.thread = None;
+                    moved = moved.with_meta(meta::INTENDED, full.to_string().into());
+                    moved.to = vec![full.address().clone()];
+                    let moved = w.admin.append(moved).await?.event;
+                    let before = w.all().await;
+                    assert_eq!(w.send_as("bob", earlier).await?, (moved, true));
+                    assert_eq!(w.all().await, before);
+                }
+            }
+        }
+        // Anything else goes there: a message that is no notice, one in
+        // another thread, and one of somebody who takes no part.
+        let words = lab.reply(Kind::Note, "words");
+        let mut elsewhere = say("lab", "bob", "elsewhere");
+        elsewhere
+            .meta
+            .insert(meta::DELIVERY_CHECK.into(), json!({}));
+        let mut other = lab.reply(Kind::Note, "aside");
+        other.from = senator("alice");
+        let other = other.with_meta(meta::DELIVERY_CHECK, json!({}));
+        // The office may speak for the participant.
+        let mut office = lab.reply(Kind::Note, "from the desk");
+        office.from = Address::Speaker;
+        let office = office
+            .on_behalf_of(senator("bob"))
+            .with_meta(meta::ACTED_BY, "alice".into())
+            .with_meta(meta::DELIVERY_CHECK, json!({}));
+        for event in [words, elsewhere, other, office] {
+            let event = event.with_meta(meta::INTENDED, "ios::chair".into());
+            assert_eq!(w.send(event).await?.committee, at("ios"));
+        }
+        // An agent's stays with the desk of its own committee, as before.
+        let [ios, _] = w.discuss(Kind::Question, "web").await?;
+        let before = w.all().await;
+        let agents = ios
+            .reply(Kind::Note, "stuck")
+            .with_meta(meta::DELIVERY_CHECK, json!({}))
+            .with_meta(meta::INTENDED, "web::chair".into());
+        let agents = w.send(agents).await?;
+        assert_eq!(
+            (agents.committee, agents.to),
+            (at("ios"), vec![Address::Speaker])
+        );
+        assert_eq!(w.all().await[1..], before[1..]);
+        Ok(())
+    })
+    .await;
+}
+
 /// Each needs this very thread: a revocation belongs where the plan is, and a
 /// seat takes over the thread it is named in.
 #[tokio::test]
@@ -662,7 +923,7 @@ async fn a_participant_can_still_revoke_a_plan_and_hand_the_thread_on() {
 #[tokio::test]
 async fn a_refused_reply_does_not_finish_the_delivery_of_the_root() {
     on_both(async |w: World| {
-        let side = w.cut_off().await?;
+        let side = w.cut_off("cut off").await?;
         let plain = side.reply(Kind::Note, "still there?");
         let keyed = plain.clone().with_id(EventId::new());
         assert_eq!(w.refused(keyed.with_meta("x", 1.into())).await.0, 400);

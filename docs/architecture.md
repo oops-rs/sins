@@ -321,8 +321,8 @@ stored on either side:
 - 400 names any other key in its metadata. This includes a `meta.intended` that
   names a seat of its own committee.
 - 400 if `meta.seen` is no event of the thread.
-- 403 if a secretary writes it on behalf of a participant. The participant has
-  to answer itself.
+- 403 if a secretary writes it on behalf of a participant, or a participant on
+  behalf of somebody else. The participant has to answer itself, in its own name.
 
 These answers do not depend on the other committee, so they do not tell whether it
 has become private or was archived. A retry of a message that an earlier version
@@ -331,22 +331,30 @@ stored on one side only still returns that message.
 A valid reply is stored on its own committee first. If the other one then cannot
 take the copy, the call fails: repeat it with the same ID to complete it.
 
+A first message or a reply may call the secretary with `@secretary`. The server
+then adds the secretary to the recipients on the committee where it is written.
+The other committee gets the text only. A request that a chair decides on may not
+call the secretary: it is refused.
+
 These stay on the committee they are written on:
 
 - What anybody else writes in the thread, whatever it carries. This includes an
   answer by the Speaker's office.
-- A `status`, also a participant's.
+- Every other kind of message, also a participant's: a `status`, a `decision`, or a
+  `request`, with which a chair gives work to its own committee.
 - What a machine writes in a participant's name about itself: that messages are
   stuck or got through (`meta.delivery_check`), and that a terminal waits for an
   approval (`meta.hosted_approval`, `meta.approval_wait`). It is not meant for the
-  other committee, also when it carries other keys.
+  other committee, also when it carries other keys or its `meta.intended` names a
+  seat there.
 - A participant's message that acts on this very thread: the revocation of a batch
   plan stored in it (`meta.batch_plan_revoke`), and handing the thread to another
   seat (`meta.handed_to`).
 
-A participant's message whose `meta.intended` names a seat of another committee is
-no reply. It goes where such a message goes from any thread: an agent's to the
-Speaker's desk, a person's to that seat.
+Any other message of a participant whose `meta.intended` names a seat of another
+committee is no reply. It goes where such a message goes from any thread: an
+agent's to the Speaker's desk, a person's to that seat. An agent's message goes to
+the desk also if it is one of the last two items above.
 
 Start a thread of its own for anything else that needs a key, such as a duty, a
 proposal or a batch plan.

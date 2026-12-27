@@ -262,10 +262,19 @@ impl Event {
                 self.on_behalf_of.is_some() && self.meta.contains_key(meta::ORIGIN)
             }
             (Address::Senator(_), Some(marker)) => {
-                // The HTTP boundary always gave intended messages a
-                // recipient before it started writing discussion receipts.
-                self.to.is_empty()
-                    && self.meta.contains_key(meta::INTENDED)
+                // A receipt names no recipient but the secretary its text
+                // calls, whom the server adds. Before the server reserved the
+                // marker, a sender could write it, and an intended message
+                // always had a recipient: the desk, a child's office, or a
+                // seat on the committee it names.
+                let only_called = || {
+                    self.to.iter().all(|to| to.as_senator().is_some())
+                        && crate::locator::intended(self)
+                            .and_then(|to| to.committee().map(|c| c != &self.committee))
+                            .unwrap_or(false)
+                };
+                self.meta.contains_key(meta::INTENDED)
+                    && (self.to.is_empty() || only_called())
                     && if self.thread.is_none() {
                         marker.is_string()
                     } else {
