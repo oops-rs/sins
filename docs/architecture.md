@@ -70,7 +70,9 @@ of a committee whose writer has not answered by then is made without it:
   heartbeats without a stream, and `absent` for a chair that was not heard from.
   It is never `idle`, and `hosted` is not given.
 
-Nothing in the reply marks such an entry.
+Nothing in the reply marks such an entry. If more than 256 writers do not
+answer, the committees after them are also shown this way, although their own
+writers would answer: nobody has asked those when the 30 seconds end.
 
 When the people of a Senate change, each committee records which older
 delegations that ended. A delegation whose end could not be stored grants
