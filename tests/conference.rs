@@ -722,6 +722,9 @@ async fn a_key_survives_a_sqlite_restart() -> Result<()> {
     let url = format!("sqlite:{}", dir.path().join("log.db").display());
     let body = || request(&["fresh::senator::bob"]);
     let h = launch(sins::storage::connect(&url).await?, &url).await?;
+    let alice = Address::senior(&Name::new("alice")?);
+    let note = NewEvent::new("fresh".parse()?, Kind::Note, alice, "ready");
+    invoke(&h.requests, &person(&h, "alice"), None, AppendEvent(note)).await?;
     let mut plain = body();
     plain.review.origin = None;
     let first = create(&h, "alice", "k", plain.clone()).await?;

@@ -413,6 +413,8 @@ cannot be mistaken for ones that honor a key.
 | The person may not act as the session or use a committee it names, or a calling or origin committee is private | 403, on every call |
 | The origin committee is absent, or private and the person may not access it | 400, on every call |
 | Invalid request, or a linked thread's committee is absent or private | 400. An existing room is `Replayed` when a linked committee became private |
+| A seat's committee is absent, or private and the person may not access it | 400. An existing room is `Replayed` |
+| A seat's committee is private and the person may access it | 403. An existing room is `Replayed` |
 | Timeout or 5xx | Unknown. Repeat with the same key only |
 
 Parameters are the trimmed topic, seats in order without repeats, linked
@@ -463,8 +465,10 @@ names: an invite to a seat's, a decision to the origin, a report to a seat's
 and to a linked thread's. A person whose `Principal::committees` leaves one of
 them out cannot convene it and gets 403, whether or not that committee exists.
 A linked committee that is private answers like one that does not exist, also
-to its members. A private origin does so to everyone else. Another conference
-is no committee here: a seat or a link that names one gets 400.
+to its members. A private origin does so to everyone else, and so does the
+private committee of a seat: both get 400. Its members get 403, as a private
+committee takes no part in a conference. So convening opens no committee. Another
+conference is no committee here: a seat or a link that names one gets 400.
 
 The server checks again before each write. When a committee has become private,
 or an earlier version stored a room that names one it may not, the room still
@@ -487,6 +491,10 @@ an agent, a request by a service, an event kind or a key that only the server or
 the Speaker writes, or a bridge's origin from anyone but the machine's own
 bridge. Grants, batch plans, receipts and thread operations belong on a
 committee and are refused in a room from everyone.
+
+Versions up to 0.8.1 took a seat on a committee that does not exist. Such a room
+goes on as before, and a keyed retry finds it. An invite to a person there opens
+the committee.
 
 ## The seat of an office
 

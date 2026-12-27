@@ -79,7 +79,7 @@ pub async fn create(
 /// or seat committee is private, and 409 when the key is bound to other
 /// parameters. A 409 says nothing about the existing room. A linked thread's
 /// committee that is private answers 400, like one that does not exist, and so
-/// does an origin that the person may not access.
+/// does an origin or a seat's committee that the person may not access.
 ///
 /// `caller` is the committee the request came from, when the host knows it.
 /// A private one is refused. `None` skips that check and leaves only the
