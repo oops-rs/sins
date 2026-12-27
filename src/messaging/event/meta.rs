@@ -140,6 +140,11 @@ pub const RELAYED_EVENT_ID: &str = "relayed_event_id";
 /// A direct discussion between committees of this Senate. On the
 /// source root, the qualified name of the chair selected at delivery.
 /// On replies and copies, `true`. Written by the server only.
+///
+/// A participant's question, note or answer there may carry [`SEEN`] and no
+/// other key. One that carries [`DELIVERY_CHECK`], [`HOSTED_APPROVAL`],
+/// [`APPROVAL_WAIT`], [`BATCH_PLAN_REVOKE`] or [`HANDED_TO`] stays on its own
+/// committee, whatever else it carries.
 pub const CHAIR_DISCUSSION: &str = "chair_discussion";
 /// `note` from `committee`, written by the server: the committee's
 /// chair, set explicitly ([`ChairPayload`](crate::chair::ChairPayload)).

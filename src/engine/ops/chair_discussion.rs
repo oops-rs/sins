@@ -1,6 +1,9 @@
 //! A direct discussion has one root in each committee. The first receipt
 //! pins the chair. Recreating the copy from a stored receipt gives it the
 //! same id even after a timeout, a server restart, or a change of chair.
+//!
+//! What one of the two participants says there is copied to the other
+//! committee or refused ([`reply_peer`]).
 
 use crate::{
     Address, Appended, CommitteeId, Event, EventId, Handoff, HandoffBasis, Kind, Locator, NewEvent,
@@ -18,7 +21,7 @@ pub(crate) fn can_start(roster: &Roster, event: &NewEvent) -> bool {
 fn opens(roster: &Roster, event: &NewEvent) -> bool {
     event.thread.is_none()
         && event.on_behalf_of.is_none()
-        && discussion_meta_only(event, meta::INTENDED)
+        && other_key(event, meta::INTENDED).is_none()
         && event.meta.contains_key(meta::INTENDED)
         && event.from.as_senator().is_some_and(|s| roster.is_agent(s))
 }
@@ -229,15 +232,72 @@ pub(crate) fn pinned_chair(root: &Event) -> Option<Locator> {
     .then_some(pinned)
 }
 
+/// What a participant's message in a discussion carries to stay on its own
+/// committee, whatever else it carries. It is stored there like any other
+/// message, and nothing of it reaches the other side.
+///
+/// A machine writes the first three in the name of the seat it runs: that a
+/// message is stuck there or got through, and that a terminal waits for an
+/// approval. They describe that machine, whose owner may be nobody the other
+/// committee knows.
+///
+/// The last two act on this very thread and could go nowhere else: a batch plan
+/// is revoked in the thread that holds it, and a seat takes over the thread in
+/// which it is named.
+const LOCAL_KEYS: [&str; 5] = [
+    meta::DELIVERY_CHECK,
+    meta::HOSTED_APPROVAL,
+    meta::APPROVAL_WAIT,
+    meta::BATCH_PLAN_REVOKE,
+    meta::HANDED_TO,
+];
+
+/// The other side of a discussion, as the root stored on this committee
+/// names it.
 pub(crate) struct ReplyPeer {
     pub(crate) committee: CommitteeId,
     recipient: Address,
-    thread: Seq,
+    thread: PeerThread,
 }
 
-/// A numbered thread can be read by others, but only the two participants
-/// may send a copy to the other committee. Each side learns its peer from
-/// the root stored on its own committee.
+enum PeerThread {
+    /// It asked: the root of its thread there.
+    Asked(Seq),
+    /// It was asked by this root, whose copy is its thread.
+    CopyOf(Box<Event>),
+}
+
+/// Who takes part besides `who`. `None` when `who` does not take part, or when
+/// the root does not say where the other side is.
+fn peer_of(root: Event, who: &Address) -> Option<ReplyPeer> {
+    if &root.from == who {
+        let pinned = pinned_chair(&root)?;
+        return Some(ReplyPeer {
+            committee: pinned.committee()?.clone(),
+            recipient: pinned.address().clone(),
+            thread: PeerThread::CopyOf(Box::new(root)),
+        });
+    }
+    if root.from != Address::Committee || root.to.as_slice() != std::slice::from_ref(who) {
+        return None;
+    }
+    let origin = Origin::of(&root)?;
+    Some(ReplyPeer {
+        committee: origin.locator.committee()?.clone(),
+        recipient: origin.locator.address().clone(),
+        thread: PeerThread::Asked(origin.thread),
+    })
+}
+
+/// Where a copy of `event` goes. `None` leaves it on its own committee: a
+/// numbered thread can be read and written by others, but only the two
+/// participants talk to the other committee, and a status or one of
+/// [`LOCAL_KEYS`] is not for it.
+///
+/// Any other question, note or answer of a participant is delivered or refused.
+/// Stored here alone, it would look delivered to its author. Nothing is written
+/// before that is decided, and the refusals rest on this committee's log alone:
+/// they do not depend on what became of the other one.
 pub(crate) async fn reply_peer(
     hub: &ServerHub,
     event: &NewEvent,
@@ -245,14 +305,11 @@ pub(crate) async fn reply_peer(
     let Some(thread) = event.thread else {
         return Ok(None);
     };
-    if event.on_behalf_of.is_some()
-        || !matches!(event.kind, Kind::Question | Kind::Note | Kind::Answer)
+    if !matches!(event.kind, Kind::Question | Kind::Note | Kind::Answer)
+        || LOCAL_KEYS.iter().any(|key| event.meta.contains_key(*key))
     {
         return Ok(None);
     }
-    let Some(seen) = reply_read_mark(event) else {
-        return Ok(None);
-    };
     let Some(root) = hub
         .get(&event.committee, thread)
         .await?
@@ -260,69 +317,85 @@ pub(crate) async fn reply_peer(
     else {
         return Ok(None);
     };
-    if seen != Seq::ZERO
-        && seen != thread
-        && (seen < thread
-            || !hub
-                .get(&event.committee, seen)
-                .await?
-                .is_some_and(|read| read.thread == Some(thread)))
+    // The append took `on_behalf_of` only from a registered secretary.
+    let speaker = event.on_behalf_of.as_ref().unwrap_or(&event.from);
+    let Some(peer) = peer_of(root, speaker) else {
+        return Ok(None);
+    };
+    let refusal = refusal(hub, event, thread).await?;
+    // Earlier versions stored here what is refused now. A retry gets its first
+    // answer, and other content under a stored ID is a conflict: the ordinary
+    // append decides both.
+    if let Some(stored) = hub.get_by_id(&event.committee, &event.id).await?
+        && (refusal.is_some() || !stored.is_chair_discussion())
     {
         return Ok(None);
     }
-    if root.from == event.from
-        && let Some(pinned) = pinned_chair(&root)
-        && let Some(committee) = pinned.committee()
-    {
-        // Reuse the copy's id to find the root and finish any interrupted
-        // delivery. The store indexes ids within a committee.
-        let copy = append_copy(hub, &root, committee, pinned.address(), None).await?;
-        return Ok(Some(ReplyPeer {
-            committee: copy.committee,
-            recipient: pinned.address().clone(),
-            thread: copy.seq,
-        }));
-    }
-    if root.from == Address::Committee
-        && root.to.as_slice() == std::slice::from_ref(&event.from)
-        && let Some(origin) = Origin::of(&root)
-        && let Some(committee) = origin.locator.committee()
-    {
-        return Ok(Some(ReplyPeer {
-            committee: committee.clone(),
-            recipient: origin.locator.address().clone(),
-            thread: origin.thread,
-        }));
-    }
-    Ok(None)
+    refusal.map_or(Ok(Some(peer)), Err)
 }
 
-fn reply_read_mark(event: &NewEvent) -> Option<Seq> {
-    if !discussion_meta_only(event, meta::SEEN) {
-        return None;
+/// Why a participant's reply in `thread` cannot be delivered.
+async fn refusal(
+    hub: &ServerHub,
+    event: &NewEvent,
+    thread: Seq,
+) -> Result<Option<ApiFailure>, ApiFailure> {
+    if let Some(participant) = &event.on_behalf_of {
+        return Ok(Some(ApiFailure::forbidden(format!(
+            "{participant} takes part in this discussion with another committee and has to answer itself: nothing was stored"
+        ))));
     }
-    match event.meta.get(meta::SEEN) {
-        None => Some(Seq::ZERO),
-        Some(seen) => {
-            // Both SQL backends store sequence numbers as signed 64-bit integers.
-            let seen = seen.as_i64()?;
-            u64::try_from(seen).ok().map(Seq)
-        }
+    if let Some(key) = other_key(event, meta::SEEN) {
+        return Ok(Some(ApiFailure::bad_request(format!(
+            "meta.{key} cannot go to the other committee of this discussion: nothing was stored. Reply without it"
+        ))));
     }
+    let Some(seen) = event.meta.get(meta::SEEN) else {
+        return Ok(None);
+    };
+    // Both SQL backends store sequence numbers as signed 64-bit integers.
+    let seen = seen.as_i64().and_then(|seen| u64::try_from(seen).ok());
+    let read = match seen.map(Seq) {
+        Some(seen) if seen == Seq::ZERO || seen == thread => true,
+        Some(seen) if seen > thread => hub
+            .get(&event.committee, seen)
+            .await?
+            .is_some_and(|read| read.thread == Some(thread)),
+        _ => false,
+    };
+    Ok((!read).then(|| {
+        ApiFailure::bad_request(format!(
+            "meta.{} is no event of this thread: nothing was stored",
+            meta::SEEN
+        ))
+    }))
 }
 
-fn discussion_meta_only(event: &NewEvent, key: &str) -> bool {
+/// A key of `event` other than `key` and the bridge's own.
+fn other_key<'a>(event: &'a NewEvent, key: &str) -> Option<&'a String> {
     // The HTTP append guard restricts these keys to the verified local bridge.
-    event.meta.keys().all(|candidate| {
-        candidate == key || crate::engine::rules::BRIDGE_KEYS.contains(&candidate.as_str())
+    event.meta.keys().find(|candidate| {
+        *candidate != key && !crate::engine::rules::BRIDGE_KEYS.contains(&candidate.as_str())
     })
 }
 
+/// Store a participant's reply here and its copy at `peer`. The caller has
+/// checked that the two committees may talk.
 pub(crate) async fn reply(
     hub: &ServerHub,
     event: NewEvent,
     peer: ReplyPeer,
 ) -> Result<Appended, ApiFailure> {
+    let thread = match peer.thread {
+        PeerThread::Asked(root) => root,
+        // Its copy has a known ID, which finds it and finishes a delivery that
+        // was interrupted. The store indexes IDs within a committee.
+        PeerThread::CopyOf(root) => {
+            append_copy(hub, &root, &peer.committee, &peer.recipient, None)
+                .await?
+                .seq
+        }
+    };
     let intended = Locator::at(
         hub.senate_path(),
         peer.committee.clone(),
@@ -335,7 +408,7 @@ pub(crate) async fn reply(
         &receipt.event,
         &peer.committee,
         &peer.recipient,
-        Some(peer.thread),
+        Some(thread),
     )
     .await?;
     Ok(receipt)

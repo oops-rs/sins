@@ -1,0 +1,827 @@
+#![cfg(all(feature = "assembly", feature = "log"))]
+//! Replies in a direct discussion between two committees. What a participant
+//! says there reaches the other side, or the call is refused and stores
+//! nothing. What only concerns the participant's own committee stays there.
+//!
+//! Every case runs on an in-memory store and on a SQLite one, for each kind of
+//! root and in both directions.
+use std::{panic::AssertUnwindSafe, sync::Arc};
+
+use futures::FutureExt as _;
+use serde_json::{Value, json};
+use sins::{
+    Address, Admin, Administration, BatchPlanRevocation, CommitteeId, Event, EventId, Kind,
+    Locator, Name, NewEvent, Origin, Principal, RosterConfig, SeatedAgent, SenatorName, Seq,
+    StatusPayload, StatusState,
+    api::{
+        AppointChair, Heartbeat, SetCommitteeArchive, SetCommitteeVisibility, SetSecretaryScope,
+        ThreadOperation,
+    },
+    engine::{
+        ApiFailure, Server, ServerConfig, TokenConfig, assembly,
+        host::{
+            self,
+            ops::roles::{appoint_chair, set_secretary_scope},
+            procedure::invoke,
+        },
+        procedure::{AppendEvent, SendHeartbeat, SetArchive, SetVisibility},
+    },
+    meta,
+    storage::{self, LogStore},
+};
+
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+type Reply<T> = std::result::Result<T, ApiFailure>;
+
+const ROOTS: [Kind; 3] = [Kind::Question, Kind::Note, Kind::Request];
+const REPLIES: [Kind; 3] = [Kind::Question, Kind::Note, Kind::Answer];
+/// What a machine writes in a participant's name about itself.
+const NOTICES: [&str; 3] = [
+    meta::DELIVERY_CHECK,
+    meta::HOSTED_APPROVAL,
+    meta::APPROVAL_WAIT,
+];
+
+fn seat(s: &str) -> SenatorName {
+    s.parse().unwrap()
+}
+fn senator(s: &str) -> Address {
+    Address::senator(&seat(s))
+}
+fn at(s: &str) -> CommitteeId {
+    CommitteeId::new(s).unwrap()
+}
+fn name(s: &str) -> Name {
+    Name::new(s).unwrap()
+}
+fn say(committee: &str, from: &str, body: &str) -> NewEvent {
+    NewEvent::new(at(committee), Kind::Note, senator(from), body)
+}
+
+/// One side of a discussion: its root there, and who takes part.
+#[derive(Clone)]
+struct Side {
+    root: Event,
+    who: &'static str,
+}
+
+impl Side {
+    fn committee(&self) -> &str {
+        self.root.committee.as_str()
+    }
+
+    fn reply(&self, kind: Kind, body: &str) -> NewEvent {
+        let from = senator(self.who);
+        NewEvent::new(self.root.committee.clone(), kind, from, body).in_thread(self.root.seq)
+    }
+
+    /// The participant's secretary answers in its name.
+    fn by_secretary(&self, body: &str) -> NewEvent {
+        let mut reply = self.reply(Kind::Answer, body);
+        reply.from = senator("next");
+        reply.on_behalf_of(senator(self.who))
+    }
+}
+
+struct World {
+    host: host::Hosted<(), ()>,
+    admin: Arc<Admin>,
+    log: Arc<dyn LogStore>,
+    _dir: tempfile::TempDir,
+}
+
+impl World {
+    /// Alice is the Speaker and runs every agent but `bob-agent`. `ios-lead`
+    /// chairs ios, `web-lead` web and Bob, a person, lab. `next` is a secretary
+    /// of all three. Carol may use lab only and runs `carol-agent`.
+    async fn new(sqlite: bool) -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let url = if sqlite {
+            format!("sqlite:{}", dir.path().join("log.db").display())
+        } else {
+            "memory:".into()
+        };
+        let log = storage::connect(&url).await?;
+        let people = ["alice", "bob", "carol"].map(name);
+        let agents = [
+            ("clerk", "alice"),
+            ("ios-lead", "alice"),
+            ("web-lead", "alice"),
+            ("worker", "alice"),
+            ("next", "alice"),
+            ("bob-agent", "bob"),
+            ("carol-agent", "carol"),
+        ];
+        let roster = RosterConfig {
+            principals: vec![
+                Principal::new(name("alice")),
+                Principal::new(name("bob")),
+                Principal::new(name("carol")).with_committees([at("lab")]),
+            ],
+            agents: agents
+                .map(|(a, o)| SeatedAgent::new(seat(a), name(o)))
+                .into(),
+            speaker: Some("senator::alice".parse()?),
+            secretaries: ["ios-lead", "web-lead", "bob"]
+                .map(|who| (seat(who), vec![seat("next")]))
+                .into(),
+            ..Default::default()
+        };
+        let mut config = ServerConfig::new(
+            roster,
+            people
+                .iter()
+                .map(|p| TokenConfig::with_token(p.clone(), format!("{p}-token")))
+                .collect(),
+        );
+        config.owners = vec![name("alice")];
+        let (host, admin) = assembly::launch(
+            Server::builder(config, log.clone()),
+            Administration::ServicesAndGovernance,
+            Some(name("alice")),
+            people.into(),
+            |_| Ok(()),
+            async { Ok(()) },
+        )
+        .await?;
+        let w = Self {
+            host,
+            admin,
+            log,
+            _dir: dir,
+        };
+        for committee in ["ios", "web", "lab"] {
+            for agent in ["clerk", "ios-lead", "web-lead", "worker", "next"] {
+                w.send(say(committee, agent, "ready")).await?;
+                let beat = Heartbeat {
+                    agent: seat(agent),
+                    dir: None,
+                    branch: None,
+                    sessions: 1,
+                    cursor: Seq::ZERO,
+                    left: false,
+                    paused: false,
+                    hosted: None,
+                };
+                let beat = SendHeartbeat(at(committee), beat);
+                Box::pin(invoke(&w.host.requests, &w.person("alice"), None, beat)).await?;
+            }
+        }
+        w.admin.set_appointed_authority(true).await?;
+        w.admin.set_chair(&at("lab"), seat("bob")).await?;
+        let local = w.host.local.as_ref().unwrap().identify(&w.host.requests);
+        let local = local.unwrap();
+        let cover = SetSecretaryScope {
+            id: EventId::new(),
+            secretary: seat("clerk"),
+            committees: [at("ios"), at("web")].into(),
+            acted_by: None,
+            expected: None,
+            unverified: false,
+        };
+        set_secretary_scope(&w.host.requests, &local, cover).await?;
+        for (committee, chair) in [("ios", "ios-lead"), ("web", "web-lead")] {
+            let appoint = AppointChair {
+                id: EventId::new(),
+                committee: at(committee),
+                senator: seat(chair),
+                acted_by: Some(seat("clerk")),
+                expected: None,
+                unverified: false,
+            };
+            appoint_chair(&w.host.requests, &local, appoint).await?;
+        }
+        Ok(w)
+    }
+
+    fn person(&self, who: &str) -> host::ops::Person {
+        let who = &self.host.managed[&name(who)];
+        who.identify(&self.host.requests).unwrap()
+    }
+
+    async fn send_as(&self, who: &str, event: NewEvent) -> Reply<(Event, bool)> {
+        let append = AppendEvent(event);
+        let who = self.person(who);
+        let sent = Box::pin(invoke(&self.host.requests, &who, None, append)).await?;
+        Ok((sent.event, sent.duplicate))
+    }
+
+    async fn send(&self, event: NewEvent) -> Reply<Event> {
+        let who = match event.from.as_senator().map(ToString::to_string).as_deref() {
+            Some("bob" | "bob-agent") => "bob",
+            Some("carol" | "carol-agent") => "carol",
+            _ => "alice",
+        };
+        Ok(self.send_as(who, event).await?.0)
+    }
+
+    async fn events(&self, committee: &str) -> Vec<Event> {
+        self.log.read(&at(committee), Seq::ZERO, 500).await.unwrap()
+    }
+
+    async fn all(&self) -> Vec<Vec<Event>> {
+        let mut all = Vec::new();
+        for committee in ["ios", "web", "lab"] {
+            all.push(self.events(committee).await);
+        }
+        all
+    }
+
+    /// `ios-lead` opens a discussion with the chair of `target`: the asking
+    /// side first.
+    async fn discuss(&self, kind: Kind, target: &str) -> Result<[Side; 2]> {
+        let mut ask = say("ios", "ios-lead", "shall we?")
+            .with_meta(meta::INTENDED, format!("{target}::chair").into());
+        ask.kind = kind;
+        let root = self.send(ask).await?;
+        assert!(root.is_chair_discussion(), "{root:?}");
+        let copy = self.copy(target, &root).await.expect("delivered");
+        let who = if target == "lab" { "bob" } else { "web-lead" };
+        Ok([
+            Side {
+                root,
+                who: "ios-lead",
+            },
+            Side { root: copy, who },
+        ])
+    }
+
+    /// The copy of the root `sent` on `target`.
+    async fn copy(&self, target: &str, sent: &Event) -> Option<Event> {
+        self.events(target).await.into_iter().find(|e| {
+            e.thread.is_none()
+                && Origin::of(e).is_some_and(|o| {
+                    o.thread == sent.seq && o.locator.committee() == Some(&sent.committee)
+                })
+        })
+    }
+
+    /// `event` is refused and nothing is stored anywhere.
+    async fn refused(&self, event: NewEvent) -> (u16, String) {
+        let before = self.all().await;
+        let what = format!("{event:?}");
+        let refused = match self.send(event).await {
+            Err(refused) => refused,
+            Ok(stored) => panic!("{what} was stored as {stored:?}"),
+        };
+        assert_eq!(self.all().await, before, "{what} left something");
+        (refused.status(), refused.message().to_owned())
+    }
+
+    /// `event` is stored where it was sent, and nowhere else.
+    async fn stays(&self, event: NewEvent) -> Event {
+        let before = self.all().await;
+        let (here, what) = (event.committee.clone(), event.clone());
+        let stored = match self.send(event).await {
+            Ok(stored) => stored,
+            Err(refused) => panic!("{what:?}: {refused}"),
+        };
+        assert!(!stored.is_chair_discussion(), "{stored:?}");
+        assert_eq!(
+            (&stored.body, &stored.meta, &stored.to),
+            (&what.body, &what.meta, &what.to)
+        );
+        for (committee, before) in ["ios", "web", "lab"].into_iter().zip(before) {
+            let added = usize::from(at(committee) == here);
+            let now = self.events(committee).await;
+            assert_eq!(now.len(), before.len() + added, "{committee}: {what:?}");
+        }
+        stored
+    }
+
+    /// `event` reaches the thread of `there`, without its metadata.
+    async fn delivered(&self, event: NewEvent, there: &Side) -> Event {
+        let sent = event.clone();
+        let receipt = match self.send(event).await {
+            Ok(receipt) => receipt,
+            Err(refused) => panic!("{sent:?}: {refused}"),
+        };
+        assert!(receipt.is_chair_discussion(), "{receipt:?}");
+        let last = self.events(there.committee()).await.pop().unwrap();
+        assert_eq!(
+            (last.body, last.kind, last.thread, last.to),
+            (
+                sent.body,
+                sent.kind,
+                Some(there.root.seq),
+                vec![senator(there.who)]
+            )
+        );
+        for key in sent.meta.keys() {
+            assert!(!last.meta.contains_key(key), "{key} crossed");
+        }
+        receipt
+    }
+
+    async fn hide(&self, committee: &str, private: bool) -> Reply<()> {
+        let change = SetCommitteeVisibility {
+            private,
+            members: None,
+            id: EventId::new(),
+        };
+        let change = SetVisibility(at(committee), change);
+        let local = self.host.local.as_ref().unwrap();
+        let who = local.identify(&self.host.requests).unwrap();
+        Box::pin(invoke(&self.host.requests, &who, None, change)).await?;
+        Ok(())
+    }
+
+    async fn archive(&self, committee: &str) -> Reply<()> {
+        for agent in ["clerk", "ios-lead", "web-lead", "worker", "next"] {
+            let beat = Heartbeat {
+                agent: seat(agent),
+                dir: None,
+                branch: None,
+                sessions: 0,
+                cursor: Seq::ZERO,
+                left: true,
+                paused: false,
+                hosted: None,
+            };
+            let beat = SendHeartbeat(at(committee), beat);
+            let who = self.person("alice");
+            Box::pin(invoke(&self.host.requests, &who, None, beat)).await?;
+        }
+        let change = SetCommitteeArchive {
+            archived: true,
+            id: EventId::new(),
+        };
+        let change = SetArchive(at(committee), change);
+        let local = self.host.local.as_ref().unwrap();
+        let who = local.identify(&self.host.requests).unwrap();
+        Box::pin(invoke(&self.host.requests, &who, None, change)).await?;
+        Ok(())
+    }
+
+    /// A root on ios whose copy never reached web.
+    async fn cut_off(&self) -> Result<Side> {
+        let pinned: Locator = "web::senator::web-lead".parse()?;
+        let path = self.admin.senate_path().expect("a running Senate");
+        let pinned = Locator::at(path.clone(), at("web"), pinned.address().clone());
+        let intended = Locator::at(path, at("web"), Address::Chair);
+        let root = say("ios", "ios-lead", "cut off")
+            .with_meta(meta::INTENDED, intended.to_string().into())
+            .with_meta(meta::CHAIR_DISCUSSION, pinned.to_string().into());
+        let root = self.admin.append(root).await?.event;
+        assert!(root.is_chair_discussion());
+        assert_eq!(self.copy("web", &root).await, None);
+        Ok(Side {
+            root,
+            who: "ios-lead",
+        })
+    }
+}
+
+async fn on_both(case: impl AsyncFn(World) -> Result) {
+    let mut failed = Vec::new();
+    for sqlite in [false, true] {
+        let world = Box::pin(World::new(sqlite)).await.unwrap();
+        // The cases are deep: keep them off the test thread's stack.
+        match AssertUnwindSafe(Box::pin(case(world))).catch_unwind().await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => failed.push(format!("sqlite={sqlite}: {error}")),
+            Err(_) => failed.push(format!("sqlite={sqlite}: panicked, see above")),
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+#[tokio::test]
+async fn a_reply_with_another_key_is_refused_and_names_it() {
+    on_both(async |w: World| {
+        for root in ROOTS {
+            for side in w.discuss(root, "web").await? {
+                let duty = json!({"senator": side.who, "duty": "reviews the web client"});
+                for kind in REPLIES {
+                    let mut keys = vec![
+                        ("awaiting_acceptance_by", json!("senator::ios-lead")),
+                        ("x", Value::Null),
+                        (meta::TAKEOVER, true.into()),
+                        (meta::STATUS, json!({"state": "active"})),
+                        (meta::PROPOSAL, "decision".into()),
+                        (meta::CHECKPOINT, json!({})),
+                        (meta::RELAYED_FROM, 1.into()),
+                        // It names a seat here: the reply would stay here.
+                        (meta::INTENDED, "senator::worker".into()),
+                    ];
+                    match kind {
+                        Kind::Answer => keys.push((meta::COMPANION, true.into())),
+                        Kind::Note => keys.push((meta::DUTY, duty.clone())),
+                        _ => {}
+                    }
+                    for (key, value) in keys {
+                        let reply = side.reply(kind.clone(), "lost").with_meta(key, value);
+                        let seen = reply.clone().with_meta(meta::SEEN, side.root.seq.0.into());
+                        for reply in [reply, seen] {
+                            let (status, why) = w.refused(reply).await;
+                            assert_eq!(status, 400, "{why}");
+                            assert!(why.contains(&format!("meta.{key} ")), "{key}: {why}");
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_reply_that_has_seen_nothing_of_the_thread_is_refused() {
+    on_both(async |w: World| {
+        for root in ROOTS {
+            let [here, there] = w.discuss(root, "web").await?;
+            for (side, other) in [(&here, &there), (&there, &here)] {
+                let elsewhere = w.send(say(side.committee(), side.who, "elsewhere")).await?;
+                for seen in [
+                    json!("2"),
+                    json!(-1),
+                    json!(1.5),
+                    json!(u64::MAX),
+                    Value::Null,
+                    json!(1),
+                    json!(elsewhere.seq.0),
+                    json!(elsewhere.seq.0 + 100),
+                ] {
+                    for kind in REPLIES {
+                        let reply = side.reply(kind, "lost");
+                        let reply = reply.with_meta(meta::SEEN, seen.clone());
+                        let (status, why) = w.refused(reply).await;
+                        assert_eq!(status, 400, "{why}");
+                        let expected = "meta.seen is no event of this thread";
+                        assert!(why.contains(expected), "{seen}: {why}");
+                    }
+                }
+                // What it may say goes through.
+                let mut last = side.root.seq;
+                for kind in REPLIES {
+                    for seen in [Seq::ZERO, side.root.seq, last] {
+                        let reply = side.reply(kind.clone(), "seen");
+                        let reply = reply.with_meta(meta::SEEN, seen.0.into());
+                        last = w.delivered(reply, other).await.seq;
+                    }
+                    w.delivered(side.reply(kind, "plain"), other).await;
+                }
+            }
+        }
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_secretary_does_not_answer_for_a_participant() {
+    on_both(async |w: World| {
+        for target in ["web", "lab"] {
+            for root in ROOTS {
+                if target == "lab" && root == Kind::Request {
+                    continue; // A person's chair takes no handed request.
+                }
+                for side in w.discuss(root, target).await? {
+                    for kind in REPLIES {
+                        let mut reply = side.by_secretary("lost");
+                        reply.kind = kind;
+                        let takeover = reply.clone().with_meta(meta::TAKEOVER, true.into());
+                        let other = reply.clone().with_meta("x", 1.into());
+                        for reply in [reply, takeover, other] {
+                            let (status, why) = w.refused(reply).await;
+                            assert_eq!(status, 403, "{why}");
+                            let who = senator(side.who);
+                            assert!(why.contains(&format!("{who} ")), "{why}");
+                            assert!(why.contains("has to answer itself"), "{why}");
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn what_others_say_and_a_status_stay_where_they_are() {
+    on_both(async |w: World| {
+        for root in ROOTS {
+            for side in w.discuss(root, "web").await? {
+                for kind in REPLIES {
+                    let mut other = side.reply(kind, "aside").to(Address::Committee);
+                    other.from = senator("worker");
+                    w.stays(other.clone().with_id(EventId::new())).await;
+                    let keyed = other.with_id(EventId::new()).with_meta("x", 1.into());
+                    w.stays(keyed.clone()).await;
+                    let keyed = keyed.with_id(EventId::new());
+                    w.stays(keyed.with_meta(meta::SEEN, "lots".into())).await;
+                }
+                // A secretary in its own name, and for somebody else.
+                let mut own = side.by_secretary("aside").with_meta("x", 1.into());
+                own.on_behalf_of = None;
+                w.stays(own).await;
+                let mut for_other = side.by_secretary("aside");
+                for_other.on_behalf_of = Some(senator("bob"));
+                w.stays(for_other).await;
+                // The Speaker's office is nobody's secretary.
+                let mut office = side.reply(Kind::Answer, "from the desk");
+                office.from = Address::Speaker;
+                office = office
+                    .on_behalf_of(senator(side.who))
+                    .with_meta(meta::ACTED_BY, "alice".into());
+                let office = w.send(office).await?;
+                assert!(!office.is_chair_discussion());
+                let status = side.reply(Kind::Status, "");
+                let status = status.with_meta(
+                    meta::STATUS,
+                    StatusPayload::new(StatusState::Archived).value(),
+                );
+                if side.who == "ios-lead" {
+                    w.stays(status).await;
+                }
+            }
+        }
+        // A participant's message for a third committee goes to the desk.
+        let [here, _] = w.discuss(Kind::Question, "web").await?;
+        let third = here.reply(Kind::Note, "and you?");
+        let third = third.with_meta(meta::INTENDED, "lab::chair".into());
+        let third = w.send(third).await?;
+        assert_eq!(third.to, [Address::Speaker]);
+        assert!(!third.is_chair_discussion());
+        // No thread has such a number, whatever the message carries.
+        let mut nowhere = here.reply(Kind::Note, "lost");
+        nowhere.thread = Some(Seq(u64::MAX));
+        assert_eq!(w.refused(nowhere.clone()).await.0, 400);
+        let nowhere = nowhere.with_id(EventId::new()).with_meta("x", 1.into());
+        assert_eq!(w.refused(nowhere).await.0, 400);
+        // No such discussion: a plain thread, and one the desk holds.
+        let plain = w.send(say("web", "web-lead", "plain")).await?;
+        let held =
+            say("ios", "worker", "held").with_meta(meta::INTENDED, "web::senator::next".into());
+        let held = w.send(held).await?;
+        assert_eq!(held.to, [Address::Speaker]);
+        for (root, who) in [(plain, "web-lead"), (held, "worker")] {
+            let side = Side { root, who };
+            w.stays(side.reply(Kind::Note, "aside").with_meta("x", 1.into()))
+                .await;
+        }
+        let root = w.send(say("web", "web-lead", "plain")).await?;
+        let side = Side {
+            root,
+            who: "web-lead",
+        };
+        w.stays(side.by_secretary("covered")).await;
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn what_a_machine_says_of_itself_never_reaches_the_other_side() {
+    on_both(async |w: World| {
+        for root in ROOTS {
+            for side in w.discuss(root, "web").await? {
+                let there = if side.committee() == "ios" {
+                    "web"
+                } else {
+                    "ios"
+                };
+                let thread = side.root.seq.0;
+                for key in NOTICES {
+                    let value = match key {
+                        meta::DELIVERY_CHECK => json!({"state": "stuck", "seqs": [thread]}),
+                        meta::HOSTED_APPROVAL => json!(true),
+                        _ => json!({"thread": thread, "label": "rm -r build"}),
+                    };
+                    for kind in REPLIES {
+                        let notice = || {
+                            side.reply(kind.clone(), "the terminal of this machine waits")
+                                .to(Address::Chair)
+                                .with_meta(key, value.clone())
+                        };
+                        w.stays(notice()).await;
+                        w.stays(notice().with_meta("x", 1.into())).await;
+                        w.stays(notice().with_meta(meta::SEEN, "lots".into())).await;
+                    }
+                }
+                let mut heard = w.events(there).await;
+                heard.retain(|e| e.from == Address::Committee);
+                let heard = serde_json::to_string(&heard)?;
+                assert!(!heard.contains("terminal") && !heard.contains("rm -r"));
+            }
+        }
+        Ok(())
+    })
+    .await;
+}
+
+/// Each needs this very thread: a revocation belongs where the plan is, and a
+/// seat takes over the thread it is named in.
+#[tokio::test]
+async fn a_participant_can_still_revoke_a_plan_and_hand_the_thread_on() {
+    on_both(async |w: World| {
+        let [_, lab] = w.discuss(Kind::Question, "lab").await?;
+        // As an earlier version stored it.
+        let id = EventId::new();
+        let plan = json!({
+            "plan_id": id, "committee": "lab", "parent_root": lab.root.seq,
+            "repo": "acme/app", "base_sha": "0a6e8a10c0ffee0a6e8a10c0ffee0a6e8a10c0ff",
+            "authorized_by": "bob", "authorized_caller": "worker",
+            "execution_seat": "bob-agent", "allowed_batches": ["a"],
+            "allowed_actions": ["test"],
+            "expires_at": chrono::Utc::now() + chrono::Duration::hours(1),
+        });
+        let grant = |id: &EventId, plan: &Value| {
+            let note = lab.reply(Kind::Note, "granted").with_id(id.clone());
+            note.with_meta(meta::BATCH_PLAN, plan.clone())
+        };
+        w.admin.append(grant(&id, &plan)).await?;
+        let revoke = BatchPlanRevocation {
+            plan_id: id,
+            revoked_by: name("bob"),
+            reason: None,
+        };
+        let revoke = lab
+            .reply(Kind::Note, "revoked")
+            .with_meta(meta::BATCH_PLAN_REVOKE, revoke.value());
+        w.stays(revoke).await;
+        // A new one can go into any other thread.
+        let (id, mut plan) = (EventId::new(), plan);
+        plan["plan_id"] = json!(id);
+        let (status, why) = w.refused(grant(&id, &plan)).await;
+        assert_eq!(status, 400);
+        assert!(why.contains("meta.batch_plan "), "{why}");
+
+        for side in w.discuss(Kind::Question, "web").await? {
+            let handed = side.reply(Kind::Note, "yours now").to(senator("worker"));
+            let handed = handed.with_meta(meta::HANDED_TO, "worker".into());
+            w.stays(handed).await;
+        }
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_refused_reply_does_not_finish_the_delivery_of_the_root() {
+    on_both(async |w: World| {
+        let side = w.cut_off().await?;
+        let plain = side.reply(Kind::Note, "still there?");
+        let keyed = plain.clone().with_id(EventId::new());
+        assert_eq!(w.refused(keyed.with_meta("x", 1.into())).await.0, 400);
+        let unseen = plain.clone().with_id(EventId::new());
+        let unseen = unseen.with_meta(meta::SEEN, "lots".into());
+        assert_eq!(w.refused(unseen).await.0, 400);
+        assert_eq!(w.refused(side.by_secretary("for it")).await.0, 403);
+        let notice = plain.clone().with_id(EventId::new());
+        w.stays(notice.with_meta(meta::DELIVERY_CHECK, json!({})))
+            .await;
+        // Nor does one refused because the other committee is private now.
+        w.hide("web", true).await?;
+        assert_eq!(w.refused(plain.clone()).await.0, 404);
+        w.hide("web", false).await?;
+
+        // A valid one does.
+        w.send(plain).await?;
+        let copy = w.copy("web", &side.root).await.expect("finished");
+        let last = w.events("web").await.pop().unwrap();
+        assert_eq!(
+            (last.body.as_str(), last.thread),
+            ("still there?", Some(copy.seq))
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_retry_keeps_its_first_answer() {
+    on_both(async |w: World| {
+        for root in ROOTS {
+            let [here, there] = w.discuss(root, "web").await?;
+            for (side, other) in [(&here, &there), (&there, &here)] {
+                // Stored here only, as earlier versions did.
+                let next = w.events(side.committee()).await.last().unwrap().seq.0 + 4;
+                for earlier in [
+                    side.reply(Kind::Answer, "early").with_meta("x", 1.into()),
+                    side.reply(Kind::Answer, "early")
+                        .with_meta(meta::SEEN, "lots".into()),
+                    // The thread has reached what it named in the meantime.
+                    side.reply(Kind::Answer, "early")
+                        .with_meta(meta::SEEN, next.into()),
+                    side.by_secretary("early")
+                        .with_meta(meta::TAKEOVER, true.into()),
+                ] {
+                    let stored = w.admin.append(earlier.clone()).await?.event;
+                    let before = w.all().await;
+                    let again = w.send_as("alice", earlier.clone()).await?;
+                    assert_eq!(again, (stored, true));
+                    let mut changed = earlier;
+                    changed.body = "other words".into();
+                    assert_eq!(w.send(changed.clone()).await.unwrap_err().status(), 409);
+                    changed.meta.clear();
+                    assert_eq!(w.send(changed).await.unwrap_err().status(), 409);
+                    assert_eq!(w.all().await, before);
+                }
+                // One that was delivered.
+                let reply = side.reply(Kind::Answer, "delivered");
+                let receipt = w.delivered(reply.clone(), other).await;
+                assert_eq!(receipt.seq.0, next + 1);
+                let before = w.all().await;
+                let again = w.send_as("alice", reply.clone()).await?;
+                assert_eq!(again, (receipt, true));
+                let keyed = reply.with_meta("x", 1.into());
+                assert_eq!(w.send(keyed).await.unwrap_err().status(), 409);
+                assert_eq!(w.all().await, before);
+            }
+        }
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_refusal_says_nothing_about_the_other_committee() {
+    on_both(async |w: World| {
+        let [here, _] = w.discuss(Kind::Question, "web").await?;
+        let ask = || {
+            let keyed = here.reply(Kind::Note, "a").with_meta("x", 1.into());
+            let unseen = here.reply(Kind::Note, "b");
+            let unseen = unseen.with_meta(meta::SEEN, 1.into());
+            [keyed, unseen, here.by_secretary("c")]
+        };
+        let mut open = Vec::new();
+        for event in ask() {
+            let told = w.refused(event).await;
+            assert!(!told.1.contains("web"), "{told:?}");
+            open.push(told);
+        }
+        // Somebody who may not write here learns nothing about the thread.
+        for event in ask() {
+            for (who, from) in [("carol", "carol-agent"), ("bob", "ios-lead")] {
+                let mut event = event.clone();
+                event.from = senator(from);
+                let mut plain = event.clone();
+                plain.meta.clear();
+                plain.on_behalf_of = None;
+                plain.thread = Some(Seq(9999));
+                let before = w.all().await;
+                let told = w.send_as(who, event).await.unwrap_err();
+                assert_eq!(told, w.send_as(who, plain).await.unwrap_err());
+                assert_eq!(told.status(), 403);
+                assert_eq!(w.all().await, before);
+            }
+        }
+        // Private or archived, the other side changes none of these answers.
+        w.hide("web", true).await?;
+        for (event, told) in ask().into_iter().zip(&open) {
+            assert_eq!(&w.refused(event).await, told);
+        }
+        w.hide("web", false).await?;
+        w.archive("web").await?;
+        for (event, told) in ask().into_iter().zip(&open) {
+            assert_eq!(&w.refused(event).await, told);
+        }
+        // Nothing could be delivered to a side that cannot be told.
+        let path = w.admin.senate_path().unwrap();
+        let intended = Locator::at(path, at("web"), Address::Chair);
+        let odd = say("ios", "ios-lead", "odd")
+            .with_meta(meta::INTENDED, intended.to_string().into())
+            .with_meta(meta::CHAIR_DISCUSSION, "nowhere to be found".into());
+        let odd = w.admin.append(odd).await?.event;
+        assert!(odd.is_chair_discussion());
+        let odd = Side {
+            root: odd,
+            who: "ios-lead",
+        };
+        let keyed = odd.reply(Kind::Note, "aside").with_meta("x", 1.into());
+        w.stays(keyed).await;
+        w.stays(odd.by_secretary("aside")).await;
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_mailbox_reply_of_a_participant_is_delivered() {
+    on_both(async |w: World| {
+        let [here, there] = w.discuss(Kind::Request, "web").await?;
+        for (side, other) in [(&here, &there), (&there, &here)] {
+            let reply = ThreadOperation::ReplyTo {
+                to: "senator::worker".parse()?,
+                body: "by mailbox".into(),
+            };
+            let reply = reply.append_command(
+                side.root.committee.clone(),
+                senator(side.who),
+                side.root.seq,
+                EventId::new(),
+            );
+            assert!(w.send(reply).await?.is_chair_discussion());
+            let last = w.events(other.committee()).await.pop().unwrap();
+            assert_eq!(
+                (last.body.as_str(), last.thread),
+                ("by mailbox", Some(other.root.seq))
+            );
+        }
+        Ok(())
+    })
+    .await;
+}
