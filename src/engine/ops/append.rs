@@ -1369,7 +1369,7 @@ async fn check_status(
         return check_discussion_archive(state, roster, event, root).await;
     };
     if let Some((senate, _)) = event.from.as_child() {
-        return check_child_status(state, roster, event, root, senate, &payload);
+        return check_child_status(state, roster, event, root, senate, &payload).await;
     }
     if roster.is_agent_address(&event.from) {
         let assigned = if root.to.contains(&event.from) {
@@ -1414,7 +1414,11 @@ async fn check_status(
 /// one this Senate would have asked anyway: whoever asked the thread, the
 /// child's own owner here, or a person on the committee. Anyone else is
 /// refused, so a child cannot summon an arbitrary person of this Senate.
-fn check_child_status(
+///
+/// An office that only a later event of the thread was addressed to may hand
+/// the thread to such a person and take that back, and nothing else
+/// ([`check_late_child_status`]).
+async fn check_child_status(
     state: &Context,
     roster: &Roster,
     event: &NewEvent,
@@ -1423,10 +1427,8 @@ fn check_child_status(
     payload: &StatusPayload,
 ) -> Result<(), ApiFailure> {
     if !root.to.contains(&event.from) {
-        return Err(ApiFailure::forbidden(format!(
-            "{} may only report on threads addressed to it",
-            event.from
-        )));
+        // Boxed: every append would carry its size otherwise.
+        Box::pin(check_late_child_status(state, event, root, senate, payload)).await?;
     }
     if payload.takeover.is_some() {
         return Err(ApiFailure::forbidden("only people take a thread over"));
@@ -1460,6 +1462,65 @@ fn check_child_status(
     Err(ApiFailure::forbidden(format!(
         "{} may park this thread only on who asked it, on its own owner here, or on a person of {}; {person} is none of them",
         event.from, event.committee
+    )))
+}
+
+/// What an office of a child Senate may report on a task that was put to
+/// somebody else first, and to this very office by a later event:
+///
+/// - that it waits on a person: `suspended`, `escalated_to` and a `reason`;
+/// - that it no longer does: `withdraw`, and the state the thread goes back
+///   to. That is never `archived`: the thread is not this office's to close.
+///
+/// What the child wrote itself puts no task to it. On a private committee
+/// nothing new may wait on a person for a child. The committee's writer
+/// decides whether the thread is free to be handed on, or is this office's to
+/// take back.
+async fn check_late_child_status(
+    state: &Context,
+    event: &NewEvent,
+    root: &crate::Event,
+    senate: &Name,
+    payload: &StatusPayload,
+) -> Result<(), ApiFailure> {
+    // A retry of what is stored gets its first answer from the writer.
+    let stored = state.hub.get_by_id(&event.committee, &event.id).await?;
+    if stored.is_some() {
+        return Ok(());
+    }
+    let speaker_of = |senate: &Name| state.hub.child(senate).map(|child| child.speaker);
+    let own = |address: &Address| {
+        address
+            .as_child()
+            .is_some_and(|(name, _)| speaker_of(name) == speaker_of(senate))
+    };
+    let thread = state.hub.thread(&event.committee, root.seq).await?;
+    let asked = thread
+        .iter()
+        .any(|e| e.to.contains(&event.from) && !own(&e.from));
+    let hands_on = payload.state == StatusState::Suspended && payload.escalated_to.is_some();
+    if !asked || hands_on && state.hub.is_committee_private(&event.committee).await? {
+        return Err(ApiFailure::forbidden(format!(
+            "{} may only report on threads addressed to it",
+            event.from
+        )));
+    }
+    let takes_back = payload.withdraw && payload.state != StatusState::Archived;
+    let mut plain = StatusPayload::new(payload.state);
+    plain.escalated_to.clone_from(&payload.escalated_to);
+    plain.reason.clone_from(&payload.reason);
+    plain.withdraw = payload.withdraw;
+    let keys = [meta::STATUS, meta::ANSWERED_BY, meta::ACTED_BY];
+    if (hands_on || takes_back)
+        && payload == &plain
+        && event.to.is_empty()
+        && event.meta.keys().all(|key| keys.contains(&key.as_str()))
+    {
+        return Ok(());
+    }
+    Err(ApiFailure::forbidden(format!(
+        "{} was asked later in this thread: it may hand it to a person or take that back, and report nothing else on it",
+        event.from
     )))
 }
 

@@ -157,6 +157,8 @@ impl From<HubError> for ApiFailure {
             }
             HubError::Rejected(message)
                 if message.starts_with(crate::engine::actors::committee::PROPOSAL_CONFLICT)
+                    || message
+                        .starts_with(crate::engine::actors::committee::ESCALATION_CONFLICT)
                     || message == crate::engine::actors::committee::APPEND_CONFLICT =>
             {
                 Self::conflict(message)
