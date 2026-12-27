@@ -1,8 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.9.0 (2026-12-27)
 
-No event format changes since 0.8.1, and no migration is needed. No public item changes. Some calls that used to succeed are now refused: see [Changed answers](#changed-answers-since-081).
+Calls that succeeded without the effect they reported now either have it or are refused. The directory and `WhoAmI` stay available when a committee does not answer.
+
+No event format changes since 0.8.1, and no migration is needed. No public item changes. Some calls that used to succeed are now refused: see [Changed answers](#changed-answers-since-081). Before you update, check two things in your client:
+
+- It adds no metadata key other than `seen` to a question, note or answer in a [discussion between two committees](docs/architecture.md#discussions-between-two-committees).
+- It opens a committee before it convenes a conference with a seat there.
 
 ### Security
 
