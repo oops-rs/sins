@@ -706,6 +706,30 @@ fn a_root_put_to_a_child_senate_is_a_task_thread_of_no_local_agent() {
     assert_eq!(t.state, StatusState::Processing);
 }
 
+/// Its office's withdrawal says that work goes on, and nothing awaits
+/// acceptance then. One that was only asked later speaks for itself alone.
+#[test]
+fn a_child_asked_later_leaves_a_pending_acceptance_when_it_withdraws() {
+    let (first, later) = (addr("wyak::refund-v2::speaker"), addr("wyak::qa::speaker"));
+    for (by, still) in [(&first, false), (&later, true)] {
+        let mut log = Log(Vec::new());
+        let root = NewEvent::new(c(), Kind::Request, addr("senator::wendell"), "ship it");
+        let root = log.push(root.to(first.clone()));
+        let mut done = StatusPayload::new(StatusState::Active);
+        done.awaiting_acceptance = true;
+        log.push(status(root, first.clone(), done));
+        let mut parked = StatusPayload::new(StatusState::Suspended);
+        parked.escalated_to = Some(name("wendell"));
+        log.push(status(root, by.clone(), parked));
+        let mut back = StatusPayload::new(StatusState::Processing);
+        back.withdraw = true;
+        log.push(status(root, by.clone(), back));
+        let t = log.board().get(root).unwrap().clone();
+        assert!(t.escalation.is_none());
+        assert_eq!(t.awaiting_acceptance, still, "{by}");
+    }
+}
+
 /// In a child Senate the uplink (`from: committee`) withdraws an
 /// agent's escalation once it was answered above; a plain status of
 /// its does not, and it withdraws nothing where nothing is in force.

@@ -51,7 +51,8 @@ fn body<T: serde::de::DeserializeOwned>(value: Value) -> Reply<T> {
 }
 
 /// Alice is the Speaker. Bob is a person with no office and runs `scout`.
-/// Carol may use `open` only and runs `clerk`. `robot` is a service.
+/// Carol may use `open` only and runs `clerk`. `robot` is a service. `porter`
+/// is one that may use `open` only, and runs `runner`.
 async fn launch(log: Arc<dyn LogStore>) -> Result<host::Hosted<(), ()>> {
     let roster = RosterConfig {
         principals: vec![
@@ -59,10 +60,17 @@ async fn launch(log: Arc<dyn LogStore>) -> Result<host::Hosted<(), ()>> {
             Principal::new(name("bob")),
             Principal::new(name("carol")).with_committees([at("open")]),
             Principal::of_kind(name("robot"), PrincipalKind::Service),
+            Principal::of_kind(name("porter"), PrincipalKind::Service)
+                .with_committees([at("open")]),
         ],
-        agents: [("scout", "bob"), ("aide", "alice"), ("clerk", "carol")]
-            .map(|(agent, owner)| SeatedAgent::new(agent.parse().unwrap(), name(owner)))
-            .into(),
+        agents: [
+            ("scout", "bob"),
+            ("aide", "alice"),
+            ("clerk", "carol"),
+            ("runner", "porter"),
+        ]
+        .map(|(agent, owner)| SeatedAgent::new(agent.parse().unwrap(), name(owner)))
+        .into(),
         speaker: Some("senator::alice".parse()?),
         ..Default::default()
     };
@@ -70,7 +78,7 @@ async fn launch(log: Arc<dyn LogStore>) -> Result<host::Hosted<(), ()>> {
     let launched = host::launch(
         Server::builder(ServerConfig::new(roster, tokens), log),
         Some(name("alice")),
-        ["bob", "carol", "robot"].map(name).into(),
+        ["bob", "carol", "robot", "porter"].map(name).into(),
         |_| Ok(()),
         async { Ok(()) },
     );
@@ -862,6 +870,61 @@ async fn a_limited_person_opens_no_committee_outside_their_limit() {
         Ok(())
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_limited_service_opens_no_committee_outside_its_limit() {
+    on_both(async |w: World| {
+        let mut refused = Vec::new();
+        // One that exists, and one that would begin with this event.
+        for committee in ["other", "nowhere"] {
+            for from in ["porter", "runner"] {
+                let plain = note(committee, from, "PLANTED");
+                let meant = plain.clone().with_meta(
+                    meta::INTENDED,
+                    json!(format!("{committee}::senator::alice")),
+                );
+                for event in [plain, meant] {
+                    let text = w.say("porter", event.with_id(EventId::new())).await;
+                    let text = text.err().ok_or("the event was taken")?;
+                    assert_eq!(text.status(), 403);
+                    refused.push(text.to_string().replace(committee, "it"));
+                }
+            }
+        }
+        // The words a person gets.
+        let person = w.say("carol", note("nowhere", "carol", "PLANTED")).await;
+        let person = person.err().ok_or("the event was taken")?.to_string();
+        refused.push(person.replace("nowhere", "it").replace("carol", "porter"));
+        assert!(
+            refused.iter().all(|text| text == &refused[0]),
+            "{refused:?}"
+        );
+
+        // Named from inside its limit, that committee is not begun either.
+        let named = note("open", "porter", "PLANTED")
+            .with_meta(meta::INTENDED, json!("nowhere::senator::alice"));
+        if let Ok(stored) = w.say("porter", named).await {
+            assert_eq!(stored.committee, at("open"));
+        }
+        let hidden = w.hide_as("porter", "nowhere", true).await;
+        assert_eq!(hidden.unwrap_err().status(), 403);
+        assert_eq!(w.events("nowhere").await, []);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_limited_service_opens_a_committee_within_its_limit() {
+    let log = sins::storage::connect("memory:").await.unwrap();
+    let w = World {
+        host: Some(launch(log.clone()).await.unwrap()),
+        log,
+        _dir: tempfile::tempdir().unwrap(),
+    };
+    let first = w.say("porter", note("open", "porter", "first")).await;
+    assert_eq!(first.unwrap().seq, Seq(1));
 }
 
 #[tokio::test]

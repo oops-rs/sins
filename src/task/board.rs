@@ -348,6 +348,11 @@ impl TaskBoard {
                         .escalation
                         .as_ref()
                         .is_some_and(|e| e.by == event.from || event.from == Address::Committee);
+                // An office of a child Senate that the root does not name
+                // speaks for its own question alone: what others delivered
+                // still awaits acceptance when it takes that back.
+                let asked_later =
+                    event.from.as_child().is_some() && !thread.to.contains(&event.from);
                 if archives || takes {
                     thread.escalation = None;
                 } else if withdraws && let Some(gone) = thread.escalation.take() {
@@ -401,7 +406,10 @@ impl TaskBoard {
                     thread.awaiting_acceptance = false;
                 } else if status.awaiting_acceptance {
                     thread.awaiting_acceptance = true;
-                } else if status.state == StatusState::Processing && !under_escalation {
+                } else if status.state == StatusState::Processing
+                    && !under_escalation
+                    && !(withdraws && asked_later)
+                {
                     thread.awaiting_acceptance = false;
                 }
                 // A session is an agent's; the asker archiving its own

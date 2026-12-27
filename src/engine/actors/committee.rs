@@ -48,8 +48,8 @@ use crate::{
     Address, AgentPresence, Appended, ChairPayload, CommitteeArchive, CommitteeId,
     CommitteeSeatAction, CommitteeSeatChange, CommitteeSeatPolicy, CommitteeSeatPolicyChange,
     CommitteeVisibility, Event, EventId, ExternalBotSeatChange, ExternalBotSeatFold, HubError,
-    Kind, Locale, Name, NewEvent, PresenceBoard, PresencePayload, SenatorName, Seq, VisibilityFold,
-    presence_event, reassign_event,
+    Kind, Locale, Name, NewEvent, PresenceBoard, PresencePayload, SenatorName, Seq, StatusState,
+    VisibilityFold, presence_event, reassign_event,
 };
 use ractor::{Actor, ActorProcessingErr, ActorRef, MessagingErr, RpcReplyPort, SupervisionEvent};
 use tokio::sync::{broadcast, mpsc};
@@ -84,6 +84,9 @@ pub(crate) struct SeatPolicySnapshot {
 /// How the writer's refusal of a stale proposal write starts: the HTTP
 /// API answers it 409.
 pub(crate) const PROPOSAL_CONFLICT: &str = "proposal conflict: ";
+/// The same for a child's office that may not park a thread on a person now,
+/// or has nothing to take back.
+pub(crate) const ESCALATION_CONFLICT: &str = "escalation conflict: ";
 pub(crate) const APPEND_CONFLICT: &str = "event id already used for a different operation";
 
 /// Hash the request as well as the resolved seat. Options that affect
@@ -1843,6 +1846,58 @@ impl CommitteeState {
         }
     }
 
+    /// A child Senate's office that was asked later in a thread hands it to a
+    /// person only while nobody else holds it, and takes back only what it
+    /// handed on. A thread has one escalation: another one would replace it,
+    /// and its end would leave the state that the office names. So a thread
+    /// that is closed, or parked without an escalation, is not free either,
+    /// and on a private committee none is.
+    /// Refusals start with [`ESCALATION_CONFLICT`]. A retry passes, as for
+    /// [`Self::check_proposal_thread`].
+    async fn check_late_child(&self, event: &NewEvent) -> Result<(), LogError> {
+        let (Some(_), Some(root), Kind::Status) =
+            (event.from.as_child(), event.thread, &event.kind)
+        else {
+            return Ok(());
+        };
+        let (store, committee) = (&self.args.store, &self.args.committee);
+        let asked = store.get(committee, root).await?;
+        if asked.is_some_and(|asked| asked.to.contains(&event.from)) {
+            return Ok(());
+        }
+        let thread = store.thread(committee, root).await?;
+        if thread.iter().any(|e| e.id == event.id) {
+            return Ok(());
+        }
+        let mut board = crate::TaskBoard::new(self.args.seats.snapshot().people());
+        for e in &thread {
+            board.observe(e);
+        }
+        let refused = |why: String| {
+            let why = format!("{ESCALATION_CONFLICT}thread #{root} {why}");
+            Err(LogError::Invalid(why))
+        };
+        let Some(task) = board.get(root) else {
+            return refused("is not a task".into());
+        };
+        let withdraws = event
+            .meta
+            .get(crate::meta::STATUS)
+            .is_some_and(|status| status["withdraw"] == true);
+        if !withdraws && self.views.visibility.is_private() {
+            return refused("is on a private committee".into());
+        }
+        match &task.escalation {
+            Some(held) if held.by == event.from => Ok(()),
+            _ if withdraws => refused(format!("waits on nobody for {}", event.from)),
+            Some(held) => refused(format!("already waits on {} for {}", held.to, held.by)),
+            None if matches!(task.state, StatusState::Suspended | StatusState::Archived) => {
+                refused(format!("is {}", task.state))
+            }
+            None => Ok(()),
+        }
+    }
+
     /// What an archived committee says to what it refuses.
     fn archived_refusal(&self) -> String {
         let c = &self.args.committee;
@@ -2932,6 +2987,13 @@ impl Actor for CommitteeActor {
                 // thread as stored, here where no other write can come
                 // between the check and the commit.
                 if let Err(error) = state.check_proposal_thread(&event).await {
+                    reply_or_log(reply, Err(error));
+                    return Ok(());
+                }
+                // The host's own writes carry no receipt and are its own to judge.
+                if receipt.is_some()
+                    && let Err(error) = state.check_late_child(&event).await
+                {
                     reply_or_log(reply, Err(error));
                     return Ok(());
                 }

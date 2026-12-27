@@ -86,7 +86,8 @@ child's office for a committee, `<child>::<committee>::speaker`.
 
 The office writes only in threads that concern it:
 
-- A `status` needs a task whose root was put to that same office.
+- A `status` needs a task whose root was put to that same office. An office that
+  only a later event was addressed to can do [less](#a-question-to-a-person).
 - Anything else needs a thread that the child opened, or one with an event
   addressed to that same office. Otherwise the Senate above answers 403, in the
   same words whether the thread exists or not.
@@ -104,6 +105,37 @@ The check reads the thread's root. If the root does not settle it, the check
 reads the whole thread once. A thread that concerns the child only from its
 middle therefore costs one read of the thread for each event the child writes
 in it.
+
+### A question to a person
+
+A task can be handed on, for example to a second committee of the same child.
+The office that is asked later may write two kinds of `status` in that thread:
+
+- It hands the thread to a person: `suspended` with `escalated_to` and, if it
+  likes, a `reason`. It may name the same people as an office that the root
+  names: who asked the thread, the child's own owner here, or a person who may
+  use the committee.
+- It takes its own question back: `withdraw`, with `processing`, or `active` for
+  a thread that goes back to being answered. `processing` says that it works
+  on, so a thread that was answered is open again. What was delivered in the
+  thread still awaits acceptance after either.
+
+It reports nothing else, so it cannot close the thread. The Senate above answers
+403 to anything else, and to an office that nobody else put the thread to: what
+a child writes to its own offices does not count, nor does what another child
+with the same registered Speaker writes to them.
+
+A thread waits on one person at a time. The office therefore gets 409 while
+somebody else's question is in force, and when the thread is archived or was
+suspended without naming a person. It also gets 409 when it has no question to
+take back, for example because the person has replied. On a private committee it
+gets 409 for every new question. It can still take back what it asked before the
+committee became private. The committee's writer decides this, so of two offices
+that ask at the same time one is refused. An office that the root names, an agent
+or the Speaker's office can still replace the question.
+
+The root must be a `question` or a `request` to an agent or to a child's office.
+In any other thread a `status` answers 400, whoever was asked later.
 
 ## Compatibility
 
