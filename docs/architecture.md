@@ -116,7 +116,9 @@ The office that is asked later may write two kinds of `status` in that thread:
   names: who asked the thread, the child's own owner here, or a person who may
   use the committee.
 - It takes its own question back: `withdraw`, with `processing`, or `active` for
-  a thread that goes back to being answered.
+  a thread that goes back to being answered. `processing` says that it works
+  on, so a thread that was answered is open again. What was delivered in the
+  thread still awaits acceptance after either.
 
 It reports nothing else, so it cannot close the thread. The Senate above answers
 403 to anything else, and to an office that nobody else put the thread to: what

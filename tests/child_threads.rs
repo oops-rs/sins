@@ -1037,6 +1037,49 @@ async fn an_office_that_was_asked_later_takes_only_its_own_question_back() {
     .await;
 }
 
+/// What somebody else delivered in the thread still awaits acceptance when the
+/// office has taken its question back.
+#[tokio::test]
+async fn an_office_that_was_asked_later_leaves_what_awaits_acceptance() {
+    on_both(async |w| {
+        let (scout, plans) = (person("scout"), office("north", "plans"));
+        let mut done = StatusPayload::new(StatusState::Active);
+        done.awaiting_acceptance = true;
+        for (delivered_first, back_to) in [
+            (true, StatusState::Processing),
+            (false, StatusState::Processing),
+            (true, StatusState::Active),
+        ] {
+            let root = w.opened(Kind::Question, scout.clone()).await?;
+            w.put_to(root, &plans).await?;
+            let answer = event(Kind::Answer, scout.clone(), "ten").in_thread(root);
+            let deliver = [answer, status(&scout, root, &done)];
+            let asks = waits_on(&plans, root, "alice");
+            if delivered_first {
+                for event in deliver {
+                    w.say("alice", event).await?;
+                }
+                w.say("bob", asks).await?;
+            } else {
+                w.say("bob", asks).await?;
+                for event in deliver {
+                    w.say("alice", event).await?;
+                }
+            }
+            assert_eq!(w.task(root).await.waits(), Some(WaitsOn::Person));
+            let mut over = StatusPayload::new(back_to);
+            over.withdraw = true;
+            w.say("bob", status(&plans, root, &over)).await?;
+            let task = w.task(root).await;
+            assert!(task.awaiting_acceptance, "{delivered_first} {back_to}");
+            let owner = person("alice");
+            assert_eq!(task.waits(), Some(WaitsOn::Acceptance { owner }));
+        }
+        Ok(())
+    })
+    .await;
+}
+
 /// A thread that is closed or parked by somebody would come out of that when
 /// the office takes its question back.
 #[tokio::test]
