@@ -4040,6 +4040,23 @@ mod tests {
         Ok(())
     }
 
+    /// A writer that is gone with its Senate is not one that does not answer.
+    #[tokio::test]
+    async fn a_stopped_senate_is_not_listed_without_its_writers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let config = ServerConfig::new(RosterConfig::default(), Vec::new());
+        let running = Server::builder(config, Arc::new(MemoryStore::new()))
+            .start_embedded()
+            .await?;
+        let hub = running.test_hub();
+        let room = [CommitteeId::new("room")?];
+        assert!(hub.presences(&room).await?.contains_key(&room[0]));
+        running.shutdown().await?;
+        let error = hub.presences(&room).await.unwrap_err();
+        assert!(matches!(error, HubError::Unavailable(why) if why == crate::engine::ops::STOPPED));
+        Ok(())
+    }
+
     /// A call that is under way at a stop finds the store gone.
     #[cfg(feature = "log")]
     #[tokio::test]

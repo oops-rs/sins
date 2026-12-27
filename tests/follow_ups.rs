@@ -1270,6 +1270,13 @@ async fn a_listing_does_without_a_committee_that_does_not_answer() {
                 w.call(who, beat).await?;
             }
         }
+        // Its chair has not been there since the server started.
+        let chair = PutChair {
+            committee: at("web"),
+            senator: seat("codex-next"),
+            acted_by: None,
+        };
+        w.call("alice", chair).await?;
         let stream = json!({"after": 0, "senator": "helper"});
         let stream = Subscribe(at("web"), serde_json::from_value(stream)?, false);
         let _open = w.call("bob", stream).await?;
@@ -1291,12 +1298,17 @@ async fn a_listing_does_without_a_committee_that_does_not_answer() {
         assert!(left.await.is_err());
 
         let mut expected = whole.clone();
-        for (committee, helper, active) in [(1, "disconnected", 0), (2, "online", 1)] {
+        for (committee, there, helper, active) in [(1, 2, "disconnected", 0), (2, 3, "online", 1)] {
             let entry = &mut expected[committee];
             entry["active_members"] = json!(active);
             let members = entry["members"].as_array_mut().unwrap();
-            assert_eq!(members.len(), 2, "{members:?}");
+            assert_eq!(members.len(), there, "{members:?}");
             for member in members {
+                if member["address"] == "senator::codex-next" {
+                    assert_eq!(member["presence"], "absent");
+                    assert_eq!(member["role"], "chair");
+                    continue;
+                }
                 assert_eq!(member["presence"], "online");
                 let is_helper = member["address"] == "senator::helper";
                 assert_eq!(member["duty"], json!(is_helper.then_some("reviews")));
