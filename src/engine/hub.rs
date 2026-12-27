@@ -39,16 +39,17 @@ use crate::{
     Address, AgentPresence, Appended, Awaiting, Brief, BriefBuilder, CheckpointFacts,
     CheckpointRecord, Checkpoints, CommitteeId, CommitteeSeatChange, DocketItem, DocketPage,
     DutyFold, Event, EventId, HubError, Kind, Locale, Locator, MemoryHit, MirrorRef, Name,
-    NewEvent, Office, Origin, Principal, Roster, RosterError, SeatFacts, SeatGrantFold, SenatePath,
-    SenatorName, Seq, SpeakerDocket, SpeakerSeat, StatusState, TaskBoard, TriagePayload,
-    TriageVerdict, meta,
+    NewEvent, Office, Origin, PresenceState, Principal, Roster, RosterError, SeatFacts,
+    SeatGrantFold, SenatePath, SenatorName, Seq, SpeakerDocket, SpeakerSeat, StatusState,
+    TaskBoard, TriagePayload, TriageVerdict, meta,
 };
+use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 use ractor::rpc::CallResult;
 use ractor::{ActorRef, MessagingErr};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::engine::actors::committee::{Appoint, CommitteeMsg, HandoffState, VisibilitySeen};
-use crate::engine::actors::presence::{ConnId, Presence};
+use crate::engine::actors::presence::{ConnId, Listing, Presence};
 use crate::engine::actors::proxy::ProxyMsg;
 use crate::engine::actors::supervisor::{Registry, SupervisorMsg};
 use crate::engine::chairs::{ChairDocket, ChairView};
@@ -97,6 +98,9 @@ pub const BROADCAST_CAPACITY: usize = 4096;
 pub const STREAM_BUFFER: usize = 1024;
 
 pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How many writers one listing asks at the same time.
+const ASKED_AT_ONCE: usize = 256;
 
 /// What the SQLite store says once it is closed, or its Senate gave it up. Its
 /// errors carry only a text.
@@ -816,7 +820,7 @@ impl ServerHub {
         match sight {
             Sight::Of(Viewer { person, caller }) => self.may_see(person, committee, caller).await,
             Sight::On(here, writer) => {
-                if here == committee || !self.known_visibility(committee).await?.private {
+                if here == committee || !self.known_listing(committee).await?.visibility.private {
                     return Ok(true);
                 }
                 let Some(Viewer { person, caller }) = writer else {
@@ -2277,16 +2281,23 @@ impl ServerHub {
         &self,
         committee: &CommitteeId,
     ) -> Result<crate::api::CommitteeVisibilityInfo, HubError> {
+        Ok(self.listing(committee).await?.visibility)
+    }
+
+    async fn listing(&self, committee: &CommitteeId) -> Result<Listing, HubError> {
         if self.registry.get(committee).is_none() && !self.committee_exists(committee).await? {
-            return Ok(crate::api::CommitteeVisibilityInfo {
-                committee: committee.clone(),
-                private: false,
-                owner: None,
-                members: Vec::new(),
-                seq: None,
+            return Ok(Listing {
+                visibility: crate::api::CommitteeVisibilityInfo {
+                    committee: committee.clone(),
+                    private: false,
+                    owner: None,
+                    members: Vec::new(),
+                    seq: None,
+                },
+                archived: false,
             });
         }
-        self.ask_writer(committee, CommitteeMsg::Visibility).await
+        self.ask_writer(committee, CommitteeMsg::Listing).await
     }
 
     pub async fn is_committee_private(&self, committee: &CommitteeId) -> Result<bool, HubError> {
@@ -2346,47 +2357,74 @@ impl ServerHub {
         committee: &CommitteeId,
         caller_committee: Option<&CommitteeId>,
     ) -> Result<bool, HubError> {
-        let seen = self.visibility_to(person, committee, caller_committee);
-        Ok(seen.await?.is_some())
-    }
-
-    /// The visibility of `committee` that lets `person` read it, or nothing.
-    pub(crate) async fn visibility_to(
-        &self,
-        person: &Name,
-        committee: &CommitteeId,
-        caller_committee: Option<&CommitteeId>,
-    ) -> Result<Option<crate::api::CommitteeVisibilityInfo>, HubError> {
         if !self.roster_now().can_read_committee(person, committee) {
-            return Ok(None);
+            return Ok(false);
         }
         let vis = self.committee_visibility(committee).await?;
-        Ok(admits(&vis, person, caller_committee).then_some(vis))
+        Ok(admits(&vis, person, caller_committee))
     }
 
-    /// Who may read `committee`, as its writer said last. Not for a decision
-    /// that must see a change still on its way: this does not wait for the
-    /// writer, so one slow committee holds up no other.
-    async fn known_visibility(
+    /// Who may read `committee`, and whether it is archived, as its writer said
+    /// last. Not for a decision that must see a change still on its way: this
+    /// does not wait for the writer, so one slow committee holds up no other.
+    pub(crate) async fn known_listing(
         &self,
         committee: &CommitteeId,
-    ) -> Result<crate::api::CommitteeVisibilityInfo, HubError> {
-        match self.presence.visibility(committee) {
+    ) -> Result<Arc<Listing>, HubError> {
+        match self.presence.listing(committee) {
             Some(known) => Ok(known),
-            None => self.committee_visibility(committee).await,
+            None => Ok(Arc::new(self.listing(committee).await?)),
         }
     }
 
-    /// [`Self::can_access_committee`] by [`Self::known_visibility`].
+    /// Those of `committees` that `viewer` may see, by [`Self::known_listing`].
+    /// The writers that have to be asked are asked at the same time. If one does
+    /// not answer this fails: it is not known whether to leave its committee out.
+    pub(crate) async fn listed_for(
+        &self,
+        viewer: Viewer<'_>,
+        committees: impl IntoIterator<Item = &CommitteeId>,
+    ) -> Result<HashMap<CommitteeId, Arc<Listing>>, HubError> {
+        let roster = self.roster_now();
+        let mut listed = HashMap::new();
+        let mut unknown = BTreeSet::new();
+        for committee in committees {
+            if !roster.can_read_committee(viewer.person, committee) {
+                continue;
+            }
+            match self.presence.listing(committee) {
+                Some(known) => drop(listed.insert(committee.clone(), known)),
+                None => drop(unknown.insert(committee.clone())),
+            }
+        }
+        if !unknown.is_empty() {
+            let asked: Vec<_> = stream::iter(unknown)
+                .map(|c| async move { self.known_listing(&c).await.map(|known| (c, known)) })
+                .buffer_unordered(ASKED_AT_ONCE)
+                .try_collect()
+                .await?;
+            listed.extend(asked);
+            // That can take a while. What the others said meanwhile counts.
+            for (committee, known) in &mut listed {
+                if let Some(now) = self.presence.listing(committee) {
+                    *known = now;
+                }
+            }
+        }
+        listed.retain(|_, known| admits(&known.visibility, viewer.person, viewer.caller));
+        Ok(listed)
+    }
+
+    /// [`Self::can_access_committee`] by [`Self::known_listing`].
     async fn may_see(
         &self,
         person: &Name,
         committee: &CommitteeId,
         caller_committee: Option<&CommitteeId>,
     ) -> Result<bool, HubError> {
-        let vis = self.known_visibility(committee).await?;
+        let known = self.known_listing(committee).await?;
         Ok(self.roster_now().can_read_committee(person, committee)
-            && admits(&vis, person, caller_committee))
+            && admits(&known.visibility, person, caller_committee))
     }
 
     /// Current seat admission & duplicate-duty policy for `committee`, combining
@@ -3841,8 +3879,56 @@ impl ServerHub {
     }
 
     pub(super) async fn presence(&self, committee: &CommitteeId) -> Result<PresencePage, HubError> {
-        let (head, mut agents): (Seq, Vec<AgentPresence>) =
-            self.ask_writer(committee, CommitteeMsg::Presence).await?;
+        let answer = self.ask_writer(committee, CommitteeMsg::Presence).await?;
+        self.presence_page(committee, answer).await
+    }
+
+    /// Who is where on each of `committees`, for [`Self::presence_page`]. The
+    /// writers are asked at the same time. One that does not answer is not in
+    /// the map, and all of those cost one timeout together.
+    pub(crate) async fn presences(
+        &self,
+        committees: &[CommitteeId],
+    ) -> Result<HashMap<CommitteeId, (Seq, Vec<AgentPresence>)>, HubError> {
+        let deadline = tokio::time::Instant::now() + CALL_TIMEOUT;
+        let asked = stream::iter(committees.to_vec()).map(|committee| async move {
+            let answer = self.ask_writer(&committee, CommitteeMsg::Presence);
+            match tokio::time::timeout_at(deadline, answer).await {
+                Ok(Ok(answer)) => Ok(Some((committee, answer))),
+                Ok(Err(HubError::Unavailable(why))) if why != crate::engine::ops::STOPPED => {
+                    tracing::debug!(%committee, "listed without its writer: {why}");
+                    Ok(None)
+                }
+                Ok(Err(error)) => Err(error),
+                Err(_) => Ok(None),
+            }
+        });
+        let answers = asked.buffer_unordered(ASKED_AT_ONCE);
+        answers.try_filter_map(async |a| Ok(a)).try_collect().await
+    }
+
+    /// Where `agent` is as far as its streams and heartbeats tell, for a
+    /// committee whose writer does not answer. That it paused, or that its
+    /// work was given to another, only the writer knows.
+    pub(crate) fn last_presence(
+        &self,
+        committee: &CommitteeId,
+        agent: &SenatorName,
+    ) -> PresenceState {
+        if self.presence.is_connected(committee, agent) {
+            PresenceState::Online
+        } else if self.presence.last_activity(committee, agent).0.is_some() {
+            PresenceState::Disconnected
+        } else {
+            PresenceState::Absent
+        }
+    }
+
+    pub(crate) async fn presence_page(
+        &self,
+        committee: &CommitteeId,
+        (head, mut agents): (Seq, Vec<AgentPresence>),
+    ) -> Result<PresencePage, HubError> {
         let duties = self.duties(committee).await?;
         for p in &mut agents {
             p.duty = duties.get(&p.agent).cloned();

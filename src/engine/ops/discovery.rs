@@ -1,4 +1,5 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 use crate::api::{
     DEFAULT_SEARCH, DirectoryCommittee, DirectoryMember, DirectoryPresence, DirectoryQuery,
@@ -23,6 +24,8 @@ pub enum CardKey {
 use serde_json::{Map, Value};
 
 use super::{ApiFailure, Context, Person};
+use crate::engine::actors::presence::Listing;
+use crate::engine::hub::Viewer;
 
 fn contains(text: &str, term: &str) -> bool {
     text.to_lowercase().contains(term)
@@ -48,38 +51,57 @@ pub async fn directory(
         .trim()
         .to_lowercase();
     let hub = &state.hub;
-    // One committee waits for no other's writer.
-    let (open, archived) = match &params.committee {
-        None => hub.committees_by_archive().await?,
+    let mut open = match &params.committee {
+        None => hub.committees().await?,
         Some(id) if crate::is_conference_stream(id) || !hub.committee_exists(id).await? => {
-            Default::default()
+            Vec::new()
         }
-        Some(id) if hub.is_archived(id).await? => (Vec::new(), vec![id.clone()]),
-        Some(id) => (vec![id.clone()], Vec::new()),
+        Some(id) => vec![id.clone()],
     };
-    let roster = hub.roster_now();
     let caller_is_private = match &caller {
-        Some(c) => hub.is_committee_private(c).await?,
+        Some(c) => hub.known_listing(c).await?.visibility.private,
         None => false,
     };
-    let mut visible_open = Vec::new();
-    for id in open {
-        if caller_is_private && caller.as_ref() != Some(&id) {
-            continue;
-        }
-        if hub
-            .can_access_committee(&person.0, &id, caller.as_ref())
-            .await?
-        {
-            visible_open.push(id);
-        }
+    if caller_is_private {
+        open.retain(|id| caller.as_ref() == Some(id));
     }
+    let viewer = Viewer {
+        person: &person.0,
+        caller: caller.as_ref(),
+    };
+    let shows = |listed: &HashMap<_, Arc<Listing>>, id: &CommitteeId| {
+        listed.get(id).is_some_and(|known| !known.archived)
+    };
+    let listed = hub.listed_for(viewer, &open).await?;
+    open.retain(|id| shows(&listed, id));
+    let mut answers = hub.presences(&open).await?;
+
+    // A writer that does not answer takes a while. What the others said
+    // meanwhile counts.
+    let children = if caller_is_private {
+        Vec::new()
+    } else {
+        hub.children()
+    };
+    let seats = children.iter().flat_map(|child| &child.seats);
+    let seats = seats
+        .map(|s| &s.committee)
+        .filter(|id| params.committee.as_ref().is_none_or(|c| c == *id));
+    let listed = hub.listed_for(viewer, open.iter().chain(seats)).await?;
+    open.retain(|id| shows(&listed, id));
+    let roster = hub.roster_now();
     let secretaries: BTreeSet<&SenatorName> = roster.secretaries().values().flatten().collect();
     let aliases = hub.aliases().await;
     let mut committees = Vec::new();
-    for id in visible_open {
+    for id in open {
         let chair = hub.chair(&id).await?.chair;
-        let page = hub.presence(&id).await?;
+        let answer = answers.remove(&id);
+        let answered = answer.is_some();
+        let answer = match answer {
+            Some(answer) => answer,
+            None => (hub.head(&id).await?, Vec::new()),
+        };
+        let page = hub.presence_page(&id, answer).await?;
         let mut seated: BTreeSet<_> = hub
             .agents_with_presence(&id, &page, &roster)
             .into_iter()
@@ -97,12 +119,14 @@ pub async fn directory(
         let mut members = Vec::new();
         for senator in seated {
             let observed = page.agents.iter().find(|p| p.agent == senator);
-            let presence = match observed {
-                Some(p) if p.paused => DirectoryPresence::Idle,
-                Some(p) if p.state == PresenceState::Online => DirectoryPresence::Online,
-                Some(p) if p.state == PresenceState::Disconnected => {
-                    DirectoryPresence::Disconnected
-                }
+            let state = match observed {
+                None if !answered => Some(hub.last_presence(&id, &senator)),
+                _ => observed.map(|p| p.state),
+            };
+            let presence = match state {
+                _ if observed.is_some_and(|p| p.paused) => DirectoryPresence::Idle,
+                Some(PresenceState::Online) => DirectoryPresence::Online,
+                Some(PresenceState::Disconnected) => DirectoryPresence::Disconnected,
                 _ => DirectoryPresence::Absent,
             };
             if matches!(
@@ -174,21 +198,13 @@ pub async fn directory(
             });
         }
     }
-    let mut children = if caller_is_private {
-        Vec::new()
-    } else {
-        hub.children()
-    };
     let mut kept_children = Vec::new();
-    for mut child in children.drain(..) {
+    for mut child in children {
         let named = contains(child.name.as_str(), &term) || contains(child.speaker.as_str(), &term);
         let mut kept_seats = Vec::new();
         for s in child.seats.drain(..) {
             if params.committee.as_ref().is_some_and(|c| c != &s.committee)
-                || archived.contains(&s.committee)
-                || !hub
-                    .can_access_committee(&person.0, &s.committee, caller.as_ref())
-                    .await?
+                || !shows(&listed, &s.committee)
             {
                 continue;
             }

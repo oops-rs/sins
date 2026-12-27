@@ -55,7 +55,15 @@ struct State {
     /// delivered cursor it reported.
     heartbeats: HashMap<Key, (Instant, Seq)>,
     unseated: HashSet<Key>,
-    visibility: HashMap<CommitteeId, CommitteeVisibilityInfo>,
+    listings: HashMap<CommitteeId, Arc<Listing>>,
+}
+
+/// What a list of committees has to know of one. One record, so that its parts
+/// are of the same moment.
+#[derive(Debug)]
+pub(crate) struct Listing {
+    pub visibility: CommitteeVisibilityInfo,
+    pub archived: bool,
 }
 
 pub(crate) struct Presence {
@@ -170,23 +178,26 @@ impl Presence {
             .contains(&(committee.clone(), agent.clone()))
     }
 
-    /// The committee's writer says who may read it: when it starts, before
-    /// it answers a change, and when it has read what it missed.
-    pub(crate) fn set_visibility(&self, info: CommitteeVisibilityInfo) {
-        self.lock().visibility.insert(info.committee.clone(), info);
+    /// The committee's writer says who may read it and whether it is archived:
+    /// when it starts, before it answers a change, and when it has read what it
+    /// missed. Not before the log has its first event: that one may make the
+    /// committee private, and the log lists it before the writer has seen it.
+    pub(crate) fn set_listing(&self, listing: Listing) {
+        let committee = listing.visibility.committee.clone();
+        self.lock().listings.insert(committee, Arc::new(listing));
     }
 
     /// The writer failed, or missed events and got an error when it read them.
     /// Who wants to know has to ask it, and it tries again first. While a store
     /// does not answer at all, what the writer said last still counts.
-    pub(crate) fn forget_visibility(&self, committee: &CommitteeId) {
-        self.lock().visibility.remove(committee);
+    pub(crate) fn forget_listing(&self, committee: &CommitteeId) {
+        self.lock().listings.remove(committee);
     }
 
-    /// What its writer said last. `None`: it had none since the start, or it
-    /// does not know.
-    pub(crate) fn visibility(&self, committee: &CommitteeId) -> Option<CommitteeVisibilityInfo> {
-        self.lock().visibility.get(committee).cloned()
+    /// What its writer said last. `None`: it had none since the start, it does
+    /// not know, or the log is empty.
+    pub(crate) fn listing(&self, committee: &CommitteeId) -> Option<Arc<Listing>> {
+        self.lock().listings.get(committee).cloned()
     }
 
     /// The later of the agent's last heartbeat and the opening of its

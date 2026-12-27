@@ -23,6 +23,9 @@ pub struct DirectoryReply {
     pub children: Vec<ChildSenate>,
 }
 
+/// If the committee's writer does not answer, `members` are only the chair and
+/// the agents that were heard from since the server started, with what their
+/// streams and heartbeats tell of their presence.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DirectoryCommittee {
     pub id: CommitteeId,

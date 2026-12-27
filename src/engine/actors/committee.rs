@@ -56,7 +56,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
 use super::lease::{LeaseTiming, Leases};
-use super::presence::{ConnId, Presence};
+use super::presence::{ConnId, Listing, Presence};
 use super::proxy::{AgentProxy, ProxyArgs, ProxyMsg};
 use crate::engine::hub::AppendReceipt;
 use crate::engine::personal;
@@ -273,8 +273,8 @@ pub(crate) enum CommitteeMsg {
         locale: Locale,
         reply: RpcReplyPort<Result<CommitteeArchiveInfo, LogError>>,
     },
-    /// Current visibility (public vs private, owner, members).
-    Visibility(RpcReplyPort<CommitteeVisibilityInfo>),
+    /// Who may read the committee, and whether it is archived.
+    Listing(RpcReplyPort<Listing>),
     /// Change visibility (public vs private, owner, members); evicts
     /// unauthorized streams before writing the event. Refused when the
     /// committee is no longer as `seen`. Without it nothing is changed: the
@@ -339,7 +339,7 @@ impl CommitteeMsg {
             | Self::RetiredSeats(_)
             | Self::IsArchived(_)
             | Self::Relays(_)
-            | Self::Visibility(_)
+            | Self::Listing(_)
             | Self::SeatPolicy(_)
             | Self::ExternalBotSeats(_)
             | Self::Presence(_) => self,
@@ -1737,16 +1737,23 @@ impl CommitteeState {
         if let Some(change) = self.views.observe(event) {
             self.seat_changed(event, &change);
         }
-        if event.meta.contains_key(crate::meta::COMMITTEE_VISIBILITY) {
-            self.publish_visibility();
-        }
+        let first = self.fanned == Seq::ZERO;
         self.fanned = event.seq;
+        if first
+            || event.meta.contains_key(crate::meta::COMMITTEE_VISIBILITY)
+            || event.meta.contains_key(crate::meta::COMMITTEE_ARCHIVE)
+        {
+            self.publish_listing();
+        }
         self.fan_out(event);
     }
 
-    fn publish_visibility(&self) {
-        let info = self.views.visibility.info(self.args.committee.clone());
-        self.args.presence.set_visibility(info);
+    /// See [`Presence::set_listing`].
+    fn publish_listing(&self) {
+        if self.fanned > Seq::ZERO {
+            let listing = self.views.listing(&self.args.committee);
+            self.args.presence.set_listing(listing);
+        }
     }
 
     /// Take in what the log holds after `fanned`, up to `end` if given. Nobody
@@ -1758,8 +1765,8 @@ impl CommitteeState {
     async fn catch_up(&mut self, end: Option<Seq>) -> Result<(), LogError> {
         let done = self.read_missed(end).await;
         match done {
-            Ok(()) => self.publish_visibility(),
-            Err(_) => self.args.presence.forget_visibility(&self.args.committee),
+            Ok(()) => self.publish_listing(),
+            Err(_) => self.args.presence.forget_listing(&self.args.committee),
         }
         done
     }
@@ -2713,8 +2720,9 @@ impl Actor for CommitteeActor {
             restore_views(args.store.as_ref(), &args.committee, &args.seats).await?;
         let head = views.chair.head();
         let seats = views.seats.clone();
-        args.presence
-            .set_visibility(views.visibility.info(args.committee.clone()));
+        if head > Seq::ZERO {
+            args.presence.set_listing(views.listing(&args.committee));
+        }
         let active = board.agents();
         for agent in seats.unseated() {
             args.presence.set_unseated(&args.committee, agent, true);
@@ -3255,9 +3263,8 @@ impl Actor for CommitteeActor {
                 let result = state.set_archive(change, id, locale).await;
                 reply_or_log(reply, result);
             }
-            CommitteeMsg::Visibility(reply) => {
-                let info = state.views.visibility.info(state.args.committee.clone());
-                reply_or_log(reply, info);
+            CommitteeMsg::Listing(reply) => {
+                reply_or_log(reply, state.views.listing(&state.args.committee));
             }
             CommitteeMsg::SetVisibility {
                 change,

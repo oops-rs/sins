@@ -3,7 +3,8 @@
 //! a root is triaged, and an unseat closes the questions to the seat and frees
 //! its aliases. While the server runs, on a repeat and after a restart.
 //! And what must not wait while another committee is busy: a name, a message, a
-//! secretary's notice, the list of triggers and what other roots are owed.
+//! secretary's notice, the list of triggers, who somebody is and the directory,
+//! and what other roots are owed.
 //! Synthetic identities, an in-memory and a SQLite store.
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -16,8 +17,9 @@ use sins::{
         ApiFailure, Server, ServerConfig, TokenConfig,
         host::{self, ops::secretary_work, procedure::invoke},
         procedure::{
-            AppendEvent, AssignAlias, ListCommitteeAliases, Procedure, PutChair, ReadEvents,
-            ReplaceSecretaries, ResolveName, SendHeartbeat, SetSeat, SetVisibility,
+            AppendEvent, AssignAlias, ListCommitteeAliases, Procedure, PutChair, ReadDirectory,
+            ReadEvents, ReplaceSecretaries, ResolveName, SendHeartbeat, SetArchive, SetSeat,
+            SetVisibility, Subscribe, WhoAmI,
         },
     },
     meta,
@@ -1167,6 +1169,245 @@ async fn a_committee_whose_writer_missed_a_change_is_not_taken_for_public() {
         })
         .await;
     }
+}
+
+// ---- Listings ---------------------------------------------------------------
+
+/// A change of who may read `committee`, with the caller's own access kept.
+fn hide(committee: &str, members: &[&str]) -> SetVisibility {
+    let change = json!({"private": true, "members": members, "id": EventId::new()});
+    SetVisibility(at(committee), serde_json::from_value(change).unwrap())
+}
+
+fn archive(committee: &str) -> SetArchive {
+    let change = json!({"archived": true, "id": EventId::new()});
+    SetArchive(at(committee), serde_json::from_value(change).unwrap())
+}
+
+impl World {
+    /// The writer of `committee` answers nobody from now on, until
+    /// [`World::answer_again`].
+    async fn silence(&self, committee: &'static str) {
+        let write =
+            move |w: &Write<'_>| matches!(w, Write::Append(e) if e.committee == at(committee));
+        *self.gate.hold.lock().unwrap() = Some((When::Before, Box::new(write)));
+        let mut note = noted(committee, "slow");
+        note.from = senator("alice");
+        tokio::select! {
+            _ = self.say(note) => panic!("it answered"),
+            () = self.gate.held.notified() => {}
+        }
+    }
+
+    fn answer_again(&self) {
+        self.gate.go_on.notify_waiters();
+    }
+
+    /// The committees `who` is told of: the open ones, then the archived ones.
+    async fn told(&self, who: &str) -> Reply<[Vec<String>; 2]> {
+        let me = self.call(who, WhoAmI).await?;
+        Ok([me.committees, me.archived].map(|ids| ids.iter().map(ToString::to_string).collect()))
+    }
+
+    async fn directory(&self, who: &str, committee: Option<&str>) -> Reply<Vec<Value>> {
+        let query = serde_json::from_value(json!({"committee": committee})).unwrap();
+        let found = self.call(who, ReadDirectory(query)).await?;
+        Ok(found.committees.iter().map(|c| json!(c)).collect())
+    }
+
+    /// The committees in the directory of `who`.
+    async fn shown(&self, who: &str) -> Reply<Vec<String>> {
+        let found = self.directory(who, None).await?;
+        Ok(found
+            .iter()
+            .map(|c| c["id"].as_str().unwrap().into())
+            .collect())
+    }
+}
+
+/// `other` and `web` are busy. Nobody asks them who somebody is. The directory
+/// waits for both together, and shows them as they can be known without them,
+/// and `yard`, which comes after them, as always.
+#[tokio::test(start_paused = true)]
+async fn a_listing_does_without_a_committee_that_does_not_answer() {
+    on_both(async |w| {
+        for committee in ["other", "web", "yard"] {
+            w.say(noted(committee, "hello")).await?;
+            let duty = json!({"senator": "helper", "duty": "reviews"});
+            let mut says = noted(committee, "mine").with_meta(meta::DUTY, duty);
+            says.from = senator("helper");
+            w.say(says).await?;
+            for (who, agent) in [("bob", "helper"), ("alice", "codex-worker")] {
+                let beat = json!({"agent": agent, "sessions": 1, "cursor": 0});
+                let beat = SendHeartbeat(at(committee), serde_json::from_value(beat)?);
+                w.call(who, beat).await?;
+            }
+        }
+        let stream = json!({"after": 0, "senator": "helper"});
+        let stream = Subscribe(at("web"), serde_json::from_value(stream)?, false);
+        let _open = w.call("bob", stream).await?;
+        let whole = w.directory("bob", None).await?;
+        let ids = ["open", "other", "web", "yard"];
+        assert_eq!(whole.iter().map(|c| &c["id"]).collect::<Vec<_>>(), ids);
+
+        w.silence("other").await;
+        w.silence("web").await;
+        let since = tokio::time::Instant::now();
+        assert_eq!(
+            w.told("bob").await?,
+            [ids.map(String::from).to_vec(), vec![]]
+        );
+        assert!(since.elapsed() < Duration::from_secs(1), "it waited");
+
+        // One that gives up leaves nothing behind.
+        let left = tokio::time::timeout(Duration::from_secs(1), w.directory("bob", None));
+        assert!(left.await.is_err());
+
+        let mut expected = whole.clone();
+        for (committee, helper, active) in [(1, "disconnected", 0), (2, "online", 1)] {
+            let entry = &mut expected[committee];
+            entry["active_members"] = json!(active);
+            let members = entry["members"].as_array_mut().unwrap();
+            assert_eq!(members.len(), 2, "{members:?}");
+            for member in members {
+                assert_eq!(member["presence"], "online");
+                let is_helper = member["address"] == "senator::helper";
+                assert_eq!(member["duty"], json!(is_helper.then_some("reviews")));
+                member["presence"] = json!(if is_helper { helper } else { "disconnected" });
+            }
+        }
+        for asked in [None, Some("web")] {
+            let since = tokio::time::Instant::now();
+            let found = w.directory("bob", asked).await?;
+            let waited = since.elapsed().as_secs();
+            assert!((30..32).contains(&waited), "{asked:?}: {waited} s");
+            let of = |all: &[Value]| {
+                let all = all.iter().filter(|c| asked.is_none_or(|a| c["id"] == a));
+                all.cloned().collect::<Vec<_>>()
+            };
+            assert_eq!(found, of(&expected), "{asked:?}");
+        }
+        w.answer_again();
+        // Both have stored what they were at.
+        for committee in ["other", "web"] {
+            w.say(noted(committee, "after")).await?;
+        }
+        let again = w.directory("bob", None).await?;
+        for (now, before) in again.iter().zip(&whole) {
+            assert_eq!(now["members"], before["members"]);
+        }
+        Ok(())
+    })
+    .await;
+}
+
+/// Its writer says what changed before it answers the change, so it need not
+/// be asked afterwards.
+#[tokio::test(start_paused = true)]
+async fn a_listing_after_a_change_shows_it_while_the_committee_is_busy() {
+    on_both(async |w| {
+        for committee in ["other", "web"] {
+            w.say(noted(committee, "hello")).await?;
+        }
+        w.call("alice", hide("other", &["bob"])).await?;
+        w.call("alice", archive("web")).await?;
+        w.silence("other").await;
+        let told = |open: &[&str], archived: &[&str]| {
+            [open, archived].map(|ids| ids.iter().map(ToString::to_string).collect::<Vec<_>>())
+        };
+        assert_eq!(w.told("bob").await?, told(&["open", "other"], &["web"]));
+        w.answer_again();
+
+        // Also a change made while a listing waits for another committee.
+        w.call("alice", hide("open", &["bob"])).await?;
+        w.silence("other").await;
+        let (shown, hidden) = tokio::join!(w.shown("bob"), async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            w.call("alice", hide("open", &[])).await
+        });
+        hidden?;
+        assert_eq!(shown?, ["other"]);
+        w.answer_again();
+        w.call("alice", hide("open", &["bob"])).await?;
+
+        w.call("alice", hide("other", &[])).await?;
+        w.silence("other").await;
+        assert_eq!(w.told("bob").await?, told(&["open"], &["web"]));
+        assert_eq!(w.told("carol").await?, told(&[], &[]));
+        assert_eq!(w.shown("bob").await?, ["open"]);
+        assert!(w.directory("bob", Some("other")).await?.is_empty());
+        w.answer_again();
+        w.restart().await?;
+        w.silence("other").await;
+        assert_eq!(w.told("bob").await?, told(&["open"], &["web"]));
+        w.answer_again();
+        Ok(())
+    })
+    .await;
+}
+
+/// The change was stored, but its writer could not learn of it, also when that
+/// writer failed. A listing says so rather than show the state before, or
+/// leave the committee out.
+#[tokio::test]
+async fn a_listing_fails_while_a_committee_does_not_know_its_state() {
+    for (how, archives) in [
+        (Lost::Error, false),
+        (Lost::Panic, false),
+        (Lost::Error, true),
+        (Lost::Panic, true),
+    ] {
+        on_both(async |w| {
+            w.say(noted("web", "hello")).await?;
+            w.gate.lose(
+                how,
+                |w| matches!(w, Write::Append(e) if e.committee == at("web")),
+            );
+            if archives {
+                w.call("alice", archive("web")).await.unwrap_err();
+            } else {
+                w.call("alice", hide("web", &[])).await.unwrap_err();
+            }
+            assert_eq!(w.told("bob").await.unwrap_err().status(), 503);
+            for asked in [None, Some("web")] {
+                let failed = w.directory("bob", asked).await.unwrap_err();
+                assert_eq!(failed.status(), 503, "{asked:?}");
+            }
+            *w.gate.fail.lock().unwrap() = None;
+            let [open, archived] = w.told("bob").await?;
+            assert_eq!(open, ["open"]);
+            assert_eq!(archived == ["web"], archives, "{archived:?}");
+            assert_eq!(w.shown("bob").await?, ["open"]);
+            Ok(())
+        })
+        .await;
+    }
+}
+
+/// The log lists it from its first event on, and that one makes it private.
+#[tokio::test]
+async fn a_committee_founded_as_private_is_never_listed_as_public() {
+    on_both(async |w| {
+        let first = |w: &Write<'_>| matches!(w, Write::Append(e) if e.committee == at("lab"));
+        *w.gate.hold.lock().unwrap() = Some((When::After, Box::new(first)));
+        let look = async {
+            w.gate.held.notified().await;
+            let logs = w.gate.inner.committees().await.unwrap();
+            assert!(logs.contains(&at("lab")));
+            let mut told = Box::pin(w.told("bob"));
+            let early = tokio::time::timeout(Duration::from_millis(200), &mut told).await;
+            w.gate.go_on.notify_one();
+            match early {
+                Ok(told) => told,
+                Err(_) => told.await,
+            }
+        };
+        let (founded, told) = tokio::join!(w.call("alice", hide("lab", &[])), look);
+        founded?;
+        assert_eq!(told?[0], ["open"]);
+        Ok(())
+    })
+    .await;
 }
 
 // ---- A child Senate that is offline -----------------------------------------

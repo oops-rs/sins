@@ -30,7 +30,7 @@ use crate::{Address, CommitteeId, Kind, Name, NewEvent, SenatorName, Seq, meta};
 use futures::Stream;
 
 use crate::engine::auth::Authenticate;
-use crate::engine::hub::ServerHub;
+use crate::engine::hub::{ServerHub, Viewer};
 pub(crate) use append::Sender;
 pub use append::append;
 #[cfg(feature = "rpc")]
@@ -458,53 +458,38 @@ pub async fn me(
     person.check(state)?;
     // Every person can join every committee in the log that is not archived
     // and that they have access to.
-    let (all_committees, all_archived) = state.hub.committees_by_archive().await?;
+    let all = state.hub.committees().await?;
+    let mut managed_senators = state.managed.snapshot();
+    let mut children = state.hub.children();
+    let seats = children.iter().flat_map(|child| &child.seats);
+    let named = (all.iter())
+        .chain(managed_senators.iter().map(|s| &s.committee))
+        .chain(seats.map(|seat| &seat.committee));
+    let viewer = Viewer {
+        person: &person.0,
+        caller,
+    };
+    let listed = state.hub.listed_for(viewer, named).await?;
     let mut committees = Vec::new();
     let mut archived = Vec::new();
     let mut private = Vec::new();
-    for (source, visible) in [
-        (all_committees, &mut committees),
-        (all_archived, &mut archived),
-    ] {
-        for committee in source {
-            let Some(vis) = state
-                .hub
-                .visibility_to(&person.0, &committee, caller)
-                .await?
-            else {
+    for (is_archived, visible) in [(false, &mut committees), (true, &mut archived)] {
+        for committee in &all {
+            let known = listed.get(committee);
+            let Some(known) = known.filter(|known| known.archived == is_archived) else {
                 continue;
             };
-            if vis.private {
-                private.push(vis);
+            if known.visibility.private {
+                private.push(known.visibility.clone());
             }
-            visible.push(committee);
+            visible.push(committee.clone());
         }
     }
     let roster = state.hub.roster().await?;
     let office = roster.office();
-    let mut managed_senators = Vec::new();
-    for s in state.managed.snapshot() {
-        if state
-            .hub
-            .can_access_committee(&person.0, &s.committee, caller)
-            .await?
-        {
-            managed_senators.push(s);
-        }
-    }
-    let mut children = state.hub.children();
+    managed_senators.retain(|s| listed.contains_key(&s.committee));
     for child in &mut children {
-        let mut kept = Vec::new();
-        for seat in child.seats.drain(..) {
-            if state
-                .hub
-                .can_access_committee(&person.0, &seat.committee, caller)
-                .await?
-            {
-                kept.push(seat);
-            }
-        }
-        child.seats = kept;
+        child.seats.retain(|s| listed.contains_key(&s.committee));
     }
     Ok(Me {
         managed_senators,
