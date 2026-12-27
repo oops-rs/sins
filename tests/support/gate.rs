@@ -15,10 +15,12 @@ use tokio::sync::Notify;
 
 type Stored<T> = std::result::Result<T, LogError>;
 
-/// Forwards to a store. It can stop the next append until it is told to go on.
+/// Forwards to a store. It can stop the next append until it is told to go on,
+/// before or after the event is stored.
 pub struct Gate {
     pub inner: Arc<dyn LogStore>,
     pub hold: AtomicBool,
+    pub hold_stored: AtomicBool,
     pub held: Notify,
     pub go_on: Notify,
     /// How often the head of a log was read.
@@ -32,6 +34,7 @@ impl Gate {
         Arc::new(Self {
             inner,
             hold: false.into(),
+            hold_stored: false.into(),
             held: Notify::new(),
             go_on: Notify::new(),
             heads: 0.into(),
@@ -47,7 +50,12 @@ impl LogStore for Gate {
             self.held.notify_one();
             self.go_on.notified().await;
         }
-        self.inner.append(event).await
+        let done = self.inner.append(event).await;
+        if self.hold_stored.swap(false, SeqCst) {
+            self.held.notify_one();
+            self.go_on.notified().await;
+        }
+        done
     }
     async fn head(&self, c: &CommitteeId) -> Stored<Seq> {
         let head = self.inner.head(c).await;

@@ -74,7 +74,10 @@ Added after 0.7.1. A worktree run goes out twice: the dispatch is stored, and la
 
 - **A revoked order's run is not handed out.** The next look at the order ends it as failed, and says why. A run that a machine has claimed goes on, as the machine already has the work.
 - **A run is handed out as it was approved.** If the order was approved again in between, `claim` answers with the title, the prompt and the approval of the revision that the run was dispatched for. If that revision was revoked, the run is not handed out, and ends at its timeout.
-- **A paused order's run is still handed out**, as a run dispatched a moment before the pause is.
+- **A paused order's run waits.** While the order is paused, `claim` passes its run over and goes on to the next order's. After a resume, or a new approval, the run is handed out as before. Its six hours go on during the pause, and then it ends as failed. Up to 0.8.1 it was handed out during the pause.
+- **A person's Run-Now is handed out on a paused order too**, whether it was started before the pause or during it. Who set a run off is in its dispatch in the log, so no field was added. If the dispatch cannot be read, the run waits.
+- **The state that counts is the order's when `claim` looks at it**, not that of the revision the run is of. A pause that lands while a claim is being stored comes after that claim. A run that a machine has claimed goes on.
+- **A run that waits is still the run in flight.** Run-Now answers 409 until it ends. Somebody who does not want to wait for the resume can end it with `complete`.
 
 ### Whose credentials
 
@@ -140,7 +143,7 @@ No request, response or error code changed.
 | `run_now` | 409 "has a run in flight (seq N)", which names the run it started, or a new run if nothing was decided. |
 | `intake` | 200 with `duplicate: true` if the delivery was stored, else 201. |
 | `complete` | 409 "not in flight" once the run has ended. |
-| `claim` | Unchanged. See decision 3. A revoked order's run is not handed out. |
+| `claim` | Unchanged. See decision 3. A revoked order's run is not handed out, and a paused order's [waits](#a-run-that-waits-for-a-machine). |
 
 **Senate** (code read, its tests not run) needs no code change. Its runner already treats 404 and 409 from `complete` as done, and Run-Now errors go to the person.
 
@@ -183,6 +186,8 @@ In [`tests/secretary/order_runs.rs`](../../tests/secretary/order_runs.rs), each 
 
 In all, 29 tests run and 9 are ignored: the two above and the seven steps of the version script. On 0.6.2, 22 of the 29 fail and the 7 guards pass.
 
+The rules for a run that waits for a machine are tested in [`tests/schedules.rs`](../../tests/schedules.rs), on both stores.
+
 Each rule was broken once in the code, the tests were run, and the code was restored.
 
 | Rule broken | Tests that fail |
@@ -203,6 +208,10 @@ Taken on 2026-12-24.
 2. A repeated `complete` stays 409. No field was added for its first answer.
 3. A claim whose reply is lost is not fixed here: the run fails at 6 hours. Letting a machine name the runs it holds, so the server hands back one it does not name, is separate work and needs a change in Senate's runner. `a_claim_with_a_lost_reply_can_be_made_again` stays ignored until then.
 4. An entry staged at the moment of a downgrade behaves as 0.6.2 does, and damage from before the upgrade is not repaired.
+
+Taken on 2026-12-27.
+
+5. Pausing an order also holds back its run that no machine has claimed yet, unless a person started that run.
 
 ## Where the implementation differs from the design as reviewed
 

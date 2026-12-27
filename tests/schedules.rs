@@ -48,9 +48,11 @@ enum Write<'a> {
 }
 type Hit = Box<dyn FnMut(&Write<'_>) -> bool + Send>;
 
-/// Forwards to a store and can stop once, before a chosen write.
+/// Forwards to a store and can stop once, before a chosen write. It fails to
+/// read the event at `unreadable`.
 struct Gate {
     inner: Arc<dyn LogStore>,
+    unreadable: Mutex<Option<Seq>>,
     hold: Mutex<Option<Hit>>,
     held: Notify,
     go_on: Notify,
@@ -60,6 +62,7 @@ impl Gate {
     fn over(inner: Arc<dyn LogStore>) -> Arc<Self> {
         Arc::new(Self {
             inner,
+            unreadable: Mutex::new(None),
             hold: Mutex::new(None),
             held: Notify::new(),
             go_on: Notify::new(),
@@ -113,6 +116,9 @@ impl LogStore for Gate {
         self.inner.read(c, after, limit).await
     }
     async fn get(&self, c: &CommitteeId, seq: Seq) -> Stored<Option<Event>> {
+        if *self.unreadable.lock().unwrap() == Some(seq) {
+            return Err(LogError::Corrupt("the event cannot be read".into()));
+        }
         self.inner.get(c, seq).await
     }
     async fn get_by_id(&self, c: &CommitteeId, id: &EventId) -> Stored<Option<Event>> {
@@ -557,6 +563,14 @@ impl World {
         Box::pin(done).await.map(|_| ())
     }
 
+    /// Alice's Run-Now of `sweep` on the committee.
+    async fn run_now(&self, committee: &str) -> Reply<Value> {
+        let path = Ok((committee.into(), "sweep".into()));
+        let ask = Ok(serde_json::from_value(json!({})).unwrap());
+        let run = orders::run(self.ctx(), self.who("alice"), None, path, ask);
+        Ok(json!(Box::pin(run).await?))
+    }
+
     /// What `mbp` gets to run.
     async fn claim(&self) -> Result<Value> {
         let machine = Ok(serde_json::from_value(json!({"machine": "mbp"}))?);
@@ -615,6 +629,204 @@ async fn a_run_goes_out_as_it_was_approved() {
         w.put(STATE, waits).await?;
         assert_eq!(w.claim().await?, Value::Null);
         Ok(())
+    })
+    .await;
+}
+
+/// A pause holds the run back and nothing else: a run of another order goes
+/// out, and so does this one after the resume.
+#[tokio::test]
+async fn a_paused_orders_run_waits_for_the_resume() {
+    on_both(async |w| {
+        w.waiting_run().await?;
+        let waits = w.state().await?["active"].clone();
+        w.change("pause").await?;
+        assert_eq!(w.claim().await?, Value::Null);
+        assert_eq!(w.state().await?["active"], waits, "it still waits");
+
+        // The held run is the older one, so it is looked at first.
+        w.say("alice", note("other", "hello")).await?;
+        let scope = json!({"kind": "worktree", "machine": "mbp", "repo": "r"});
+        w.enact("other", json!({"scope": scope})).await?;
+        let other = w.run_now("other").await?;
+        assert_eq!(w.claim().await?["run_id"], other["run_id"]);
+        assert_eq!(w.claim().await?, Value::Null);
+
+        w.change("resume").await?;
+        assert_eq!(w.claim().await?["run_id"], waits["run_id"]);
+        // The machine has the work now, so a pause changes nothing.
+        w.change("pause").await?;
+        w.look(Utc::now()).await;
+        assert_eq!(w.state().await?["active"]["claimed_by"], "alice");
+        w.complete().await
+    })
+    .await;
+}
+
+/// The run does not wait for ever.
+#[tokio::test]
+async fn a_run_held_by_a_pause_still_times_out() {
+    on_both(async |w| {
+        w.waiting_run().await?;
+        w.change("pause").await?;
+        assert_eq!(w.claim().await?, Value::Null);
+        w.look(Utc::now() + HOUR * 7).await;
+        let state = w.state().await?;
+        assert_eq!(state["active"], Value::Null);
+        assert_eq!(state["last_outcome"], "failed");
+        w.change("resume").await?;
+        assert_eq!(w.claim().await?, Value::Null);
+        Ok(())
+    })
+    .await;
+}
+
+/// A person may run a paused order, so that run goes out.
+#[tokio::test]
+async fn a_persons_run_of_a_paused_order_is_handed_out() {
+    on_both(async |w| {
+        let scope = json!({"kind": "worktree", "machine": "mbp", "repo": "r"});
+        w.enact("open", json!({"scope": scope})).await?;
+        let before = w.run_now("open").await?;
+        w.change("pause").await?;
+        assert_eq!(w.claim().await?["run_id"], before["run_id"]);
+        w.complete().await?;
+        let during = w.run_now("open").await?;
+        assert_eq!(w.claim().await?["run_id"], during["run_id"]);
+        Ok(())
+    })
+    .await;
+}
+
+/// Who set the run off is in its dispatch. While that cannot be read, the run
+/// waits, and the runs of other orders do not.
+#[tokio::test]
+async fn a_paused_orders_run_waits_when_its_dispatch_cannot_be_read() {
+    on_both(async |w| {
+        let scope = json!({"kind": "worktree", "machine": "mbp", "repo": "r"});
+        w.enact("open", json!({"scope": scope})).await?;
+        let run = w.run_now("open").await?;
+        w.change("pause").await?;
+        let stored = w.state().await?;
+        // The first event of the committee is no dispatch, and there is no
+        // event at the other seq.
+        for seq in [1, 9_999] {
+            let mut state = stored.clone();
+            state["active"]["run_seq"] = json!(seq);
+            w.put(STATE, state).await?;
+            assert_eq!(w.claim().await?, Value::Null, "seq {seq}");
+        }
+        w.put(STATE, stored).await?;
+
+        *w.gate.unreadable.lock().unwrap() = serde_json::from_value(run["run_seq"].clone())?;
+        w.say("alice", note("other", "hello")).await?;
+        w.enact("other", json!({"scope": scope})).await?;
+        let other = w.run_now("other").await?;
+        assert_eq!(w.claim().await?["run_id"], other["run_id"]);
+        assert_eq!(w.claim().await?, Value::Null);
+        *w.gate.unreadable.lock().unwrap() = None;
+        assert_eq!(w.claim().await?["run_id"], run["run_id"]);
+        Ok(())
+    })
+    .await;
+}
+
+/// The order's state of now counts, not that of the revision the run is of.
+#[tokio::test]
+async fn a_new_approval_ends_a_pause_and_a_later_pause_holds_the_older_run() {
+    on_both(async |w| {
+        w.waiting_run().await?;
+        w.change("pause").await?;
+        let scope = json!({"kind": "worktree", "machine": "mbp", "repo": "r"});
+        let amended = json!({"scope": scope, "title": "new", "prompt": "delete"});
+        w.enact("open", amended).await?;
+        let as_approved = async |w: &World| -> Result {
+            let run = w.claim().await?;
+            assert_eq!((&run["order_rev"], &run["title"]), (&json!(1), &json!("t")));
+            Ok(())
+        };
+        // The new approval is not paused.
+        let waits = w.state().await?;
+        as_approved(w).await?;
+
+        w.put(STATE, waits).await?;
+        w.change("pause").await?;
+        assert_eq!(w.claim().await?, Value::Null);
+        w.change("resume").await?;
+        as_approved(w).await
+    })
+    .await;
+}
+
+/// A run that waits is the run in flight. Who wants another ends it first.
+#[tokio::test]
+async fn a_person_ends_a_held_run_to_start_their_own() {
+    on_both(async |w| {
+        w.waiting_run().await?;
+        w.change("pause").await?;
+        let refused = w.run_now("open").await.err().ok_or("a second run")?;
+        assert_eq!(refused.status(), 409);
+        assert!(refused.to_string().contains("in flight"), "{refused}");
+        w.complete().await?;
+        let own = w.run_now("open").await?;
+        assert_eq!(w.claim().await?["run_id"], own["run_id"]);
+        Ok(())
+    })
+    .await;
+}
+
+/// The dispatch is in the log, but its order's entry still has it staged. The
+/// claim that settles the entry holds the run back too.
+#[tokio::test]
+async fn a_claim_that_settles_a_paused_orders_run_holds_it() {
+    on_both(async |w| {
+        let scope = json!({"kind": "worktree", "machine": "mbp", "repo": "r"});
+        w.enact("open", json!({"scope": scope})).await?;
+        w.due(Utc::now() - SECOND).await?;
+        w.gate.stop_at(|w| matches!(w, Write::Append(_)));
+        let entry = async {
+            w.gate.held.notified().await;
+            let entry = w.state().await;
+            w.gate.go_on.notify_one();
+            entry
+        };
+        let ((), staged) = tokio::join!(w.look(Utc::now()), entry);
+        let staged = staged?;
+        let run = staged["staged"]["dispatch"]["id"].clone();
+        assert!(run.is_string() && staged["active"].is_null(), "{staged}");
+
+        w.change("pause").await?;
+        w.put(STATE, staged).await?;
+        assert_eq!(w.claim().await?, Value::Null);
+        let state = w.state().await?;
+        assert!(state.get("staged").is_none(), "{state}");
+        assert_eq!(state["active"]["run_id"], run);
+        w.change("resume").await?;
+        assert_eq!(w.claim().await?["run_id"], run);
+        Ok(())
+    })
+    .await;
+}
+
+/// A pause that lands while a claim is being stored comes after that claim.
+#[tokio::test]
+async fn a_pause_does_not_take_back_a_claim_that_is_being_stored() {
+    on_both(async |w| {
+        w.waiting_run().await?;
+        let run = w.state().await?["active"]["run_id"].clone();
+        w.gate
+            .stop_at(|w| matches!(w, Write::Put(key) if *key == STATE));
+        let pause = async {
+            w.gate.held.notified().await;
+            let paused = w.change("pause").await;
+            w.gate.go_on.notify_one();
+            paused
+        };
+        let (claimed, paused) = tokio::join!(w.claim(), pause);
+        paused?;
+        assert_eq!(claimed?["run_id"], run);
+        assert_eq!(w.state().await?["active"]["claimed_by"], "alice");
+        w.complete().await
     })
     .await;
 }

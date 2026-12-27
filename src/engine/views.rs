@@ -4,14 +4,15 @@
 //! each event as it is committed, so a restarted writer cannot disagree with
 //! the one it replaces about which events count.
 
+use crate::engine::actors::presence::Listing;
 use crate::engine::chairs::ChairView;
 use crate::engine::delegation::Index;
 use crate::engine::handoffs::Handoffs;
 use crate::engine::hub::relay::Relays;
 use crate::roster::People;
 use crate::{
-    ArchiveFold, CommitteeSeatChange, CommitteeSeats, Event, ExternalBotSeatFold, SeatPolicyFold,
-    VisibilityFold,
+    ArchiveFold, CommitteeId, CommitteeSeatChange, CommitteeSeats, Event, ExternalBotSeatFold,
+    SeatPolicyFold, VisibilityFold,
 };
 
 pub(crate) struct CommitteeViews {
@@ -61,6 +62,13 @@ impl CommitteeViews {
         self.seat_policy.observe(event);
         self.bot_seats.observe(event);
         seat
+    }
+
+    pub(crate) fn listing(&self, committee: &CommitteeId) -> Listing {
+        Listing {
+            visibility: self.visibility.info(committee.clone()),
+            archived: self.archive.archived().is_some(),
+        }
     }
 }
 

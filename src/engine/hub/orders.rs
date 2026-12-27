@@ -292,6 +292,16 @@ pub(super) fn correct_next(
     true
 }
 
+/// Whether an order in `state` starts a run that `trigger` set off: an active
+/// one, or a paused one at a person's Run-Now.
+fn starts(state: OrderState, trigger: &RunTrigger) -> bool {
+    match state {
+        OrderState::Active => true,
+        OrderState::Paused => matches!(trigger, RunTrigger::Manual { .. }),
+        OrderState::Revoked => false,
+    }
+}
+
 fn state_key(committee: &CommitteeId, order: &Name) -> String {
     format!("{STATE_PREFIX}{committee}:{order}")
 }
@@ -515,8 +525,7 @@ impl OrderEngine {
         .await
     }
 
-    /// Whether the order may still start a run that `trigger` set off: an
-    /// active one, or a paused one at a person's Run-Now.
+    /// Whether the order may still start a run that `trigger` set off.
     async fn may_start(
         &self,
         committee: &CommitteeId,
@@ -527,11 +536,7 @@ impl OrderEngine {
             .order(committee, name)
             .await?
             .map(|(o, _)| o.spec.state);
-        Ok(match state {
-            Some(OrderState::Active) => true,
-            Some(OrderState::Paused) => matches!(trigger, RunTrigger::Manual { .. }),
-            Some(OrderState::Revoked) | None => false,
-        })
+        Ok(state.is_some_and(|state| starts(state, trigger)))
     }
 
     /// Whether a run can start on the committee: an archived one takes no
@@ -1251,7 +1256,8 @@ impl OrderEngine {
     }
 
     /// The order as it was approved for `run`, and the rejections that run
-    /// carries. `None`: that revision was revoked, or the order is now.
+    /// carries. `None`: that revision was revoked, or the order is now, or it
+    /// is paused and no person started the run.
     async fn order_of(
         &self,
         committee: &CommitteeId,
@@ -1263,15 +1269,29 @@ impl OrderEngine {
         let Some((order, rejections)) = current.filter(|(order, _)| goes_on(order)) else {
             return Ok(None);
         };
-        if order.revision == run.order_rev {
+        let paused = order.spec.state == OrderState::Paused;
+        if order.revision == run.order_rev && !paused {
             return Ok(Some((order, rejections)));
         }
-        let dispatch = self.hub.get(committee, run.run_seq).await?;
+        let dispatch = match self.hub.get(committee, run.run_seq).await {
+            // A paused order must not hold up the runs of the others.
+            Err(error) if paused => {
+                tracing::warn!(%committee, order = %name, %error, "standing order claim: reading a held run");
+                return Ok(None);
+            }
+            dispatch => dispatch?,
+        };
         let Some(OrderRunPayload::Dispatched(dispatch)) =
             dispatch.as_ref().and_then(OrderRunPayload::of)
         else {
             return Ok(None);
         };
+        if !starts(order.spec.state, &dispatch.trigger) {
+            return Ok(None);
+        }
+        if order.revision == run.order_rev {
+            return Ok(Some((order, rejections)));
+        }
         // An approval and every change of its state are in one thread.
         let thread = self.hub.thread(committee, dispatch.proposal).await?;
         let approved = thread
@@ -1284,7 +1304,8 @@ impl OrderEngine {
     }
 
     /// Claim the oldest unclaimed worktree run for `machine` on a committee
-    /// `person` may access. A run of a revoked order is not handed out.
+    /// `person` may access. A run of a revoked order is not handed out, and
+    /// one of a paused order waits unless a person started it.
     pub(crate) async fn claim(
         &self,
         machine: &Name,

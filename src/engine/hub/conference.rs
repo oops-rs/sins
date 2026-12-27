@@ -578,7 +578,8 @@ impl ServerHub {
     ) -> Result<SeatPresence, ConferenceError> {
         let holder = match (seat.target.address(), &seat.committee) {
             (Address::Chair, Some(committee)) => {
-                // The committee, or its chair, may still materialize.
+                // The chair may still materialize, and so may the committee
+                // of a room of an earlier version.
                 if !committees.contains(committee) {
                     return Ok(SeatPresence::Offline);
                 }
@@ -1104,6 +1105,7 @@ impl ServerHub {
         &self,
         gate: &DecisionGuard,
         id: ConferenceId,
+        person: &Name,
         params: ConferenceParams,
         creation: Option<KeyedCreation>,
     ) -> Result<ConferenceRecord, ConferenceError> {
@@ -1122,17 +1124,26 @@ impl ServerHub {
             let seat = self
                 .resolve_seat_initial(target, &params.convener, &roster, &committees)
                 .await?;
-            if let Some(committee) = &seat.committee
-                && self.is_committee_private(committee).await?
-            {
-                return Err(ConferenceError::Forbidden(
-                    self.locale
-                        .pick(
-                            "私密委员会不能参与跨委员会会议。",
-                            "Private committees cannot participate in conferences.",
-                        )
-                        .to_string(),
-                ));
+            if let Some(committee) = &seat.committee {
+                let private = self.is_committee_private(committee).await?;
+                // One answer for both, so that it does not tell them apart.
+                if !committees.contains(committee)
+                    || (private && !self.can_access_committee(person, committee, None).await?)
+                {
+                    return Err(ConferenceError::BadRequest(format!(
+                        "unknown seat committee {committee}"
+                    )));
+                }
+                if private {
+                    return Err(ConferenceError::Forbidden(
+                        self.locale
+                            .pick(
+                                "私密委员会不能参与跨委员会会议。",
+                                "Private committees cannot participate in conferences.",
+                            )
+                            .to_string(),
+                    ));
+                }
             }
             seats.push(seat);
         }
@@ -1208,7 +1219,7 @@ impl ServerHub {
         let gate = self.conference_lock().await;
         let params = self.conference_params(person, request).await?;
         let mut record = self
-            .open_conference(&gate, ConferenceId::fresh(), params, None)
+            .open_conference(&gate, ConferenceId::fresh(), person, params, None)
             .await?;
         // Without a delivery report, a refused invite can only be an error.
         match self
@@ -1260,7 +1271,7 @@ impl ServerHub {
             Err(ConferenceError::NotFound(_)) => {
                 let params = creation.params.clone();
                 let record = self
-                    .open_conference(&gate, id, params, Some(creation))
+                    .open_conference(&gate, id, person, params, Some(creation))
                     .await?;
                 (record, KeyedOutcome::Created)
             }

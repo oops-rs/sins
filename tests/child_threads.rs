@@ -1,6 +1,6 @@
 #![cfg(feature = "host")]
 //! In which threads a child Senate's office may write in the Senate above it.
-//! Statuses have their own, older rule, which these tests hold still.
+//! Statuses have their own, stricter rule.
 //!
 //! The legitimate writes are shaped like those of a deployed child: answers,
 //! notes about permission prompts, waits on a person and their end, notices
@@ -14,11 +14,12 @@ use serde_json::{Value, json};
 use sins::{
     Address, Appended, CommitteeId, Event, EventId, Kind, Locator, MirrorRef, Name, NewEvent,
     Origin, Principal, RosterConfig, SeatedAgent, SenatorName, Seq, StatusPayload, StatusState,
+    ThreadSummary, WaitsOn,
     api::{AppendResponse, Heartbeat, RegisterChild, SetCommitteeVisibility, ThreadOperation},
     engine::{
-        ApiFailure, Server, ServerConfig, TokenConfig,
+        ApiFailure, Server, ServerBuilder, ServerConfig, TokenConfig,
         host::{self, ops::roles, procedure::invoke},
-        procedure::{AppendEvent, SetVisibility},
+        procedure::{AppendEvent, ReadThreads, SetVisibility},
     },
     meta,
     storage::{CursorOwner, HeartbeatRecord, LogError, LogStore},
@@ -76,6 +77,26 @@ fn status(from: &Address, root: Seq, payload: &StatusPayload) -> NewEvent {
         .with_meta(meta::STATUS, payload.value())
 }
 
+/// A seat below waits on `who`, as the child passes it up.
+fn waits_on(from: &Address, root: Seq, who: &str) -> NewEvent {
+    let mut wait = StatusPayload::new(StatusState::Suspended);
+    wait.escalated_to = Some(name(who));
+    wait.reason = Some("which one?".into());
+    let mut up = status(from, root, &wait).with_meta(
+        meta::ANSWERED_BY,
+        json!("/acme/north::plans::senator::codex"),
+    );
+    up.body = "which one?".into();
+    up
+}
+
+/// It no longer does.
+fn takes_back(from: &Address, root: Seq) -> NewEvent {
+    let mut over = StatusPayload::new(StatusState::Processing);
+    over.withdraw = true;
+    status(from, root, &over)
+}
+
 /// Forwards to a log and keeps the root of every thread that was read whole.
 struct Watched {
     inner: Arc<dyn LogStore>,
@@ -83,6 +104,9 @@ struct Watched {
     /// Leave behind what versions up to 0.8.0 did of a thread that a child
     /// opened and that is sent on: an origin they could not read, no receipt.
     older: AtomicBool,
+    /// How many of the next reads of a whole thread wait for each other.
+    together: Mutex<usize>,
+    met: tokio::sync::Barrier,
 }
 
 impl Watched {
@@ -111,22 +135,33 @@ struct World {
     _dir: tempfile::TempDir,
 }
 
+fn people() -> Vec<Principal> {
+    vec![
+        Principal::new(name("alice")),
+        Principal::new(name("bob")),
+        Principal::new(name("carol")),
+        Principal::new(name("dave")).with_committees([at("trips")]),
+    ]
+}
+
 /// Alice is the Speaker of `acme` and owns the agent `scout`. Bob and carol
-/// run child Senates.
-async fn launch(log: Arc<dyn LogStore>) -> Result<Host> {
+/// run child Senates. Dave may not use `plans`.
+fn server(log: Arc<dyn LogStore>) -> ServerBuilder {
     let roster = RosterConfig {
-        principals: ["alice", "bob", "carol"]
-            .map(|who| Principal::new(name(who)))
-            .into(),
-        agents: vec![SeatedAgent::new("scout".parse()?, name("alice"))],
-        speaker: Some("senator::alice".parse()?),
+        principals: people(),
+        agents: vec![SeatedAgent::new("scout".parse().unwrap(), name("alice"))],
+        speaker: Some("senator::alice".parse().unwrap()),
         ..Default::default()
     };
     let tokens = vec![TokenConfig::with_token(name("alice"), "test-only")];
     let mut config = ServerConfig::new(roster, tokens);
     config.name = Some(name("acme"));
+    Server::builder(config, log)
+}
+
+async fn launch(log: Arc<dyn LogStore>) -> Result<Host> {
     let launched = host::launch(
-        Server::builder(config, log),
+        server(log),
         Some(name("alice")),
         ["bob", "carol"].map(name).into(),
         |_| Ok(()),
@@ -148,6 +183,8 @@ impl World {
             inner: sins::storage::connect(&url).await?,
             threads: Mutex::default(),
             older: AtomicBool::default(),
+            together: Mutex::default(),
+            met: tokio::sync::Barrier::new(2),
         });
         let w = Self {
             host: Some(launch(log.clone()).await?),
@@ -177,6 +214,23 @@ impl World {
         Ok(())
     }
 
+    /// Starts again, with the handle that only a trusted host has.
+    #[cfg(feature = "assembly")]
+    async fn assembled(&mut self) -> Result<Arc<sins::Admin>> {
+        self.host.take().unwrap().runtime.shutdown().await?;
+        let launched = sins::engine::assembly::launch(
+            server(self.log.clone()),
+            sins::Administration::ServicesAndGovernance,
+            Some(name("alice")),
+            ["bob", "carol"].map(name).into(),
+            |_| Ok(()),
+            async { Ok(()) },
+        );
+        let (host, admin) = Box::pin(launched).await?;
+        self.host = Some(host);
+        Ok(admin)
+    }
+
     async fn register(&self, who: &str, child: &str) -> Reply<()> {
         let speaker = format!("/acme::senator::{who}").parse().unwrap();
         let ctx = self.h().requests.clone();
@@ -199,6 +253,34 @@ impl World {
     async fn opened(&self, kind: Kind, to: Address) -> Reply<Seq> {
         let root = event(kind, person("alice"), "how far is it?").to(to);
         Ok(self.say("alice", root).await?.seq)
+    }
+
+    /// Alice puts the thread `root` to `to` as well.
+    async fn put_to(&self, root: Seq, to: &Address) -> Reply<()> {
+        let more = event(Kind::Question, person("alice"), "what about you?");
+        self.say("alice", more.to(to.clone()).in_thread(root))
+            .await?;
+        Ok(())
+    }
+
+    /// The task `root`, as the server shows it to a reader.
+    async fn task(&self, root: Seq) -> ThreadSummary {
+        let read = ReadThreads(at("plans"), Default::default());
+        let alice = self.who("alice");
+        let page = invoke(&self.h().requests, &alice, None, read);
+        let page = Box::pin(page).await.unwrap();
+        page.threads.into_iter().find(|t| t.root == root).unwrap()
+    }
+
+    /// `event` is answered with `status`, and nothing of it is kept.
+    async fn turned_down(&self, who: &str, event: NewEvent, status: u16, words: &str) {
+        let what = format!("{} in {:?}: {:?}", event.from, event.thread, event.meta);
+        let (id, committee) = (event.id.clone(), event.committee.clone());
+        let error = self.append(who, event).await.expect_err(&what);
+        assert_eq!(error.status(), status, "{what}: {error:?}");
+        assert!(error.message().contains(words), "{what}: {error:?}");
+        let kept = self.log.inner.get_by_id(&committee, &id).await.unwrap();
+        assert!(kept.is_none(), "{what} was stored");
     }
 
     async fn stored(&self, committee: &str) -> Vec<Event> {
@@ -841,26 +923,449 @@ async fn a_private_committee_writes_to_no_child() {
     .await;
 }
 
-/// The rule for a status is as it was: the root must be put to that office.
+const NOT_ITS_THREAD: &str = "may only report on threads addressed to it";
+const NOTHING_ELSE: &str = "it may hand it to a person or take that back";
+
+/// A status needs a task put to that very office. One that was asked later in
+/// the thread reports no progress on it and does not close it.
 #[tokio::test]
 async fn a_status_still_needs_a_task_of_that_office() {
     on_both(async |w| {
         let (ledger, plans) = (office("north", "ledger"), office("north", "plans"));
         let task = w.opened(Kind::Question, person("scout")).await?;
-        let put = event(Kind::Note, person("alice"), "you too").to(ledger.clone());
-        w.say("alice", put.in_thread(task)).await?;
+        w.put_to(task, &ledger).await?;
         let of_plans = w.opened(Kind::Question, plans).await?;
-        for root in [task, of_plans] {
+        for (root, words) in [(task, NOTHING_ELSE), (of_plans, NOT_ITS_THREAD)] {
             for state in [StatusState::Processing, StatusState::Archived] {
                 let report = status(&ledger, root, &StatusPayload::new(state));
-                let error = w.say("bob", report).await.unwrap_err();
-                assert_eq!(error.status(), 403);
-                assert_eq!(
-                    error.message(),
-                    "north::ledger::speaker may only report on threads addressed to it"
-                );
+                w.turned_down("bob", report, 403, words).await;
             }
         }
+        Ok(())
+    })
+    .await;
+}
+
+/// A thread was put to somebody, and later to a second committee of a child.
+/// That committee may put its question to a person, who finds it in the inbox.
+#[tokio::test]
+async fn an_office_that_was_asked_later_puts_a_question_to_a_person() {
+    on_both(async |mut w| {
+        let plans = office("north", "plans");
+        let alice = name("alice");
+        for (kind, first) in [
+            (Kind::Question, office("north", "ledger")),
+            (Kind::Question, person("scout")),
+            (Kind::Request, person("scout")),
+        ] {
+            let root = w.opened(kind, first).await?;
+            let asks = waits_on(&plans, root, "alice");
+            w.turned_down("bob", asks.clone(), 403, NOT_ITS_THREAD)
+                .await;
+            w.put_to(root, &plans).await?;
+            // The refusal did not use up the ID.
+            let stored = w.append("bob", asks.clone()).await?;
+            assert!(!stored.duplicate);
+            let seq = stored.event.seq;
+
+            let task = w.task(root).await;
+            assert_eq!(task.state, StatusState::Suspended);
+            assert_eq!(task.waits(), Some(WaitsOn::Person));
+            // It is there whatever she has seen, until she acts.
+            let wait = task
+                .waits_on_person(&alice, seq)
+                .ok_or("not in her inbox")?;
+            let held = wait.escalation.ok_or("no escalation")?;
+            assert_eq!((&held.by, held.seq), (&plans, seq));
+            assert_eq!(held.reason.as_deref(), Some("which one?"));
+            assert!(wait.unread.is_none());
+            let wait = task.waits_on_person(&alice, Seq(seq.0 - 1)).unwrap();
+            let unread = wait.unread.ok_or("nothing unread")?;
+            assert!(unread.escalated && unread.line == "which one?");
+            assert!(task.waits_on_person(&name("bob"), Seq::ZERO).is_none());
+
+            // She answers, and the thread waits on her no more.
+            let word = event(Kind::Note, person("alice"), "the first").in_thread(root);
+            w.say("alice", word).await?;
+            let task = w.task(root).await;
+            assert!(task.waits_on_person(&alice, Seq::ZERO).is_none());
+            assert_eq!(task.state, StatusState::Processing);
+            // Whoever lost the reply gets it, and she is not asked again.
+            w.restart().await?;
+            let again = w.append("bob", asks).await?;
+            assert!(again.duplicate);
+            assert_eq!(again.event, stored.event);
+            assert_eq!(w.task(root).await.escalation, None);
+        }
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_office_that_was_asked_later_takes_only_its_own_question_back() {
+    on_both(async |w| {
+        let (ledger, plans) = (office("north", "ledger"), office("north", "plans"));
+        let root = w.opened(Kind::Question, ledger.clone()).await?;
+        w.put_to(root, &plans).await?;
+        let nothing = "waits on nobody for north::plans::speaker";
+        w.turned_down("bob", takes_back(&plans, root), 409, nothing)
+            .await;
+
+        // Its own question may be put again, to somebody else too.
+        w.say("bob", waits_on(&plans, root, "alice")).await?;
+        w.say("bob", waits_on(&plans, root, "bob")).await?;
+        assert_eq!(w.task(root).await.escalated_now(), Some(&name("bob")));
+        let over = takes_back(&plans, root);
+        let first = w.append("bob", over.clone()).await?;
+        let task = w.task(root).await;
+        assert_eq!(
+            (task.state, &task.escalation),
+            (StatusState::Processing, &None)
+        );
+        assert_eq!(task.waits(), Some(WaitsOn::Agents));
+        // A retry gets its first answer, and a second one finds nothing.
+        let again = w.append("bob", over).await?;
+        assert!(again.duplicate);
+        assert_eq!(again.event, first.event);
+        w.turned_down("bob", takes_back(&plans, root), 409, nothing)
+            .await;
+
+        // The thread was answered before: it can go back to that.
+        w.say("bob", passed_up(Kind::Answer, &ledger, root, "ten"))
+            .await?;
+        w.say("bob", waits_on(&plans, root, "alice")).await?;
+        let mut over = StatusPayload::new(StatusState::Active);
+        over.withdraw = true;
+        w.say("bob", status(&plans, root, &over)).await?;
+        assert!(w.task(root).await.is_settled());
+
+        // Somebody else's stays.
+        w.say("bob", waits_on(&ledger, root, "alice")).await?;
+        for mine in [
+            waits_on(&plans, root, "alice"),
+            waits_on(&plans, root, "bob"),
+        ] {
+            let held = "already waits on alice for north::ledger::speaker";
+            w.turned_down("bob", mine, 409, held).await;
+        }
+        w.turned_down("bob", takes_back(&plans, root), 409, nothing)
+            .await;
+        assert_eq!(w.task(root).await.escalation.unwrap().by, ledger);
+        // An office that the root names is not held to this, as before.
+        w.say("bob", takes_back(&ledger, root)).await?;
+        w.say("bob", waits_on(&plans, root, "alice")).await?;
+        w.say("bob", waits_on(&ledger, root, "alice")).await?;
+        assert_eq!(w.task(root).await.escalation.unwrap().by, ledger);
+        Ok(())
+    })
+    .await;
+}
+
+/// What somebody else delivered in the thread still awaits acceptance when the
+/// office has taken its question back.
+#[tokio::test]
+async fn an_office_that_was_asked_later_leaves_what_awaits_acceptance() {
+    on_both(async |w| {
+        let (scout, plans) = (person("scout"), office("north", "plans"));
+        let mut done = StatusPayload::new(StatusState::Active);
+        done.awaiting_acceptance = true;
+        for (delivered_first, back_to) in [
+            (true, StatusState::Processing),
+            (false, StatusState::Processing),
+            (true, StatusState::Active),
+        ] {
+            let root = w.opened(Kind::Question, scout.clone()).await?;
+            w.put_to(root, &plans).await?;
+            let answer = event(Kind::Answer, scout.clone(), "ten").in_thread(root);
+            let deliver = [answer, status(&scout, root, &done)];
+            let asks = waits_on(&plans, root, "alice");
+            if delivered_first {
+                for event in deliver {
+                    w.say("alice", event).await?;
+                }
+                w.say("bob", asks).await?;
+            } else {
+                w.say("bob", asks).await?;
+                for event in deliver {
+                    w.say("alice", event).await?;
+                }
+            }
+            assert_eq!(w.task(root).await.waits(), Some(WaitsOn::Person));
+            let mut over = StatusPayload::new(back_to);
+            over.withdraw = true;
+            w.say("bob", status(&plans, root, &over)).await?;
+            let task = w.task(root).await;
+            assert!(task.awaiting_acceptance, "{delivered_first} {back_to}");
+            let owner = person("alice");
+            assert_eq!(task.waits(), Some(WaitsOn::Acceptance { owner }));
+        }
+        Ok(())
+    })
+    .await;
+}
+
+/// Whom it may name can change after it was stored. A retry is still that
+/// event, and another one under its ID is not.
+#[cfg(feature = "assembly")]
+#[tokio::test]
+async fn a_stored_question_gets_its_answer_when_the_person_lost_access() {
+    on_both(async |mut w| {
+        let admin = w.assembled().await?;
+        let plans = office("north", "plans");
+        let root = w.opened(Kind::Question, person("scout")).await?;
+        w.put_to(root, &plans).await?;
+        let asks = waits_on(&plans, root, "carol");
+        let first = w.append("bob", asks.clone()).await?;
+        let mut fewer = people();
+        fewer[2] = Principal::new(name("carol")).with_committees([at("trips")]);
+        admin.set_principals(fewer).await?;
+
+        let again = w.append("bob", asks.clone()).await?;
+        assert!(again.duplicate);
+        assert_eq!(again.event, first.event);
+        let other = waits_on(&plans, root, "alice").with_id(asks.id);
+        assert_eq!(w.append("bob", other).await.unwrap_err().status(), 409);
+        let more = waits_on(&plans, root, "carol");
+        w.turned_down("bob", more, 403, "carol is none of them")
+            .await;
+        Ok(())
+    })
+    .await;
+}
+
+/// What the trusted host writes itself is not held to what an office may.
+#[cfg(feature = "assembly")]
+#[tokio::test]
+async fn the_host_writes_for_an_office_that_was_asked_later() {
+    on_both(async |mut w| {
+        let admin = w.assembled().await?;
+        let (ledger, plans) = (office("north", "ledger"), office("north", "plans"));
+        let root = w.opened(Kind::Question, ledger.clone()).await?;
+        w.put_to(root, &plans).await?;
+        w.say("bob", waits_on(&ledger, root, "alice")).await?;
+        let asks = waits_on(&plans, root, "bob");
+        w.turned_down("bob", asks.clone(), 409, "already waits on alice")
+            .await;
+        admin.append(asks).await?;
+        assert_eq!(w.task(root).await.escalation.unwrap().by, plans);
+        Ok(())
+    })
+    .await;
+}
+
+/// A thread that is closed or parked by somebody would come out of that when
+/// the office takes its question back.
+#[tokio::test]
+async fn an_office_that_was_asked_later_opens_no_thread_again() {
+    on_both(async |w| {
+        let plans = office("north", "plans");
+        for state in [StatusState::Archived, StatusState::Suspended] {
+            let root = w.opened(Kind::Question, person("scout")).await?;
+            w.put_to(root, &plans).await?;
+            let shut = status(&person("alice"), root, &StatusPayload::new(state));
+            w.say("alice", shut).await?;
+            let words = format!("thread #{root} is {state}");
+            for more in [waits_on(&plans, root, "alice"), takes_back(&plans, root)] {
+                let words = if more.body.is_empty() {
+                    "waits on nobody"
+                } else {
+                    &words
+                };
+                w.turned_down("bob", more, 409, words).await;
+            }
+            assert_eq!(w.task(root).await.state, state);
+        }
+        // Closed while it waits: there is nothing left to take back.
+        let root = w.opened(Kind::Question, person("scout")).await?;
+        w.put_to(root, &plans).await?;
+        w.say("bob", waits_on(&plans, root, "alice")).await?;
+        let shut = StatusPayload::new(StatusState::Archived);
+        w.say("alice", status(&person("alice"), root, &shut))
+            .await?;
+        w.turned_down("bob", takes_back(&plans, root), 409, "waits on nobody")
+            .await;
+        assert_eq!(w.task(root).await.state, StatusState::Archived);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_office_that_was_asked_later_reports_nothing_else() {
+    on_both(async |w| {
+        let plans = office("north", "plans");
+        let root = w.opened(Kind::Question, person("scout")).await?;
+        w.put_to(root, &plans).await?;
+        // Whom it may ask is what it is for every office of a child.
+        let nobody = waits_on(&plans, root, "zed");
+        w.turned_down("bob", nobody, 400, "names a person of this Senate")
+            .await;
+        let stranger = waits_on(&plans, root, "dave");
+        w.turned_down("bob", stranger, 403, "dave is none of them")
+            .await;
+
+        w.say("bob", waits_on(&plans, root, "alice")).await?;
+        let before = w.task(root).await;
+        let extras = [
+            json!({"title": "PLANTED"}),
+            json!({"steps": [{"id": "1", "label": "PLANTED"}]}),
+            json!({"steps": []}),
+            json!({"links": [{"label": "PLANTED", "url": "https://example.invalid"}]}),
+            json!({"phase": "PLANTED"}),
+            json!({"artifacts": [{"label": "commit", "value": "PLANTED"}]}),
+            json!({"next_owner": "senator::scout"}),
+            json!({"awaiting_acceptance": true}),
+            json!({"takeover": "bob"}),
+            json!({"session": "PLANTED"}),
+        ];
+        let asks = json!({"state": "suspended", "escalated_to": "alice"});
+        let over = json!({"state": "processing", "withdraw": true});
+        let mut refused = vec![
+            json!({"state": "processing"}),
+            json!({"state": "active"}),
+            json!({"state": "suspended"}),
+            json!({"state": "archived"}),
+            json!({"state": "archived", "withdraw": true}),
+            json!({"state": "archived", "escalated_to": "alice"}),
+            json!({"state": "processing", "escalated_to": "alice"}),
+        ];
+        for allowed in [asks.clone(), over] {
+            for extra in &extras {
+                let mut both = allowed.clone();
+                let extra = extra.as_object().unwrap().clone();
+                both.as_object_mut().unwrap().extend(extra);
+                refused.push(both);
+            }
+        }
+        let report = |payload: &Value| {
+            event(Kind::Status, plans.clone(), "")
+                .in_thread(root)
+                .with_meta(meta::STATUS, payload.clone())
+        };
+        for payload in &refused {
+            // A withdrawal with a takeover is no status at all.
+            let both = payload["withdraw"] == true && payload.get("takeover").is_some();
+            let (status, words) = if both {
+                (400, "a withdrawal")
+            } else {
+                (403, NOTHING_ELSE)
+            };
+            w.turned_down("bob", report(payload), status, words).await;
+        }
+        // Nor may the message around it say more.
+        for more in [
+            report(&asks).to(office("south", "ledger")),
+            report(&asks).with_meta(meta::INTENDED, json!("trips::senator::alice")),
+            report(&asks).with_meta(meta::FORWARDED_TO, json!("PLANTED")),
+        ] {
+            w.turned_down("bob", more, 403, NOTHING_ELSE).await;
+        }
+        assert_eq!(w.task(root).await, before);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn only_that_office_was_asked_later_and_not_by_itself() {
+    on_both(async |w| {
+        let (ledger, plans) = (office("north", "ledger"), office("north", "plans"));
+        // Another office, and the same one under a new name.
+        let root = w.opened(Kind::Question, person("scout")).await?;
+        w.put_to(root, &plans).await?;
+        w.register("bob", "north2").await?;
+        for other in [ledger.clone(), office("north2", "plans")] {
+            let asks = waits_on(&other, root, "alice");
+            w.turned_down("bob", asks, 403, NOT_ITS_THREAD).await;
+        }
+        let asks = waits_on(&office("south", "plans"), root, "alice");
+        w.turned_down("carol", asks, 403, NOT_ITS_THREAD).await;
+
+        // The child asks scout something, and puts that to itself.
+        let own = event(Kind::Question, ledger.clone(), "may we?").to(person("scout"));
+        let own = w.say("bob", own).await?.seq;
+        for from in [&ledger, &office("north2", "ledger")] {
+            let note = event(Kind::Note, from.clone(), "you too").in_thread(own);
+            w.say("bob", note.to(ledger.clone()).to(plans.clone()))
+                .await?;
+        }
+        for from in [&ledger, &plans] {
+            let asks = waits_on(from, own, "alice");
+            w.turned_down("bob", asks, 403, NOT_ITS_THREAD).await;
+        }
+
+        // A thread that is no task stays one, whoever is asked later.
+        for (kind, to) in [(Kind::Note, "scout"), (Kind::Question, "carol")] {
+            let root = w.opened(kind, person(to)).await?;
+            w.put_to(root, &plans).await?;
+            let asks = waits_on(&plans, root, "alice");
+            w.turned_down("bob", asks, 400, "is not the root of a task thread")
+                .await;
+        }
+        Ok(())
+    })
+    .await;
+}
+
+/// Both offices find the thread free. The committee's writer takes one.
+#[tokio::test]
+async fn two_offices_that_ask_at_the_same_time_do_not_replace_each_other() {
+    on_both(async |w| {
+        let (plans, south) = (office("north", "plans"), office("south", "ledger"));
+        let root = w.opened(Kind::Question, person("scout")).await?;
+        w.put_to(root, &plans).await?;
+        w.put_to(root, &south).await?;
+        // Each reads the thread before either of them writes.
+        *w.log.together.lock().unwrap() = 2;
+        let (one, other) = tokio::join!(
+            w.append("bob", waits_on(&plans, root, "alice")),
+            w.append("carol", waits_on(&south, root, "alice")),
+        );
+        assert_eq!(*w.log.together.lock().unwrap(), 0);
+        let (stored, refused) = match (one, other) {
+            (Ok(stored), Err(refused)) | (Err(refused), Ok(stored)) => (stored, refused),
+            both => panic!("not one of them: {both:?}"),
+        };
+        assert_eq!(refused.status(), 409);
+        let held = w.task(root).await.escalation.unwrap();
+        assert_eq!((held.by, held.seq), (stored.event.from, stored.event.seq));
+        Ok(())
+    })
+    .await;
+}
+
+/// A child puts nothing new to a person on a private committee. What waited
+/// there before can still be taken back by a member.
+#[tokio::test]
+async fn an_office_that_was_asked_later_gains_nothing_on_a_private_committee() {
+    on_both(async |w| {
+        let (plans, south) = (office("north", "plans"), office("south", "ledger"));
+        let free = w.opened(Kind::Question, person("scout")).await?;
+        let waits = w.opened(Kind::Question, person("scout")).await?;
+        for root in [free, waits] {
+            w.put_to(root, &plans).await?;
+            w.put_to(root, &south).await?;
+        }
+        let asks = waits_on(&plans, waits, "alice");
+        let first = w.append("bob", asks.clone()).await?;
+        close_to_others(&w, "plans").await?;
+
+        // Carol is no member, and learns nothing.
+        let asks_too = waits_on(&south, free, "alice");
+        w.turned_down("carol", asks_too, 404, "unknown committee plans")
+            .await;
+        // Bob is one.
+        for root in [free, waits] {
+            let more = waits_on(&plans, root, "alice");
+            w.turned_down("bob", more, 409, "is on a private committee")
+                .await;
+        }
+        let again = w.append("bob", asks).await?;
+        assert!(again.duplicate);
+        assert_eq!(again.event, first.event);
+        w.say("bob", takes_back(&plans, waits)).await?;
+        assert_eq!(w.task(waits).await.escalation, None);
         Ok(())
     })
     .await;
@@ -958,7 +1463,17 @@ impl LogStore for Watched {
     }
     async fn thread(&self, c: &CommitteeId, root: Seq) -> Stored<Vec<Event>> {
         self.threads.lock().unwrap().push(root);
-        self.inner.thread(c, root).await
+        let events = self.inner.thread(c, root).await;
+        let waits = {
+            let mut together = self.together.lock().unwrap();
+            let waits = *together > 0;
+            *together = together.saturating_sub(1);
+            waits
+        };
+        if waits {
+            self.met.wait().await;
+        }
+        events
     }
     async fn bindings(&self) -> Stored<Vec<Event>> {
         self.inner.bindings().await

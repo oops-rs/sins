@@ -13,7 +13,7 @@ use sins::{
         Admin, ApiFailure, Authenticate, Frame, Server, ServerConfig, Subscription, assembly,
         host::{self, ops, ops::roles, procedure::invoke},
         procedure::{
-            AppendEvent, DocketRole, Procedure, ReadDirectory, ReadDocket, SetArchive,
+            AppendEvent, DocketRole, Procedure, ReadDirectory, ReadDocket, ReadEvents, SetArchive,
             SetVisibility, Subscribe, WhoAmI,
         },
     },
@@ -438,6 +438,59 @@ async fn the_directory_of_a_committee_waits_for_no_other_writer() {
         Ok(())
     })
     .await;
+}
+
+/// The writer of `lab` has stored its first event and has not said yet who may
+/// read it, so a list waits for that. What changes meanwhile elsewhere counts.
+#[tokio::test]
+async fn a_list_that_waits_for_a_writer_shows_what_changed_meanwhile() {
+    for confine in [false, true] {
+        on_both(async |w| {
+            for committee in ["ios", "web"] {
+                w.note(committee, "alice", "hello").await?;
+            }
+            w.gate.hold_stored.store(true, SeqCst);
+            let first = async { Result::Ok(w.note("lab", "alice", "hello").await?) };
+            let (asks, mut asked) = tokio::sync::watch::channel(0);
+            let list = async {
+                w.gate.held.notified().await;
+                asks.send_replace(w.gate.heads.load(SeqCst));
+                let me = w.call("bob", WhoAmI).await?;
+                Ok(me.committees.iter().map(ToString::to_string).collect())
+            };
+            let change = async {
+                asked.changed().await?;
+                // It has looked at the others once it looks at the log of `lab`.
+                let before = *asked.borrow();
+                while w.gate.heads.load(SeqCst) == before {
+                    tokio::task::yield_now().await;
+                }
+                if !confine {
+                    w.hide("alice", "web", &[]).await?;
+                    w.gate.go_on.notify_one();
+                    return Ok(());
+                }
+                let mut now = people();
+                now[1].committees = Some([at("ios"), at("lab")].into());
+                // This waits for `lab` too, after it has changed who reads what.
+                let changed = w.admin.set_principals(now);
+                let seen = async {
+                    let read = || ReadEvents(at("web"), Default::default());
+                    while w.call("bob", read()).await.is_ok() {
+                        tokio::task::yield_now().await;
+                    }
+                    w.gate.go_on.notify_one();
+                };
+                tokio::join!(changed, seen).0?;
+                Ok(())
+            };
+            let all = async { tokio::try_join!(first, list, change) };
+            let (_, list, ()): (_, Vec<String>, _) = tokio::time::timeout(WAIT, all).await??;
+            assert_eq!(list, ["ios", "lab"], "confine={confine}");
+            Ok(())
+        })
+        .await;
+    }
 }
 
 /// The log stays the same one while a server runs.

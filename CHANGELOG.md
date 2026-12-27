@@ -1,5 +1,36 @@
 # Changelog
 
+## Unreleased
+
+No event format changes since 0.8.1, and no migration is needed. No public item changes. Some calls that used to succeed are now refused: see [Changed answers](#changed-answers-since-081).
+
+### Security
+
+- Convening a conference no longer reveals a private committee through a seat. A seat on a private committee that the person may not access answers 400 `unknown seat committee`, like a seat on a committee that does not exist. It answered 403. Somebody who may access the committee still gets the 403 that says why.
+- A service limited by `Principal::committees` can no longer open a committee outside its limit by writing its first message, itself or through an agent it runs. It answers 403, as for a person. A service without a limit is unchanged.
+
+### Fixed
+
+- A worktree run that waits for a machine is not handed out while its order is paused. It goes out after the order is resumed, and other orders' runs do not wait for it. A run that a person started with Run-Now still goes out. The six hours after which a run is given up go on during the pause. The waiting run is still the order's run in flight, so Run-Now answers 409 until it ends: resume the order, or end the run with `complete`.
+- A conference seat on a committee that does not exist is refused. It was accepted, and an invite to a person there opened the committee. Rooms that earlier versions stored with such a seat go on as before, and a keyed retry still finds them.
+- `WhoAmI` and the directory no longer fail when one committee's writer does not answer. `WhoAmI` does not wait for it. The directory waits at most 30 s for all such committees together, and shows them from the log and from the streams and heartbeats the server knows: see [architecture](docs/architecture.md#storage-and-replay). If the server does not know who may read a committee, or whether it is archived, and its writer does not answer, both calls still answer 503.
+
+### Faster
+
+- `WhoAmI` and the directory no longer ask the committees one after another. In a benchmark with 1000 committees `WhoAmI` took well under a millisecond instead of about 30, and the directory less than half the time.
+
+### Added
+
+- An office of a child Senate that a task was handed on to later in its thread can put a question to a person. It may write a `status` that is `suspended` with `escalated_to`, and take that back with `withdraw`. Before, only an office that the root names could, and the question never reached the person's inbox. It reports nothing else on the thread, and what others delivered there still awaits acceptance when it takes its question back. See [a question to a person](docs/architecture.md#a-question-to-a-person).
+
+### Changed answers since 0.8.1
+
+- Convening with a seat on a committee that does not exist: 400, was accepted. Open the committee first, for example by writing to it.
+- Convening with a seat on a private committee the person may not access: 400, was 403.
+- The first message of a limited service, or of its agent, to a committee outside the limit: 403, was accepted.
+- A `status` of a child's office that was asked later in the thread: accepted for a question to a person and its withdrawal, was 403. It gets 409 while somebody else's question is in force, when the thread is archived or was suspended without naming a person, when it has nothing to take back, and for a new question on a private committee.
+- The directory answers 200 where it answered 503 because a committee's writer did not answer. The entry of that committee lists only its chair and the agents heard from since the server started. An agent without an open stream reads `disconnected` there, and none reads `idle`. If more than 256 writers do not answer, the committees after them are shown this way too.
+
 ## 0.8.1 (2026-12-26)
 
 Fixes for questions that come from a child Senate. No public item changes since 0.8.0, and no migration is needed. The stored origin of such a question names the child's office in a new field, `child`, which 0.8.0 and earlier ignore: see [compatibility](docs/compatibility.md#origins-from-a-child-senate). Everything else is stored as before.

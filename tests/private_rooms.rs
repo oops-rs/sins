@@ -9,11 +9,11 @@ use serde_json::{Value, json};
 use sins::{
     Address, CommitteeId, ConferenceCreateKey, ConferenceId, Event, EventId, Kind, Name, NewEvent,
     Principal, PrincipalKind, RosterConfig, SeatedAgent, Seq,
-    api::SetCommitteeVisibility,
+    api::{SetCommitteeArchive, SetCommitteeVisibility},
     engine::{
         ApiFailure, Server, ServerConfig, TokenConfig,
         host::{self, ops::conference, procedure::invoke},
-        procedure::{AppendEvent, SetVisibility},
+        procedure::{AppendEvent, SetArchive, SetVisibility},
     },
     meta,
     storage::LogStore,
@@ -51,7 +51,8 @@ fn body<T: serde::de::DeserializeOwned>(value: Value) -> Reply<T> {
 }
 
 /// Alice is the Speaker. Bob is a person with no office and runs `scout`.
-/// Carol may use `open` only and runs `clerk`. `robot` is a service.
+/// Carol may use `open` only and runs `clerk`. `robot` is a service. `porter`
+/// is one that may use `open` only, and runs `runner`.
 async fn launch(log: Arc<dyn LogStore>) -> Result<host::Hosted<(), ()>> {
     let roster = RosterConfig {
         principals: vec![
@@ -59,10 +60,17 @@ async fn launch(log: Arc<dyn LogStore>) -> Result<host::Hosted<(), ()>> {
             Principal::new(name("bob")),
             Principal::new(name("carol")).with_committees([at("open")]),
             Principal::of_kind(name("robot"), PrincipalKind::Service),
+            Principal::of_kind(name("porter"), PrincipalKind::Service)
+                .with_committees([at("open")]),
         ],
-        agents: [("scout", "bob"), ("aide", "alice"), ("clerk", "carol")]
-            .map(|(agent, owner)| SeatedAgent::new(agent.parse().unwrap(), name(owner)))
-            .into(),
+        agents: [
+            ("scout", "bob"),
+            ("aide", "alice"),
+            ("clerk", "carol"),
+            ("runner", "porter"),
+        ]
+        .map(|(agent, owner)| SeatedAgent::new(agent.parse().unwrap(), name(owner)))
+        .into(),
         speaker: Some("senator::alice".parse()?),
         ..Default::default()
     };
@@ -70,7 +78,7 @@ async fn launch(log: Arc<dyn LogStore>) -> Result<host::Hosted<(), ()>> {
     let launched = host::launch(
         Server::builder(ServerConfig::new(roster, tokens), log),
         Some(name("alice")),
-        ["bob", "carol", "robot"].map(name).into(),
+        ["bob", "carol", "robot", "porter"].map(name).into(),
         |_| Ok(()),
         async { Ok(()) },
     );
@@ -372,6 +380,65 @@ async fn a_limited_person_convenes_only_with_their_own_committees() {
     .await;
 }
 
+#[tokio::test]
+async fn a_seat_on_a_private_committee_is_refused_like_one_on_an_absent_one() {
+    on_both(async |w: World| {
+        let payroll = w.events("payroll").await.len();
+        let both = async |who: &str, committee: &str, seat: &str| -> Result<_> {
+            let seat = format!("{committee}::{seat}");
+            // The other seat is fine.
+            let seats = [SCOUT, &seat];
+            let mut answers = Vec::new();
+            for refused in [
+                w.create(who, &seats, json!({})).await.err(),
+                w.keyed(who, &seats, json!({})).await.err(),
+            ] {
+                let refused = refused.ok_or("the room was made")?;
+                let text = refused.to_string().replace(committee, "it");
+                answers.push((refused.status(), text));
+            }
+            assert_eq!(answers[0], answers[1], "with and without a key");
+            Ok(answers.remove(0))
+        };
+        // Alone, bob would be invited at once, and the invite would open it.
+        for seat in ["chair", "senator::scout", "senator::bob"] {
+            let absent = both("bob", "nowhere", seat).await?;
+            assert_eq!(absent.0, 400);
+            assert!(
+                absent.1.ends_with("unknown seat committee it"),
+                "{absent:?}"
+            );
+            assert_eq!(both("bob", "payroll", seat).await?, absent);
+            // A member of the private one is told why, and only there.
+            assert_eq!(both("alice", "nowhere", seat).await?, absent);
+            let private = both("alice", "payroll", seat).await?;
+            assert_eq!(private.0, 403);
+            assert!(private.1.contains("cannot participate"), "{private:?}");
+        }
+        assert_eq!(w.rooms().await, 0);
+        assert_eq!(w.events("nowhere").await, []);
+        assert_eq!(w.events("payroll").await.len(), payroll);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_seat_on_an_archived_committee_or_on_none_is_taken() {
+    on_both(async |w: World| {
+        let change = SetCommitteeArchive {
+            archived: true,
+            id: EventId::new(),
+        };
+        let change = SetArchive(at("third"), change);
+        Box::pin(invoke(&w.h().requests, &w.who("alice"), None, change)).await?;
+        let seats = ["third::senator::scout", "senator::scout"];
+        w.create("bob", &seats, json!({})).await?;
+        Ok(())
+    })
+    .await;
+}
+
 /// The room exists. Its convener gets it back, and it reaches nobody new.
 #[tokio::test]
 async fn a_keyed_retry_still_answers_when_a_linked_committee_became_private() {
@@ -487,6 +554,47 @@ async fn a_room_from_an_earlier_version_adjourns_without_its_forbidden_records()
         assert_eq!(w.events("payroll").await.len(), payroll);
         assert_eq!(w.written_to("other").await.len(), 0);
         assert_eq!(w.events("nowhere").await.len(), 0);
+        Ok(())
+    })
+    .await;
+}
+
+/// Earlier versions took a seat on a committee that does not exist. Its room
+/// goes on as before: an invite to somebody who is there opens the committee.
+#[tokio::test]
+async fn a_room_from_an_earlier_version_keeps_its_seat_on_an_absent_committee() {
+    on_both(async |w: World| {
+        for (who, seat, invite, taken) in [
+            ("alice", "chair", "awaiting_presence", 0),
+            ("bob", "senator::bob", "written", 1),
+        ] {
+            let first = w
+                .keyed(who, &[SCOUT, &format!("third::{seat}")], json!({}))
+                .await?;
+            let id: ConferenceId = serde_json::from_value(first["summary"]["id"].clone())?;
+            let old = w.record(&id).await.to_string().replace("third", "nowhere");
+            let mut old: Value = serde_json::from_str(&old)?;
+            old["invited_indices"] = json!([]);
+            old["seats"][1]["status"] = json!({"state": "absent"});
+            w.stored_as(&id, old).await?;
+
+            let seat = format!("nowhere::{seat}");
+            let again = w.keyed(who, &[SCOUT, &seat], json!({})).await?;
+            assert_eq!(again["outcome"], "replayed");
+            assert_eq!(again["summary"]["id"], json!(id));
+            assert_eq!(again["delivery"][1]["invite"], invite);
+            assert_eq!(w.events("nowhere").await.len(), taken);
+
+            if taken > 0 {
+                let attend = json!({"action": "attend", "target": seat});
+                w.rsvp(who, &id, attend).await?;
+            }
+            let done = w.adjourn(who, &id, json!({})).await?;
+            assert_eq!(done["state"], "adjourned");
+            assert_eq!(unrecorded(&done), []);
+            // The report goes to a committee that exists by now.
+            assert_eq!(w.events("nowhere").await.len(), 2 * taken);
+        }
         Ok(())
     })
     .await;
@@ -765,6 +873,61 @@ async fn a_limited_person_opens_no_committee_outside_their_limit() {
 }
 
 #[tokio::test]
+async fn a_limited_service_opens_no_committee_outside_its_limit() {
+    on_both(async |w: World| {
+        let mut refused = Vec::new();
+        // One that exists, and one that would begin with this event.
+        for committee in ["other", "nowhere"] {
+            for from in ["porter", "runner"] {
+                let plain = note(committee, from, "PLANTED");
+                let meant = plain.clone().with_meta(
+                    meta::INTENDED,
+                    json!(format!("{committee}::senator::alice")),
+                );
+                for event in [plain, meant] {
+                    let text = w.say("porter", event.with_id(EventId::new())).await;
+                    let text = text.err().ok_or("the event was taken")?;
+                    assert_eq!(text.status(), 403);
+                    refused.push(text.to_string().replace(committee, "it"));
+                }
+            }
+        }
+        // The words a person gets.
+        let person = w.say("carol", note("nowhere", "carol", "PLANTED")).await;
+        let person = person.err().ok_or("the event was taken")?.to_string();
+        refused.push(person.replace("nowhere", "it").replace("carol", "porter"));
+        assert!(
+            refused.iter().all(|text| text == &refused[0]),
+            "{refused:?}"
+        );
+
+        // Named from inside its limit, that committee is not begun either.
+        let named = note("open", "porter", "PLANTED")
+            .with_meta(meta::INTENDED, json!("nowhere::senator::alice"));
+        if let Ok(stored) = w.say("porter", named).await {
+            assert_eq!(stored.committee, at("open"));
+        }
+        let hidden = w.hide_as("porter", "nowhere", true).await;
+        assert_eq!(hidden.unwrap_err().status(), 403);
+        assert_eq!(w.events("nowhere").await, []);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_limited_service_opens_a_committee_within_its_limit() {
+    let log = sins::storage::connect("memory:").await.unwrap();
+    let w = World {
+        host: Some(launch(log.clone()).await.unwrap()),
+        log,
+        _dir: tempfile::tempdir().unwrap(),
+    };
+    let first = w.say("porter", note("open", "porter", "first")).await;
+    assert_eq!(first.unwrap().seq, Seq(1));
+}
+
+#[tokio::test]
 async fn a_limited_person_opens_a_committee_within_their_limit() {
     let log = sins::storage::connect("memory:").await.unwrap();
     let w = World {
@@ -995,7 +1158,7 @@ async fn a_reminder_an_archived_committee_refuses_does_not_hold_up_the_others() 
         let seats = ["other::senator::aide", "third::senator::aide"];
         let id = w.room("bob", &seats, json!({"sla_secs": 0})).await?;
         let sent = w.written_to("third").await.len();
-        let archive = sins::api::SetCommitteeArchive {
+        let archive = SetCommitteeArchive {
             archived: true,
             id: EventId::new(),
         };
