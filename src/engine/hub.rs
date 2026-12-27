@@ -3365,7 +3365,7 @@ impl AppendReceipt {
     // when the same intended chair is resolved again after a succession.
     pub(crate) fn matches(mut expected: NewEvent, stored: &Event) -> bool {
         if expected.thread.is_none()
-            && stored.is_chair_discussion()
+            && super::ops::chair_discussion::is_filed(stored)
             && let Some(marker) = expected.meta.get_mut(meta::CHAIR_DISCUSSION)
             && marker.is_string()
             && let Some(pin) = stored.meta.get(meta::CHAIR_DISCUSSION)

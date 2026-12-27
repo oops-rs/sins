@@ -167,8 +167,8 @@ fn child_named(state: &Context, path: &SenatePath, locator: &Locator) -> Option<
 ///   service's) stays on its own committee addressed to the Speaker's
 ///   desk, which forwards it, refuses it, or leaves it for the Speaker.
 ///   A machine's notice in the name of a person who takes part in a discussion
-///   between two chairs stays in that thread
-///   ([`chair_discussion::is_local_notice`]).
+///   between two chairs stays in that thread, as it is
+///   ([`chair_discussion::keeps_notice`]).
 ///   An agent's question or ordinary note to the other committee's chair
 ///   opens a discussion directly in the two committees. So does a request
 ///   between committees that share a secretary or a standing mandate, while
@@ -179,7 +179,8 @@ fn child_named(state: &Context, path: &SenatePath, locator: &Locator) -> Option<
 ///   desk; a person's is refused with [`ELSEWHERE`](crate::api::code::ELSEWHERE): their own
 ///   machine posts it to the Senate above.
 ///
-/// `meta.intended` is kept, completed to the qualified name it resolved to.
+/// `meta.intended` is kept, completed to the qualified name it resolved to. Such
+/// a notice keeps it as it was written.
 ///
 /// What is delivered directly needs `person`'s access to the other committee,
 /// as an append there does. What an agent asks of another committee's chair or
@@ -244,6 +245,16 @@ pub(crate) async fn append_intended(
         return append_local(state, roster, event).await;
     }
 
+    // Before the name is looked up: the notice does not go there, so nothing
+    // about that committee can refuse it.
+    if direct
+        && sender == Sender::Senator
+        // Boxed: every append would carry its size otherwise.
+        && Box::pin(chair_discussion::keeps_notice(&state.hub, &event, &intended)).await?
+    {
+        return append_local(state, roster, event).await;
+    }
+
     let writer = direct.then_some(Viewer {
         person: &person.0,
         caller,
@@ -290,17 +301,6 @@ pub(crate) async fn append_intended(
                             "meta.{key} belongs on {}, not on {committee}",
                             event.committee
                         )));
-                    }
-                    // What a machine says in a participant's name is not for
-                    // the committee it names. A retry of one that an earlier
-                    // version moved there finds it.
-                    if sender == Sender::Senator
-                        // Boxed: every append would carry its size otherwise.
-                        && Box::pin(chair_discussion::is_local_notice(&state.hub, &event)).await?
-                        && state.hub.get_by_id(&committee, &event.id).await?.is_none()
-                    {
-                        set_intended(&mut event, &locator);
-                        return append_local(state, roster, event).await;
                     }
                     event.committee = committee;
                     // A thread is a root's on its own committee: on another
