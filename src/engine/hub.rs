@@ -2399,7 +2399,9 @@ impl ServerHub {
                 .try_collect()
                 .await?;
             listed.extend(asked);
-            // That can take a while. What the others said meanwhile counts.
+            // That can take a while. What changed meanwhile counts.
+            let roster = self.roster_now();
+            listed.retain(|committee, _| roster.can_read_committee(viewer.person, committee));
             for (committee, known) in &mut listed {
                 if let Some(now) = self.presence.listing(committee) {
                     *known = now;
