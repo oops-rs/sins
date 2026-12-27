@@ -143,8 +143,8 @@ pub const RELAYED_EVENT_ID: &str = "relayed_event_id";
 ///
 /// A participant's question, note or answer there may carry [`SEEN`] and no
 /// other key. One that carries [`DELIVERY_CHECK`], [`HOSTED_APPROVAL`],
-/// [`APPROVAL_WAIT`], [`BATCH_PLAN_REVOKE`] or [`HANDED_TO`] stays on its own
-/// committee, whatever else it carries.
+/// [`APPROVAL_WAIT`], [`BATCH_PLAN_REVOKE`] or [`HANDED_TO`] is not copied to the
+/// other committee.
 pub const CHAIR_DISCUSSION: &str = "chair_discussion";
 /// `note` from `committee`, written by the server: the committee's
 /// chair, set explicitly ([`ChairPayload`](crate::chair::ChairPayload)).

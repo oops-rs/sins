@@ -334,8 +334,9 @@ take the copy, the call fails: repeat it with the same ID to complete it.
 A first message or a reply may call the secretary with `@secretary`. The server
 then adds the secretary to the recipients on the committee where it is written.
 The other committee gets the text only. For the secretary it is a message like any
-other: a question can be triaged first, and it is on the chair's docket while the
-secretary is away.
+other: a question can be triaged first, and while the secretary is away it is on the
+chair's docket until somebody answers it.
+
 A request that a chair decides on may not call the secretary: it is refused.
 
 A first message that calls the secretary and did not reach the other committee
@@ -353,18 +354,14 @@ These stay on the committee they are written on:
 - What a machine writes in a participant's name about itself: that messages are
   stuck or got through (`meta.delivery_check`), and that a terminal waits for an
   approval (`meta.hosted_approval`, `meta.approval_wait`). It is not meant for the
-  other committee, also when it carries other keys. If the participant is a person,
-  it stays in the thread also when its `meta.intended` names a seat of another
-  committee of this Senate, whether or not that committee is private, archived or
-  known.
+  other committee, also when it carries other keys.
 - A participant's message that acts on this very thread: the revocation of a batch
   plan stored in it (`meta.batch_plan_revoke`), and handing the thread to another
   seat (`meta.handed_to`).
 
-Any other message of a participant whose `meta.intended` names a seat of another
-committee is no reply. It goes where such a message goes from any thread: an
-agent's to the Speaker's desk of its own committee, also a machine's notice, and a
-person's to that seat.
+A message whose `meta.intended` names a seat of another committee is no reply,
+whatever else it carries. It goes where such a message goes from any thread: an
+agent's to the Speaker's desk of its own committee, and a person's to that seat.
 
 Start a thread of its own for anything else that needs a key, such as a duty, a
 proposal or a batch plan.

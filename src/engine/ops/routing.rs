@@ -166,9 +166,6 @@ fn child_named(state: &Context, path: &SenatePath, locator: &Locator) -> Option<
 ///   addressed to it; any other sender's (an agent's, a team's or a
 ///   service's) stays on its own committee addressed to the Speaker's
 ///   desk, which forwards it, refuses it, or leaves it for the Speaker.
-///   A machine's notice in the name of a person who takes part in a discussion
-///   between two chairs stays in that thread, as it is
-///   ([`chair_discussion::keeps_notice`]).
 ///   An agent's question or ordinary note to the other committee's chair
 ///   opens a discussion directly in the two committees. So does a request
 ///   between committees that share a secretary or a standing mandate, while
@@ -179,8 +176,7 @@ fn child_named(state: &Context, path: &SenatePath, locator: &Locator) -> Option<
 ///   desk; a person's is refused with [`ELSEWHERE`](crate::api::code::ELSEWHERE): their own
 ///   machine posts it to the Senate above.
 ///
-/// `meta.intended` is kept, completed to the qualified name it resolved to. Such
-/// a notice keeps it as it was written.
+/// `meta.intended` is kept, completed to the qualified name it resolved to.
 ///
 /// What is delivered directly needs `person`'s access to the other committee,
 /// as an append there does. What an agent asks of another committee's chair or
@@ -242,16 +238,6 @@ pub(crate) async fn append_intended(
         let completed = Locator::at(child_path, committee.clone(), intended.address().clone());
         event.to = vec![Address::child(child.name, committee)];
         set_intended(&mut event, &completed);
-        return append_local(state, roster, event).await;
-    }
-
-    // Before the name is looked up: the notice does not go there, so nothing
-    // about that committee can refuse it.
-    if direct
-        && sender == Sender::Senator
-        // Boxed: every append would carry its size otherwise.
-        && Box::pin(chair_discussion::keeps_notice(&state.hub, &event, &intended)).await?
-    {
         return append_local(state, roster, event).await;
     }
 

@@ -255,23 +255,24 @@ pub(crate) fn pinned_chair(root: &Event) -> Option<Locator> {
     .then_some(pinned)
 }
 
-/// What a machine writes in the name of the seat it runs: that a message is
-/// stuck there or got through, and that a terminal waits for an approval. It
-/// describes that machine, whose owner may be nobody the other committee knows.
-const NOTICE_KEYS: [&str; 3] = [
+/// What a participant's message carries to stay on its own committee, whatever
+/// else it carries.
+///
+/// A machine writes the first three in the name of the seat it runs: that a
+/// message is stuck there or got through, and that a terminal waits for an
+/// approval. They describe that machine, whose owner may be nobody the other
+/// committee knows.
+///
+/// The last two act on this very thread and could go nowhere else: a batch plan
+/// is revoked in the thread that holds it, and a seat takes over the thread in
+/// which it is named.
+const LOCAL_KEYS: [&str; 5] = [
     meta::DELIVERY_CHECK,
     meta::HOSTED_APPROVAL,
     meta::APPROVAL_WAIT,
+    meta::BATCH_PLAN_REVOKE,
+    meta::HANDED_TO,
 ];
-
-/// These act on this very thread and could go nowhere else: a batch plan is
-/// revoked in the thread that holds it, and a seat takes over the thread in
-/// which it is named.
-const THREAD_KEYS: [&str; 2] = [meta::BATCH_PLAN_REVOKE, meta::HANDED_TO];
-
-fn has_any(event: &NewEvent, keys: &[&str]) -> bool {
-    keys.iter().any(|key| event.meta.contains_key(*key))
-}
 
 /// The other side of a discussion, as the root stored on this committee
 /// names it.
@@ -339,36 +340,11 @@ async fn peer(hub: &ServerHub, event: &NewEvent) -> Result<Option<ReplyPeer>, Ap
     Ok(Some(peer))
 }
 
-/// Whether a person's `event` stays in its thread although it is meant for
-/// `intended`: a machine's notice in the name of a participant, which names a
-/// seat of another committee. What became of that committee does not matter.
-pub(crate) async fn keeps_notice(
-    hub: &ServerHub,
-    event: &NewEvent,
-    intended: &Locator,
-) -> Result<bool, ApiFailure> {
-    let Some(named) = intended.committee().filter(|c| *c != &event.committee) else {
-        return Ok(false);
-    };
-    if intended
-        .senate()
-        .is_some_and(|s| !hub.senate_path().ends_with(s))
-        || !has_any(event, &NOTICE_KEYS)
-        || peer(hub, event).await?.is_none()
-    {
-        return Ok(false);
-    }
-    // Earlier versions moved it there. A retry goes the same way and finds it.
-    let moved = hub.get_by_id(named, &event.id).await?;
-    Ok(moved.is_none_or(|moved| moved.from != event.from))
-}
-
 /// Where a copy of `event` goes. `None` leaves it on its own committee: a
 /// numbered thread can be read and written by others, but only the two
 /// participants talk to the other committee. Of theirs, one with a key of
-/// [`NOTICE_KEYS`] or [`THREAD_KEYS`] is not for it, whatever else it carries,
-/// nor is any other kind: a status, a decision, or a request, with which a chair
-/// gives work to its own committee.
+/// [`LOCAL_KEYS`] is not for it, nor is any other kind: a status, a decision, or
+/// a request, with which a chair gives work to its own committee.
 ///
 /// Any other question, note or answer of a participant is delivered or refused.
 /// Stored here alone, it would look delivered to its author. Nothing is written
@@ -382,8 +358,7 @@ pub(crate) async fn reply_peer(
         return Ok(None);
     };
     if !matches!(event.kind, Kind::Question | Kind::Note | Kind::Answer)
-        || has_any(event, &NOTICE_KEYS)
-        || has_any(event, &THREAD_KEYS)
+        || LOCAL_KEYS.iter().any(|key| event.meta.contains_key(*key))
     {
         return Ok(None);
     }
