@@ -952,8 +952,8 @@ async fn a_run_that_no_pause_holds_back_stays_in_flight() {
 }
 
 /// While nobody can tell who started the run, it stays. A log that has no
-/// dispatch for it names no person, so `claim` holds that run back for good
-/// and a person may replace it.
+/// dispatch for it names no person, so the pause holds that run back and a
+/// person may replace it.
 #[tokio::test]
 async fn a_run_whose_dispatch_cannot_be_read_is_not_replaced() {
     on_both(async |w| {
