@@ -139,6 +139,29 @@ struct ActiveRun {
     seen_at: Option<DateTime<Utc>>,
 }
 
+impl ActiveRun {
+    /// No machine has claimed this worktree run yet.
+    fn waits_for_machine(&self) -> bool {
+        self.claimed_by.is_none() && matches!(self.scope, OrderScope::Worktree { .. })
+    }
+
+    /// The end of this run of `order` that nobody reports.
+    fn given_up(&self, order: &Name, why: &str, by: Name) -> OrderRunCompletion {
+        OrderRunCompletion {
+            run_id: self.run_id.clone(),
+            order: order.clone(),
+            outcome: OrderRunOutcome::Failed,
+            summary: None,
+            proposal_seq: None,
+            commit_sha: None,
+            handled_matters: Vec::new(),
+            error: Some(why.into()),
+            recovered: false,
+            by,
+        }
+    }
+}
+
 /// What a change of an order's state decided to write to the log, stored
 /// with that state before any of it is appended. Each event keeps its id, so
 /// appending it again stores nothing new.
@@ -585,6 +608,36 @@ impl OrderEngine {
 
     // ---- runs ----
 
+    /// The dispatch of `run`, unless the log holds none where the run says.
+    async fn dispatched(
+        &self,
+        committee: &CommitteeId,
+        run: &ActiveRun,
+    ) -> Result<Option<OrderRunDispatch>> {
+        let event = self.hub.get(committee, run.run_seq).await?;
+        Ok(match event.as_ref().and_then(OrderRunPayload::of) {
+            Some(OrderRunPayload::Dispatched(dispatch)) => Some(dispatch),
+            _ => None,
+        })
+    }
+
+    /// Whether the pause of `order` holds `run` back: it waits for a machine,
+    /// and the log names no person who started it. A held run is not claimed,
+    /// and a person's Run-Now takes its place. An error says that the log
+    /// could not be read.
+    async fn held(
+        &self,
+        committee: &CommitteeId,
+        order: &StandingOrderRecord,
+        run: &ActiveRun,
+    ) -> Result<bool> {
+        if order.spec.state != OrderState::Paused || !run.waits_for_machine() {
+            return Ok(false);
+        }
+        let dispatch = self.dispatched(committee, run).await?;
+        Ok(!dispatch.is_some_and(|run| starts(order.spec.state, &run.trigger)))
+    }
+
     /// The text a run is given: the prompt, the matters it carries (data
     /// from an outside system, quoted as such) and people's recent
     /// rejections of this order's proposals.
@@ -897,31 +950,20 @@ impl OrderEngine {
             seen
         });
         let gave_up = runtime.active.as_ref().and_then(|run| {
-            let waits =
-                run.claimed_by.is_none() && matches!(run.scope, OrderScope::Worktree { .. });
+            let waits = run.waits_for_machine();
             if waits && order.spec.state == OrderState::Revoked {
                 Some("the order was revoked before a machine claimed the run")
-            } else if started_at.is_some_and(|at| now - at > RUN_TIMEOUT) {
-                Some("timed out: no completion was reported")
-            } else {
+            } else if started_at.is_none_or(|at| now - at <= RUN_TIMEOUT) {
                 None
+            } else {
+                Some("timed out: no completion was reported")
             }
         });
         if let Some(run) = &runtime.active
             && let Some(why) = gave_up
         {
-            let completion = OrderRunCompletion {
-                run_id: run.run_id.clone(),
-                order: name.clone(),
-                outcome: OrderRunOutcome::Failed,
-                summary: None,
-                proposal_seq: None,
-                commit_sha: None,
-                handled_matters: Vec::new(),
-                error: Some(why.into()),
-                recovered: false,
-                by: Name::new("senate").unwrap_or_else(|_| name.clone()),
-            };
+            let by = Name::new("senate").unwrap_or_else(|_| name.clone());
+            let completion = run.given_up(name, why, by);
             self.end(committee, &order, &mut runtime, completion);
             changed = true;
         }
@@ -1114,7 +1156,8 @@ impl OrderEngine {
         Ok(())
     }
 
-    /// A person's Run-Now: dispatched at once, whatever the intake mode.
+    /// A person's Run-Now: dispatched at once, whatever the intake mode. A run
+    /// that a pause holds back ends for it. Any other run in flight stays.
     pub(crate) async fn run_now(
         &self,
         committee: &CommitteeId,
@@ -1130,7 +1173,9 @@ impl OrderEngine {
                 "standing order {name} is revoked"
             )));
         }
-        if let Some(run) = &runtime.active {
+        if let Some(run) = &runtime.active
+            && !self.held(committee, &order, run).await?
+        {
             return Err(OrderError::Conflict(format!(
                 "standing order {name} has a run in flight (seq {})",
                 run.run_seq
@@ -1153,6 +1198,14 @@ impl OrderEngine {
             matters
         };
         self.require_open(committee).await?;
+        if let Some(held) = &runtime.active {
+            let why = "the order was paused, and a person's Run-Now took the place of this run";
+            let completion = held.given_up(name, why, person.clone());
+            // The order did not fail by this.
+            let last_outcome = runtime.last_outcome;
+            self.end(committee, &order, &mut runtime, completion);
+            runtime.last_outcome = last_outcome;
+        }
         let trigger = RunTrigger::Manual {
             person: person.clone(),
         };
@@ -1256,8 +1309,8 @@ impl OrderEngine {
     }
 
     /// The order as it was approved for `run`, and the rejections that run
-    /// carries. `None`: that revision was revoked, or the order is now, or it
-    /// is paused and no person started the run.
+    /// carries. `None`: that revision was revoked, or the order is now, or its
+    /// pause holds the run back.
     async fn order_of(
         &self,
         committee: &CommitteeId,
@@ -1269,29 +1322,21 @@ impl OrderEngine {
         let Some((order, rejections)) = current.filter(|(order, _)| goes_on(order)) else {
             return Ok(None);
         };
-        let paused = order.spec.state == OrderState::Paused;
-        if order.revision == run.order_rev && !paused {
-            return Ok(Some((order, rejections)));
-        }
-        let dispatch = match self.hub.get(committee, run.run_seq).await {
+        match self.held(committee, &order, run).await {
+            Ok(false) => {}
+            Ok(true) => return Ok(None),
             // A paused order must not hold up the runs of the others.
-            Err(error) if paused => {
-                tracing::warn!(%committee, order = %name, %error, "standing order claim: reading a held run");
+            Err(error) => {
+                tracing::warn!(%committee, order = %name, ?error, "standing order claim: reading a held run");
                 return Ok(None);
             }
-            dispatch => dispatch?,
-        };
-        let Some(OrderRunPayload::Dispatched(dispatch)) =
-            dispatch.as_ref().and_then(OrderRunPayload::of)
-        else {
-            return Ok(None);
-        };
-        if !starts(order.spec.state, &dispatch.trigger) {
-            return Ok(None);
         }
         if order.revision == run.order_rev {
             return Ok(Some((order, rejections)));
         }
+        let Some(dispatch) = self.dispatched(committee, run).await? else {
+            return Ok(None);
+        };
         // An approval and every change of its state are in one thread.
         let thread = self.hub.thread(committee, dispatch.proposal).await?;
         let approved = thread
