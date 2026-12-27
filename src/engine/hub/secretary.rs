@@ -139,7 +139,12 @@ impl ServerHub {
         if !(bare || qualified || direct) {
             return Ok(());
         }
-        if self.known_visibility(&event.committee).await?.private {
+        if self
+            .known_listing(&event.committee)
+            .await?
+            .visibility
+            .private
+        {
             return Ok(());
         }
         // A private office takes no message from another committee.

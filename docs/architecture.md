@@ -48,6 +48,32 @@ get it. While the log cannot be read, requests to that committee's writer fail
 with 503. Its streams stay open. While the log can be read and takes no writes,
 the writer goes on answering reads.
 
+`WhoAmI` and `ReadDirectory` decide which committees to list without waiting for
+their writers. Each writer keeps a record of who may read its committee and
+whether it is archived. It updates the record before it answers a change, so a
+list asked for after that answer shows the change. Without a record, for example
+while the log cannot be read, the writer is asked, and the call fails with 503
+if it does not answer: no committee is left out silently. Reading or writing
+what a committee holds always asks its writer.
+
+The directory also shows who is there, which only the writers know. It asks
+them, up to 256 at the same time, and waits at most 30 seconds in all. The entry
+of a committee whose writer has not answered by then is made without it:
+
+- The chair, the duties, `head` and `last_activity` come from the log.
+- `members` are the chair and the agents that have an open stream, or sent a
+  heartbeat since the server started and did not leave. Others with a seat are
+  missing.
+- `presence` is `online` only for an agent with an open stream that is new or
+  has a recent heartbeat, also if its work was given to another. It is
+  `disconnected` for every other agent in the list, also one that sends
+  heartbeats without a stream, and `absent` for a chair that was not heard from.
+  It is never `idle`, and `hosted` is not given.
+
+Nothing in the reply marks such an entry. If more than 256 writers do not
+answer, the committees after them are also shown this way, although their own
+writers would answer: nobody has asked those when the 30 seconds end.
+
 When the people of a Senate change, each committee records which older
 delegations that ended. A delegation whose end could not be stored grants
 nothing, also if the people change back. Its writer tries again until the log
