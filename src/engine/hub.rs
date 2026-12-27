@@ -2281,23 +2281,11 @@ impl ServerHub {
         &self,
         committee: &CommitteeId,
     ) -> Result<crate::api::CommitteeVisibilityInfo, HubError> {
-        Ok(self.listing(committee).await?.visibility)
-    }
-
-    async fn listing(&self, committee: &CommitteeId) -> Result<Listing, HubError> {
         if self.registry.get(committee).is_none() && !self.committee_exists(committee).await? {
-            return Ok(Listing {
-                visibility: crate::api::CommitteeVisibilityInfo {
-                    committee: committee.clone(),
-                    private: false,
-                    owner: None,
-                    members: Vec::new(),
-                    seq: None,
-                },
-                archived: false,
-            });
+            return Ok(Listing::without_events(committee).visibility);
         }
-        self.ask_writer(committee, CommitteeMsg::Listing).await
+        let listing = self.ask_writer(committee, CommitteeMsg::Listing).await?;
+        Ok(listing.visibility)
     }
 
     pub async fn is_committee_private(&self, committee: &CommitteeId) -> Result<bool, HubError> {
@@ -2367,14 +2355,21 @@ impl ServerHub {
     /// Who may read `committee`, and whether it is archived, as its writer said
     /// last. Not for a decision that must see a change still on its way: this
     /// does not wait for the writer, so one slow committee holds up no other.
+    /// Without a record the log is looked at first: one without events has
+    /// nothing to say, and its writer may be busy with the first.
     pub(crate) async fn known_listing(
         &self,
         committee: &CommitteeId,
     ) -> Result<Arc<Listing>, HubError> {
-        match self.presence.listing(committee) {
-            Some(known) => Ok(known),
-            None => Ok(Arc::new(self.listing(committee).await?)),
+        if let Some(known) = self.presence.listing(committee) {
+            return Ok(known);
         }
+        let listing = if self.committee_exists(committee).await? {
+            self.ask_writer(committee, CommitteeMsg::Listing).await?
+        } else {
+            Listing::without_events(committee)
+        };
+        Ok(Arc::new(listing))
     }
 
     /// Those of `committees` that `viewer` may see, by [`Self::known_listing`].

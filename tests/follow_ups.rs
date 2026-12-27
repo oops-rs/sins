@@ -977,6 +977,33 @@ async fn a_name_does_not_wait_for_another_committee() {
     .await;
 }
 
+/// `web` and `yard` have an alias each and no event yet: nothing can have made
+/// them private. Each is busy with its first event.
+#[tokio::test]
+async fn a_name_does_not_wait_for_a_committee_without_events() {
+    on_both(async |w| {
+        for (agent, alias, committee) in [
+            ("codex-worker", "main", "open"),
+            ("codex-next", "main", "web"),
+            ("claude-third", "spare", "yard"),
+        ] {
+            let set = serde_json::from_value(json!({"alias": alias, "committee": committee}))?;
+            w.call("alice", AssignAlias(seat(agent), set)).await?;
+        }
+        let send = w.say(event(Kind::Note, "helper", "main"));
+        let sent = w.during(slow("slow"), w.say(noted("web", "slow")), send);
+        assert_eq!(sent.await?.to, [senator("codex-worker")]);
+
+        let find = json!({"name": "senator::spare", "committee": "open"});
+        let find = w.call("bob", ResolveName(serde_json::from_value(find)?));
+        let found = w.during(slow("slow"), w.say(noted("yard", "slow")), find);
+        let found = serde_json::to_string(&found.await?)?;
+        assert!(found.contains("senator::claude-third"), "{found}");
+        Ok(())
+    })
+    .await;
+}
+
 // ---- The secretary ----------------------------------------------------------
 
 fn noted(committee: &str, body: &str) -> NewEvent {

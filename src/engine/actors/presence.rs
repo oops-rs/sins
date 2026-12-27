@@ -66,6 +66,22 @@ pub(crate) struct Listing {
     pub archived: bool,
 }
 
+impl Listing {
+    /// Of a committee without events: none made it private or archived it.
+    pub(crate) fn without_events(committee: &CommitteeId) -> Self {
+        Self {
+            visibility: CommitteeVisibilityInfo {
+                committee: committee.clone(),
+                private: false,
+                owner: None,
+                members: Vec::new(),
+                seq: None,
+            },
+            archived: false,
+        }
+    }
+}
+
 pub(crate) struct Presence {
     grace: Duration,
     state: Mutex<State>,
