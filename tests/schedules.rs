@@ -758,6 +758,79 @@ async fn a_new_approval_ends_a_pause_and_a_later_pause_holds_the_older_run() {
     .await;
 }
 
+/// A run that waits is the run in flight. Who wants another ends it first.
+#[tokio::test]
+async fn a_person_ends_a_held_run_to_start_their_own() {
+    on_both(async |w| {
+        w.waiting_run().await?;
+        w.change("pause").await?;
+        let refused = w.run_now("open").await.err().ok_or("a second run")?;
+        assert_eq!(refused.status(), 409);
+        assert!(refused.to_string().contains("in flight"), "{refused}");
+        w.complete().await?;
+        let own = w.run_now("open").await?;
+        assert_eq!(w.claim().await?["run_id"], own["run_id"]);
+        Ok(())
+    })
+    .await;
+}
+
+/// The dispatch is in the log, but its order's entry still has it staged. The
+/// claim that settles the entry holds the run back too.
+#[tokio::test]
+async fn a_claim_that_settles_a_paused_orders_run_holds_it() {
+    on_both(async |w| {
+        let scope = json!({"kind": "worktree", "machine": "mbp", "repo": "r"});
+        w.enact("open", json!({"scope": scope})).await?;
+        w.due(Utc::now() - SECOND).await?;
+        w.gate.stop_at(|w| matches!(w, Write::Append(_)));
+        let entry = async {
+            w.gate.held.notified().await;
+            let entry = w.state().await;
+            w.gate.go_on.notify_one();
+            entry
+        };
+        let ((), staged) = tokio::join!(w.look(Utc::now()), entry);
+        let staged = staged?;
+        let run = staged["staged"]["dispatch"]["id"].clone();
+        assert!(run.is_string() && staged["active"].is_null(), "{staged}");
+
+        w.change("pause").await?;
+        w.put(STATE, staged).await?;
+        assert_eq!(w.claim().await?, Value::Null);
+        let state = w.state().await?;
+        assert!(state.get("staged").is_none(), "{state}");
+        assert_eq!(state["active"]["run_id"], run);
+        w.change("resume").await?;
+        assert_eq!(w.claim().await?["run_id"], run);
+        Ok(())
+    })
+    .await;
+}
+
+/// A pause that lands while a claim is being stored comes after that claim.
+#[tokio::test]
+async fn a_pause_does_not_take_back_a_claim_that_is_being_stored() {
+    on_both(async |w| {
+        w.waiting_run().await?;
+        let run = w.state().await?["active"]["run_id"].clone();
+        w.gate
+            .stop_at(|w| matches!(w, Write::Put(key) if *key == STATE));
+        let pause = async {
+            w.gate.held.notified().await;
+            let paused = w.change("pause").await;
+            w.gate.go_on.notify_one();
+            paused
+        };
+        let (claimed, paused) = tokio::join!(w.claim(), pause);
+        paused?;
+        assert_eq!(claimed?["run_id"], run);
+        assert_eq!(w.state().await?["active"]["claimed_by"], "alice");
+        w.complete().await
+    })
+    .await;
+}
+
 // ---- who sees a schedule ----
 
 #[tokio::test]
