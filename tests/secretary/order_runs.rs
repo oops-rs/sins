@@ -49,6 +49,11 @@ async fn soon<T>(wait: impl Future<Output = T>) -> Result<T> {
     Ok(wait.await.map_err(|_| "waited ten seconds")?)
 }
 
+/// A run for the machine `mbp`.
+fn worktree() -> serde_json::Value {
+    serde_json::json!({"kind": "worktree", "machine": "mbp", "repo": "senate"})
+}
+
 /// The order's state, as the registry holds it.
 fn state(write: &Write<'_>) -> bool {
     matches!(write, Write::Put(key, Some(_)) if *key == STATE)
@@ -360,6 +365,8 @@ enum Op {
     /// A delivery that sets off a run.
     Intake,
     RunNow,
+    /// A Run-Now over a run that a pause holds back.
+    RunNowHeld,
     /// A report with a note.
     Complete,
     /// A report that writes no note.
@@ -389,13 +396,14 @@ struct Case {
 }
 
 impl Op {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::TickDue,
         Self::TickTimeout,
         Self::TickTimeoutFollowUp,
         Self::TickWaiting,
         Self::Intake,
         Self::RunNow,
+        Self::RunNowHeld,
         Self::Complete,
         Self::CompleteSilent,
         Self::CompleteFollowUp,
@@ -409,6 +417,7 @@ impl Op {
             Self::CompleteSilent => {
                 serde_json::json!({"schedule": {"cron": YEARLY, "silent_when_green": true}})
             }
+            Self::RunNowHeld => serde_json::json!({"intake": {}, "scope": worktree()}),
             Self::TickTimeoutFollowUp
             | Self::TickWaiting
             | Self::Intake
@@ -433,6 +442,12 @@ impl Op {
             }
             Self::TickWaiting => o.set(OrderStateChange::Pause).await?,
             Self::Intake | Self::RunNow => {}
+            Self::RunNowHeld => {
+                o.deliver("d1").await?;
+                case.taken.push("d1");
+                case.run = in_flight(&o.log).await?;
+                o.set(OrderStateChange::Pause).await?;
+            }
             Self::Complete | Self::CompleteSilent => case.run = Some(run_now(o.s()).await?),
             Self::CompleteFollowUp => {
                 o.deliver("d1").await?;
@@ -468,7 +483,7 @@ impl Op {
                     case.taken.push("d1");
                 }
             }
-            Self::RunNow => drop(run_now(o.s()).await),
+            Self::RunNow | Self::RunNowHeld => drop(run_now(o.s()).await),
             Self::Complete | Self::CompleteFollowUp => {
                 drop(complete(o.s(), &run.unwrap(), "finding").await);
             }
@@ -514,6 +529,23 @@ async fn faults(o: &Sweep, case: &Case, silent: bool) -> Result<Vec<String>> {
     Ok(found)
 }
 
+/// Whether a Run-Now that was cut replaced the held run once, or not at all if
+/// nobody asked `again`.
+async fn replaced(o: &Sweep, case: &Case, again: bool) -> Result<Vec<String>> {
+    let (runs, state) = (runs(&o.log).await?, stored(&o.log).await?);
+    let mut found = Vec::new();
+    match (&runs.dispatched[..], &runs.ended[..]) {
+        ([(held, _)], []) if !again && case.run.as_ref() == Some(held) => {}
+        ([(held, _), (_, carried)], [(ended, OrderRunOutcome::Failed)])
+            if held == ended && carried == &["d1"] => {}
+        _ => found.push(format!("not replaced once: {runs:?}")),
+    }
+    if state["last_outcome"] != serde_json::Value::Null {
+        found.push(format!("the order {}", state["last_outcome"]));
+    }
+    Ok(found)
+}
+
 /// Each operation is cut at each of its writes in turn: the write fails, or
 /// it is stored and its reply is lost. Then the caller tries again, or the
 /// server restarts first, or it restarts and nobody calls. The log then holds
@@ -547,7 +579,12 @@ async fn no_cut_repeats_or_loses_a_run() {
                         // The schedule looks again within 15 seconds.
                         o.tick(case.now).await;
                         let silent = matches!(op, Op::CompleteSilent);
-                        for fault in faults(&o, &case, silent).await? {
+                        let mut faults = faults(&o, &case, silent).await?;
+                        if matches!(op, Op::RunNowHeld) {
+                            let again = !matches!(then, Then::Restart);
+                            faults.extend(replaced(&o, &case, again).await?);
+                        }
+                        for fault in faults {
                             found.push(format!("{op:?}, write {cut} {how}, {then:?}: {fault}"));
                         }
                         o.stop().await?;
@@ -849,6 +886,91 @@ async fn a_decided_run_now_goes_out_on_a_paused_order_only() {
             o.stop().await?;
         }
         Ok(())
+    })
+    .await;
+}
+
+/// The end of a held run and the person's run in its place are decided, and
+/// neither reaches the log. If the person's run may no longer start by then,
+/// the held one has ended all the same, and its matter waits.
+#[tokio::test]
+async fn a_decided_replacement_ends_the_held_run_whatever_becomes_of_the_other() {
+    on_both(async |backing| {
+        for revoked in [false, true] {
+            let spec = serde_json::json!({"intake": {}, "scope": worktree()});
+            let o = Sweep::enacted(backing, spec).await?;
+            o.deliver("d1").await?;
+            let held = in_flight(&o.log).await?.ok_or("no run")?;
+            o.set(OrderStateChange::Pause).await?;
+            // The pause wakes the schedule, which may look at any time.
+            o.store.next(usize::MAX, Act::Fail, run_event);
+            assert!(run_now(o.s()).await.is_err());
+            assert!(stored(&o.log).await?.get("staged").is_some());
+            match revoked {
+                true => o.set(OrderStateChange::Revoke).await?,
+                false => o.archive(true).await?,
+            }
+            o.store.next(0, Act::Fail, run_event);
+            o.tick(Utc::now()).await;
+            let (runs, state) = (runs(&o.log).await?, stored(&o.log).await?);
+            assert_eq!(runs.ids(), std::slice::from_ref(&held));
+            assert_eq!(runs.ended, [(held, OrderRunOutcome::Failed)]);
+            assert!(state.get("staged").is_none(), "{state}");
+            assert_eq!(state["active"], serde_json::Value::Null);
+            assert!(state["pending"].get("d1").is_some(), "{state}");
+            o.stop().await?;
+        }
+        Ok(())
+    })
+    .await;
+}
+
+/// A Run-Now that is refused leaves the held run as it is and stores nothing.
+#[tokio::test]
+async fn a_refused_run_now_leaves_the_held_run() {
+    on_both(async |backing| {
+        let spec = serde_json::json!({"intake": {"batch_limit": 1}, "scope": worktree()});
+        let o = Sweep::enacted(backing, spec).await?;
+        o.deliver("d1").await?;
+        o.deliver("d2").await?;
+        o.set(OrderStateChange::Pause).await?;
+        let held = stored(&o.log).await?;
+        assert!(held["active"]["run_id"].is_string(), "{held}");
+        let ctx = o.s().0.requests.clone();
+        let ask = async |who, matters: &[&str]| {
+            let path = Ok(("ios".into(), "sweep".into()));
+            let ask = Ok(serde_json::from_value(serde_json::json!({"matters": matters})).unwrap());
+            let run = orders::run(ctx.clone(), who, None, path, ask);
+            Box::pin(run).await.map(|run| run.run_id)
+        };
+        let counts = o.count();
+        let refused = async |answer: Reply<EventId>, status, why: &str| -> Result {
+            let answer = answer.map_err(|e| (e.status(), e.to_string()));
+            let (got, text) = answer.err().ok_or(format!("a run: {why}"))?;
+            assert_eq!(got, status, "{text}");
+            assert!(text.contains(why), "{text}");
+            assert_eq!(stored(&o.log).await?, held, "{why}");
+            assert_eq!(pos(&counts), (0, 0), "{why}");
+            Ok(())
+        };
+        let answer = ask(o.s().local(), &["d9"]).await;
+        refused(answer, 400, "not a pending matter").await?;
+        let answer = ask(o.s().local(), &["d1", "d2"]).await;
+        refused(answer, 400, "at most 1 matters").await?;
+        let answer = o.lapsed(async |who| ask(who, &[]).await).await;
+        refused(answer, 401, "").await?;
+        o.archive(true).await?;
+        refused(ask(o.s().local(), &[]).await, 400, "archived").await?;
+        o.archive(false).await?;
+
+        // The look that follows a revocation ends the held run for that.
+        o.set(OrderStateChange::Revoke).await?;
+        let answer = ask(o.s().local(), &[]).await.map_err(|e| e.status());
+        assert_eq!(answer, Err(409));
+        o.tick(Utc::now()).await;
+        let runs = runs(&o.log).await?;
+        assert_eq!((runs.dispatched.len(), runs.ended.len()), (1, 1));
+        o.stop().await
     })
     .await;
 }
@@ -1261,6 +1383,15 @@ async fn what_each_change_writes() {
         let counts = o.count();
         complete(o.s(), &run, "clear").await?;
         assert_eq!(pos(&counts), (1, 0), "a completion without a note");
+        o.stop().await?;
+
+        let o = Sweep::enacted(backing, serde_json::json!({"scope": worktree()})).await?;
+        o.make_due().await?;
+        o.tick(Utc::now()).await;
+        o.set(OrderStateChange::Pause).await?;
+        let counts = o.count();
+        run_now(o.s()).await?;
+        assert_eq!(pos(&counts), (2, 2), "a run in the place of a held one");
         o.stop().await
     })
     .await;

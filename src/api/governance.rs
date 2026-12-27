@@ -175,7 +175,9 @@ pub struct OrdersPage {
 }
 
 /// `POST .../orders/{name}/run`: run now, carrying these pending matters
-/// (all pending, up to the batch limit, when empty).
+/// (all pending, up to the batch limit, when empty). 409 while a run is in
+/// flight, unless it is a worktree run that the order's pause holds back: that
+/// one ends as failed, and this one starts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunOrderRequest {

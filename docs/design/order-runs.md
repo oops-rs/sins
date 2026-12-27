@@ -21,7 +21,7 @@ Checked in the code of 0.6.2 and by the tests.
 - A silent clear completion writes no event, so the log alone cannot tell a run in flight from one that ended silently.
 - The server gives a run up after 6 hours (`RUN_TIMEOUT`). The 2 hours are Senate's own limit for a run's session.
 
-`no_cut_repeats_or_loses_a_run` cuts each operation at each of its writes. On the released 0.6.2 it reports 72 faults on each store: a second dispatch that nothing holds (tick, waiting matter, delivery, Run-Now, follow-up), a run with two or more completion notes (report, timeout), and a run in flight that the log says ended.
+`no_cut_repeats_or_loses_a_run` cuts each operation at each of its writes. On the released 0.6.2 its first nine operations report 72 faults on each store: a second dispatch that nothing holds (tick, waiting matter, delivery, Run-Now, follow-up), a run with two or more completion notes (report, timeout), and a run in flight that the log says ended.
 
 ## Options
 
@@ -74,10 +74,23 @@ Added after 0.7.1. A worktree run goes out twice: the dispatch is stored, and la
 
 - **A revoked order's run is not handed out.** The next look at the order ends it as failed, and says why. A run that a machine has claimed goes on, as the machine already has the work.
 - **A run is handed out as it was approved.** If the order was approved again in between, `claim` answers with the title, the prompt and the approval of the revision that the run was dispatched for. If that revision was revoked, the run is not handed out, and ends at its timeout.
-- **A paused order's run waits.** While the order is paused, `claim` passes its run over and goes on to the next order's. After a resume, or a new approval, the run is handed out as before. Its six hours go on during the pause, and then it ends as failed. Up to 0.8.1 it was handed out during the pause.
+- **A paused order's run waits.** While the order is paused, `claim` passes its run over and goes on to the next order's. After a resume, or a new approval, the run is handed out as before, unless a [Run-Now took its place](#run-now-over-a-held-run). Its six hours go on during the pause, and then it ends as failed. Up to 0.8.1 it was handed out during the pause.
 - **A person's Run-Now is handed out on a paused order too**, whether it was started before the pause or during it. Who set a run off is in its dispatch in the log, so no field was added. If the dispatch cannot be read, the run waits.
 - **The state that counts is the order's when `claim` looks at it**, not that of the revision the run is of. A pause that lands while a claim is being stored comes after that claim. A run that a machine has claimed goes on.
-- **A run that waits is still the run in flight.** Run-Now answers 409 until it ends. Somebody who does not want to wait for the resume can end it with `complete`.
+- **A run that waits is still the run in flight.** Run-Now answers 409 and names it, except when a pause holds it back.
+- **A timeout says what was missing.** The reason is "timed out: no machine claimed the run" for a worktree run that nobody claimed, whether its order is paused or active, and "timed out: no completion was reported" for every other run. A claim whose reply was lost counts as a claim. The reason is text for people. Nothing in SINS or Senate reads it.
+
+#### Run-Now over a held run
+
+Added after 0.8.1. A person's Run-Now ends the run that a pause holds back, and starts the person's own.
+
+- **Which run is held** is one rule, `OrderEngine::held`, which `claim` and Run-Now share: the order is paused, the run is a worktree run that no machine has claimed, and its dispatch names no person who started it. Everything else still gets 409: a claimed run, a person's own Run-Now (also one from before the pause, so repeating a call whose reply was lost starts no second run), a run of an active order that only waits for its machine, and an advisory run.
+- **If the dispatch cannot be read**, `claim` passes the run over. Run-Now fails with that error and changes nothing. If the log was read and holds no dispatch at that seq, nothing names a person, so the pause holds the run back and Run-Now replaces it.
+- **Both are one change.** The completion note of the held run and the dispatch of the new one are staged together, as for a follow-up. A call that is refused (unknown matter, too many matters, archived committee, revoked order, lapsed bearer) stores nothing, and the held run stays.
+- **The held run ends as failed**, reported by the person, with the reason "the order was paused, and a person's Run-Now took the place of this run". A new outcome would be unreadable for older versions. `last_outcome` keeps its earlier value, as the order did not fail, so a clear run after it is not reported as recovered because of the replacement.
+- **Its matters stay pending.** The new run carries them by the usual rules: the oldest ones up to the batch limit, or those the person names.
+- **Its tick is done.** The log holds the tick's run, so the tick does not run again after the resume.
+- **A stop in between.** If the order is revoked or the committee archived after the change was stored and before the new dispatch reached the log, that dispatch is [dropped](#settling) as any other. The held run has ended all the same, and its matters stay pending.
 
 ### Whose credentials
 
@@ -120,6 +133,7 @@ Registry writes of the order's state, counted by `what_each_change_writes`.
 | A look with nothing to do, or at a run in flight | 0 | 0 |
 | Dispatch (tick, delivery, Run-Now) | 1 | 2 |
 | Completion with a note, with or without a follow-up | 1 | 2 |
+| Run-Now over a held run (since 0.8.1) | none | 2 |
 | Completion without a note, a delivery that waits, claim, dismiss | 1 | 1 |
 
 A change that could start a run also asks the committee's writer whether it is archived, which reads nothing from the store. Since the id of a scheduled run follows from its tick, a due tick costs one read by id (`LogStore::get_by_id`), and one more for each event that took such an id. A tick that is due on an archived committee asks every 15 seconds and writes nothing.
@@ -140,7 +154,7 @@ No request, response or error code changed.
 
 | Call repeated after an error | Answer |
 | --- | --- |
-| `run_now` | 409 "has a run in flight (seq N)", which names the run it started, or a new run if nothing was decided. |
+| `run_now` | 409 "has a run in flight (seq N)", which names the run it started, or a new run if nothing was decided. The same over a [held run](#run-now-over-a-held-run): the held run is replaced once. |
 | `intake` | 200 with `duplicate: true` if the delivery was stored, else 201. |
 | `complete` | 409 "not in flight" once the run has ended. |
 | `claim` | Unchanged. See decision 3. A revoked order's run is not handed out, and a paused order's [waits](#a-run-that-waits-for-a-machine). |
@@ -171,7 +185,7 @@ In [`tests/secretary/order_runs.rs`](../../tests/secretary/order_runs.rs), each 
 
 | Test | 0.6.2 | Now |
 | --- | --- | --- |
-| `no_cut_repeats_or_loses_a_run`: nine operations (due tick, timeout, timeout with a waiting matter, waiting matter, delivery, Run-Now, report, silent report, report with a follow-up), each cut at each write, failed or with its reply lost, then repeated, restarted and repeated, or restarted | fails, 72 faults per store | passes |
+| `no_cut_repeats_or_loses_a_run`: ten operations (due tick, timeout, timeout with a waiting matter, waiting matter, delivery, Run-Now, Run-Now over a held run, report, silent report, report with a follow-up), each cut at each write, failed or with its reply lost, then repeated, restarted and repeated, or restarted | fails, 72 faults per store in the first nine | passes |
 | `a_run_cut_off_after_its_dispatch_is_not_dispatched_again`, `a_dispatch_with_a_lost_reply_…`, `a_dispatch_whose_caller_went_away_…`, `a_due_tick_is_dispatched_once`, `a_delivery_repeated_after_an_error_sets_off_one_run` | fail: 2 dispatches | pass |
 | `a_dispatch_stored_before_its_committee_was_archived_stays_in_flight`, `…_its_order_was_stopped_…` (pause, revoke) | fail: nothing holds the run | pass |
 | `a_completion_cut_off_after_its_note_is_recorded_once`, `a_run_that_the_log_says_ended_is_not_timed_out` | fail: 2 notes | pass |
@@ -180,11 +194,12 @@ In [`tests/secretary/order_runs.rs`](../../tests/secretary/order_runs.rs), each 
 | `a_report_on_an_archived_committee_ends_its_run` | fails: 400 after the note is written | passes |
 | `a_run_that_never_reached_an_archived_committee_is_dropped`, `…_the_log_of_a_stopped_order_is_dropped`, `a_decided_run_now_goes_out_on_a_paused_order_only`, `a_decided_completion_note_is_written_for_a_stopped_order`, `a_decided_run_is_dispatched_whatever_the_next_caller_may_do`, `a_run_its_caller_left_in_the_queue_…` | fail, for want of a staged entry: they test the new state, not an old fault | pass |
 | `what_each_change_writes` | fails: it pins the new cost | passes |
+| `a_refused_run_now_leaves_the_held_run`, `a_decided_replacement_ends_the_held_run_whatever_becomes_of_the_other` (after 0.8.1) | fail: Run-Now over a held run answers 409 | pass |
 | `a_tick_dropped_for_a_pause_runs_once_on_resume`, `a_tick_due_on_an_archived_committee_waits_and_stores_nothing`, `a_lapsed_bearer_starts_no_run`, `a_tick_missed_while_paused_runs_once_on_resume`, `a_restart_looks_at_the_orders_without_being_asked`, `a_second_report_of_a_run_is_a_conflict`, `a_settled_entry_is_what_0_6_2_stores` | pass | pass: guards for what must stay |
 | `a_claim_with_a_lost_reply_can_be_made_again` (ignored, decision 3) | fails | fails |
 | `a_dispatch_that_lands_after_its_writer_died_is_held` (ignored, limit 8) | fails | fails |
 
-In all, 29 tests run and 9 are ignored: the two above and the seven steps of the version script. On 0.6.2, 22 of the 29 fail and the 7 guards pass.
+In all, 31 tests run and 9 are ignored: the two above and the seven steps of the version script. On 0.6.2, 24 of the 31 fail and the 7 guards pass.
 
 The rules for a run that waits for a machine are tested in [`tests/schedules.rs`](../../tests/schedules.rs), on both stores.
 
@@ -199,6 +214,9 @@ Each rule was broken once in the code, the tests were run, and the code was rest
 | No `admit` before the first write | 5: the four `a_lapsed_bearer_*` and the one above them |
 | No check for an archived committee before deciding | 2: the due tick and the report on an archived committee |
 | A stopped order's dispatch is appended anyway | 2: `a_decided_run_now_goes_out_on_a_paused_order_only`, `a_run_that_never_reached_the_log_of_a_stopped_order_is_dropped` |
+| The end of a held run and the run in its place are stored one after the other | 2: `no_cut_repeats_or_loses_a_run`, `what_each_change_writes` |
+| A replaced run counts as the order's last outcome | 2: `no_cut_repeats_or_loses_a_run`, `a_persons_run_takes_the_place_of_a_held_one` |
+| Run-Now takes a run whose dispatch cannot be read for a held one | 1: `a_run_whose_dispatch_cannot_be_read_is_not_replaced` |
 
 ## Decisions
 
@@ -212,6 +230,8 @@ Taken on 2026-12-24.
 Taken on 2026-12-27.
 
 5. Pausing an order also holds back its run that no machine has claimed yet, unless a person started that run.
+6. A person's Run-Now takes the place of a run that is held back this way. It answered 409 until that run ended.
+7. A worktree run that times out without a claim says that no machine claimed it.
 
 ## Where the implementation differs from the design as reviewed
 

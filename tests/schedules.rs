@@ -20,7 +20,9 @@ use sins::{
         procedure::{AppendEvent, ResolveProposal, SetSeatPolicy, SetVisibility},
     },
     meta,
-    standing_order::{OrderRunPayload, RunTrigger, StandingOrderRecord},
+    standing_order::{
+        OrderRunCompletion, OrderRunOutcome, OrderRunPayload, RunTrigger, StandingOrderRecord,
+    },
     storage::{CursorOwner, HeartbeatRecord, LogError, LogStore},
     trigger::Admin,
 };
@@ -547,8 +549,15 @@ async fn who_stops_governing_a_committee_ends_no_run_of_another() {
 impl World {
     /// Start a run of `sweep`, which waits for the machine `mbp`.
     async fn waiting_run(&self) -> Result {
-        let scope = json!({"kind": "worktree", "machine": "mbp", "repo": "r"});
+        self.due_run(&json!({"kind": "worktree", "machine": "mbp", "repo": "r"}))
+            .await
+    }
+
+    /// Start a run of `sweep` by its schedule.
+    async fn due_run(&self, scope: &Value) -> Result {
         self.enact("open", json!({"scope": scope})).await?;
+        // A new approval computes the next tick again.
+        self.look(Utc::now()).await;
         self.due(Utc::now() - SECOND).await?;
         self.look(Utc::now()).await;
         let state = self.state().await?;
@@ -565,10 +574,50 @@ impl World {
 
     /// Alice's Run-Now of `sweep` on the committee.
     async fn run_now(&self, committee: &str) -> Reply<Value> {
+        self.run_as("alice", committee, &[]).await
+    }
+
+    async fn run_as(&self, who: &str, committee: &str, matters: &[&str]) -> Reply<Value> {
         let path = Ok((committee.into(), "sweep".into()));
-        let ask = Ok(serde_json::from_value(json!({})).unwrap());
-        let run = orders::run(self.ctx(), self.who("alice"), None, path, ask);
+        let ask = Ok(serde_json::from_value(json!({"matters": matters})).unwrap());
+        let run = orders::run(self.ctx(), self.who(who), None, path, ask);
         Ok(json!(Box::pin(run).await?))
+    }
+
+    /// Alice's Run-Now is refused as there is a run in flight, and changes
+    /// nothing.
+    async fn refuses_a_second_run(&self, why: &str) -> Result {
+        let open = at("open");
+        let before = (self.state().await?, self.gate.inner.head(&open).await?);
+        let refused = self.run_now("open").await.err().ok_or(why)?;
+        assert_eq!(refused.status(), 409, "{why}: {refused}");
+        let seq = &before.0["active"]["run_seq"];
+        let names_it = refused.to_string().contains(&format!("(seq {seq})"));
+        assert!(names_it, "{why}: {refused}");
+        let after = (self.state().await?, self.gate.inner.head(&open).await?);
+        assert_eq!(after, before, "{why}");
+        Ok(())
+    }
+
+    /// The completion notes of `sweep`, each with the thread it is in.
+    async fn ended(&self) -> Result<Vec<(Option<Seq>, OrderRunCompletion)>> {
+        let log = self.gate.inner.read(&at("open"), Seq::ZERO, 500).await?;
+        let ended = log.iter().filter_map(|e| match OrderRunPayload::of(e) {
+            Some(OrderRunPayload::Completed(run)) => Some((e.thread, run)),
+            _ => None,
+        });
+        Ok(ended.collect())
+    }
+
+    /// How many runs of `sweep` a person started.
+    async fn started_by_people(&self) -> Result<usize> {
+        let log = self.gate.inner.read(&at("open"), Seq::ZERO, 500).await?;
+        let runs = log.iter().filter_map(OrderRunPayload::of);
+        let own = runs.filter(|run| {
+            run.dispatch()
+                .is_some_and(|run| matches!(run.trigger, RunTrigger::Manual { .. }))
+        });
+        Ok(own.count())
     }
 
     /// What `mbp` gets to run.
@@ -663,19 +712,43 @@ async fn a_paused_orders_run_waits_for_the_resume() {
     .await;
 }
 
-/// The run does not wait for ever.
+/// The run does not wait for ever, and its end says that nobody took it. One
+/// that a machine has, or that waits for no machine, ends for want of a report.
 #[tokio::test]
-async fn a_run_held_by_a_pause_still_times_out() {
+async fn a_run_that_times_out_says_what_it_waited_for() {
     on_both(async |w| {
-        w.waiting_run().await?;
-        w.change("pause").await?;
-        assert_eq!(w.claim().await?, Value::Null);
-        w.look(Utc::now() + HOUR * 7).await;
-        let state = w.state().await?;
-        assert_eq!(state["active"], Value::Null);
-        assert_eq!(state["last_outcome"], "failed");
-        w.change("resume").await?;
-        assert_eq!(w.claim().await?, Value::Null);
+        let machine = json!({"kind": "worktree", "machine": "mbp", "repo": "r"});
+        let advisory = json!({"kind": "advisory"});
+        let unclaimed = "timed out: no machine claimed the run";
+        let unreported = "timed out: no completion was reported";
+        for (scope, claimed, paused, why) in [
+            (&machine, false, false, unclaimed),
+            (&machine, false, true, unclaimed),
+            (&machine, true, false, unreported),
+            (&machine, true, true, unreported),
+            (&advisory, false, false, unreported),
+            (&advisory, false, true, unreported),
+        ] {
+            let case = format!("{scope}, claimed: {claimed}, paused: {paused}");
+            w.due_run(scope).await?;
+            if claimed {
+                assert!(!w.claim().await?.is_null(), "{case}");
+            }
+            if paused {
+                w.change("pause").await?;
+                assert_eq!(w.claim().await?, Value::Null, "{case}");
+            }
+            w.look(Utc::now() + HOUR * 7).await;
+            let state = w.state().await?;
+            assert_eq!(state["active"], Value::Null, "{case}");
+            assert_eq!(state["last_outcome"], "failed", "{case}");
+            let (_, end) = w.ended().await?.pop().ok_or("no note")?;
+            assert_eq!(end.error.as_deref(), Some(why), "{case}");
+            if paused {
+                w.change("resume").await?;
+            }
+            assert_eq!(w.claim().await?, Value::Null, "{case}");
+        }
         Ok(())
     })
     .await;
@@ -758,18 +831,207 @@ async fn a_new_approval_ends_a_pause_and_a_later_pause_holds_the_older_run() {
     .await;
 }
 
-/// A run that waits is the run in flight. Who wants another ends it first.
+// ---- Run-Now over a run that a pause holds back ----
+
+/// The held run ends and the person's starts. The order did not fail by that,
+/// so the person's run recovers nothing, and the held run's tick is done.
 #[tokio::test]
-async fn a_person_ends_a_held_run_to_start_their_own() {
+async fn a_persons_run_takes_the_place_of_a_held_one() {
+    on_both(async |w| {
+        for last in [json!("clear"), json!("finding")] {
+            w.waiting_run().await?;
+            let mut state = w.state().await?;
+            state["last_outcome"] = last.clone();
+            w.put(STATE, state.clone()).await?;
+            let held = state["active"].clone();
+            w.change("pause").await?;
+
+            let own = w.run_now("open").await?;
+            assert_ne!(own["run_id"], held["run_id"]);
+            let (thread, end) = w.ended().await?.pop().ok_or("no note")?;
+            assert_eq!(
+                json!([end.run_id, thread]),
+                json!([held["run_id"], held["run_seq"]])
+            );
+            assert_eq!(end.outcome, OrderRunOutcome::Failed);
+            assert_eq!((end.by, end.recovered), (name("alice"), false));
+            let why = end.error.ok_or("no reason")?;
+            assert!(why.contains("paused") && why.contains("Run-Now"), "{why}");
+            let state = w.state().await?;
+            assert!(state.get("staged").is_none(), "{state}");
+            assert_eq!(state["active"]["run_id"], own["run_id"]);
+            assert_eq!(state["last_outcome"], last);
+
+            // The reply was lost, and the person asks again.
+            w.refuses_a_second_run("their own run waits").await?;
+            // Whoever still had the held run reports it.
+            let path = ["open", "sweep", held["run_id"].as_str().unwrap()].map(String::from);
+            let done = Ok(serde_json::from_value(json!({"outcome": "clear"}))?);
+            let late = orders::complete(w.ctx(), w.who("alice"), None, Ok(path.into()), done);
+            assert_eq!(
+                Box::pin(late).await.map_err(|e| e.status()).err(),
+                Some(409)
+            );
+
+            assert_eq!(w.claim().await?["run_id"], own["run_id"]);
+            w.complete().await?;
+            let (_, end) = w.ended().await?.pop().ok_or("no note")?;
+            assert_eq!(end.recovered, last == "finding");
+
+            let ticks = w.ticks().await?;
+            w.change("resume").await?;
+            w.look(Utc::now()).await;
+            assert_eq!(w.ticks().await?, ticks, "the tick ran again");
+            assert_eq!(w.state().await?["active"], Value::Null);
+        }
+        Ok(())
+    })
+    .await;
+}
+
+/// What the held run carried stays pending and may go into the person's run.
+#[tokio::test]
+async fn a_held_runs_matters_go_into_the_persons_run() {
+    on_both(async |w| {
+        let scope = json!({"kind": "worktree", "machine": "mbp", "repo": "r"});
+        w.enact("open", json!({"intake": {}, "scope": scope}))
+            .await?;
+        let issued = w.tokens(w.who("alice"), json!({"action": "issue"})).await?;
+        let token = issued["token"].as_str().unwrap();
+        for id in ["d1", "d2"] {
+            // The first sets off the run and the second waits.
+            let payload = serde_json::from_value(json!({"id": id, "body": "full"}))?;
+            let (open, sweep) = (at("open"), name("sweep"));
+            let taken = w.h().requests.intake(token, &open, &sweep, payload);
+            assert!(taken.await.is_ok());
+        }
+        w.change("pause").await?;
+        let held = w.state().await?;
+        assert_eq!(held["active"]["matters"].as_array().unwrap().len(), 1);
+        for (ask, carried) in [(&["d1"][..], json!(["d1"])), (&[], json!(["d1", "d2"]))] {
+            w.put(STATE, held.clone()).await?;
+            let own = w.run_as("alice", "open", ask).await?;
+            assert_eq!(own["matters"], carried);
+            assert_eq!(w.state().await?["pending"], held["pending"]);
+            let given = w.claim().await?["matters"].clone();
+            let given = given.as_array().unwrap().iter();
+            assert_eq!(
+                json!(given.map(|m| &m["matter"]).collect::<Vec<_>>()),
+                carried
+            );
+        }
+        Ok(())
+    })
+    .await;
+}
+
+/// Only a run that the pause holds back gives way.
+#[tokio::test]
+async fn a_run_that_no_pause_holds_back_stays_in_flight() {
+    on_both(async |w| {
+        w.waiting_run().await?;
+        w.refuses_a_second_run("the order is active").await?;
+        assert!(!w.claim().await?.is_null());
+        w.change("pause").await?;
+        w.refuses_a_second_run("a machine has the run").await?;
+        w.complete().await?;
+        w.change("resume").await?;
+
+        w.run_now("open").await?;
+        w.change("pause").await?;
+        w.refuses_a_second_run("a person started it before the pause")
+            .await?;
+        w.complete().await?;
+
+        w.due_run(&json!({"kind": "advisory"})).await?;
+        w.change("pause").await?;
+        w.refuses_a_second_run("no worktree run").await?;
+        w.complete().await
+    })
+    .await;
+}
+
+/// While nobody can tell who started the run, it stays. A log that has no
+/// dispatch for it names no person, so the pause holds that run back and a
+/// person may replace it.
+#[tokio::test]
+async fn a_run_whose_dispatch_cannot_be_read_is_not_replaced() {
     on_both(async |w| {
         w.waiting_run().await?;
         w.change("pause").await?;
-        let refused = w.run_now("open").await.err().ok_or("a second run")?;
+        let held = w.state().await?;
+        let head = w.gate.inner.head(&at("open")).await?;
+        *w.gate.unreadable.lock().unwrap() =
+            serde_json::from_value(held["active"]["run_seq"].clone())?;
+        let failed = w.run_now("open").await.err().ok_or("it was replaced")?;
+        assert!(failed.status() >= 500, "{failed}");
+        assert_eq!(w.state().await?, held);
+        assert_eq!(w.gate.inner.head(&at("open")).await?, head);
+        *w.gate.unreadable.lock().unwrap() = None;
+        w.run_now("open").await?;
+        assert_eq!(w.ended().await?.len(), 1);
+
+        for seq in [1, 9_999] {
+            let mut state = held.clone();
+            state["active"]["run_seq"] = json!(seq);
+            w.put(STATE, state).await?;
+            assert_eq!(w.claim().await?, Value::Null, "seq {seq}");
+            let own = w.run_now("open").await?;
+            assert_eq!(w.claim().await?["run_id"], own["run_id"], "seq {seq}");
+        }
+        Ok(())
+    })
+    .await;
+}
+
+/// Two people replace the held run at once. One does, and the other is told of
+/// that run.
+#[tokio::test]
+async fn two_people_replace_a_held_run_once() {
+    on_both(async |w| {
+        w.waiting_run().await?;
+        w.change("pause").await?;
+        w.gate
+            .stop_at(|w| matches!(w, Write::Put(key) if *key == STATE));
+        let first = async { w.run_as("dana", "open", &[]).await };
+        let second = w.run_as("bob", "open", &[]);
+        let second = w.behind(first, second, async { Ok(()) }).await?;
+        let refused = second.err().ok_or("a second run")?;
         assert_eq!(refused.status(), 409);
-        assert!(refused.to_string().contains("in flight"), "{refused}");
-        w.complete().await?;
-        let own = w.run_now("open").await?;
-        assert_eq!(w.claim().await?["run_id"], own["run_id"]);
+        let seq = w.state().await?["active"]["run_seq"].clone();
+        assert!(
+            refused.to_string().contains(&format!("(seq {seq})")),
+            "{refused}"
+        );
+        assert_eq!(
+            (w.started_by_people().await?, w.ended().await?.len()),
+            (1, 1)
+        );
+        Ok(())
+    })
+    .await;
+}
+
+/// A resume and a claim come first: the run is with a machine.
+#[tokio::test]
+async fn a_run_that_is_being_claimed_is_not_replaced() {
+    on_both(async |w| {
+        w.waiting_run().await?;
+        w.gate
+            .stop_at(|w| matches!(w, Write::Put(key) if *key == STATE));
+        let machine = Ok(serde_json::from_value(json!({"machine": "mbp"}))?);
+        let claim = orders::claim(w.ctx(), w.who("alice"), machine);
+        let own = async {
+            w.change("pause").await?;
+            w.run_now("open").await
+        };
+        let own = w.behind(claim, own, async { Ok(()) }).await?;
+        assert_eq!(own.map_err(|e| e.status()), Err(409));
+        assert_eq!(w.state().await?["active"]["claimed_by"], "alice");
+        assert_eq!(
+            (w.started_by_people().await?, w.ended().await?.len()),
+            (0, 0)
+        );
         Ok(())
     })
     .await;
