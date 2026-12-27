@@ -78,6 +78,7 @@ Added after 0.7.1. A worktree run goes out twice: the dispatch is stored, and la
 - **A person's Run-Now is handed out on a paused order too**, whether it was started before the pause or during it. Who set a run off is in its dispatch in the log, so no field was added. If the dispatch cannot be read, the run waits.
 - **The state that counts is the order's when `claim` looks at it**, not that of the revision the run is of. A pause that lands while a claim is being stored comes after that claim. A run that a machine has claimed goes on.
 - **A run that waits is still the run in flight.** Run-Now answers 409 and names it, except when a pause holds it back.
+- **A timeout says what was missing.** The reason is "timed out: no machine claimed the run" for a worktree run that nobody claimed, whether its order is paused or active, and "timed out: no completion was reported" for every other run. A claim whose reply was lost counts as a claim. The reason is text for people. Nothing in SINS or Senate reads it.
 
 #### Run-Now over a held run
 
@@ -230,6 +231,7 @@ Taken on 2026-12-27.
 
 5. Pausing an order also holds back its run that no machine has claimed yet, unless a person started that run.
 6. A person's Run-Now takes the place of a run that is held back this way. It answered 409 until that run ended.
+7. A worktree run that times out without a claim says that no machine claimed it.
 
 ## Where the implementation differs from the design as reviewed
 

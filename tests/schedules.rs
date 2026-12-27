@@ -712,19 +712,43 @@ async fn a_paused_orders_run_waits_for_the_resume() {
     .await;
 }
 
-/// The run does not wait for ever.
+/// The run does not wait for ever, and its end says that nobody took it. One
+/// that a machine has, or that waits for no machine, ends for want of a report.
 #[tokio::test]
-async fn a_run_held_by_a_pause_still_times_out() {
+async fn a_run_that_times_out_says_what_it_waited_for() {
     on_both(async |w| {
-        w.waiting_run().await?;
-        w.change("pause").await?;
-        assert_eq!(w.claim().await?, Value::Null);
-        w.look(Utc::now() + HOUR * 7).await;
-        let state = w.state().await?;
-        assert_eq!(state["active"], Value::Null);
-        assert_eq!(state["last_outcome"], "failed");
-        w.change("resume").await?;
-        assert_eq!(w.claim().await?, Value::Null);
+        let machine = json!({"kind": "worktree", "machine": "mbp", "repo": "r"});
+        let advisory = json!({"kind": "advisory"});
+        let unclaimed = "timed out: no machine claimed the run";
+        let unreported = "timed out: no completion was reported";
+        for (scope, claimed, paused, why) in [
+            (&machine, false, false, unclaimed),
+            (&machine, false, true, unclaimed),
+            (&machine, true, false, unreported),
+            (&machine, true, true, unreported),
+            (&advisory, false, false, unreported),
+            (&advisory, false, true, unreported),
+        ] {
+            let case = format!("{scope}, claimed: {claimed}, paused: {paused}");
+            w.due_run(scope).await?;
+            if claimed {
+                assert!(!w.claim().await?.is_null(), "{case}");
+            }
+            if paused {
+                w.change("pause").await?;
+                assert_eq!(w.claim().await?, Value::Null, "{case}");
+            }
+            w.look(Utc::now() + HOUR * 7).await;
+            let state = w.state().await?;
+            assert_eq!(state["active"], Value::Null, "{case}");
+            assert_eq!(state["last_outcome"], "failed", "{case}");
+            let (_, end) = w.ended().await?.pop().ok_or("no note")?;
+            assert_eq!(end.error.as_deref(), Some(why), "{case}");
+            if paused {
+                w.change("resume").await?;
+            }
+            assert_eq!(w.claim().await?, Value::Null, "{case}");
+        }
         Ok(())
     })
     .await;

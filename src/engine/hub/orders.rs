@@ -955,6 +955,8 @@ impl OrderEngine {
                 Some("the order was revoked before a machine claimed the run")
             } else if started_at.is_none_or(|at| now - at <= RUN_TIMEOUT) {
                 None
+            } else if waits {
+                Some("timed out: no machine claimed the run")
             } else {
                 Some("timed out: no completion was reported")
             }
