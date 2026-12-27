@@ -1850,7 +1850,8 @@ impl CommitteeState {
     /// person only while nobody else holds it, and takes back only what it
     /// handed on. A thread has one escalation: another one would replace it,
     /// and its end would leave the state that the office names. So a thread
-    /// that is closed, or parked without an escalation, is not free either.
+    /// that is closed, or parked without an escalation, is not free either,
+    /// and on a private committee none is.
     /// Refusals start with [`ESCALATION_CONFLICT`]. A retry passes, as for
     /// [`Self::check_proposal_thread`].
     async fn check_late_child(&self, event: &NewEvent) -> Result<(), LogError> {
@@ -1883,6 +1884,9 @@ impl CommitteeState {
             .meta
             .get(crate::meta::STATUS)
             .is_some_and(|status| status["withdraw"] == true);
+        if !withdraws && self.views.visibility.is_private() {
+            return refused("is on a private committee".into());
+        }
         match &task.escalation {
             Some(held) if held.by == event.from => Ok(()),
             _ if withdraws => refused(format!("waits on nobody for {}", event.from)),

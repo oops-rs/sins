@@ -1478,10 +1478,9 @@ async fn check_child_status(
 /// - that it no longer does: `withdraw`, and the state the thread goes back
 ///   to. That is never `archived`: the thread is not this office's to close.
 ///
-/// What the child wrote itself puts no task to it. On a private committee
-/// nothing new may wait on a person for a child. The committee's writer
-/// decides whether the thread is free to be handed on, or is this office's to
-/// take back.
+/// What the child wrote itself puts no task to it. The committee's writer
+/// decides whether the thread is free to be handed on, which it never is on a
+/// private committee, or is this office's to take back.
 async fn check_late_child_status(
     state: &Context,
     event: &NewEvent,
@@ -1500,7 +1499,7 @@ async fn check_late_child_status(
         .iter()
         .any(|e| e.to.contains(&event.from) && !own(&e.from));
     let hands_on = payload.state == StatusState::Suspended && payload.escalated_to.is_some();
-    if !asked || hands_on && state.hub.is_committee_private(&event.committee).await? {
+    if !asked {
         return Err(ApiFailure::forbidden(format!(
             "{} may only report on threads addressed to it",
             event.from

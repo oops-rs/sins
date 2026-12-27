@@ -1134,6 +1134,26 @@ async fn a_stored_question_gets_its_answer_when_the_person_lost_access() {
     .await;
 }
 
+/// What the trusted host writes itself is not held to what an office may.
+#[cfg(feature = "assembly")]
+#[tokio::test]
+async fn the_host_writes_for_an_office_that_was_asked_later() {
+    on_both(async |mut w| {
+        let admin = w.assembled().await?;
+        let (ledger, plans) = (office("north", "ledger"), office("north", "plans"));
+        let root = w.opened(Kind::Question, ledger.clone()).await?;
+        w.put_to(root, &plans).await?;
+        w.say("bob", waits_on(&ledger, root, "alice")).await?;
+        let asks = waits_on(&plans, root, "bob");
+        w.turned_down("bob", asks.clone(), 409, "already waits on alice")
+            .await;
+        admin.append(asks).await?;
+        assert_eq!(w.task(root).await.escalation.unwrap().by, plans);
+        Ok(())
+    })
+    .await;
+}
+
 /// A thread that is closed or parked by somebody would come out of that when
 /// the office takes its question back.
 #[tokio::test]
@@ -1338,7 +1358,8 @@ async fn an_office_that_was_asked_later_gains_nothing_on_a_private_committee() {
         // Bob is one.
         for root in [free, waits] {
             let more = waits_on(&plans, root, "alice");
-            w.turned_down("bob", more, 403, NOT_ITS_THREAD).await;
+            w.turned_down("bob", more, 409, "is on a private committee")
+                .await;
         }
         let again = w.append("bob", asks).await?;
         assert!(again.duplicate);
