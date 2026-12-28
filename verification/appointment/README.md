@@ -3,9 +3,8 @@
 `run.py` checks what each published release does with a log that holds an
 appointed chair, the work it assigned, its secretary, two requests that
 secretary handed it, one accepted, and one from another committee. It needs Python 3.11+ and the
-published packages in Cargo's cache (`verification/compat/run.py --fetch` gets
-them). The new directory it is given keeps the builds, the logs and
-`observed.json`. All identities are synthetic.
+published packages in Cargo's cache (`--fetch` gets them). The new
+directory it is given keeps the builds, the logs and `observed.json`. All identities are synthetic.
 
 ```sh
 python3 verification/appointment/run.py /path/to/new-directory

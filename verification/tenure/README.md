@@ -11,9 +11,8 @@ python3 verification/tenure/older.py /path/to/new-directory
 ```
 
 It needs Python 3.11+ and the published packages in Cargo's cache
-(`verification/compat/run.py --fetch` gets them), and uses only temporary SQLite
-files and synthetic identities. The new directory keeps the builds, the logs and
-`observed.json`.
+(`--fetch` gets them), and uses only temporary SQLite files and synthetic
+identities. The new directory keeps the builds, the logs and `observed.json`.
 
 Every published release and this checkout open a copy each, then this checkout
 opens what they left. Last, 0.5.0 opens a log this checkout has used, and the

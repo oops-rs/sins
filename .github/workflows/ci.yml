@@ -68,6 +68,8 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
+        # Each comparison builds every release itself and needs no other one.
+        compare: [logs, authorizations, appointments]
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -82,12 +84,14 @@ jobs:
       # The comparisons build offline.
       - run: cargo fetch --locked
       - name: Compare published kernels and the candidate over SQLite
+        if: matrix.compare == 'logs'
         run: python3 verification/compat/run.py --fetch --output "$RUNNER_TEMP/compat"
         env: &probe
           # Debug builds of the probes, published releases included, overflow
           # the 1 MiB main-thread stack Windows gives them. Other targets ignore this.
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C link-arg=/STACK:16777216
       - name: Exchange tasks with published kernels over stdio
+        if: matrix.compare == 'logs'
         run: |
           for version in 0.1.0 0.2.0 0.3.0 0.4.0 0.5.0 0.6.0 0.6.1 0.6.2 0.7.0 0.7.1 0.8.0 0.8.1 0.9.0; do
             suffix=""
@@ -98,15 +102,17 @@ jobs:
               cargo test --locked --manifest-path verification/exchange/Cargo.toml
           done
       - name: Exchange tasks with a peer that contains no SINS code
-        if: runner.os == 'Linux'
+        if: matrix.compare == 'logs' && runner.os == 'Linux'
         run: |
           (cd verification/peer && python3 -I -m unittest)
           SINS_EXCHANGE_HOST_CMD="[\"python3\",\"-I\",\"$PWD/verification/peer/peer.py\"]" \
             cargo test --locked --manifest-path verification/exchange/Cargo.toml \
               --test loopback --test ablations
       - name: Read older authorizations across releases
-        run: python3 verification/tenure/older.py "$RUNNER_TEMP/tenure"
+        if: matrix.compare == 'authorizations'
+        run: python3 verification/tenure/older.py --fetch "$RUNNER_TEMP/tenure"
         env: *probe
       - name: Read appointments across releases
-        run: python3 verification/appointment/run.py "$RUNNER_TEMP/appointment"
+        if: matrix.compare == 'appointments'
+        run: python3 verification/appointment/run.py --fetch "$RUNNER_TEMP/appointment"
         env: *probe

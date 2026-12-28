@@ -20,7 +20,7 @@ VERSIONS = dict(RELEASES.values())
 ISSUER = "0.5.0"  # The last release that issued them.
 
 
-def build(out: Path, version: str | None) -> Path:
+def build(out: Path, version: str | None, fetch: bool) -> Path:
     """Build the probe against one release, or against this checkout."""
     out.mkdir()
     source = f'version = "={version}"' if version else f"path = {json.dumps(str(ROOT))}"
@@ -32,6 +32,8 @@ def build(out: Path, version: str | None) -> Path:
     shutil.copyfile(HERE / "older.rs", out / "older.rs")
     # The checkout's lock pins every dependency. Only SINS itself is replaced.
     shutil.copyfile(ROOT / "Cargo.lock", out / "Cargo.lock")
+    if fetch:
+        subprocess.run(["cargo", "fetch", "--quiet"], cwd=out, check=True)
     features = [] if since(version, "0.6.0") else [
         "--features", "old,issue" if version == ISSUER else "old"]
     subprocess.run(["cargo", "build", "--offline", "--quiet", "--target-dir", out / "target",
@@ -87,11 +89,11 @@ def check(version: str | None, store: str, act: str, there: dict, after: dict):
         raise RuntimeError("history was lost")
 
 
-def main(out: Path):
+def main(out: Path, fetch: bool):
     seed = out / "stores"
     seed.mkdir()
     with ThreadPoolExecutor(3) as pool:
-        jobs = {v: pool.submit(build, out / f"build-{v or 'checkout'}", v)
+        jobs = {v: pool.submit(build, out / f"build-{v or 'checkout'}", v, fetch)
                 for v in (*VERSIONS, None)}
         binaries = {v: job.result() for v, job in jobs.items()}
     record = {s: probe(binaries[ISSUER], "seed", seed / f"{s}.db") for s in ("same", "returned")}
@@ -126,6 +128,8 @@ def main(out: Path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="new directory for the builds and logs")
-    output = parser.parse_args().output.resolve()
+    parser.add_argument("--fetch", action="store_true", help="fetch published dependencies before building")
+    args = parser.parse_args()
+    output = args.output.resolve()
     output.mkdir()
-    main(output)
+    main(output, args.fetch)
