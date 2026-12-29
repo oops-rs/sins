@@ -3446,10 +3446,14 @@ impl AppendReceipt {
             // The same command still means whom it reached.
             let mut again = event.clone();
             secretary::keep_recipients(&mut again, stored);
-            if event.id != self.id
-                || !Self::repeats(again, stored)
-                || !self.is_bound(store, &event.committee).await?
-            {
+            let same = if event.id == self.id {
+                self.is_bound(store, &event.committee).await?
+            } else {
+                // The receipt of a forward. Its ID comes from the command,
+                // which was checked when the forward itself was written.
+                self.command && event.meta.contains_key(meta::FORWARDED_TO)
+            };
+            if !same || !Self::repeats(again, stored) {
                 return Err(Self::conflict());
             }
         }
@@ -3590,6 +3594,17 @@ impl ServerHub {
             ));
         }
         check_may_change_state(&event).map_err(HubError::Rejected)?;
+        // An approval names one seat, but the text may call the secretary too.
+        // Nothing changes the recipients after this.
+        if event.meta.contains_key(meta::THREAD_FORWARD)
+            && event.meta.contains_key(meta::EXECUTION_AUTH)
+            && event.to.len() != 1
+            && (self.get_by_id(&event.committee, &event.id).await?).is_none()
+        {
+            return Err(HubError::Rejected(
+                "the forward calls the secretary, but execution is authorized for one named senator: this call stored nothing; send a new request instead".into(),
+            ));
+        }
         let receipt = APPEND_RECEIPT.try_with(Arc::clone).ok();
         let owed = (event.thread.is_none()).then(|| self.owed(&event.committee, &event.id));
         let appended = match self.commit_scoped(event, receipt).await {

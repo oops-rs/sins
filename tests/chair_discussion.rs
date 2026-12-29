@@ -1003,6 +1003,77 @@ async fn an_authorized_forward_does_not_call_the_secretary() {
     .await;
 }
 
+/// The secretary can be named after the forward was checked, too.
+#[tokio::test]
+async fn a_secretary_named_during_an_authorized_forward_does_not_share_the_approval() {
+    on_both(async |w: World| {
+        let calls = w.send(say("ios", "worker", "@secretary, look")).await?;
+        let forward = ThreadOperation::Forward {
+            to: "web::senator::worker".parse()?,
+            authorize: true,
+            note: None,
+        };
+        let forward =
+            forward.append_command(at("ios"), senator("alice"), calls.seq, EventId::new());
+        let before = [w.events("ios").await, w.events("web").await];
+        // Held while it looks for its receipt, just before it is written.
+        *w.log.hold_lookup.lock().unwrap() = Some(at("ios"));
+        let name = async {
+            w.log.held.notified().await;
+            let named = w.make_secretary("codex-local").await;
+            w.log.go_on.notify_one();
+            named
+        };
+        let both = async { tokio::join!(w.refused(forward), name) };
+        let (refused, named) =
+            tokio::time::timeout(std::time::Duration::from_secs(30), both).await?;
+        named?;
+        assert_eq!(refused.0, 400, "{}", refused.1);
+        assert_eq!([w.events("ios").await, w.events("web").await], before);
+        Ok(())
+    })
+    .await;
+}
+
+/// The receipt of a forward goes to the author of the thread, who can become
+/// the secretary, or no longer be it, before the forward is repeated.
+#[tokio::test]
+async fn a_forward_can_be_repeated_after_the_author_became_the_secretary() {
+    on_both(async |w: World| {
+        let mut sent = Vec::new();
+        for secretary in [None, Some("codex-local"), Some("codex-third")] {
+            if let Some(agent) = secretary {
+                w.make_secretary(agent).await?;
+            }
+            let before = w.all().await;
+            for (forward, stored) in &sent {
+                let forward: &NewEvent = forward;
+                let again = w.send_as("alice", forward.clone()).await?;
+                assert_eq!(again, (Event::clone(stored), true));
+                let mut other = forward.clone();
+                other.from = senator("next");
+                assert_eq!(w.refused(other).await.0, 409);
+            }
+            assert_eq!(w.all().await, before);
+            let root = w.send(say("ios", "codex-local", "a thread")).await?;
+            let forward = ThreadOperation::Forward {
+                to: "web::senator::worker".parse()?,
+                authorize: false,
+                note: None,
+            };
+            let from = senator("ios-lead");
+            let forward = forward.append_command(at("ios"), from, root.seq, EventId::new());
+            let stored = w.send(forward.clone()).await?;
+            let receipt = w.events("ios").await.pop().unwrap();
+            assert!(receipt.meta.contains_key(meta::FORWARDED_TO));
+            assert_eq!(receipt.to, [senator("codex-local")]);
+            sent.push((forward, stored));
+        }
+        Ok(())
+    })
+    .await;
+}
+
 /// The office signs the receipt of a forward too, which is a note.
 #[tokio::test]
 async fn the_secretary_can_forward_a_thread_that_calls_it() {
