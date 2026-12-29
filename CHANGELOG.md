@@ -20,6 +20,7 @@
   - An earlier version that opens the log again goes on from every grant that was not revoked. See [going back](docs/compatibility.md#seat-grants).
 
   This removes `sins::seat_grant` with all its items, also at the root of the crate, `ListSeatGrants`, `Admin::seat_grants`, `host::ops::common::seat_grants`, `TriagePayload::seat_grants` and `Roster::human_people`. `deterministic_root_triage` takes the event, the roster and the locale, and `deterministic_relay_request_triage` the chat, the recipients, the roster and the locale.
+- `SpeakerDocket` and `close_docket_items`. `ReadDocket` returns the same docket, and `ReadPending` lists what waits for anybody.
 - Nobody can write the metadata keys of what was removed, not even the host: `batch_plan`, `batch_plan_revoke`, `batch_dispatch`, `batch_receipt`, `delegation`, `delegation_budget`, `delegation_pending`, `delegation_revoked`, `delegation_usage`, `seat_grant`, `seat_grant_revoke` and `trigger`. Their constants in `sins::meta` are gone. A call answers 403. An older version that opens the log later would take such a key for a grant. Events that have one stay as they are, and a repeat of the command that stored it gets its receipt.
 
 ### Added
@@ -34,10 +35,11 @@
   - A proposal goes up one level at a time too. The chair and the Speaker pass it on by a revision of their own, and whoever wrote the last one is told of the vote.
 
   See [who starts work](docs/architecture.md#who-starts-work), [whom a message can name](docs/architecture.md#whom-a-message-can-name) and [what a person decides in person](docs/architecture.md#what-a-person-decides-in-person).
+- `ReadPending` lists what waits on a committee, for whom, why and since when. `PendingReason` tells what somebody has to decide, accept or answer from what is only new to them. The list also has what no other call showed: a question inside a thread to an office or a person, until it is dealt with. The dockets are views of it. See [what waits](docs/architecture.md#what-waits-for-whom-and-why).
 - A host can say that a person makes a call themselves, with `Person::in_person` or, for an embedded client, `Admin::in_person`. The log keeps it: `Event::in_person`, `ProposalRecord::in_person`, `ProposalSummary::in_person`. `InPerson` tells whether the host checked that the person was present.
 - `Admin::set_in_person_actions` lists the actions that a person has to approve in person, such as `publish`, also without the command chain. The kernel refuses to approve one by a token alone, and to record that one started whose approval was not in person. `Me::in_person_actions` shows the list.
 - `Admin::appoint_chair` appoints a chair for a Speaker that is a service, and `Charter::convene_administered` opens a charter with an `Admin`. Both work with the `memory` feature alone. See [an organization without people](README.md#an-organization-without-people).
-- `ChairFold::chair_at` and `appointment_at` say who chaired at an earlier event.
+- `ChairFold::chair_at` and `appointment_at` say who chaired at an earlier event, and `ThreadObligations::delivered_by` who delivered the work that awaits acceptance.
 
 ### Changed
 

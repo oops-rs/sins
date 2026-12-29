@@ -40,8 +40,7 @@ use crate::{
     CheckpointRecord, Checkpoints, CommitteeId, CommitteeSeatChange, DocketItem, DocketPage,
     DutyFold, Event, EventId, HubError, Kind, Locale, Locator, MemoryHit, MirrorRef, Name,
     NewEvent, Office, Origin, PresenceState, Principal, Roster, RosterError, SeatFacts, SenatePath,
-    SenatorName, Seq, SpeakerDocket, SpeakerSeat, StatusState, TaskBoard, TriagePayload,
-    TriageVerdict, meta,
+    SenatorName, Seq, SpeakerSeat, StatusState, TaskBoard, TriagePayload, TriageVerdict, meta,
 };
 use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 use ractor::rpc::CallResult;
@@ -54,7 +53,7 @@ use crate::engine::actors::committee::{
 use crate::engine::actors::presence::{ConnId, Listing, Presence};
 use crate::engine::actors::proxy::ProxyMsg;
 use crate::engine::actors::supervisor::{Registry, SupervisorMsg};
-use crate::engine::chairs::{ChairDocket, ChairView};
+use crate::engine::chairs::ChairView;
 use crate::engine::registry;
 use crate::engine::rules::check_may_change_state;
 use crate::engine::seats::Seats;
@@ -70,6 +69,7 @@ pub mod intelligent_work;
 mod joint;
 mod naming;
 pub mod orders;
+mod pending;
 #[cfg(feature = "host")]
 pub(crate) mod personal_api;
 pub(crate) mod relay;
@@ -190,9 +190,8 @@ pub struct ServerHub {
     tasks: Caches<TaskBoard>,
     discussions: Caches<DiscussionBoard>,
     checkpoints: Caches<Checkpoints>,
-    dockets: Caches<SpeakerDocket>,
+    asks: Caches<crate::engine::asks::Asks>,
     chairs: Caches<ChairView>,
-    chair_dockets: Caches<ChairDocket>,
     duties: Caches<DutyFold>,
     governance: Caches<crate::GovernanceFold>,
     /// Serializes the governance endpoints (resolutions, agendas, order
@@ -256,18 +255,6 @@ impl Fold for DiscussionBoard {
     }
 }
 
-impl Fold for SpeakerDocket {
-    fn fresh(_: &CommitteeId, roster: &Roster) -> Self {
-        SpeakerDocket::with_people(roster.people())
-    }
-    fn head(&self) -> Seq {
-        SpeakerDocket::head(self)
-    }
-    fn observe(&mut self, event: &Event) {
-        SpeakerDocket::observe(self, event);
-    }
-}
-
 impl Fold for ChairView {
     fn fresh(_: &CommitteeId, roster: &Roster) -> Self {
         ChairView::new(roster.people())
@@ -277,18 +264,6 @@ impl Fold for ChairView {
     }
     fn observe(&mut self, event: &Event) {
         ChairView::observe(self, event);
-    }
-}
-
-impl Fold for ChairDocket {
-    fn fresh(_: &CommitteeId, roster: &Roster) -> Self {
-        ChairDocket::new(roster.people())
-    }
-    fn head(&self) -> Seq {
-        ChairDocket::head(self)
-    }
-    fn observe(&mut self, event: &Event) {
-        ChairDocket::observe(self, event);
     }
 }
 
@@ -1127,8 +1102,8 @@ impl ServerHub {
             let _gate = gate;
             seats.set_appointed_authority(false);
             if !chain {
-                seats.set_command_chain(false);
-                registry::put_command_chain(store.as_ref(), false).await?;
+                seats.set_command_chain(None);
+                registry::put_command_chain(store.as_ref(), None).await?;
             }
             registry::put_appointed_authority(store.as_ref(), on).await?;
             seats.set_appointed_authority(on);
@@ -1154,7 +1129,8 @@ impl ServerHub {
         Ok(chair.is_some_and(|chair| roster.kind_of(&chair).is_human_person()))
     }
 
-    /// Switch the command chain on or off, in the same order.
+    /// Switch the command chain on or off, in the same order. What is on stays on
+    /// since then.
     pub async fn set_command_chain(&self, on: bool) -> Result<(), HubError> {
         let gate = self.seats.authority_gate.clone().write_owned().await;
         if on && !self.seats.appointed_authority() {
@@ -1164,11 +1140,13 @@ impl ServerHub {
             ));
         }
         let (store, seats) = (self.store.clone(), self.seats.clone());
+        let was = seats.command_chain_since();
+        let since = on.then(|| was.unwrap_or_else(crate::storage::now));
         finish(async move {
             let _gate = gate;
-            seats.set_command_chain(false);
-            registry::put_command_chain(store.as_ref(), on).await?;
-            seats.set_command_chain(on);
+            seats.set_command_chain(None);
+            registry::put_command_chain(store.as_ref(), since).await?;
+            seats.set_command_chain(since);
             Ok(())
         })
         .await
@@ -1622,296 +1600,6 @@ impl ServerHub {
     /// The roster as it is now, without the async `Admin::roster`.
     pub fn roster_now(&self) -> Arc<Roster> {
         self.seats.snapshot()
-    }
-
-    /// What awaits the Speaker's desk on `committee`
-    /// ([`crate::docket`]): the messages addressed to `speaker` that
-    /// the desk has not dealt with, then every root question to an agent of
-    /// this Senate that is not connected and has no answer, with the facts
-    /// about every seated agent (connected, presence, latest checkpoint,
-    /// open threads).
-    pub async fn docket(&self, committee: &CommitteeId) -> Result<DocketPage, HubError> {
-        let mut items = self.folded(&self.dockets, committee).await?.items();
-        let chair = self.chair(committee).await?.chair;
-        if chair
-            .as_ref()
-            .is_none_or(|chair| !self.presence.is_connected(committee, chair))
-        {
-            // Carry the same open approval to the desk if its chair goes
-            // away between the original notice and the viewer's input.
-            let people = self.seats.snapshot().people();
-            let office = self.office();
-            items.extend(
-                self.folded(&self.chair_dockets, committee)
-                    .await?
-                    .items()
-                    .into_iter()
-                    .filter(|item| {
-                        item.event.is_hosted_approval(&people)
-                            && !item.event.from.as_senator().is_some_and(|agent| {
-                                office.as_ref().is_some_and(|o| o.works_desk(agent))
-                            })
-                    }),
-            );
-        }
-        // A question put to a child Senate that is offline, with nothing
-        // said of it yet, is the office's: answered for the child, or said
-        // held. Whoever works the desk sees it, the person presiding too.
-        let now = chrono::Utc::now();
-        let children = self.children();
-        items.extend(
-            self.folded(&self.dockets, committee)
-                .await?
-                .of_children()
-                .filter(|(_, child)| {
-                    children
-                        .iter()
-                        .any(|c| c.name == **child && c.is_offline(now))
-                })
-                .map(|(event, child)| DocketItem {
-                    awaiting: Awaiting::ChildOffline {
-                        child: child.clone(),
-                    },
-                    intended: crate::locator::intended(event),
-                    event: event.clone(),
-                    waiting: None,
-                }),
-        );
-        for root in self.without_chair(committee).await? {
-            if let Some(event) = self.get(committee, root).await? {
-                items.push(DocketItem {
-                    intended: crate::locator::intended(&event),
-                    event,
-                    awaiting: Awaiting::Addressed,
-                    waiting: None,
-                });
-            }
-        }
-        // Covering for an absent agent is the desk's duty toward other
-        // agents: what is addressed to the seat's holder is that agent's
-        // own question, delivered when its session opens.
-        let holder = self.desk_seat().and_then(|seat| seat.senator().cloned());
-        self.docket_page(committee, items, &Address::Speaker, holder)
-            .await
-    }
-
-    /// The requests the command chain put to the chair that no chair can take
-    /// now: they are for whoever is above it.
-    async fn without_chair(&self, committee: &CommitteeId) -> Result<Vec<Seq>, HubError> {
-        if !self.seats.command_chain() {
-            return Ok(Vec::new());
-        }
-        let (held, _) = self
-            .ask_writer(committee, |reply| CommitteeMsg::ListHandoffs {
-                since: chrono::Utc::now(),
-                reply,
-            })
-            .await?
-            .map_err(log_error)?;
-        let stuck: Vec<_> = held
-            .into_iter()
-            .filter(|held| {
-                use crate::HandoffLapse::{Ineligible, NoChair};
-                held.handoff.basis == crate::HandoffBasis::Chain
-                    && held.state.accepted.is_none()
-                    && matches!(held.state.lapsed, Some(NoChair | Ineligible))
-            })
-            .map(|held| held.root)
-            .collect();
-        // One that was answered waits for nobody.
-        self.with_tasks(committee, |board| {
-            let open = |root: &Seq| board.get(*root).is_none_or(|t| t.waits().is_some());
-            stuck.into_iter().filter(open).collect()
-        })
-        .await
-    }
-
-    /// What awaits the committee's chair: the roots addressed to `chair`
-    /// (picks the server put to it among them) that the chair has not
-    /// dealt with, then the unanswered questions to away members, as for
-    /// the desk ([`ServerHub::docket`]).
-    pub async fn chair_docket(&self, committee: &CommitteeId) -> Result<DocketPage, HubError> {
-        let items = self.folded(&self.chair_dockets, committee).await?.items();
-        let chair = self.chair(committee).await?.chair;
-        self.docket_page(committee, items, &Address::Chair, chair)
-            .await
-    }
-
-    async fn docket_page(
-        &self,
-        committee: &CommitteeId,
-        mut items: Vec<DocketItem>,
-        office: &Address,
-        holder: Option<SenatorName>,
-    ) -> Result<DocketPage, HubError> {
-        let head = self.head(committee).await?;
-        // What an agent asked of a chair that is gone comes to the desk.
-        let for_no_chair = *office == Address::Speaker
-            && self.seats.command_chain()
-            && (self.folded(&self.chairs, committee).await?.appointment())
-                .is_none_or(|term| !self.seats.snapshot().is_agent(&term.chair));
-        let (open_threads, unanswered, undecided) = self
-            .with_tasks(committee, |board| {
-                let mut open = HashMap::<SenatorName, usize>::new();
-                for thread in board.threads_where(|t| t.waits().is_some()) {
-                    // An agent named twice still has the thread once.
-                    for agent in thread.agents().collect::<BTreeSet<_>>() {
-                        *open.entry(agent.clone()).or_default() += 1;
-                    }
-                }
-                let unanswered: Vec<(Seq, Vec<SenatorName>)> = board
-                    .threads_where(|t| {
-                        t.state == StatusState::Processing
-                            && t.kind == Kind::Question
-                            && !t.answered
-                            && t.waiting.is_none()
-                    })
-                    .into_iter()
-                    .map(|t| (t.root, t.agents.clone()))
-                    .collect();
-                let is_ours = |on: &Address| on == office || for_no_chair && *on == Address::Chair;
-                let undecided: Vec<(Seq, crate::Waiting)> = board
-                    .threads_where(|t| t.waiting.as_ref().is_some_and(|w| is_ours(&w.on)))
-                    .into_iter()
-                    .filter_map(|t| Some((t.root, t.waiting.clone()?)))
-                    .collect();
-                (open, unanswered, undecided)
-            })
-            .await?;
-        let roster = self.seats.snapshot();
-        let latest: HashMap<SenatorName, CheckpointFacts> = {
-            let cached = self.folded(&self.checkpoints, committee).await?;
-            roster
-                .agents()
-                .iter()
-                .filter_map(|agent| {
-                    let c = cached.latest(agent)?;
-                    Some((
-                        agent.clone(),
-                        CheckpointFacts {
-                            seq: c.seq,
-                            ts: c.ts,
-                            summary: c.body.clone(),
-                            branch: c.checkpoint.branch.clone(),
-                        },
-                    ))
-                })
-                .collect()
-        };
-        let presence = match self.presence(committee).await {
-            Ok(page) => page.agents,
-            Err(e) => {
-                tracing::debug!(%committee, "docket without presence: {e}");
-                Vec::new()
-            }
-        };
-        let duties = self.duties(committee).await?;
-        let mut seats = Vec::new();
-        for agent in &roster.agents() {
-            if self.presence.is_unseated(committee, agent) {
-                continue;
-            }
-            seats.push(SeatFacts {
-                hosted: presence
-                    .iter()
-                    .find(|p| &p.agent == agent)
-                    .and_then(|p| p.hosted),
-                agent: agent.clone(),
-                connected: self.presence.is_connected(committee, agent),
-                presence: presence.iter().find(|p| &p.agent == agent).map(|p| p.state),
-                last_seen: presence
-                    .iter()
-                    .find(|p| &p.agent == agent)
-                    .and_then(|p| p.last_seen),
-                checkpoint: latest.get(agent).cloned(),
-                open_threads: open_threads.get(agent).copied().unwrap_or_default(),
-                duty: duties.get(agent).cloned(),
-                paused: presence
-                    .iter()
-                    .find(|p| &p.agent == agent)
-                    .is_some_and(|p| p.paused),
-            });
-        }
-        let mut covered = BTreeMap::new();
-        for (root, mut agents) in unanswered {
-            agents
-                .retain(|a| Some(a) != holder.as_ref() && !self.presence.is_unseated(committee, a));
-            let away = !agents.is_empty()
-                && agents
-                    .iter()
-                    .all(|a| roster.knows(a) && !self.presence.is_connected(committee, a));
-            if !away {
-                continue;
-            }
-            let Some(event) = self.get(committee, root).await? else {
-                continue;
-            };
-            if event.is_chair_discussion() {
-                continue;
-            }
-            // An agent secretary of the away agent with a live session
-            // covers it first: the chain reaches the chair and the desk
-            // only when none is present.
-            if let [only] = agents.as_slice()
-                && let Some(secretary) = self.present_secretary(&roster, committee, only)
-            {
-                covered.insert(root, secretary);
-                continue;
-            }
-            items.push(DocketItem {
-                event,
-                awaiting: Awaiting::Away { agents },
-                intended: None,
-                waiting: None,
-            });
-        }
-        for (root, waiting) in undecided {
-            if let Some(item) = items.iter_mut().find(|item| item.event.seq == root) {
-                item.waiting = Some(waiting);
-            } else if let Some(event) = self.get(committee, root).await? {
-                items.push(DocketItem {
-                    intended: crate::locator::intended(&event),
-                    event,
-                    awaiting: Awaiting::Addressed,
-                    waiting: Some(waiting),
-                });
-            }
-        }
-        items.sort_by_key(|item| item.event.seq);
-        Ok(DocketPage {
-            committee: committee.clone(),
-            speaker: roster.speaker_seat(self.built_in.is_some()).ok().flatten(),
-            office: roster.office(),
-            items,
-            covered,
-            seats,
-            head,
-        })
-    }
-
-    /// The agent secretary that covers for `agent` now: the first of its
-    /// secretaries, in order, that is an agent of this Senate with a live
-    /// connection on `committee`. The built-in session ends the search
-    /// (it covers by its own timers, after any agent listed before it has
-    /// had its turn), as does anyone who is no agent.
-    fn present_secretary(
-        &self,
-        roster: &Roster,
-        committee: &CommitteeId,
-        agent: &SenatorName,
-    ) -> Option<SenatorName> {
-        crate::select_away_cover_secretary(
-            roster.secretaries_of(agent),
-            self.built_in.as_ref(),
-            |secretary| roster.is_agent(secretary),
-            |secretary| {
-                if self.presence.is_connected(committee, secretary) {
-                    crate::SecretaryAvailability::Online
-                } else {
-                    crate::SecretaryAvailability::Offline
-                }
-            },
-        )
     }
 
     /// The committee's fold in `caches`, brought up to the log's head. A failed

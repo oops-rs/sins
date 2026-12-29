@@ -219,7 +219,10 @@ impl ServerHub {
             }
             for entry in self.docket(c).await?.items {
                 let root = entry.event;
-                if only.is_some_and(|seq| seq != root.seq)
+                // What is asked inside the thread of somebody else moves nobody's root.
+                let inside = entry.waiting.is_some() && !crate::awaits_speaker(&root);
+                if inside
+                    || only.is_some_and(|seq| seq != root.seq)
                     || root.kind != Kind::Question
                     || root.thread.is_some()
                     || root.is_hosted_approval(&roster.people())

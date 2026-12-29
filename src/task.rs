@@ -107,10 +107,12 @@ pub mod work;
 mod board;
 mod commission;
 mod obligations;
+mod pending;
 mod status;
 
 pub use commission::*;
 pub use obligations::*;
+pub use pending::*;
 pub use status::*;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -753,6 +755,15 @@ pub fn attention(event: &Event, person: &Name) -> Option<Attention> {
         escalated: false,
         text: event.body.clone(),
     })
+}
+
+/// Whether its author says something by `event`, so that a question put to them
+/// before is dealt with: no chat, no guess, and no record of the office's.
+pub(crate) fn speaks(event: &Event) -> bool {
+    event.kind != Kind::Chat
+        && !is_provisional(event)
+        && TriagePayload::of(event).is_none()
+        && !event.meta.contains_key(meta::DESK_OUTCOME)
 }
 
 /// The handle an address names, when it names a senator: compared with a

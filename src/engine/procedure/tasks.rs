@@ -1,7 +1,8 @@
 //! Authenticated task board reads and thread commands.
 use super::{AppendEvent, ops};
 use crate::api::{
-    AppendResponse, HandoffEntry, HandoffInfo, ThreadOperation, ThreadsPage, ThreadsQuery,
+    AppendResponse, HandoffEntry, HandoffInfo, PendingPage, PendingQuery, ThreadOperation,
+    ThreadsPage, ThreadsQuery,
 };
 use crate::{Address, CommitteeId, DelegationPermit, EventId, SenatorName, Seq};
 
@@ -9,6 +10,18 @@ use crate::{Address, CommitteeId, DelegationPermit, EventId, SenatorName, Seq};
 pub struct ReadThreads(pub CommitteeId, pub ThreadsQuery);
 procedure!(ReadThreads => ThreadsPage, |input, ctx, p, caller|
     ops::threads(ctx, p, caller, input.0, Ok(input.1))
+);
+
+/// What waits on a committee, for whom and why ([`Pending`](crate::Pending)): the
+/// tasks, what was put to the Speaker, to the chair or to a person, requests to
+/// accept, and proposals.
+///
+/// [`PendingReason`](crate::PendingReason) tells what they have to do from what is
+/// only news to them. [`ReadDocket`](super::ReadDocket) shows the part of one office
+/// with the events themselves.
+pub struct ReadPending(pub CommitteeId, pub PendingQuery);
+procedure!(ReadPending => PendingPage, |input, ctx, p, caller|
+    ops::common::read_pending(ctx, p, caller, input.0, input.1)
 );
 
 /// Whether the caller's agent may start now on the request at this sequence.

@@ -19,6 +19,8 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 
+use chrono::{DateTime, Utc};
+
 use crate::{Name, Office, Principal, Roster, RosterConfig, RosterError, SenatorName};
 use tokio::sync::watch;
 
@@ -32,9 +34,9 @@ pub(crate) struct Seats {
     pub(crate) authority_gate: Arc<tokio::sync::RwLock<()>>,
     /// Whether chairs may authorize work under an appointment.
     appointed_authority: AtomicBool,
-    /// Whether requests and questions go up one level at a time. It rests on
-    /// appointed chairs, so it counts only while the switch above is on.
-    command_chain: AtomicBool,
+    /// Since when requests and questions go up one level at a time, if they do. It
+    /// rests on appointed chairs, so it counts only while the switch above is on.
+    command_chain: RwLock<Option<DateTime<Utc>>>,
     /// The actions that a person approves in person only.
     in_person_actions: RwLock<BTreeSet<Name>>,
     /// The Speaker's office of `roster` as it is now.
@@ -63,11 +65,19 @@ impl Seats {
 
     /// Whether the command chain is in force.
     pub(crate) fn command_chain(&self) -> bool {
-        self.appointed_authority() && self.command_chain.load(Ordering::Acquire)
+        self.command_chain_since().is_some()
     }
 
-    pub(crate) fn set_command_chain(&self, on: bool) {
-        self.command_chain.store(on, Ordering::Release);
+    /// Since when it is, if it is.
+    pub(crate) fn command_chain_since(&self) -> Option<DateTime<Utc>> {
+        let since = self.command_chain.read();
+        let since = *since.unwrap_or_else(PoisonError::into_inner);
+        since.filter(|_| self.appointed_authority())
+    }
+
+    pub(crate) fn set_command_chain(&self, since: Option<DateTime<Utc>>) {
+        let chain = self.command_chain.write();
+        *chain.unwrap_or_else(PoisonError::into_inner) = since;
     }
 
     pub(crate) fn in_person_actions(&self) -> RwLockReadGuard<'_, BTreeSet<Name>> {

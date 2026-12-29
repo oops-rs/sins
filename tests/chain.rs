@@ -296,6 +296,8 @@ impl World {
 mod ask;
 #[path = "chain/decide.rs"]
 mod decide;
+#[path = "chain/pending.rs"]
+mod pending;
 // Its clock is a test control.
 #[cfg(feature = "fixture")]
 #[path = "chain/stall.rs"]

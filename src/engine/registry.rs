@@ -28,6 +28,7 @@ use crate::alias::CommitteeAliases;
 use crate::api::ChildSenate;
 use crate::storage::{LogError, LogStore};
 use crate::{CommitteeId, EventId, Name, SenatorName};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -211,17 +212,21 @@ pub(crate) async fn put_appointed_authority(
         .await
 }
 
-/// Whether the command chain is switched on. It counts only together with
-/// appointed authority.
-pub(crate) async fn command_chain(store: &dyn LogStore) -> Result<bool, LogError> {
-    switch(store, COMMAND_CHAIN).await
+/// Since when the command chain is switched on, if it is. It counts only together
+/// with appointed authority.
+pub(crate) async fn command_chain(store: &dyn LogStore) -> Result<Option<DateTime<Utc>>, LogError> {
+    let since = store.registry_value(COMMAND_CHAIN).await?;
+    let since = since.map(serde_json::from_value).transpose();
+    since.map_err(|e| LogError::Corrupt(format!("the setting {COMMAND_CHAIN}: {e}")))
 }
 
 /// Off leaves nothing behind.
-pub(crate) async fn put_command_chain(store: &dyn LogStore, on: bool) -> Result<(), LogError> {
-    store
-        .put_registry(COMMAND_CHAIN, on.then_some(Value::Bool(true)))
-        .await
+pub(crate) async fn put_command_chain(
+    store: &dyn LogStore,
+    since: Option<DateTime<Utc>>,
+) -> Result<(), LogError> {
+    let since = since.map(|since| serde_json::json!(since));
+    store.put_registry(COMMAND_CHAIN, since).await
 }
 
 /// The actions that a person approves in person only.

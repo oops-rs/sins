@@ -409,18 +409,13 @@ impl TaskBoard {
             }
         }
         // The same for whoever else it waits on. An office is held by whoever
-        // held it then, and the Speaker's may decide for each. Its records of
-        // a verdict or of what it routed are no words.
-        let speaks = event.kind != Kind::Chat
-            && !is_provisional(event)
-            && TriagePayload::of(event).is_none()
-            && !event.meta.contains_key(meta::DESK_OUTCOME);
+        // held it then, and the Speaker's may decide for each.
         let chairs = || {
             let chair = self.chair.chair_at(event.seq);
             chair.is_some() && chair == event.from.as_senator()
         };
         let decided = thread.waiting.take_if(|waiting| {
-            speaks
+            speaks(event)
                 && seen.is_none_or(|seen| seen >= waiting.seq)
                 && (event.from == waiting.on
                     || event.from == Address::Speaker

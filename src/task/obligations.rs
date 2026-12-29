@@ -152,6 +152,9 @@ pub struct ThreadObligations {
     /// When the thread last started awaiting acceptance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acceptance_since: Option<(Seq, DateTime<Utc>)>,
+    /// Who delivered the work that awaits it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_by: Option<Address>,
     /// Watchdog notes already in the thread, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub watchdog: Vec<WatchdogMark>,
@@ -173,6 +176,7 @@ impl ThreadObligations {
             gated: needs_triage(event, people),
             recipients,
             acceptance_since: None,
+            delivered_by: None,
             watchdog: Vec::new(),
         }
     }
@@ -400,9 +404,10 @@ impl TaskBoard {
             return;
         }
         if !thread.awaiting_acceptance {
-            ob.acceptance_since = None;
+            (ob.acceptance_since, ob.delivered_by) = (None, None);
         } else if was_awaiting != Some(true) || ob.acceptance_since.is_none() {
             ob.acceptance_since = Some((event.seq, event.ts));
+            ob.delivered_by = Some(event.from.clone());
         }
         if is_provisional(event) {
             return;

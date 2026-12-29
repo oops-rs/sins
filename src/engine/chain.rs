@@ -26,6 +26,7 @@
 use std::collections::BTreeSet;
 
 use serde::Deserialize as _;
+use serde_json::{Map, Value};
 
 use super::{authority, chairs::ChairView, handoffs};
 use crate::{
@@ -49,7 +50,7 @@ pub(crate) struct Chain<'a> {
 }
 
 /// Who runs `senator`: the owner of an agent, else the principal itself.
-fn runs<'a>(roster: &'a Roster, senator: &SenatorName) -> Option<&'a Name> {
+pub(crate) fn runs<'a>(roster: &'a Roster, senator: &SenatorName) -> Option<&'a Name> {
     let principal = || roster.principal(senator.name()).map(|p| &p.handle);
     roster.owner_of(senator).or_else(principal)
 }
@@ -68,10 +69,10 @@ pub(crate) fn commands(roster: &Roster, speaker: &Name, worker: &SenatorName) ->
     })
 }
 
-/// Who wrote `event`: its sender or, for the Speaker's office, who acted for it.
-fn author(event: &NewEvent) -> Option<SenatorName> {
-    match &event.from {
-        Address::Speaker => event.meta.get(meta::ACTED_BY)?.as_str()?.parse().ok(),
+/// Who wrote an event: its sender or, for the Speaker's office, who acted for it.
+fn author(from: &Address, meta: &Map<String, Value>) -> Option<SenatorName> {
+    match from {
+        Address::Speaker => meta.get(meta::ACTED_BY)?.as_str()?.parse().ok(),
         from => from.as_senator().cloned(),
     }
 }
@@ -179,6 +180,28 @@ impl<'a> Chain<'a> {
         self.office.desk_owner() == Some(senator)
     }
 
+    /// Whether a chair is appointed that can decide now.
+    pub(crate) fn has_chair(&self) -> bool {
+        self.chair.is_some()
+    }
+
+    /// The office that has yet to put a proposal forward, by its latest `revision`:
+    /// the one it was put to. `None`: it is for a person to decide. What a former
+    /// Speaker asked of a person is for the Speaker of now, who may ask again.
+    pub(crate) fn decides(&self, revision: &Event) -> Option<Address> {
+        let holds = |by: SenatorName| self.is_speaker(&by) || self.office.works_desk(&by);
+        let is_above = match &revision.from {
+            Address::Speaker => !author(&revision.from, &revision.meta).is_none_or(holds),
+            from => self.above(from).is_some(),
+        };
+        let chair = self.has_chair() && revision.to.contains(&Address::Chair);
+        is_above.then_some(if chair {
+            Address::Chair
+        } else {
+            Address::Speaker
+        })
+    }
+
     /// The chair `senator` answers to. `None`: it answers to the Speaker, whose
     /// secretaries and those of the committee stand beside the chair, or it is
     /// the Speaker.
@@ -217,7 +240,7 @@ impl<'a> Chain<'a> {
         if event.kind != Kind::Request || event.to.is_empty() || is_settled(event) {
             return true;
         }
-        let (author, asked) = (author(event), asked(event));
+        let (author, asked) = (author(&event.from, &event.meta), asked(event));
         // Not what it passes on for somebody, nor what a person chose to send
         // from its desk without an authorization.
         let own_word = event.on_behalf_of.is_none() && !event.meta.contains_key(meta::DESK_PERSON);

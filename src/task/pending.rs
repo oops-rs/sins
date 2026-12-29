@@ -1,0 +1,168 @@
+//! What waits for whom on a committee, and why.
+use super::*;
+
+/// Why something is on somebody's list ([`Pending`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum PendingReason {
+    /// Something to decide: what a task needs to know before it goes on, a
+    /// proposal, who gets a message, whether a terminal may go on, or what to do
+    /// about somebody who did not act.
+    Decision,
+    /// A request handed to the chair, to accept or to refuse
+    /// ([`Handoff`](crate::Handoff)).
+    Handoff,
+    /// Delivered work, to accept or to send back.
+    Acceptance,
+    /// A question to answer, or a request to carry out.
+    Answer,
+    /// Something new to read. Nothing waits for it.
+    News,
+    /// A reason from a later version.
+    #[serde(other)]
+    Other,
+}
+
+impl PendingReason {
+    /// Whether something waits until they act.
+    pub fn waits(self) -> bool {
+        self != Self::News
+    }
+}
+
+/// One thing on a committee that waits for somebody, or is new to them. What
+/// waits for two of them, or for two reasons, is there twice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Pending {
+    /// The first event of its thread.
+    pub root: Seq,
+    /// For whom: an agent, a person, a child Senate or an office. An office
+    /// stays one, whoever holds it.
+    pub on: Address,
+    pub reason: PendingReason,
+    /// Whose it is, when `on` is asked in their place: they are away, or did not
+    /// act in time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instead_of: Vec<Address>,
+    /// The event that asks for it, and when it was written.
+    pub seq: Seq,
+    pub since: DateTime<Utc>,
+    /// Who asks, or delivered the work.
+    pub from: Address,
+    /// The title of its thread, or the first line of its first event.
+    pub title: String,
+    /// What is asked, when that is not the first event of the thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+#[cfg(feature = "memory")]
+impl TaskBoard {
+    /// What the task threads wait for, by the rule of [`ThreadSummary::waits`],
+    /// and for whom. With `news`, also what was said to a person after it that
+    /// they did not answer ([`ThreadSummary::directed`]).
+    pub(crate) fn pending(&self, news: Option<Seq>) -> Vec<Pending> {
+        let mut out = Vec::new();
+        for (root, thread) in &self.threads {
+            if thread.state != StatusState::Archived {
+                thread.pending(self.obligations.get(root), news, &mut out);
+            }
+        }
+        out
+    }
+}
+
+#[cfg(feature = "memory")]
+impl ThreadSummary {
+    /// The thread as it is now waits for `on`.
+    pub(crate) fn waits_for(&self, on: Address, reason: PendingReason) -> Pending {
+        Pending {
+            root: self.root,
+            on,
+            reason,
+            instead_of: Vec::new(),
+            seq: self.since,
+            since: self.since_ts,
+            from: self.from.clone(),
+            title: self.title.clone(),
+            text: None,
+        }
+    }
+
+    fn pending(&self, owed: Option<&ThreadObligations>, news: Option<Seq>, out: &mut Vec<Pending>) {
+        // A person and somebody else can have one thing to decide each.
+        let escalation = self.escalation.as_ref().map(|e| {
+            let on = Address::senior(&e.to);
+            (on, e.seq, e.ts, &e.by, &e.reason)
+        });
+        let waiting =
+            (self.waiting.as_ref()).map(|w| (w.on.clone(), w.seq, w.ts, &w.by, &w.reason));
+        for (on, seq, since, from, text) in escalation.into_iter().chain(waiting) {
+            out.push(Pending {
+                seq,
+                since,
+                from: from.clone(),
+                text: text.clone(),
+                ..self.waits_for(on, PendingReason::Decision)
+            });
+        }
+        match self.waits() {
+            None | Some(WaitsOn::Decision { .. }) => {}
+            Some(WaitsOn::Person) if self.escalation.is_some() => {}
+            Some(WaitsOn::Person) => {
+                // A person works on it now, or whoever parked it named nobody:
+                // then it is with the one it is done for.
+                let (on, reason) = match &self.takeover {
+                    Some(person) => (Address::senior(person), PendingReason::Answer),
+                    None => (self.acceptance_owner(), PendingReason::Decision),
+                };
+                let text = self.reason.clone();
+                out.push(Pending {
+                    text,
+                    ..self.waits_for(on, reason)
+                });
+            }
+            Some(WaitsOn::Acceptance { owner }) => {
+                let mut row = self.waits_for(owner, PendingReason::Acceptance);
+                if let Some(owed) = owed
+                    && let (Some((seq, since)), Some(by)) =
+                        (owed.acceptance_since, &owed.delivered_by)
+                {
+                    (row.seq, row.since, row.from) = (seq, since, by.clone());
+                }
+                out.push(row);
+            }
+            Some(WaitsOn::Agents) => {
+                let owed = owed.map_or(&[][..], |owed| &owed.recipients);
+                let mut owed: Vec<_> = owed.iter().filter(|f| f.relieved.is_none()).collect();
+                // Of several, those who did not answer yet.
+                if owed.iter().any(|facts| facts.answered.is_none()) {
+                    owed.retain(|facts| facts.answered.is_none());
+                }
+                // It was assigned to somebody who has no obligations of their own.
+                if owed.is_empty()
+                    && let Some(owner) = &self.next_owner
+                {
+                    out.push(self.waits_for(owner.clone(), PendingReason::Answer));
+                }
+                out.extend(owed.into_iter().map(|facts| Pending {
+                    seq: facts.addressed_seq,
+                    since: facts.addressed_at,
+                    ..self.waits_for(facts.recipient.clone(), PendingReason::Answer)
+                }));
+            }
+        }
+        let asked = self.escalation.as_ref().map(|e| e.seq);
+        let new = (self.directed.iter())
+            .filter(|d| news.is_some_and(|after| d.seq > after) && Some(d.seq) != asked);
+        out.extend(new.map(|d| Pending {
+            seq: d.seq,
+            since: d.ts,
+            from: d.from.clone(),
+            text: Some(d.line.clone()),
+            ..self.waits_for(Address::senior(&d.person), PendingReason::News)
+        }));
+    }
+}

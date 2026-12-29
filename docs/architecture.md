@@ -431,6 +431,39 @@ the task: the thread goes back to `processing` and the agent goes on.
 - Assigning the thread to another agent, taking it over and archiving it end the
   question.
 
+### What waits, for whom and why
+
+`ReadPending` lists everything that waits on a committee: for whom, why, since when
+and who asks. It does not need the switch. With `who` it lists what waits for one
+agent or person, also as the chair, as the Speaker or at the Speaker's desk. The
+reason says what they have to do:
+
+| `PendingReason` | What there is |
+| --- | --- |
+| `Decision` | What a task needs to know before it goes on, a proposal, who gets a message, whether a terminal may go on, or what to do about somebody who did not act |
+| `Handoff` | A request for the chair to accept or to refuse |
+| `Acceptance` | Delivered work to accept or to send back |
+| `Answer` | A question to answer or a request to carry out |
+| `News` | Something to read in a task, or a note to an office. Nothing waits for it, so it is only there when asked for with `news_after` |
+
+Something that waits for two of them is there twice. An office stays an office on
+this list, whoever holds it.
+
+- A question inside a thread is on the list too. It ends when whoever was asked
+  says something in the thread, when whoever asked has an answer, or with the
+  thread.
+- `instead_of` says in whose place somebody is asked. When every agent that a
+  question asks is away, that is for whoever covers for them. When no chair can
+  decide what was put to the chair while the switch is on, it is for the Speaker.
+- A proposal waits for the office that has yet to put it forward, and at last for a
+  person. Without the switch that is a person from the start.
+
+The dockets of the chair and the Speaker (`ReadDocket`) show the part of the list
+that is for their office to decide or to answer, with the events and what is known
+of each seat. The switch makes two differences there. A docket also has what the
+office was asked inside a thread since the switch is on. And only one office covers
+for an agent that is away: the chair if it is connected, or else the Speaker.
+
 ## Appointed secretaries
 
 The Speaker can have an agent look after several committees. Such a secretary

@@ -158,8 +158,7 @@ pub use derived_ids::{
     presence_card_operation_id, unbound_operation_id,
 };
 pub use docket::{
-    Awaiting, CheckpointFacts, DocketItem, DocketPage, PickPayload, SeatFacts, SpeakerDocket,
-    awaits_speaker,
+    Awaiting, CheckpointFacts, DocketItem, DocketPage, PickPayload, SeatFacts, awaits_speaker,
 };
 pub use duty::{
     DuplicateDutyPolicy, DutyFold, DutyPayload, DutyQualityError, DutyQualityReason,
@@ -217,9 +216,9 @@ pub use task::{
     ArtifactRef, Attention, CommissionBucket, CommissionRoot, CommissionSignal,
     CommissionSignalKind, Directed, Escalation, ForwardedRequestState, Link, LinkedTaskSummary,
     MAX_ARTIFACT_LABEL_CHARS, MAX_ARTIFACT_VALUE_CHARS, MAX_ARTIFACTS, MAX_PHASE_CHARS,
-    OutputLevel, PersonWait, StatusPayload, Step, TaskBoard, TaskOwner, ThreadSummary,
-    TriagePayload, TriageVerdict, Waiting, WaitsOn, attention, commission_signal, needs_triage,
-    seen_by_author,
+    OutputLevel, Pending, PendingReason, PersonWait, StatusPayload, Step, TaskBoard, TaskOwner,
+    ThreadSummary, TriagePayload, TriageVerdict, Waiting, WaitsOn, attention, commission_signal,
+    needs_triage, seen_by_author,
 };
 pub use triage::{
     RULE_APPROVED, RULE_OWN_AGENT, RULE_REQUEST, deterministic_relay_request_triage,

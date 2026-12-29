@@ -193,6 +193,20 @@ pub(in crate::engine) async fn read_handoff(
         .await?;
     super::chair_discussion::handoff_info(&state.hub, &committee, root).await
 }
+pub(in crate::engine) async fn read_pending(
+    state: &Context,
+    person: &Person,
+    caller: Option<&crate::CommitteeId>,
+    committee: crate::CommitteeId,
+    query: crate::api::PendingQuery,
+) -> Result<crate::api::PendingPage, ApiFailure> {
+    person.check(state)?;
+    super::require_committee(&committee)?;
+    state
+        .require_committee_access(person, &committee, caller)
+        .await?;
+    Ok(state.hub.pending(&committee, &query).await?)
+}
 pub(in crate::engine) async fn read_handoffs(
     state: &Context,
     person: &Person,

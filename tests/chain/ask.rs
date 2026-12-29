@@ -2,7 +2,9 @@
 //! spoke in the thread themselves.
 use sins::{
     ConferenceCreateKey, ExecutionAuthMode, ExecutionAuthPayload, Origin, Redirected,
-    api::{RegisterChild, SetCommitteeVisibility, SetSecretaryScope, ThreadOperation},
+    api::{
+        PendingQuery, RegisterChild, SetCommitteeVisibility, SetSecretaryScope, ThreadOperation,
+    },
     attention,
     engine::{
         host::ops::{
@@ -117,6 +119,18 @@ impl World {
         Ok(self.log.thread(&root.committee, root.seq).await?)
     }
 
+    /// Whether `person` has to do something because of `event`, by the one list of
+    /// what waits.
+    async fn makes_wait(&self, person: &Address, event: &Event) -> Result<bool> {
+        let who = person.as_senator().cloned();
+        let query = PendingQuery {
+            who,
+            ..Default::default()
+        };
+        let items = self.pending("ios", query).await?;
+        Ok(items.iter().any(|p| p.seq == event.seq))
+    }
+
     /// Who the thread at `root` waits for, unless that is the agents on it.
     pub(super) async fn waits(&self, root: &Event) -> Result<Option<WaitsOn>> {
         let waits = self.task(root).await?.waits();
@@ -211,6 +225,9 @@ async fn messages(
             if !stays {
                 assert_eq!(told(&stored), [""; 0], "{what}");
             }
+            let asks = matches!(kind, Kind::Question | Kind::Request);
+            let waits = w.makes_wait(person, &stored).await?;
+            assert_eq!(waits, stays && asks, "{what}");
         }
     }
     Ok(())
@@ -263,35 +280,42 @@ async fn statuses(
             assert_eq!(told(&stored), [""; 0], "{what}");
             assert!(task.waits_on_person(&who, Seq::ZERO).is_none(), "{what}");
         }
+        let decides = stays && waits.is_some();
+        assert_eq!(w.makes_wait(person, &stored).await?, decides, "{what}");
     }
 
     // It says only that it waits. That would be for a person whom nobody tells.
     let root = w.asked(from).await?;
-    w.write(report(from, root.seq, &StatusPayload::new(Suspended)))
-        .await?;
+    let paused = report(from, root.seq, &StatusPayload::new(Suspended));
+    let paused = w.write(paused).await?;
     let above = BELOW.iter().find(|(who, _)| *who == from).unwrap().1;
     let owner = address(above);
     let waits = Some(WaitsOn::Decision { owner });
     assert_eq!(w.waits(&root).await?, waits, "{}", what(&"nothing"));
+    // A person who is Speaker finds it as what waits for that office.
+    let is_speaker =
+        w.admin.roster().await?.office().unwrap().speaker_here() == person.as_senator();
+    let decides = is_speaker && above == "speaker";
+    assert_eq!(w.makes_wait(person, &paused).await?, decides, "{from}");
 
     // Nobody is named, and the office asked in the name of that person.
     let ask = NewEvent::new(at("ios"), Kind::Question, Address::Speaker, "how far?");
     let ask = ask.on_behalf_of(person.clone()).to(root.to[0].clone());
     let root = w.admin.append(ask).await?.event;
     let done = says(Processing, |s| s.awaiting_acceptance = true);
-    w.write(report(from, root.seq, &done)).await?;
+    let done = w.write(report(from, root.seq, &done)).await?;
     let accepts = match w.waits(&root).await? {
         Some(WaitsOn::Acceptance { owner }) => owner,
         waits => panic!("{waits:?}"),
     };
-    let is_speaker =
-        w.admin.roster().await?.office().unwrap().speaker_here() == person.as_senator();
     let owner = if is_speaker {
         person
     } else {
         &Address::Speaker
     };
     assert_eq!(&accepts, owner, "{}", what(&"on_behalf_of"));
+    let accepts = w.makes_wait(person, &done).await?;
+    assert_eq!(accepts, is_speaker, "{}", what(&"on_behalf_of"));
     Ok(())
 }
 

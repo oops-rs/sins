@@ -37,6 +37,7 @@
 //! | GET  | `/v1/committees/{committee}/threads?state=&agent=` | → [`ThreadsPage`] |
 //! | GET  | `/v1/committees/{committee}/presence` | → [`PresencePage`] |
 //! | GET  | `/v1/committees/{committee}/checkpoints/latest?agent=` | → [`CheckpointRecord`](crate::CheckpointRecord) (404 `not_found` when none) |
+//! | GET  | `/v1/committees/{committee}/pending?who=&news_after=` | → [`PendingPage`] |
 //! | GET  | `/v1/committees/{committee}/docket` | → [`DocketPage`](crate::DocketPage) |
 //! | GET  | `/v1/resolve?name=&committee=` | → [`Resolved`] |
 //! | GET  | `/v1/committees/{committee}/chair` | → [`ChairInfo`] |
@@ -273,6 +274,30 @@ pub struct HandoffInfo {
     /// Why the chair can no longer accept it, or go on with it once accepted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lapsed: Option<crate::HandoffLapse>,
+}
+
+/// What to list of what waits on a committee.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingQuery {
+    /// Only what waits for this agent or person, also as the chair, as the Speaker
+    /// or at its desk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub who: Option<SenatorName>,
+    /// Also what is there to read and was written after this
+    /// ([`PendingReason::News`](crate::PendingReason::News)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub news_after: Option<Seq>,
+}
+
+/// What waits on one committee.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct PendingPage {
+    pub committee: CommitteeId,
+    /// Oldest first, by the event that asks for it.
+    pub items: Vec<crate::Pending>,
+    /// The committee's last event when it was read: nothing before it is missing.
+    pub head: Seq,
 }
 
 /// One request in a listing of those handed to or from a committee's chairs.
