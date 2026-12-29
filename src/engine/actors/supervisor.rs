@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use crate::storage::LogStore;
-use crate::{CommitteeId, Event};
+use crate::{CommitteeId, Event, Locale};
 use ractor::{
     Actor, ActorId, ActorProcessingErr, ActorRef, ActorStatus, RpcReplyPort, SupervisionEvent,
 };
@@ -84,6 +84,7 @@ pub(crate) struct SupervisorArgs {
     pub leases: LeaseTiming,
     /// The Senate's seats, shared with the hub.
     pub seats: Arc<Seats>,
+    pub locale: Locale,
 }
 
 pub(crate) struct SupervisorState {
@@ -107,6 +108,7 @@ impl SupervisorState {
             presence: self.args.presence.clone(),
             leases: self.args.leases,
             seats: self.args.seats.clone(),
+            locale: self.args.locale,
         };
         let (writer, handle) = Actor::spawn_linked(None, CommitteeActor, args, myself.get_cell())
             .await

@@ -52,6 +52,7 @@ impl Writer {
                 lease,
             },
             seats: Arc::new(Seats::new(roster())),
+            locale: Locale::En,
         };
         let (actor, _) = Actor::spawn(None, CommitteeActor, args).await.unwrap();
         Self { actor, presence }
@@ -88,7 +89,6 @@ impl Writer {
         self.ask(|reply| CommitteeMsg::SetArchive {
             change,
             id: EventId::new(),
-            locale: Locale::En,
             reply,
         })
         .await

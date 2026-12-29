@@ -1296,7 +1296,6 @@ impl ServerHub {
             senator: senator.clone(),
             by: by.clone(),
             appoint: appoint.clone(),
-            locale: self.locale,
             reply,
         })
         .await?
@@ -2179,7 +2178,6 @@ impl ServerHub {
         self.ask_writer(committee, |reply| CommitteeMsg::SetArchive {
             change: change.clone(),
             id: id.clone(),
-            locale: self.locale,
             reply,
         })
         .await?
@@ -2223,7 +2221,6 @@ impl ServerHub {
             change: change.clone(),
             seen: Some(seen),
             id: id.clone(),
-            locale: self.locale,
             reply,
         })
         .await?
@@ -2247,7 +2244,6 @@ impl ServerHub {
             },
             seen: None,
             id: id.clone(),
-            locale: self.locale,
             reply,
         })
         .await?
@@ -2409,7 +2405,6 @@ impl ServerHub {
             .ask_writer(committee, |reply| CommitteeMsg::SetSeatPolicy {
                 change: change.clone(),
                 id: id.clone(),
-                locale: self.locale,
                 reply,
             })
             .await?
@@ -2533,7 +2528,6 @@ impl ServerHub {
         self.ask_writer(committee, |reply| CommitteeMsg::SetExternalBotSeat {
             change: change.clone(),
             id: id.clone(),
-            locale: self.locale,
             reply,
         })
         .await?
@@ -2608,7 +2602,6 @@ impl ServerHub {
             .ask_writer(committee, |reply| CommitteeMsg::SetSeat {
                 change: change.clone(),
                 request: request.clone(),
-                locale: self.locale,
                 reply,
             })
             .await?

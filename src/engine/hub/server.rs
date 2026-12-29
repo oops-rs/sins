@@ -377,6 +377,7 @@ impl ServerBuilder {
                 registry: registry.clone(),
                 leases: config.lease_timing(),
                 seats: seats.clone(),
+                locale: config.locale,
             },
         )
         .await

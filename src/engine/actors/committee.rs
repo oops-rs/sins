@@ -188,14 +188,12 @@ pub(crate) enum CommitteeMsg {
         by: Address,
         /// Appoint it with authority to assign work, not just name it.
         appoint: Option<Appoint>,
-        locale: Locale,
         reply: RpcReplyPort<Result<Seq, LogError>>,
     },
     /// Record that a secretary the Speaker chose covers this committee, or no
     /// longer does. Nothing is written when the log already says so.
     SetSecretary {
         change: SecretaryChange,
-        locale: Locale,
         reply: RpcReplyPort<Result<(), LogError>>,
     },
     /// The chair accepts the request handed to it at `root`.
@@ -273,7 +271,6 @@ pub(crate) enum CommitteeMsg {
     SetArchive {
         change: CommitteeArchive,
         id: EventId,
-        locale: Locale,
         reply: RpcReplyPort<Result<CommitteeArchiveInfo, LogError>>,
     },
     /// Who may read the committee, and whether it is archived.
@@ -286,7 +283,6 @@ pub(crate) enum CommitteeMsg {
         change: CommitteeVisibility,
         seen: Option<VisibilitySeen>,
         id: EventId,
-        locale: Locale,
         reply: RpcReplyPort<Result<CommitteeVisibilityInfo, LogError>>,
     },
     /// Current runtime seat-policy override folded from the log, plus the first
@@ -296,7 +292,6 @@ pub(crate) enum CommitteeMsg {
     SetSeatPolicy {
         change: CommitteeSeatPolicyChange,
         id: EventId,
-        locale: Locale,
         reply: RpcReplyPort<Result<SeatPolicySnapshot, LogError>>,
     },
     /// The committee's external bot seats, folded from its log.
@@ -306,13 +301,11 @@ pub(crate) enum CommitteeMsg {
     SetExternalBotSeat {
         change: ExternalBotSeatChange,
         id: EventId,
-        locale: Locale,
         reply: RpcReplyPort<Result<ExternalBotSeatInfo, LogError>>,
     },
     SetSeat {
         change: CommitteeSeatChange,
         request: SetCommitteeSeat,
-        locale: Locale,
         reply: RpcReplyPort<Result<(CommitteeSeatInfo, bool), LogError>>,
     },
     /// Each agent's presence, lag measured against the head.
@@ -365,6 +358,8 @@ pub(crate) struct CommitteeArgs {
     pub leases: LeaseTiming,
     /// The Senate's seats: agents found in the log at start are seated again.
     pub seats: Arc<Seats>,
+    /// The language of what the server writes.
+    pub locale: Locale,
 }
 
 pub(crate) struct CommitteeState {
@@ -1094,14 +1089,10 @@ impl CommitteeState {
     /// Record a secretary's appointment or its end. The Speaker confirmed the
     /// change once for every committee it names; what it says about this one
     /// is settled when this returns `Ok`, whether or not it wrote anything.
-    async fn set_secretary(
-        &mut self,
-        change: SecretaryChange,
-        locale: Locale,
-    ) -> Result<(), LogError> {
+    async fn set_secretary(&mut self, change: SecretaryChange) -> Result<(), LogError> {
         let gate = self.args.seats.authority_gate.clone();
         let _gate = gate.read().await;
-        let committee = self.args.committee.clone();
+        let (committee, locale) = (self.args.committee.clone(), self.args.locale);
         let refused = |why: String| Err(LogError::Invalid(why));
         let held = self.views.chair.secretaries();
         let (secretary, payload, body) = match change {
@@ -1816,7 +1807,6 @@ impl CommitteeState {
         &mut self,
         change: CommitteeArchive,
         id: EventId,
-        locale: Locale,
     ) -> Result<CommitteeArchiveInfo, LogError> {
         let committee = self.args.committee.clone();
         let (receipt, prior) = self
@@ -1856,7 +1846,7 @@ impl CommitteeState {
             }
         }
         let by = &change.by;
-        let body = match (change.archived, locale) {
+        let body = match (change.archived, self.args.locale) {
             (true, Locale::Zh) => format!("{by} 归档了委员会 `{committee}`。"),
             (true, Locale::En) => format!("{by} archived the committee `{committee}`."),
             (false, Locale::Zh) => format!("{by} 取消了委员会 `{committee}` 的归档。"),
@@ -1881,7 +1871,6 @@ impl CommitteeState {
         mut change: CommitteeVisibility,
         seen: Option<VisibilitySeen>,
         id: EventId,
-        locale: Locale,
     ) -> Result<CommitteeVisibilityInfo, LogError> {
         let committee = self.args.committee.clone();
         let stale = || {
@@ -1967,7 +1956,7 @@ impl CommitteeState {
         }
 
         let by = &change.by;
-        let body = match (change.private, locale) {
+        let body = match (change.private, self.args.locale) {
             (true, Locale::Zh) => format!("{by} 将委员会 `{committee}` 设为私密。"),
             (true, Locale::En) => format!("{by} made committee `{committee}` private."),
             (false, Locale::Zh) => format!("{by} 将委员会 `{committee}` 恢复为公开。"),
@@ -1986,7 +1975,6 @@ impl CommitteeState {
         senator: SenatorName,
         by: Address,
         appoint: Option<Appoint>,
-        locale: Locale,
     ) -> Result<Seq, LogError> {
         // An appointment relies on the switch. Naming a chair does not, and must
         // not wait for a change of it.
@@ -1996,7 +1984,7 @@ impl CommitteeState {
         } else {
             None
         };
-        let committee = &self.args.committee;
+        let (committee, locale) = (&self.args.committee, self.args.locale);
         if let Some(Appoint { id, expected, .. }) = &appoint {
             if let Some(stored) = self.args.store.get_by_id(committee, id).await? {
                 let same = ChairPayload::of(&stored).is_some_and(|chair| {
@@ -2215,7 +2203,6 @@ impl CommitteeState {
         &mut self,
         mut change: CommitteeSeatPolicyChange,
         id: EventId,
-        locale: Locale,
     ) -> Result<SeatPolicySnapshot, LogError> {
         let committee = self.args.committee.clone();
         change.policy = change.policy.map(|p| p.normalized());
@@ -2234,7 +2221,7 @@ impl CommitteeState {
             return Ok(self.seat_policy_snapshot());
         }
         let by = &change.by;
-        let body = match (&change.policy, locale) {
+        let body = match (&change.policy, self.args.locale) {
             (Some(_), Locale::Zh) => {
                 format!("{by} 更新了委员会 `{committee}` 的席位准入与重复职责策略。")
             }
@@ -2314,7 +2301,6 @@ impl CommitteeState {
         &mut self,
         change: ExternalBotSeatChange,
         id: EventId,
-        locale: Locale,
     ) -> Result<ExternalBotSeatInfo, LogError> {
         let committee = self.args.committee.clone();
         let mut change = match change {
@@ -2380,7 +2366,7 @@ impl CommitteeState {
             }
         }
         let by = change.by().clone();
-        let body = match (&change, locale) {
+        let body = match (&change, self.args.locale) {
             (ExternalBotSeatChange::Register(seat), Locale::Zh) => format!(
                 "{by} 为外部机器人 guest::{}/{} 登记了委员会 `{committee}` 的只读席位 `{}`（职责：{}）。",
                 seat.platform, seat.bot_id, seat.alias, seat.duty
@@ -2426,7 +2412,6 @@ impl CommitteeState {
         &mut self,
         change: CommitteeSeatChange,
         request: SetCommitteeSeat,
-        locale: Locale,
     ) -> Result<(CommitteeSeatInfo, bool), LogError> {
         let committee = self.args.committee.clone();
         let (receipt, prior) = self
@@ -2443,7 +2428,7 @@ impl CommitteeState {
             if join && self.views.archive.archived().is_some() {
                 return Err(LogError::Invalid(self.archived_refusal()));
             }
-            let event = self.seat_event(&change, request.id, locale);
+            let event = self.seat_event(&change, request.id);
             receipt
                 .reserve(self.args.store.as_ref(), &committee)
                 .await?;
@@ -2465,7 +2450,7 @@ impl CommitteeState {
         ))
     }
 
-    fn seat_event(&self, change: &CommitteeSeatChange, id: EventId, locale: Locale) -> NewEvent {
+    fn seat_event(&self, change: &CommitteeSeatChange, id: EventId) -> NewEvent {
         let committee = &self.args.committee;
         let mut event = change.event(committee.clone(), id);
         if change.action == CommitteeSeatAction::Unseat
@@ -2487,7 +2472,7 @@ impl CommitteeState {
                 let address = Address::senator(successor);
                 let new = address.in_text();
                 let old = Address::senator(&change.senator).in_text();
-                event.body = match locale {
+                event.body = match self.args.locale {
                     Locale::Zh => {
                         format!("{old} 被除席后，{new} 接任委员会 `{committee}` 的主席（chair）。")
                     }
@@ -2779,18 +2764,13 @@ impl Actor for CommitteeActor {
                 senator,
                 by,
                 appoint,
-                locale,
                 reply,
             } => {
-                let result = state.set_chair(senator, by, appoint, locale).await;
+                let result = state.set_chair(senator, by, appoint).await;
                 reply_or_log(reply, result);
             }
-            CommitteeMsg::SetSecretary {
-                change,
-                locale,
-                reply,
-            } => {
-                let result = state.set_secretary(change, locale).await;
+            CommitteeMsg::SetSecretary { change, reply } => {
+                let result = state.set_secretary(change).await;
                 reply_or_log(reply, result);
             }
             CommitteeMsg::ReadHandoff { root, reply } => {
@@ -2905,13 +2885,8 @@ impl Actor for CommitteeActor {
             CommitteeMsg::IsArchived(reply) => {
                 reply_or_log(reply, state.views.archive.archived());
             }
-            CommitteeMsg::SetArchive {
-                change,
-                id,
-                locale,
-                reply,
-            } => {
-                let result = state.set_archive(change, id, locale).await;
+            CommitteeMsg::SetArchive { change, id, reply } => {
+                let result = state.set_archive(change, id).await;
                 reply_or_log(reply, result);
             }
             CommitteeMsg::Listing(reply) => {
@@ -2921,43 +2896,31 @@ impl Actor for CommitteeActor {
                 change,
                 seen,
                 id,
-                locale,
                 reply,
             } => {
-                let result = state.set_visibility(change, seen, id, locale).await;
+                let result = state.set_visibility(change, seen, id).await;
                 reply_or_log(reply, result);
             }
             CommitteeMsg::SeatPolicy(reply) => {
                 reply_or_log(reply, state.seat_policy_snapshot());
             }
-            CommitteeMsg::SetSeatPolicy {
-                change,
-                id,
-                locale,
-                reply,
-            } => {
-                let result = state.set_seat_policy(change, id, locale).await;
+            CommitteeMsg::SetSeatPolicy { change, id, reply } => {
+                let result = state.set_seat_policy(change, id).await;
                 reply_or_log(reply, result);
             }
             CommitteeMsg::ExternalBotSeats(reply) => {
                 reply_or_log(reply, state.views.bot_seats.clone());
             }
-            CommitteeMsg::SetExternalBotSeat {
-                change,
-                id,
-                locale,
-                reply,
-            } => {
-                let result = state.set_external_bot_seat(change, id, locale).await;
+            CommitteeMsg::SetExternalBotSeat { change, id, reply } => {
+                let result = state.set_external_bot_seat(change, id).await;
                 reply_or_log(reply, result);
             }
             CommitteeMsg::SetSeat {
                 change,
                 request,
-                locale,
                 reply,
             } => {
-                let result = state.set_seat(change, request, locale).await;
+                let result = state.set_seat(change, request).await;
                 reply_or_log(reply, result);
             }
             CommitteeMsg::Contact(agent, reply) => {
