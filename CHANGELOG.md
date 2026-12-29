@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.9.2 (2026-12-30)
 
-### Fixed
+Fixes for repeated messages and for forwards. No event format changes since 0.9.1, and no migration is needed. No public item changes. One call answers differently: a forward that authorizes execution and whose text calls `@secretary` is refused with 400. It was stored, and answered 409.
 
 - A repeat with the same ID no longer answers 409 because `@secretary`, or an alias that the message was sent to, stands for another agent since the first write, or because its recipient has become the office's secretary. A first message between two committees that had not reached the other side could then not be completed. The repeat returns the first receipt, and nobody else is called: send a new message to reach the new secretary. A forward can also be repeated after the author of its thread has become the secretary, or no longer is. This needs the server's record of the first command, which very old logs do not have. A repeat can still be refused, for example if `senator::*` now means more agents, if an alias is no longer unique, stands for the sender or, for a forward, no longer exists, for some requests and assignments, or for a note under a joint mandate.
 - Forwarding a thread whose text calls `@secretary` no longer answers 409 after the forward was delivered. The receipt in the thread was missing too. Repeat the call with the same ID to complete such a forward. If the forward also authorizes execution, it is now refused with 400 before anything is stored: an approval is for one seat. Send that senator a new request instead. An authorized forward that an older version stored for both keeps both recipients when it is repeated, under the same condition as above.
