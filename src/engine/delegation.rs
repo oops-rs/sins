@@ -22,7 +22,7 @@ fn ordinary_request(root: &Event, roster: &Roster) -> bool {
         && !root.is_hosted_approval(&roster.people())
         && ![
             meta::DELEGATION_PENDING,
-            meta::BATCH_DISPATCH,
+            "batch_dispatch",
             meta::ACTION_DISPATCH,
             meta::ORDER_RUN,
         ]

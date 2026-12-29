@@ -3,10 +3,7 @@ use super::{AppendEvent, ops};
 use crate::api::{
     AppendResponse, HandoffEntry, HandoffInfo, ThreadOperation, ThreadsPage, ThreadsQuery,
 };
-use crate::{
-    Address, BatchContext, BatchContextQuery, CommitteeId, DelegationPermit, EventId, SenatorName,
-    Seq,
-};
+use crate::{Address, CommitteeId, DelegationPermit, EventId, SenatorName, Seq};
 
 /// Read the task board visible to the caller.
 pub struct ReadThreads(pub CommitteeId, pub ThreadsQuery);
@@ -82,18 +79,6 @@ pub struct AcceptHandoff {
 }
 procedure!(AcceptHandoff => AppendResponse, |input, ctx, p, caller|
     ops::common::accept_handoff(ctx, p, caller, input.committee, input.root, input.chair)
-);
-
-/// Read both histories and current roster needed for a dispatch check.
-pub struct ReadBatchContext(pub CommitteeId, pub BatchContextQuery);
-procedure!(ReadBatchContext => BatchContext, |input, ctx, p, caller|
-    ops::common::batch_context(
-        ctx.clone(),
-        p.for_call(),
-        caller.cloned(),
-        Ok(input.0.to_string()),
-        Ok(input.1),
-    )
 );
 
 /// Apply an existing thread operation, including authorization, delegation

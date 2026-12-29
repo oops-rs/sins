@@ -273,15 +273,9 @@ pub(crate) async fn append_intended(
                     // They are about their own committee. On another one a
                     // grant gives nothing and a revocation ends nothing, and
                     // a duty would pass that committee's own rules by.
-                    if let Some(key) = [
-                        meta::SEAT_GRANT,
-                        meta::SEAT_GRANT_REVOKE,
-                        meta::BATCH_PLAN,
-                        meta::BATCH_PLAN_REVOKE,
-                        meta::DUTY,
-                    ]
-                    .iter()
-                    .find(|key| event.meta.contains_key(**key))
+                    if let Some(key) = [meta::SEAT_GRANT, meta::SEAT_GRANT_REVOKE, meta::DUTY]
+                        .iter()
+                        .find(|key| event.meta.contains_key(**key))
                     {
                         return Err(ApiFailure::bad_request(format!(
                             "meta.{key} belongs on {}, not on {committee}",
@@ -382,13 +376,6 @@ async fn append_local(
         // Boxed: every append would carry its size otherwise.
         let to = Box::pin(state.hub.stored_recipients(named)).await?;
         super::append::check_self_request(state, &event, &to).await?;
-    }
-    if let Some(dispatch) = crate::BatchDispatch::of_new(&event) {
-        // Boxed: every append would carry its size otherwise.
-        Box::pin(super::append::check_dispatch_scope(
-            state, roster, &event, &dispatch,
-        ))
-        .await?;
     }
     let appended = state.hub.resolve_and_append(event).await?;
     Ok(appended)

@@ -1718,6 +1718,7 @@ impl CommitteeState {
         if let Some(first) = self.answer_repeat(&mut event, proof, receipt).await? {
             return Ok(first);
         }
+        crate::engine::rules::check_retired_keys(&event).map_err(LogError::Invalid)?;
         if let Some(senator) = event.from.as_senator()
             && self.views.seats.is_unseated(senator)
         {

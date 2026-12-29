@@ -1309,8 +1309,8 @@ impl ServerHub {
                     ));
                 };
                 // Enforce deterministic authorization rules first: an intelligent
-                // worker may never override RULE_REQUEST, RULE_BATCH_PLAN,
-                // RULE_SEAT_GRANT, or RULE_OWN_AGENT.
+                // worker may never override RULE_REQUEST, RULE_SEAT_GRANT, or
+                // RULE_OWN_AGENT.
                 if self.triage_deterministic_root(&root).await?.is_some() {
                     return Err(SecretaryWorkError::Conflict(
                         "thread is governed by deterministic triage rules".into(),

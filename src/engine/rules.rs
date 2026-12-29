@@ -10,9 +10,6 @@ use crate::{Address, Kind, NewEvent, meta};
 pub(crate) const BRIDGE_KEYS: [&str; 1] = ["verified_origin"];
 
 pub(crate) fn check_bridge_origin(event: &NewEvent, local: bool) -> Result<(), String> {
-    if event.meta.contains_key("trigger") {
-        return Err("meta.trigger is reserved".into());
-    }
     if event.meta.contains_key(meta::DESK_WORKER_INTAKE) {
         return Err(format!(
             "meta.{} is written by the desk-worker intake endpoint",
@@ -29,6 +26,31 @@ pub(crate) fn check_bridge_origin(event: &NewEvent, local: bool) -> Result<(), S
         ));
     }
     Ok(())
+}
+
+/// Keys that versions before 0.10 used and this one does not: batch plans, and
+/// the origin of a configured trigger's message.
+///
+/// They mean nothing here. An older version that opens the log after this one
+/// would still take them for what they were, a grant among them. So nobody
+/// writes them any more, the server included.
+const RETIRED_KEYS: [&str; 5] = [
+    "batch_dispatch",
+    "batch_plan",
+    "batch_plan_revoke",
+    "batch_receipt",
+    "trigger",
+];
+
+/// Ends the refusal of such a key.
+pub(crate) const RETIRED_KEY: &str = "belongs to a feature that SINS 0.10 removed";
+
+pub(crate) fn check_retired_keys(event: &NewEvent) -> Result<(), String> {
+    let retired = |key: &&String| RETIRED_KEYS.contains(&key.as_str());
+    match event.meta.keys().find(retired) {
+        Some(key) => Err(format!("meta.{key} {RETIRED_KEY}")),
+        None => Ok(()),
+    }
 }
 
 /// Keys only the Speaker writes. A senator carrying one, whatever its value,

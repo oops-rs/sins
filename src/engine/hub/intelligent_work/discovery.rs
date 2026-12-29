@@ -200,7 +200,6 @@ impl ServerHub {
                     && crate::deterministic_root_triage(
                         &root,
                         &roster,
-                        &[],
                         &Default::default(),
                         &[],
                         self.locale,

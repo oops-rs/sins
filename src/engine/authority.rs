@@ -92,7 +92,6 @@ pub(crate) fn plain_request(event: &NewEvent) -> Option<(&SenatorName, &SenatorN
         meta::ORIGIN,
         meta::INTENDED,
         meta::CHAIR_DISCUSSION,
-        meta::BATCH_DISPATCH,
         meta::ACTION_DISPATCH,
         meta::ORDER_RUN,
         meta::HANDOFF,

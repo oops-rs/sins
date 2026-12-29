@@ -10,9 +10,9 @@ use std::{panic::AssertUnwindSafe, sync::Arc};
 use futures::FutureExt as _;
 use serde_json::{Value, json};
 use sins::{
-    Address, Admin, Administration, Awaiting, BatchPlanRevocation, CommitteeId, Event, EventId,
-    Kind, Locator, Name, NewEvent, Origin, Principal, RosterConfig, SeatedAgent, SenatorName, Seq,
-    StatusPayload, StatusState,
+    Address, Admin, Administration, Awaiting, CommitteeId, Event, EventId, Kind, Locator, Name,
+    NewEvent, Origin, Principal, RosterConfig, SeatedAgent, SenatorName, Seq, StatusPayload,
+    StatusState,
     api::{
         AppointChair, Heartbeat, SetAlias, SetCommitteeArchive, SetCommitteeVisibility,
         SetSecretaryScope, ThreadOperation,
@@ -1376,43 +1376,10 @@ async fn a_notice_that_names_a_seat_goes_where_any_message_does() {
     .await;
 }
 
-/// Each needs this very thread: a revocation belongs where the plan is, and a
-/// seat takes over the thread it is named in.
+/// It needs this very thread: a seat takes over the thread it is named in.
 #[tokio::test]
-async fn a_participant_can_still_revoke_a_plan_and_hand_the_thread_on() {
+async fn a_participant_can_still_hand_the_thread_on() {
     on_both(async |w: World| {
-        let [_, lab] = w.discuss(Kind::Question, "lab").await?;
-        // As an earlier version stored it.
-        let id = EventId::new();
-        let plan = json!({
-            "plan_id": id, "committee": "lab", "parent_root": lab.root.seq,
-            "repo": "acme/app", "base_sha": "0a6e8a10c0ffee0a6e8a10c0ffee0a6e8a10c0ff",
-            "authorized_by": "bob", "authorized_caller": "worker",
-            "execution_seat": "bob-agent", "allowed_batches": ["a"],
-            "allowed_actions": ["test"],
-            "expires_at": chrono::Utc::now() + chrono::Duration::hours(1),
-        });
-        let grant = |id: &EventId, plan: &Value| {
-            let note = lab.reply(Kind::Note, "granted").with_id(id.clone());
-            note.with_meta(meta::BATCH_PLAN, plan.clone())
-        };
-        w.admin.append(grant(&id, &plan)).await?;
-        let revoke = BatchPlanRevocation {
-            plan_id: id,
-            revoked_by: name("bob"),
-            reason: None,
-        };
-        let revoke = lab
-            .reply(Kind::Note, "revoked")
-            .with_meta(meta::BATCH_PLAN_REVOKE, revoke.value());
-        w.stays(revoke).await;
-        // A new one can go into any other thread.
-        let (id, mut plan) = (EventId::new(), plan);
-        plan["plan_id"] = json!(id);
-        let (status, why) = w.refused(grant(&id, &plan)).await;
-        assert_eq!(status, 400);
-        assert!(why.contains("meta.batch_plan "), "{why}");
-
         for side in w.discuss(Kind::Question, "web").await? {
             let handed = side.reply(Kind::Note, "yours now").to(senator("worker"));
             let handed = handed.with_meta(meta::HANDED_TO, "worker".into());

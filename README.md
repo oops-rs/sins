@@ -308,7 +308,7 @@ Import `sins::procedure` or use the prelude. For example, given a client and a c
 | Identity | `Identify`, `WhoAmI`, `ReadDirectory`, `ReadFederationMemory`, `ReadPresence`, `SendHeartbeat`, `ListAliases`, `ListCommitteeAliases`, `AssignAlias`, `DeleteAlias`, `ResolveName` |
 | Memory | `ReadMemory`, `SearchEvents`, `ReadBrief`, `LatestCheckpoint`, `GetCursor`, `PutCursor` |
 | Seats | `GetSeat`, `SetSeat`, `GetSeatPolicy`, `SetSeatPolicy`, `ListBotSeats`, `SetBotSeat`, `SetArchive`, `GetVisibility`, `SetVisibility`, `ListSeatGrants` |
-| Tasks | `ReadThreads`, `ReadDelegation`, `ReadHandoff`, `ReadHandoffs`, `AcceptHandoff`, `ReadBatchContext`, `TaskCommand` |
+| Tasks | `ReadThreads`, `ReadDelegation`, `ReadHandoff`, `ReadHandoffs`, `AcceptHandoff`, `TaskCommand` |
 
 A public committee opens on its first accepted event. Use SetVisibility for a private committee. Membership, seat ownership and live participation are separate. Establish chair and worker participation with SendHeartbeat or an agent subscription. Setting a chair or posting a note alone does not establish both participants.
 
@@ -424,7 +424,7 @@ Each module starts in `src/<name>.rs`. Its submodules live in the matching direc
 | --- | --- |
 | [identity](src/identity.rs) | Names, addresses, aliases and cross-Senate locators |
 | [committee](src/committee.rs) | Rosters, seats, duties, chairs and continuity |
-| [access](src/access.rs) | Batch plans, grants and delegation |
+| [access](src/access.rs) | Grants and delegation |
 | [governance](src/governance.rs) | Agendas, proposals, orders and enacted decisions |
 | [messaging](src/messaging.rs) | Events, shared metadata, conversations and delivery receipts |
 | [task](src/task.rs) | Task board, status, triage, commissions and recipient obligations |

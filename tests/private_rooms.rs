@@ -1190,6 +1190,9 @@ async fn an_agent_grants_nothing_in_a_room() {
             "seat_grant_revoke",
             "batch_plan",
             "batch_plan_revoke",
+            "batch_dispatch",
+            "batch_receipt",
+            "trigger",
         ] {
             let mut plain = note("open", "scout", "hello");
             plain.meta.insert(key.into(), json!({}));

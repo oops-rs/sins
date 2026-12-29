@@ -377,16 +377,15 @@ These stay on the committee they are written on:
   stuck or got through (`meta.delivery_check`), and that a terminal waits for an
   approval (`meta.hosted_approval`, `meta.approval_wait`). It is not meant for the
   other committee, also when it carries other keys.
-- A participant's message that acts on this very thread: the revocation of a batch
-  plan stored in it (`meta.batch_plan_revoke`), and handing the thread to another
+- A participant's message that acts on this very thread: handing it to another
   seat (`meta.handed_to`).
 
 A message whose `meta.intended` names a seat of another committee is no reply,
 whatever else it carries. It goes where such a message goes from any thread: an
 agent's to the Speaker's desk of its own committee, and a person's to that seat.
 
-Start a thread of its own for anything else that needs a key, such as a duty, a
-proposal or a batch plan.
+Start a thread of its own for anything else that needs a key, such as a duty or a
+proposal.
 
 ## Requests a chair decides on
 
@@ -633,7 +632,7 @@ that the records of a room do not depend on who has left.
 A post may not claim what an append by the same senator may not: a decision by
 an agent, a request by a service, an event kind or a key that only the server or
 the Speaker writes, or a bridge's origin from anyone but the machine's own
-bridge. Grants, batch plans, receipts and thread operations belong on a
+bridge. Grants, receipts and thread operations belong on a
 committee and are refused in a room from everyone.
 
 Versions up to 0.8.1 took a seat on a committee that does not exist. Such a room

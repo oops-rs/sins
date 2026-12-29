@@ -22,7 +22,6 @@
 //!   seat or a Speaker from anywhere.
 //! - [`mention`]: the same ids as written in running text, in brackets:
 //!   `[senator::claude]`, `[speaker::claude]`, `[ledger::senator::codex]`.
-//! - [`batch_plan`]: person-scoped batch authorization and its scope check.
 //! - [`alias`]: senator aliases, each on the committee it was given in,
 //!   and how a bare or qualified alias resolves.
 //! - [`roster`]: who sits in one Senate, the rules that hold for it, who may
@@ -110,7 +109,7 @@ pub mod storage;
 pub mod task;
 
 // Preserve the original module paths for Senate and independent consumers.
-pub use access::{batch_plan, delegation, seat_grant};
+pub use access::{delegation, seat_grant};
 pub use api::worker;
 pub use committee::{
     chair, committee_seat, continuity, duty, external_bot_seat, handoff, managed, roster, secretary,
@@ -123,19 +122,13 @@ pub use messaging::{chat_sim, conference, derived_ids, event, hub};
 pub use task::{lifecycle, triage, work};
 
 pub use action::{
-    ActionDispatchPayload, ActionFold, ActionReceipt, ActionSpec, MAX_ACTION_PARAMS,
+    ActionDelivery, ActionDispatchPayload, ActionFold, ActionProgress, ActionReceipt,
+    ActionReceiptPhase, ActionSpec, ActionStage, MAX_ACTION_PARAMS, ReconcileReason,
     action_progress, is_action_dispatch,
 };
 pub use address::{Address, AddressParseError, Guest, GuestError, MAX_GUEST_ID_LEN};
 pub use agenda::{AgendaFold, AgendaRecord, AgendaSpec, AgendaState, MAX_BRIEF_AGENDAS};
 pub use api::{ChildSeat, ChildSeats, ChildSenate};
-pub use batch_plan::{
-    BatchAction, BatchContext, BatchContextQuery, BatchDelivery, BatchDispatch, BatchGrant,
-    BatchPlan, BatchPlanRevocation, BatchProgress, BatchReceipt, BatchReceiptPhase, BatchRefusal,
-    BatchStage, DeliveryCheck, RULE_BATCH_PLAN, RULE_BATCH_REFUSED, ReconcileReason,
-    authorize_dispatch, batch_progress, batch_stage, delivery_check, is_agent_request_in_thread,
-    is_dispatch,
-};
 pub use brief::{Brief, BriefBuilder};
 pub use chair::{Appointment, AppointmentBasis, ChairFold, ChairPayload, ChairSource, ChairState};
 pub use committee_seat::{
@@ -236,9 +229,10 @@ pub use task::{
 };
 pub use triage::{
     RULE_APPROVED, RULE_OWN_AGENT, RULE_REQUEST, deterministic_relay_request_triage,
-    deterministic_root_triage, is_triage_candidate, is_untriaged_speaker_request_relay,
-    own_agent_reason, park_on_owner_event, request_rule_reason, ruled_triage, triage_note_body,
-    triage_note_event, triage_reason, triage_unavailable_reason, unsure_triage,
+    deterministic_root_triage, is_agent_request_in_thread, is_triage_candidate,
+    is_untriaged_speaker_request_relay, own_agent_reason, park_on_owner_event, request_rule_reason,
+    ruled_triage, triage_note_body, triage_note_event, triage_reason, triage_unavailable_reason,
+    unsure_triage,
 };
 pub use work::{WorkRun, WorkState, is_work_root};
 

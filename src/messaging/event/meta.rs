@@ -143,8 +143,7 @@ pub const RELAYED_EVENT_ID: &str = "relayed_event_id";
 ///
 /// A participant's question, note or answer there may carry [`SEEN`] and no
 /// other key. One that carries [`DELIVERY_CHECK`], [`HOSTED_APPROVAL`],
-/// [`APPROVAL_WAIT`], [`BATCH_PLAN_REVOKE`] or [`HANDED_TO`] is not copied to the
-/// other committee.
+/// [`APPROVAL_WAIT`] or [`HANDED_TO`] is not copied to the other committee.
 pub const CHAIR_DISCUSSION: &str = "chair_discussion";
 /// `note` from `committee`, written by the server: the committee's
 /// chair, set explicitly ([`ChairPayload`](crate::chair::ChairPayload)).
@@ -181,24 +180,6 @@ pub const DELEGATION_PENDING: &str = "delegation_pending";
 pub const DELEGATION_BUDGET: &str = "delegation_budget";
 pub const DELEGATION_USAGE: &str = "delegation_usage";
 pub const DELEGATION_REVOKED: &str = "delegation_revoked";
-/// On a person's `note` in an evaluation's thread: a
-/// [`BatchPlan`](crate::batch_plan::BatchPlan), the person's typed,
-/// scoped grant for an agent's batch dispatches. Only a person writes it,
-/// as themselves; the server refuses it from anyone else.
-pub const BATCH_PLAN: &str = "batch_plan";
-/// On a person's `note` in a plan's thread: a
-/// [`BatchPlanRevocation`](crate::batch_plan::BatchPlanRevocation). Only
-/// a person writes it.
-pub const BATCH_PLAN_REVOKE: &str = "batch_plan_revoke";
-/// On a root `request`: a [`BatchDispatch`](crate::batch_plan::BatchDispatch),
-/// what it asks for under a plan. A claim, never a grant: only
-/// [`authorize_dispatch`](crate::batch_plan::authorize_dispatch) grants it.
-pub const BATCH_DISPATCH: &str = "batch_dispatch";
-/// On the execution seat's event in a dispatch's own thread: a
-/// [`BatchReceipt`](crate::batch_plan::BatchReceipt), the runner's typed
-/// report that it started, completed or failed exactly that dispatch.
-/// The only thing that advances a dispatch past *delivered*.
-pub const BATCH_RECEIPT: &str = "batch_receipt";
 /// On a person's root `note`: a [`SeatGrant`](crate::seat_grant::SeatGrant),
 /// the seat owner's collaborator grant allowing `grantee` (and optionally
 /// their agents) to send `Kind::Request` directly to one primary agent seat.

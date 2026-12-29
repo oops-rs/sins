@@ -267,14 +267,12 @@ pub(crate) fn pinned_chair(root: &Event) -> Option<Locator> {
 /// approval. They describe that machine, whose owner may be nobody the other
 /// committee knows.
 ///
-/// The last two act on this very thread and could go nowhere else: a batch plan
-/// is revoked in the thread that holds it, and a seat takes over the thread in
-/// which it is named.
-const LOCAL_KEYS: [&str; 5] = [
+/// The last one acts on this very thread and could go nowhere else: a seat takes
+/// over the thread in which it is named.
+const LOCAL_KEYS: [&str; 4] = [
     meta::DELIVERY_CHECK,
     meta::HOSTED_APPROVAL,
     meta::APPROVAL_WAIT,
-    meta::BATCH_PLAN_REVOKE,
     meta::HANDED_TO,
 ];
 

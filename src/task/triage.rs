@@ -7,17 +7,14 @@
 //! 1. [`RULE_OWN_AGENT`]: a human person (`PrincipalKind::Person`, never a
 //!    `Team` or `Service`) addressing their own agent(s) directly (or through
 //!    a non-simulated Speaker chat relay).
-//! 2. [`crate::RULE_BATCH_PLAN`]: a root [`crate::BatchDispatch`] checked
-//!    against an active human-authored [`crate::BatchPlan`] in its parent
-//!    thread ([`crate::authorize_dispatch`]); fails closed on refusal.
-//! 3. [`crate::RULE_SEAT_GRANT`]: a root [`Kind::Request`] covered for every
+//! 2. [`crate::RULE_SEAT_GRANT`]: a root [`Kind::Request`] covered for every
 //!    recipient by `own_agent` or an active, unrevoked, unexpired human
 //!    [`crate::SeatGrant`] ([`crate::authorize_seat_grant_event`]).
-//! 4. [`RULE_REQUEST`]: any remaining root [`Kind::Request`] fails closed to
+//! 3. [`RULE_REQUEST`]: any remaining root [`Kind::Request`] fails closed to
 //!    [`TriageVerdict::NeedsHuman`] and is parked on the target seat's owner.
 //!
-//! Only non-`own_agent`, non-dispatch [`Kind::Question`] roots return `None`,
-//! indicating that semantic triage is optional and may be delegated to an
+//! Only non-`own_agent` [`Kind::Question`] roots return `None`, indicating
+//! that semantic triage is optional and may be delegated to an
 //! active intelligent worker if one is on duty.
 
 use std::fmt::Write as _;
@@ -26,14 +23,13 @@ use chrono::{DateTime, Utc};
 use serde_json::json;
 
 use crate::address::Address;
-use crate::batch_plan::{authorize_dispatch, is_dispatch};
 use crate::derived_ids::derived_event_id;
 use crate::event::{Event, Kind, NewEvent, StatusState, meta};
 use crate::ids::{CommitteeId, Seq};
 use crate::locale::Locale;
 use crate::locator::Origin;
 use crate::memory::one_line;
-use crate::roster::Roster;
+use crate::roster::{People, Roster};
 use crate::seat_grant::{
     MatchedSeatGrant, SeatGrantFold, authorize_event as authorize_seat_grant_event,
     authorize_request as authorize_seat_grant_request, human_request_caller, seat_grant_triage,
@@ -182,6 +178,16 @@ pub fn is_triage_candidate(event: &Event, roster: &Roster) -> bool {
     needs_triage(event, &roster.people()) || is_untriaged_speaker_request_relay(event, roster)
 }
 
+/// Whether `event` is an agent's `request` posted inside an existing
+/// thread. Thread membership is no grant: such a request carries no
+/// execution authority of its own, whatever its root was authorized for.
+pub fn is_agent_request_in_thread(event: &Event, people: &People) -> bool {
+    event.kind == Kind::Request
+        && event.thread.is_some()
+        && people.is_agent_address(&event.from)
+        && !crate::access::authority::authorizes(event)
+}
+
 fn own_agent_triage(
     asker: Option<&crate::Name>,
     to: &[Address],
@@ -217,20 +223,16 @@ fn request_triage(matched: Option<Vec<MatchedSeatGrant>>, locale: Locale) -> Tri
 /// Pure deterministic root triage.
 ///
 /// Returns `Some(TriagePayload)` whenever a hard authorization rule applies
-/// (`own_agent`, `batch_plan`, `seat_grant`, or `request`), and `None` only
+/// (`own_agent`, `seat_grant`, or `request`), and `None` only
 /// when `event` is not a triage candidate or is a cross-principal
 /// [`Kind::Question`] that requires optional semantic judgment.
 ///
-/// `committee_agents`: neither a seat grant nor a batch plan releases a request
-/// to any other agent. For a batch dispatch the server passes the agents of the
-/// Senate that are not removed from the committee, as in
-/// [`BatchContext::agents`](crate::BatchContext), and for any other request the
-/// agents seated on it, as `Admin::committee_agents` lists them.
-/// `Admin::triage_deterministic_root` chooses between them.
+/// `committee_agents`: the agents seated on the committee, as
+/// `Admin::committee_agents` lists them. A seat grant releases a request to no
+/// other agent.
 pub fn deterministic_root_triage(
     event: &Event,
     roster: &Roster,
-    plan_thread: &[Event],
     seat_grants: &SeatGrantFold,
     committee_agents: &[SenatorName],
     locale: Locale,
@@ -252,29 +254,6 @@ pub fn deterministic_root_triage(
     );
     if let Some(verdict) = own_agent_triage(asker, &event.to, roster, locale) {
         return Some(verdict);
-    }
-    if is_dispatch(event) {
-        let human_people = roster.human_people();
-        return Some(
-            match authorize_dispatch(
-                event,
-                plan_thread,
-                &human_people,
-                |seat| roster.is_agent(seat) && committee_agents.contains(seat),
-                now,
-            ) {
-                // Earlier versions stored plans for somebody else's agent, and
-                // an agent can change hands. The request then waits for its
-                // person like one without a plan.
-                Ok(grant)
-                    if roster.owner_of(&grant.execution_seat) != Some(&grant.authorized_by) =>
-                {
-                    request_triage(None, locale)
-                }
-                Ok(grant) => grant.triage(locale),
-                Err(refusal) => refusal.triage(locale),
-            },
-        );
     }
     if event.kind != Kind::Request {
         return None;
@@ -467,7 +446,6 @@ mod tests {
         let verdict = deterministic_root_triage(
             &req,
             &roster,
-            &[],
             &SeatGrantFold::default(),
             &[seat("claude")],
             Locale::En,
@@ -495,7 +473,6 @@ mod tests {
             let verdict = deterministic_root_triage(
                 &req,
                 &roster,
-                &[],
                 &SeatGrantFold::default(),
                 &[seat(bot)],
                 Locale::En,
@@ -527,13 +504,29 @@ mod tests {
         let verdict = deterministic_root_triage(
             &q,
             &roster,
-            &[],
             &SeatGrantFold::default(),
             &[seat("claude")],
             Locale::En,
             now,
         );
         assert_eq!(verdict, None);
+    }
+
+    #[test]
+    fn only_an_agents_unapproved_request_in_a_thread_is_one() {
+        let people = test_roster().people();
+        let at = |kind: Kind, from: &str, thread: Option<Seq>| {
+            let mut event = NewEvent::new(committee(), kind, Address::Senator(seat(from)), "x")
+                .to(Address::Senator(seat("claude")))
+                .into_event(Seq(9), Utc::now());
+            event.thread = thread;
+            is_agent_request_in_thread(&event, &people)
+        };
+        let thread = Some(Seq(1));
+        assert!(at(Kind::Request, "codex", thread));
+        assert!(!at(Kind::Request, "codex", None));
+        assert!(!at(Kind::Question, "codex", thread));
+        assert!(!at(Kind::Request, "bob", thread));
     }
 
     #[test]
@@ -572,7 +565,6 @@ mod tests {
         let active = deterministic_root_triage(
             &req,
             &roster,
-            &[],
             &fold,
             &[seat("claude"), seat("codex")],
             Locale::En,
@@ -618,7 +610,6 @@ mod tests {
         let expired = deterministic_root_triage(
             &req,
             &roster,
-            &[],
             &fold,
             &[seat("claude"), seat("codex")],
             Locale::En,
@@ -649,7 +640,6 @@ mod tests {
         let verdict = deterministic_root_triage(
             &req,
             &roster,
-            &[],
             &fold,
             &[seat("claude"), seat("codex")],
             Locale::En,

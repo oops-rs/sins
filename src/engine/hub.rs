@@ -2852,10 +2852,10 @@ impl ServerHub {
     }
 
     /// Evaluate and commit deterministic root triage (`RULE_OWN_AGENT`,
-    /// `RULE_BATCH_PLAN`, `RULE_SEAT_GRANT`, `RULE_REQUEST`) in-server without
-    /// requiring a model or the built-in session. Returns `Ok(None)` when
-    /// `event` is not a triage candidate or needs semantic model triage
-    /// (a cross-principal `Kind::Question`).
+    /// `RULE_SEAT_GRANT`, `RULE_REQUEST`) in-server without requiring a model
+    /// or the built-in session. Returns `Ok(None)` when `event` is not a
+    /// triage candidate or needs semantic model triage (a cross-principal
+    /// `Kind::Question`).
     pub async fn triage_deterministic_root(
         &self,
         event: &Event,
@@ -2886,17 +2886,7 @@ impl ServerHub {
             }
             return Ok(Some(existing));
         }
-        let plan_thread = if crate::is_dispatch(event) {
-            match crate::BatchDispatch::of(event) {
-                Some(dispatch) => self.thread(&event.committee, dispatch.parent_root).await?,
-                None => Vec::new(),
-            }
-        } else {
-            Vec::new()
-        };
-        let (seat_grants, seated) = if crate::is_dispatch(event) {
-            (Default::default(), self.batch_seats(&event.committee))
-        } else if event.kind == Kind::Request {
+        let (seat_grants, seated) = if event.kind == Kind::Request {
             (
                 self.seat_grants(&event.committee).await?,
                 self.committee_agents(&event.committee).await?,
@@ -2907,7 +2897,6 @@ impl ServerHub {
         let Some(triage) = crate::deterministic_root_triage(
             event,
             &roster,
-            &plan_thread,
             &seat_grants,
             &seated,
             self.locale,
@@ -2915,14 +2904,6 @@ impl ServerHub {
         ) else {
             return Ok(None);
         };
-        if crate::is_dispatch(event) && triage.verdict != TriageVerdict::Agent {
-            tracing::info!(
-                committee = %event.committee,
-                seq = %event.seq,
-                reason = ?triage.reason,
-                "batch dispatch refused by the scope check"
-            );
-        }
         let note =
             crate::triage_note_event(&event.committee, event.seq, &triage, None, self.locale);
         self.commit(note).await?;
@@ -3774,14 +3755,6 @@ impl ServerHub {
     ) -> Result<Vec<SenatorName>, HubError> {
         let page = self.presence(committee).await?;
         Ok(self.agents_with_presence(committee, &page, &self.roster_now()))
-    }
-
-    /// The agents a batch plan may use on the committee: every agent of this
-    /// Senate that was not removed from it, whether it has connected or not.
-    pub(super) fn batch_seats(&self, committee: &CommitteeId) -> Vec<SenatorName> {
-        let mut agents = self.roster_now().agents();
-        agents.retain(|agent| !self.presence.is_unseated(committee, agent));
-        agents
     }
 
     /// An open stream, and either a heartbeat or the stream's opening within

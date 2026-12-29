@@ -179,40 +179,6 @@ pub async fn remove_alias(
         .await?;
     Ok(())
 }
-pub async fn batch_context(
-    state: Context,
-    person: Person,
-    caller: Option<crate::CommitteeId>,
-    path: Result<String, ApiFailure>,
-    params: Result<crate::BatchContextQuery, ApiFailure>,
-) -> Result<crate::BatchContext, ApiFailure> {
-    person.check(&state)?;
-    let committee = committee_id(&path?)?;
-    state
-        .require_committee_access(&person, &committee, caller.as_ref())
-        .await?;
-    let params = params?;
-    let plan_thread = state.hub.thread(&committee, params.plan_root).await?;
-    let dispatch_thread = state.hub.thread(&committee, params.dispatch).await?;
-    let roster = state.hub.roster().await?;
-    let mut agents = state.hub.batch_seats(&committee);
-    // The receiver knows no owners. A plan of somebody else than the owner
-    // releases nothing, so its execution seat is not one it can use.
-    let dispatch = dispatch_thread.iter().find_map(crate::BatchDispatch::of);
-    if let Some(plan) = dispatch.and_then(|dispatch| {
-        let mut plans = plan_thread.iter().filter_map(crate::BatchPlan::of);
-        plans.find(|plan| plan.plan_id == dispatch.plan_id)
-    }) && roster.owner_of(&plan.execution_seat) != Some(&plan.authorized_by)
-    {
-        agents.retain(|agent| *agent != plan.execution_seat);
-    }
-    Ok(crate::BatchContext {
-        plan_thread,
-        dispatch_thread,
-        people: roster.human_people(),
-        agents,
-    })
-}
 pub(in crate::engine) async fn read_handoff(
     state: &Context,
     person: &Person,

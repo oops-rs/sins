@@ -5,6 +5,13 @@
 ### Removed
 
 - Configured triggers: the schedules and webhooks in `[triggers]`. A [standing order](docs/design/order-runs.md) does both. It runs on a cron schedule, on items that another system delivers, or on both, and a person approved it. The server does not start while `[triggers]` still names a schedule or a webhook, so none stops without a word. Messages that triggers wrote stay as they are, and a request of theirs that waits for the chair goes on waiting. This removes `sins::trigger`, `ServerConfig::triggers`, `OrderSchedule::parsed`, and `has_hooks`, `webhook` and `manage_trigger` of the host's `Context`. A store no longer compares webhook deliveries: a host that appends them itself gives a repeated delivery the same event ID.
+- Batch plans, with which a person approved a list of runs by one agent for another in advance. A [chair under an appointment](docs/architecture.md#appointed-chairs) gives such work to the agents of its person without asking. For one exact step a person can approve an action proposal, and for regular work a standing order. An old log stays readable and its threads keep their state: a run that a plan released goes on, and one that waits for a person goes on waiting. Three things change for a log that has them:
+  - A run can no longer report with `meta.batch_receipt`. Let running batches finish before you update, or have the agent answer in the thread.
+  - A dispatch that was released but not delivered yet cannot be checked against its plan any more. A receiver should ask the person instead of delivering it.
+  - A dispatch that was stored just before a stop, without a verdict, is judged like any other request.
+
+  This removes `sins::batch_plan` with all its items, their metadata keys in `sins::meta`, and `ReadBatchContext`. What actions use as well has a new name and the same JSON: `BatchReceiptPhase` is `ActionReceiptPhase`, `BatchDelivery` is `ActionDelivery`, `BatchProgress` is `ActionProgress` and `BatchStage` is `ActionStage`, without `AwaitingVerification` and `Refused`. `ReconcileReason` has no `ActivityWithoutGrant` any more. `is_agent_request_in_thread` is in `sins::triage`. `deterministic_root_triage` no longer takes the thread of a plan.
+- Nobody can write the metadata keys of what was removed, not even the host: `batch_plan`, `batch_plan_revoke`, `batch_dispatch`, `batch_receipt` and `trigger`. A call answers 403. An older version that opens the log later would take such a key for a grant. Events that have one stay as they are, and a repeat of the command that stored it gets its receipt.
 
 ### Fixed
 

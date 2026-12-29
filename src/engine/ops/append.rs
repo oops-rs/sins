@@ -12,7 +12,10 @@ use crate::{
 };
 
 use super::{ApiFailure, Context, Person, chair_discussion, routing, seat_duty, thread_ops};
-use crate::engine::{hub::AppendReceipt, rules::SPEAKER_KEYS};
+use crate::engine::{
+    hub::AppendReceipt,
+    rules::{SPEAKER_KEYS, check_retired_keys},
+};
 
 /// `POST .../events`: `person` appends `event` to `committee`, from the
 /// committee the caller acts from. Only an engine-issued machine identity
@@ -142,6 +145,7 @@ pub(in crate::engine) async fn append_inner(
     {
         return Err(outside_policy(person));
     }
+    check_retired_keys(&event).map_err(ApiFailure::forbidden)?;
     routing::check_children_addressed(state, &event).await?;
     // A secretary answers on its principal's behalf: `from` itself (which
     // the caller may act as), `on_behalf_of` a senator it is registered as
@@ -182,7 +186,6 @@ pub(in crate::engine) async fn append_inner(
     check_self_request(state, &event, &event.to).await?;
     check_memory(&roster, sender, &event)?;
     let _seats = check_duty(state, person, caller, &roster, sender, &event).await?;
-    check_batch_plan(state, &roster, sender, &event).await?;
     let action_outcome = check_action_receipt(state, sender, &event).await?;
     check_seat_grant(state, &roster, sender, &event).await?;
     check_checkpoint(&roster, &event)?;
@@ -281,16 +284,13 @@ pub(crate) fn check_room_post(
     );
     event.to = post.to.clone();
     event.meta = post.meta.clone();
+    check_retired_keys(&event).map_err(ApiFailure::forbidden)?;
     let roster = state.hub.roster_now();
     // They rest on the threads and seats of a committee. A room has none.
     if let Some(key) = [
         crate::api::ThreadOperation::META_KEY,
         meta::SEAT_GRANT,
         meta::SEAT_GRANT_REVOKE,
-        meta::BATCH_PLAN,
-        meta::BATCH_PLAN_REVOKE,
-        meta::BATCH_DISPATCH,
-        meta::BATCH_RECEIPT,
         meta::ACTION_RECEIPT,
     ]
     .iter()
@@ -952,228 +952,6 @@ async fn check_action_receipt(
         )));
     }
     Ok(receipt.phase.is_terminal())
-}
-
-/// The note that carries the batch plan `id` in the thread `root`, whether or
-/// not the plan still grants anything.
-async fn stored_plan(
-    state: &Context,
-    committee: &CommitteeId,
-    root: crate::Seq,
-    id: &crate::EventId,
-) -> Result<Option<crate::Event>, ApiFailure> {
-    let note = state.hub.get_by_id(committee, id).await?;
-    Ok(note.filter(|e| e.thread == Some(root) && e.meta.contains_key(meta::BATCH_PLAN)))
-}
-
-/// A batch has one id. A dispatch that its plan can never grant is refused
-/// here, because once stored it would use that id up. What can change, and a
-/// batch or an action that is not on the plan, is left to the Speaker's check.
-///
-/// `event` is as it is about to be stored, after [`meta::INTENDED`] was
-/// resolved, and is judged by the recipients it is stored with.
-pub(super) async fn check_dispatch_scope(
-    state: &Context,
-    roster: &Roster,
-    event: &NewEvent,
-    dispatch: &crate::BatchDispatch,
-) -> Result<(), ApiFailure> {
-    use crate::BatchRefusal;
-    let refused = |why: String| {
-        Err(ApiFailure::bad_request(format!(
-            "meta.{}: the dispatch was not stored and nobody was asked: {why}",
-            meta::BATCH_DISPATCH
-        )))
-    };
-    let (id, root) = (&dispatch.plan_id, dispatch.parent_root);
-    let Some(plan) = stored_plan(state, &event.committee, root, id).await? else {
-        return refused(format!("no batch plan {id} exists in thread {root}"));
-    };
-    let now = chrono::Utc::now();
-    let mut judged = event.clone().into_event(crate::Seq::ZERO, now);
-    judged.to = state.hub.stored_recipients(event.clone()).await?;
-    match crate::authorize_dispatch(&judged, [&plan], &roster.human_people(), |_| true, now) {
-        Err(
-            why @ (BatchRefusal::WrongCaller { .. }
-            | BatchRefusal::WrongSeat { .. }
-            | BatchRefusal::WrongRepo { .. }
-            | BatchRefusal::StaleBase { .. }),
-        ) => refused(why.mismatch(crate::Locale::En)),
-        _ => Ok(()),
-    }
-}
-
-/// Person-scoped batch authorization ([`crate::batch_plan`]).
-///
-/// - A plan ([`meta::BATCH_PLAN`]) and its revocation
-///   ([`meta::BATCH_PLAN_REVOKE`]) are a person's own `note`, written as
-///   themselves in the plan's thread: never an agent's, a team's, a
-///   secretary's or the Speaker's office's. A plan names its author as
-///   `authorized_by`, carries its own note's id, and names both seats by
-///   their primary names as seated now (an alias is no seat). A revocation
-///   names a plan of its own thread.
-/// - A dispatch ([`meta::BATCH_DISPATCH`]) is a claim, not a grant: a root
-///   `request` with the id derived from (plan, batch, action), so a retry
-///   is stored once. It must name a plan and fit its seats, repo and base
-///   commit. Only the Speaker's scope check grants it.
-async fn check_batch_plan(
-    state: &Context,
-    roster: &Roster,
-    sender: Sender,
-    event: &NewEvent,
-) -> Result<(), ApiFailure> {
-    use crate::{BatchDispatch, BatchPlan, BatchPlanRevocation};
-    let plan = event.meta.get(meta::BATCH_PLAN);
-    let revoke = event.meta.get(meta::BATCH_PLAN_REVOKE);
-    if plan.is_some() || revoke.is_some() {
-        let person = match (sender, event.from.as_senator()) {
-            (Sender::Senator, Some(from))
-                if event.on_behalf_of.is_none()
-                    && roster
-                        .principal(from.name())
-                        .is_some_and(|p| p.kind.is_person()) =>
-            {
-                from.name()
-            }
-            _ => {
-                return Err(ApiFailure::forbidden(format!(
-                    "only a person, writing as themselves, grants or revokes a batch plan (refused from {})",
-                    event.from
-                )));
-            }
-        };
-        let Some(root) = event.thread.filter(|_| event.kind == Kind::Note) else {
-            return Err(ApiFailure::bad_request(
-                "a batch plan or its revocation is a note in the plan's thread",
-            ));
-        };
-        if let Some(raw) = plan {
-            let plan: BatchPlan = serde_json::from_value(raw.clone()).map_err(|e| {
-                ApiFailure::bad_request(format!(
-                    "meta.{} is not a batch plan: {e}",
-                    meta::BATCH_PLAN
-                ))
-            })?;
-            plan.check().map_err(ApiFailure::bad_request)?;
-            let refused = |why: String| {
-                Err(ApiFailure::bad_request(format!(
-                    "meta.{}: {why}",
-                    meta::BATCH_PLAN
-                )))
-            };
-            if &plan.authorized_by != person {
-                return Err(ApiFailure::forbidden(format!(
-                    "meta.{}: authorized_by must name the person writing it ({person})",
-                    meta::BATCH_PLAN
-                )));
-            }
-            if plan.plan_id != event.id {
-                return refused("plan_id must be the note's own id".into());
-            }
-            if plan.committee != event.committee || plan.parent_root != root {
-                return refused("committee and parent_root must be the note's own".into());
-            }
-            if plan.expires_at <= chrono::Utc::now() {
-                return refused("expires_at is already past".into());
-            }
-            for (field, seat) in [
-                ("authorized_caller", &plan.authorized_caller),
-                ("execution_seat", &plan.execution_seat),
-            ] {
-                if !roster.is_agent(seat) {
-                    return refused(format!(
-                        "{field} must be a seated agent's primary name, not an alias or a person: {}",
-                        Address::senator(seat)
-                    ));
-                }
-            }
-            // The plan stands in for the consent of the agent's own person.
-            if roster.owner_of(&plan.execution_seat) != Some(person) {
-                return Err(ApiFailure::forbidden(format!(
-                    "only the owner of {} may grant a batch plan for it",
-                    Address::senator(&plan.execution_seat)
-                )));
-            }
-            if state.hub.get(&event.committee, root).await?.is_none() {
-                return refused(format!("thread {root} does not exist"));
-            }
-        }
-        if let Some(raw) = revoke {
-            let revoke: BatchPlanRevocation = serde_json::from_value(raw.clone()).map_err(|e| {
-                ApiFailure::bad_request(format!(
-                    "meta.{} is not a batch plan revocation: {e}",
-                    meta::BATCH_PLAN_REVOKE
-                ))
-            })?;
-            if &revoke.revoked_by != person {
-                return Err(ApiFailure::forbidden(format!(
-                    "meta.{}: revoked_by must name the person writing it ({person})",
-                    meta::BATCH_PLAN_REVOKE
-                )));
-            }
-            if stored_plan(state, &event.committee, root, &revoke.plan_id)
-                .await?
-                .is_none()
-            {
-                return Err(ApiFailure::bad_request(format!(
-                    "meta.{}: no batch plan {} exists in thread {root}",
-                    meta::BATCH_PLAN_REVOKE,
-                    revoke.plan_id
-                )));
-            }
-        }
-    }
-    if event.meta.contains_key(meta::BATCH_DISPATCH) {
-        let dispatch = BatchDispatch::of_new(event).ok_or_else(|| {
-            ApiFailure::bad_request(format!(
-                "meta.{} is not a batch dispatch",
-                meta::BATCH_DISPATCH
-            ))
-        })?;
-        dispatch.check().map_err(ApiFailure::bad_request)?;
-        if sender != Sender::Senator || event.on_behalf_of.is_some() {
-            return Err(ApiFailure::forbidden(
-                "a batch dispatch is sent by its calling seat itself",
-            ));
-        }
-        if event.kind != Kind::Request || event.thread.is_some() {
-            return Err(ApiFailure::bad_request(format!(
-                "meta.{} goes on a root request, never on a reply in a thread",
-                meta::BATCH_DISPATCH
-            )));
-        }
-        if event.id != dispatch.event_id() {
-            return Err(ApiFailure::bad_request(format!(
-                "meta.{}: the request's id must be the one derived from (plan, batch, action): {}",
-                meta::BATCH_DISPATCH,
-                dispatch.event_id()
-            )));
-        }
-    }
-    if event.meta.contains_key(meta::BATCH_RECEIPT) {
-        let receipt = crate::BatchReceipt::of_new(event).ok_or_else(|| {
-            ApiFailure::bad_request(format!(
-                "meta.{} is not a batch receipt",
-                meta::BATCH_RECEIPT
-            ))
-        })?;
-        receipt.check().map_err(ApiFailure::bad_request)?;
-        let root = match event.thread {
-            Some(root) => state.hub.get(&event.committee, root).await?,
-            None => None,
-        };
-        if sender != Sender::Senator
-            || !root.is_some_and(|root| {
-                receipt.matches(&event.from, event.on_behalf_of.is_some(), &root)
-            })
-        {
-            return Err(ApiFailure::forbidden(format!(
-                "meta.{}: a batch receipt is the execution seat's own, in the dispatch's thread, naming exactly that dispatch's id, plan, batch and action",
-                meta::BATCH_RECEIPT
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// Seat owner collaborator grants ([`crate::seat_grant`]).
