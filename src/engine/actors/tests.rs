@@ -14,8 +14,8 @@ use crate::api::Heartbeat;
 use crate::engine::{auth::GRANT_LAPSED, hub::AppendReceipt, seats::Seats};
 use crate::storage::{LogStore, MemoryStore};
 use crate::{
-    Address, CommitteeArchive, CommitteeId, CommitteeVisibility, Event, EventId, Kind, Locale,
-    Name, NewEvent, Principal, Roster, SeatedAgent, SenatorName, Seq,
+    Address, CommitteeArchive, CommitteeId, CommitteeVisibility, ConferenceId, Event, EventId,
+    Kind, Locale, Name, NewEvent, Principal, Roster, SeatedAgent, SenatorName, Seq, TriagePayload,
 };
 
 struct Writer {
@@ -40,10 +40,19 @@ fn roster() -> Roster {
 
 impl Writer {
     async fn over(store: Arc<MemoryStore>, lease: Duration) -> Self {
+        Self::with(store, lease, ios(), roster()).await
+    }
+
+    async fn with(
+        store: Arc<MemoryStore>,
+        lease: Duration,
+        committee: CommitteeId,
+        roster: Roster,
+    ) -> Self {
         let presence = Arc::new(Presence::new(Duration::from_millis(1)));
         let args = CommitteeArgs {
             maintenance: Default::default(),
-            committee: ios(),
+            committee,
             store,
             events: broadcast::channel(16).0,
             presence: presence.clone(),
@@ -51,7 +60,7 @@ impl Writer {
                 disconnected: Duration::from_millis(1),
                 lease,
             },
-            seats: Arc::new(Seats::new(roster())),
+            seats: Arc::new(Seats::new(roster)),
             locale: Locale::En,
         };
         let (actor, _) = Actor::spawn(None, CommitteeActor, args).await.unwrap();
@@ -63,6 +72,13 @@ impl Writer {
         message: impl FnOnce(RpcReplyPort<T>) -> CommitteeMsg,
     ) -> T {
         self.actor.call(message, None).await.unwrap().unwrap()
+    }
+
+    async fn append(&self, event: NewEvent) -> Result<Event, String> {
+        self.ask(|reply| CommitteeMsg::Append(Box::new(event), None, None, None, reply))
+            .await
+            .map(|stored| stored.appended.event)
+            .map_err(|error| error.to_string())
     }
 
     async fn beat(&self, left: bool) {
@@ -191,5 +207,86 @@ async fn a_service_that_may_no_longer_read_a_committee_learns_nothing_about_it()
             .unwrap_err()
             .to_string();
         assert!(refused.contains(expected), "{expected}: {refused}");
+    }
+}
+
+/// What the log of `committee` holds, a verdict as such.
+async fn log(store: &MemoryStore, committee: &CommitteeId) -> Vec<String> {
+    let log = store.read(committee, Seq::ZERO, 10).await.unwrap();
+    let show = |e: Event| match TriagePayload::of(&e) {
+        Some(triage) => format!("{:?}", triage.verdict),
+        None => e.body,
+    };
+    log.into_iter().map(show).collect()
+}
+
+/// Carol asks Bob's agent.
+fn ask(committee: &CommitteeId, kind: Kind) -> NewEvent {
+    let from = Address::senator(&seat("carol"));
+    NewEvent::new(committee.clone(), kind, from, "please").to(Address::senator(&seat("lead")))
+}
+
+/// Said by that agent about the first event.
+fn word(committee: &CommitteeId) -> NewEvent {
+    let from = Address::senator(&seat("lead"));
+    NewEvent::new(committee.clone(), Kind::Note, from, "on it").in_thread(Seq(1))
+}
+
+/// The agent's word waits in the mailbox before the writer has seen the root.
+#[tokio::test]
+async fn nothing_comes_between_a_root_and_its_triage() {
+    let room: CommitteeId = ConferenceId::new("conf-1").unwrap().as_committee_id();
+    let led = || roster().with_speaker(seat("bob")).unwrap();
+    const WAIT: &str = "A change request goes to the person first (rule request)";
+    for (kind, committee, roster, expected) in [
+        (Kind::Request, ios(), led(), &["NeedsHuman", WAIT][..]),
+        // No rule decides a question to somebody else's agent.
+        (Kind::Question, ios(), led(), &[]),
+        // There is no Speaker who could judge.
+        (Kind::Request, ios(), roster(), &[]),
+        // A room is no committee.
+        (Kind::Request, room, led(), &[]),
+    ] {
+        let store = Arc::new(MemoryStore::new());
+        let writer = Writer::with(store.clone(), HOUR, committee.clone(), roster).await;
+        let (root, said) = tokio::join!(
+            writer.append(ask(&committee, kind.clone())),
+            writer.append(word(&committee)),
+        );
+        assert_eq!(
+            (root.unwrap().seq, said.unwrap().thread),
+            (Seq(1), Some(Seq(1)))
+        );
+        let all = [&["please"], expected, &["on it"]].concat();
+        assert_eq!(
+            log(&store, &committee).await,
+            all,
+            "{kind:?} on {committee}"
+        );
+    }
+}
+
+/// The root is stored without its triage, as after a failed write. When the
+/// writer is asked for it, the agent's word is already on its way.
+#[tokio::test]
+async fn a_late_triage_leaves_a_root_alone_that_somebody_took_up() {
+    for untouched in [true, false] {
+        let store = Arc::new(MemoryStore::new());
+        store.append(ask(&ios(), Kind::Request)).await.unwrap();
+        let led = roster().with_speaker(seat("bob")).unwrap();
+        let writer = Writer::with(store.clone(), HOUR, ios(), led).await;
+        let (said, triage) = tokio::join!(
+            writer.append(word(&ios())),
+            writer.ask(|reply| CommitteeMsg::Triage {
+                root: Seq(1),
+                untouched,
+                reply,
+            }),
+        );
+        said.unwrap();
+        assert_eq!(triage.unwrap().is_none(), untouched);
+        let events = log(&store, &ios()).await;
+        assert_eq!(events[..2], ["please", "on it"]);
+        assert_eq!(events.len(), if untouched { 2 } else { 4 });
     }
 }

@@ -749,7 +749,7 @@ impl Admin {
             self.live
                 .as_ref()
                 .ok_or_else(|| HubError::Unavailable("no running kernel".into()))?
-                .triage_deterministic_root(event)
+                .triage_root(event, false)
                 .await
         })
     }

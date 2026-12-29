@@ -82,12 +82,14 @@ A committee is not archived while an agent has an open stream on it or sent a
 heartbeat within its lease. An agent that is slow keeps this protection. One
 that was killed loses it when its lease runs out.
 
-Some events are followed by more writes. A root is triaged, and an unseat closes
-the questions to that seat and releases its aliases. The call does this itself.
-If its caller goes away, the writer times out or a write fails, one server task
-does the rest, and tries again every 15 seconds while it fails. A repeat of the
-call with the same event ID does it too, before it answers. Every note has an ID
-derived from its event, so it is stored once. After a restart the logs show
+The rules triage a root in the turn of the writer that stores it. No other event
+of the committee comes between the two, and it does not matter whether the caller
+is still there. Other events are followed by writes of the call itself: an unseat
+closes the questions to that seat and releases its aliases. If the caller goes
+away, the writer times out or a write fails, also that of a triage, one server
+task does the rest, and tries again every 15 seconds while it fails. A repeat of
+the call with the same event ID does it too, before it answers. Every note has an
+ID derived from its event, so it is stored once. After a restart the logs show
 which roots have no triage and which questions went to a gone seat. An unseat
 that releases aliases is recorded in the registry until it has. See
 [follow-ups](../src/engine/hub/follow_ups.rs).

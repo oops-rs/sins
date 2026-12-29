@@ -49,7 +49,7 @@ use crate::{
     CommitteeSeatAction, CommitteeSeatChange, CommitteeSeatPolicy, CommitteeSeatPolicyChange,
     CommitteeVisibility, Event, EventId, ExternalBotSeatChange, ExternalBotSeatFold, HubError,
     Kind, Locale, Name, NewEvent, PresenceBoard, PresencePayload, SenatorName, Seq, StatusState,
-    VisibilityFold, presence_event, reassign_event,
+    TriagePayload, VisibilityFold, presence_event, reassign_event,
 };
 use ractor::{Actor, ActorProcessingErr, ActorRef, MessagingErr, RpcReplyPort, SupervisionEvent};
 use tokio::sync::{broadcast, mpsc};
@@ -168,6 +168,14 @@ pub(crate) enum SecretaryChange {
     },
 }
 
+/// What the writer did with an event.
+#[derive(Debug)]
+pub(crate) struct Stored {
+    pub appended: Appended,
+    /// It is a root, and writing its triage failed.
+    pub untriaged: bool,
+}
+
 pub(crate) enum CommitteeMsg {
     /// Check a bearer before handling a queued mutation. The original RPC
     /// ports have different reply types, some without an error variant.
@@ -181,8 +189,15 @@ pub(crate) enum CommitteeMsg {
         Option<Expected>,
         Option<Arc<crate::engine::auth::Proof>>,
         Option<Arc<crate::engine::hub::AppendReceipt>>,
-        RpcReplyPort<Result<Appended, LogError>>,
+        RpcReplyPort<Result<Stored, LogError>>,
     ),
+    /// Write what is missing of the triage of the root stored at `root`. With
+    /// `untouched`, only while nobody else has written in its thread.
+    Triage {
+        root: Seq,
+        untouched: bool,
+        reply: RpcReplyPort<Result<Option<TriagePayload>, LogError>>,
+    },
     SetChair {
         senator: SenatorName,
         by: Address,
@@ -1376,15 +1391,15 @@ impl CommitteeState {
         }
     }
 
-    /// Check and store one event from outside this writer. Nothing else is
-    /// written on the committee between the two.
+    /// Check and store one event from outside this writer, then triage it if
+    /// it is a root. Nothing else is written on the committee meanwhile.
     async fn append(
         &mut self,
         mut event: NewEvent,
         expected: Option<Expected>,
         proof: Option<Arc<crate::engine::auth::Proof>>,
         receipt: Option<Arc<AppendReceipt>>,
-    ) -> Result<Appended, LogError> {
+    ) -> Result<Stored, LogError> {
         use crate::{engine::auth, meta};
         let (proof, receipt) = (proof.as_deref(), receipt.as_deref());
         let refused = |why: &str| Err(LogError::Invalid(why.into()));
@@ -1408,7 +1423,10 @@ impl CommitteeState {
         // The checks below are for new events: what has changed since the
         // first write of this one does not matter.
         if let Some(first) = self.answer_repeat(&mut event, proof, receipt).await? {
-            return Ok(first);
+            return Ok(Stored {
+                appended: first,
+                untriaged: false,
+            });
         }
         crate::engine::rules::check_retired_keys(&event).map_err(LogError::Invalid)?;
         if let Some(senator) = event.from.as_senator()
@@ -1509,7 +1527,63 @@ impl CommitteeState {
         let by_agent = !self.seat_logged && people.as_agent(&event.from).is_some();
         let appended = self.commit_scoped(event, receipt).await?;
         self.seat_logged |= by_agent;
-        Ok(appended)
+        let untriaged = self.triage_new(&appended).await.is_err();
+        Ok(Stored {
+            appended,
+            untriaged,
+        })
+    }
+
+    /// Triage a root in the turn that stored it, so nothing comes between the
+    /// two. The caller need not be there any more, and its bearer does not
+    /// matter. The root is stored whether or not this succeeds.
+    async fn triage_new(&mut self, stored: &Appended) -> Result<(), LogError> {
+        let root = &stored.event;
+        // A room is no committee: nobody waits for a verdict there.
+        if stored.duplicate || crate::is_conference_stream(&root.committee) {
+            return Ok(());
+        }
+        let done = self.triage(root, &[]).await;
+        if let Err(error) = &done {
+            tracing::warn!(committee = %root.committee, seq = %root.seq, %error, "a root is stored without its triage");
+        }
+        done.map(drop)
+    }
+
+    /// Triage a root stored earlier. See [`CommitteeMsg::Triage`].
+    async fn triage_again(
+        &mut self,
+        root: Seq,
+        untouched: bool,
+    ) -> Result<Option<TriagePayload>, LogError> {
+        let store = self.args.store.clone();
+        let thread = store.thread(&self.args.committee, root).await?;
+        match thread.first() {
+            Some(event) if !untouched || crate::triage::is_untouched(event, &thread) => {
+                self.triage(event, &thread).await
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Write what the triage of `root` lacks. `thread` is what the log holds
+    /// of its thread. A verdict is the Speaker's word: none without one.
+    async fn triage(
+        &mut self,
+        root: &Event,
+        thread: &[Event],
+    ) -> Result<Option<TriagePayload>, LogError> {
+        let roster = self.args.seats.snapshot();
+        if roster.speaker().is_none() {
+            return Ok(None);
+        }
+        let (verdict, missing) =
+            crate::triage::rule_on_root(root, thread, &roster, self.args.locale);
+        for event in missing {
+            // Boxed: every append would carry its size otherwise.
+            Box::pin(self.commit(event)).await?;
+        }
+        Ok(verdict)
     }
 
     /// What a service sends goes to the chair its policy names, or to the
@@ -2758,6 +2832,14 @@ impl Actor for CommitteeActor {
             CommitteeMsg::Append(event, expected, proof, receipt, reply) => {
                 // Boxed: every message would carry its size otherwise.
                 let result = Box::pin(state.append(*event, expected, proof, receipt)).await;
+                reply_or_log(reply, result);
+            }
+            CommitteeMsg::Triage {
+                root,
+                untouched,
+                reply,
+            } => {
+                let result = Box::pin(state.triage_again(root, untouched)).await;
                 reply_or_log(reply, result);
             }
             CommitteeMsg::SetChair {

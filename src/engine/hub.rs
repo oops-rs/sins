@@ -48,7 +48,9 @@ use ractor::rpc::CallResult;
 use ractor::{ActorRef, MessagingErr};
 use tokio::sync::{broadcast, mpsc};
 
-use crate::engine::actors::committee::{Appoint, CommitteeMsg, HandoffState, VisibilitySeen};
+use crate::engine::actors::committee::{
+    Appoint, CommitteeMsg, HandoffState, Stored, VisibilitySeen,
+};
 use crate::engine::actors::presence::{ConnId, Listing, Presence};
 use crate::engine::actors::proxy::ProxyMsg;
 use crate::engine::actors::supervisor::{Registry, SupervisorMsg};
@@ -2645,7 +2647,7 @@ impl ServerHub {
 
     /// Internal producers deliberately deduplicate by event ID alone.
     async fn commit(&self, event: NewEvent) -> Result<Appended, HubError> {
-        self.commit_scoped(event, None).await
+        Ok(self.commit_scoped(event, None).await?.appended)
     }
 
     #[cfg(feature = "federation")]
@@ -2717,14 +2719,15 @@ impl ServerHub {
         mut receipt: AppendReceipt,
     ) -> Result<Appended, HubError> {
         receipt.atomic = true;
-        self.commit_scoped(event, Some(Arc::new(receipt))).await
+        let receipt = Some(Arc::new(receipt));
+        Ok(self.commit_scoped(event, receipt).await?.appended)
     }
 
     async fn commit_scoped(
         &self,
         event: NewEvent,
         receipt: Option<Arc<AppendReceipt>>,
-    ) -> Result<Appended, HubError> {
+    ) -> Result<Stored, HubError> {
         let committee = event.committee.clone();
         self.ask_writer(&committee, |reply| {
             CommitteeMsg::Append(
@@ -2759,57 +2762,32 @@ impl ServerHub {
             )
         })
         .await?
+        .map(|stored| stored.appended)
         .map_err(log_error)
     }
 
-    /// Evaluate and commit deterministic root triage (`RULE_OWN_AGENT`,
-    /// `RULE_REQUEST`) in-server without requiring a model or the built-in
-    /// session. Returns `Ok(None)` when `event` is not a
-    /// triage candidate or needs semantic model triage (a cross-principal
-    /// `Kind::Question`).
-    pub async fn triage_deterministic_root(
+    /// Write what is missing of the triage of a stored root, by the rules
+    /// alone (`RULE_OWN_AGENT`, `RULE_REQUEST`): no model and no built-in
+    /// session is asked. A root is triaged in the turn that stores it, so this
+    /// is for one where that failed. With `untouched`, only while nobody else
+    /// has written in its thread. `Ok(None)`: that is not so, `root` is no
+    /// candidate, or it is a question to somebody else's agent, which no rule
+    /// decides.
+    pub(super) async fn triage_root(
         &self,
-        event: &Event,
+        root: &Event,
+        untouched: bool,
     ) -> Result<Option<TriagePayload>, HubError> {
-        let roster = self.roster_now();
-        if !crate::is_triage_candidate(event, &roster) {
+        if !crate::is_triage_candidate(root, &self.roster_now()) {
             return Ok(None);
         }
-        let thread_events = self.thread(&event.committee, event.seq).await?;
-        if let Some((note, existing)) = thread_events
-            .iter()
-            .filter(|e| e.from == Address::Speaker && e.thread == Some(event.seq))
-            .find_map(|e| TriagePayload::of(e).map(|payload| (e, payload)))
-        {
-            // A retry may fill the missing owner park only while the verdict
-            // is still the last word. Never override later handling.
-            if existing.verdict == TriageVerdict::NeedsHuman
-                && thread_events
-                    .last()
-                    .is_some_and(|last| last.seq == note.seq)
-                && !thread_events
-                    .iter()
-                    .any(|e| e.kind == Kind::Status && e.thread == Some(event.seq))
-                && let Some(park) =
-                    crate::park_on_owner_event(event, &roster, &existing, None, self.locale)
-            {
-                self.commit(park).await?;
-            }
-            return Ok(Some(existing));
-        }
-        let Some(triage) = crate::deterministic_root_triage(event, &roster, self.locale) else {
-            return Ok(None);
-        };
-        let note =
-            crate::triage_note_event(&event.committee, event.seq, &triage, None, self.locale);
-        self.commit(note).await?;
-        if triage.verdict == TriageVerdict::NeedsHuman
-            && let Some(park) =
-                crate::park_on_owner_event(event, &roster, &triage, None, self.locale)
-        {
-            self.commit(park).await?;
-        }
-        Ok(Some(triage))
+        self.ask_writer(&root.committee, |reply| CommitteeMsg::Triage {
+            root: root.seq,
+            untouched,
+            reply,
+        })
+        .await?
+        .map_err(log_error)
     }
 
     /// Recover interrupted deterministic writes before serving requests.
@@ -2875,7 +2853,7 @@ impl ServerHub {
                         continue;
                     }
                 };
-                if let Err(error) = self.triage_deterministic_root(&event).await {
+                if let Err(error) = self.triage_root(&event, false).await {
                     tracing::warn!(
                         %committee,
                         %root,
@@ -3529,8 +3507,11 @@ impl ServerHub {
         }
         let receipt = APPEND_RECEIPT.try_with(Arc::clone).ok();
         let owed = (event.thread.is_none()).then(|| self.owed(&event.committee, &event.id));
-        let appended = match self.commit_scoped(event, receipt).await {
-            Ok(appended) => appended,
+        let Stored {
+            appended,
+            untriaged,
+        } = match self.commit_scoped(event, receipt).await {
+            Ok(stored) => stored,
             Err(error) => {
                 if let (HubError::Rejected(_), Some(owed)) = (&error, owed) {
                     owed.settled();
@@ -3538,6 +3519,8 @@ impl ServerHub {
                 return Err(error);
             }
         };
+        // Dropped here, it is left to the task.
+        let owed = owed.filter(|_| !untriaged);
         self.follow(&appended, owed).await?;
         Ok(appended)
     }
@@ -3568,12 +3551,15 @@ impl ServerHub {
                 self.name_session(&appended.event.committee, agent, None)
                     .await;
             }
-            // A repeat does what the first call could not.
             if let Some(owed) = owed {
+                let root = &appended.event;
                 let followed = if appended.duplicate {
-                    self.follow_root_again(&appended.event).await
+                    // A repeat does what the first call could not. It writes
+                    // no note about the child Senate: the root may have
+                    // reached it long ago.
+                    self.triage_root(root, true).await.map(drop)
                 } else {
-                    self.follow_root(&appended.event).await
+                    self.note_offline_child_hold(root).await.map(drop)
                 };
                 match followed {
                     Ok(()) => owed.settled(),

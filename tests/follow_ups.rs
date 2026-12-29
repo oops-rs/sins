@@ -567,7 +567,9 @@ async fn a_repeat_answers_after_the_triage() {
 async fn a_root_that_somebody_took_up_is_left_alone() {
     on_both(async |w| {
         w.gate.fail(2, triage);
-        let ask = request();
+        let mut ask = request();
+        // This child Senate is offline, which is noted after the triage.
+        ask.to.push("lab::open::speaker".parse()?);
         let sent = w.say(ask.clone()).await?;
         soon("two failures", async || w.gate.to_fail() == 0).await;
         let word = event(Kind::Note, "codex-worker", "helper").in_thread(sent.seq);
@@ -579,7 +581,7 @@ async fn a_root_that_somebody_took_up_is_left_alone() {
         soon("the other", async || w.triages(&other.id).await == 1).await;
         let last = w.say(request()).await?;
         assert_eq!(w.triages(&last.id).await, 1);
-        assert_eq!(w.triages(&sent.id).await, 0);
+        assert_eq!(w.replies(&sent.id).await.len(), 1);
         Ok(())
     })
     .await;

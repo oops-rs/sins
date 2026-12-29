@@ -165,7 +165,11 @@ pub fn is_untriaged_speaker_request_relay(event: &Event, roster: &Roster) -> boo
 
 /// Whether `event` is a candidate for root triage (deterministic or semantic).
 pub fn is_triage_candidate(event: &Event, roster: &Roster) -> bool {
-    needs_triage(event, &roster.people()) || is_untriaged_speaker_request_relay(event, roster)
+    // First what costs nothing: the writer asks this of every event.
+    event.thread.is_none()
+        && matches!(event.kind, Kind::Question | Kind::Request)
+        && (needs_triage(event, &roster.people())
+            || is_untriaged_speaker_request_relay(event, roster))
 }
 
 /// Whether `event` is an agent's `request` posted inside an existing
@@ -297,7 +301,7 @@ pub fn triage_note_event(
 }
 
 /// The ID of [`park_on_owner_event`]'s status for a root.
-pub(crate) fn owner_park_id(committee: &crate::CommitteeId, root: crate::Seq) -> crate::EventId {
+fn owner_park_id(committee: &crate::CommitteeId, root: crate::Seq) -> crate::EventId {
     derived_event_id(&["needs-human", committee.as_str(), &root.to_string()])
 }
 
@@ -360,6 +364,55 @@ pub fn park_on_owner_event(
         event = event.with_meta(meta::ACTED_BY, json!(actor.as_str()));
     }
     Some(event)
+}
+
+/// What a rule says of `root`, and what of that is still to be written.
+/// `thread` is what the log holds of its thread.
+#[cfg(feature = "memory")]
+pub(crate) fn rule_on_root(
+    root: &Event,
+    thread: &[Event],
+    roster: &Roster,
+    locale: Locale,
+) -> (Option<TriagePayload>, Vec<NewEvent>) {
+    let mut missing = Vec::new();
+    if !is_triage_candidate(root, roster) {
+        return (None, missing);
+    }
+    let replies = || thread.iter().filter(|e| e.thread == Some(root.seq));
+    let written = replies()
+        .filter(|e| e.from == Address::Speaker)
+        .find_map(|e| Some((e.seq, TriagePayload::of(e)?)));
+    let (verdict, may_park) = match written {
+        // The wait for the owner may be added only while the verdict is the
+        // last word. Never override later handling.
+        Some((seq, verdict)) => {
+            let last = thread.last().is_some_and(|last| last.seq == seq);
+            let settled = replies().any(|e| e.kind == Kind::Status);
+            (verdict, last && !settled)
+        }
+        None => {
+            let Some(verdict) = deterministic_root_triage(root, roster, locale) else {
+                return (None, missing);
+            };
+            let (committee, seq) = (&root.committee, root.seq);
+            missing.push(triage_note_event(committee, seq, &verdict, None, locale));
+            (verdict, true)
+        }
+    };
+    if may_park && verdict.verdict == TriageVerdict::NeedsHuman {
+        missing.extend(park_on_owner_event(root, roster, &verdict, None, locale));
+    }
+    (Some(verdict), missing)
+}
+
+/// Whether the thread of `root` holds nothing but the root and its triage.
+#[cfg(feature = "memory")]
+pub(crate) fn is_untouched(root: &Event, thread: &[Event]) -> bool {
+    let park = owner_park_id(&root.committee, root.seq);
+    thread
+        .iter()
+        .all(|e| e.seq == root.seq || TriagePayload::of(e).is_some() || e.id == park)
 }
 
 #[cfg(test)]
@@ -526,6 +579,37 @@ mod tests {
             let judged = deterministic_root_triage(&root, &roster, Locale::En).unwrap();
             assert_eq!(judged.verdict, TriageVerdict::NeedsHuman);
         }
+    }
+
+    /// The verdict is stored, and the wait for the owner is not.
+    #[cfg(feature = "memory")]
+    #[test]
+    fn a_wait_is_added_only_while_the_verdict_is_the_last_word() {
+        let roster = test_roster();
+        let by = |who: &str, kind| {
+            NewEvent::new(committee(), kind, Address::Senator(seat(who)), "ship it")
+        };
+        let to = Address::Senator(seat("claude"));
+        let root = by("codex", Kind::Request)
+            .to(to)
+            .into_event(Seq(1), Utc::now());
+        let ruled = deterministic_root_triage(&root, &roster, Locale::En).unwrap();
+        let verdict = || triage_note_event(&committee(), root.seq, &ruled, None, Locale::En);
+        let word = |kind| by("claude", kind).in_thread(root.seq);
+        let missing = |replies: Vec<NewEvent>| {
+            let replies = (2..).zip(replies);
+            let replies = replies.map(|(seq, reply)| reply.into_event(Seq(seq), Utc::now()));
+            let thread: Vec<Event> = std::iter::once(root.clone()).chain(replies).collect();
+            let (_, missing) = rule_on_root(&root, &thread, &roster, Locale::En);
+            missing.into_iter().map(|e| e.kind).collect::<Vec<_>>()
+        };
+        assert_eq!(missing(vec![]), [Kind::Note, Kind::Status]);
+        assert_eq!(missing(vec![verdict()]), [Kind::Status]);
+        assert_eq!(missing(vec![verdict(), word(Kind::Note)]), []);
+        // Somebody spoke before the verdict, or had begun by then.
+        let before = |kind| missing(vec![word(kind), verdict()]);
+        assert_eq!(before(Kind::Note), [Kind::Status]);
+        assert_eq!(before(Kind::Status), []);
     }
 
     #[test]
