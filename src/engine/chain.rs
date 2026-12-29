@@ -185,6 +185,12 @@ impl<'a> Chain<'a> {
         self.chair.is_some()
     }
 
+    /// Whether the Speaker may read the committee, so that something from there can
+    /// be for the desk.
+    pub(crate) fn has_desk(&self) -> bool {
+        self.desk
+    }
+
     /// The office that has yet to put a proposal forward, by its latest `revision`:
     /// the one it was put to. `None`: it is for a person to decide. What a former
     /// Speaker asked of a person is for the Speaker of now, who may ask again.

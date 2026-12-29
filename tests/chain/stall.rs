@@ -1,8 +1,13 @@
 //! Who learns that somebody did not act: the one right above them.
 use chrono::{DateTime, Duration, Utc};
 use sins::{
-    PendingReason, attention,
-    engine::{WatchdogConfig, procedure::ReplaceSecretaries},
+    PendingReason,
+    api::SetCommitteeVisibility,
+    attention,
+    engine::{
+        WatchdogConfig,
+        procedure::{ReplaceSecretaries, SetVisibility},
+    },
     task::{WatchdogPayload, WatchdogPhase},
 };
 
@@ -374,6 +379,38 @@ async fn a_person_is_told_once_that_the_speaker_is_away() {
         w.join("ios", "claude").await?;
         w.leaves("claude").await?;
         assert_eq!(w.watch(day).await?, [], "without the chain");
+        Ok(())
+    })
+    .await;
+}
+
+/// Whoever runs the Speaker learns nothing of a committee that they may not read.
+#[tokio::test]
+async fn what_waits_on_a_private_committee_is_told_to_nobody_else() {
+    on_both(async |log| {
+        let w = World::commanded(log.clone(), "claude", None).await?;
+        let hide = SetCommitteeVisibility {
+            private: true,
+            members: None,
+            id: EventId::new(),
+        };
+        w.call("bob", SetVisibility(at("vault"), hide)).await?;
+        w.join("vault", "bobs").await?;
+        for to in [Address::Speaker, Address::Chair] {
+            let ask = event("vault", Kind::Question, "bob", "A or B?").to(to);
+            w.send(ask).await?;
+        }
+        w.unseat("vault", "bobs").await?;
+        w.leaves("claude").await?;
+        let day = Duration::days(1);
+        assert_eq!(w.watch(day).await?, []);
+        w.put("senator::lead", Kind::Question, "speaker").await?;
+        let notes = w.watch(day).await?;
+        assert_eq!(
+            (notes.len(), &notes[0].to[..]),
+            (1, &[senator("alice")][..])
+        );
+        assert!(!notes[0].body.contains("vault"), "{}", notes[0].body);
         Ok(())
     })
     .await;

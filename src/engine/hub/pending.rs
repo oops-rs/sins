@@ -5,7 +5,7 @@
 //! [`Asks`], the proposals and the handoffs) and from what only the server knows:
 //! who is connected, whether a child Senate is offline and whether the command chain
 //! is on. While it is on, what waits for a chair that cannot decide is for the
-//! Speaker.
+//! Speaker, unless the Speaker may not read the committee.
 
 use chrono::{DateTime, Utc};
 
@@ -36,6 +36,14 @@ struct Wanted<'a> {
     inside: Option<DateTime<Utc>>,
     /// Also what a person has not answered after this.
     news: Option<Seq>,
+}
+
+/// While the command chain is on: whether a chair is appointed that can decide, and
+/// whether the Speaker may read the committee.
+#[derive(Clone, Copy)]
+struct Offices {
+    chair: bool,
+    desk: bool,
 }
 
 /// One thing that waits, and what the docket of an office has of it.
@@ -198,7 +206,8 @@ impl ServerHub {
     }
 
     /// What waits for the chair or the Speaker and was put to them since the command
-    /// chain is on. Nothing while it is off.
+    /// chain is on. Nothing while it is off, nor for a Speaker that may not read the
+    /// committee.
     pub(crate) async fn put_to_offices(
         &self,
         committee: &CommitteeId,
@@ -210,10 +219,16 @@ impl ServerHub {
             inside: Some(since),
             ..Default::default()
         };
+        let has_desk = self.with_chain(committee, |chain| chain.has_desk());
+        let has_desk = has_desk.await?;
         let rows = self.rows(committee, wanted).await?.into_iter();
         let mut items: Vec<_> = rows.map(|row| row.pending).collect();
         items.retain(|p| {
-            let is_office = matches!(p.on, Address::Chair | Address::Speaker);
+            let is_office = match p.on {
+                Address::Chair => true,
+                Address::Speaker => has_desk == Some(true),
+                _ => false,
+            };
             is_office && p.reason.waits() && p.since >= since
         });
         items.sort_by_key(|p| p.seq);
@@ -443,17 +458,23 @@ impl ServerHub {
         committee: &CommitteeId,
         wanted: Wanted<'_>,
     ) -> Result<Vec<Row>, HubError> {
-        // While the command chain is on: whether a chair is appointed to decide.
-        let decides = self.with_chain(committee, |chain| chain.has_chair());
-        let decides = decides.await?;
-        let is_chain = decides.is_some();
+        let chain = self.with_chain(committee, |chain| Offices {
+            chair: chain.has_chair(),
+            desk: chain.has_desk(),
+        });
+        let chain = chain.await?;
+        // Whether what no chair can deal with is for the Speaker.
+        let passes = chain.is_some_and(|offices| offices.desk);
         // Without the chain no docket shows these two.
-        let is_all = wanted.office.is_none() || is_chain;
+        let is_all = wanted.office.is_none() || chain.is_some();
         let (mut handed, mut proposed) = (Vec::new(), Vec::new());
         if is_all {
             proposed = self.waiting_proposals(committee).await?;
             if self.seats.appointed_authority() {
                 handed = self.waiting_handoffs(committee).await?;
+                for (_, is_stuck) in &mut handed {
+                    *is_stuck &= passes;
+                }
             }
         }
         let (mut rows, unanswered) = self
@@ -472,14 +493,14 @@ impl ServerHub {
                 (task_rows(board, &handed, wanted.news), unanswered)
             })
             .await?;
-        if decides == Some(false) {
+        if passes && chain.is_some_and(|offices| !offices.chair) {
             let pass = |row: Row| match row.pending.on {
                 Address::Chair => row.passed_to(Address::Speaker),
                 _ => row,
             };
             rows = rows.into_iter().map(pass).collect();
         }
-        for row in self.asked(committee, wanted.inside, is_chain).await? {
+        for row in self.asked(committee, wanted.inside, passes).await? {
             let p = &row.pending;
             // Somebody decides on the proposal that it is.
             let known = |q: &Row| (q.pending.root, &q.pending.on) == (p.root, &p.on);
@@ -497,7 +518,7 @@ impl ServerHub {
         }
         rows.extend(proposed);
         rows.extend(
-            self.covers(committee, wanted.office, decides, unanswered)
+            self.covers(committee, wanted.office, chain, unanswered)
                 .await?,
         );
         Ok(rows)
@@ -574,12 +595,13 @@ impl ServerHub {
         people.find(is_person).map(Address::senior)
     }
 
-    /// What was put to an office or a person.
+    /// What was put to an office or a person. What a chair cannot answer `passes` to
+    /// the Speaker.
     async fn asked(
         &self,
         committee: &CommitteeId,
         inside: Option<DateTime<Utc>>,
-        is_chain: bool,
+        passes: bool,
     ) -> Result<Vec<Row>, HubError> {
         let roster = self.seats.snapshot();
         let office = roster.office();
@@ -597,7 +619,7 @@ impl ServerHub {
             let answers = chair.is_some_and(|chair| {
                 !roster.is_human_person(chair) || roster.is_person_address(from)
             });
-            if is_chain && !answers {
+            if passes && !answers {
                 rows.push(row.passed_to(Address::Speaker));
                 continue;
             }
@@ -628,13 +650,13 @@ impl ServerHub {
 
     /// Who covers for agents that were asked and are away. The first is a secretary of
     /// theirs that is present, else it is the desk and the chair, each unless it was
-    /// asked itself. While the command chain is on (`decides`), only one of them is:
-    /// the chair if it is there, else the Speaker.
+    /// asked itself. While the command chain is on, only one of them is: the chair
+    /// that is appointed, if it is there, else a Speaker that may read the committee.
     async fn covers(
         &self,
         committee: &CommitteeId,
         office: Option<&Address>,
-        decides: Option<bool>,
+        chain: Option<Offices>,
         unanswered: Vec<(Pending, Vec<SenatorName>)>,
     ) -> Result<Vec<Row>, HubError> {
         let is_away = |agent: &SenatorName| !self.presence.is_connected(committee, agent);
@@ -643,11 +665,13 @@ impl ServerHub {
         // of the office is its own question, delivered when its session opens.
         let holder = self.desk_seat().and_then(|seat| seat.senator().cloned());
         let mut offices = vec![(Address::Chair, chair), (Address::Speaker, holder)];
-        match decides {
-            None => offices.retain(|(one, _)| office.is_none_or(|office| office == one)),
-            Some(decides) if decides && !offices[0].1.as_ref().is_none_or(is_away) => {}
-            Some(_) => drop(offices.remove(0)),
-        }
+        offices.retain(|(one, holder)| match chain {
+            None => office.is_none_or(|office| office == one),
+            Some(can) if *one == Address::Chair => {
+                can.chair && holder.as_ref().is_some_and(|chair| !is_away(chair))
+            }
+            Some(can) => can.desk,
+        });
         let roster = self.seats.snapshot();
         let mut rows = Vec::<Row>::new();
         for (question, asked) in unanswered {
@@ -676,7 +700,7 @@ impl ServerHub {
                 if !rows.iter().any(|row| row.pending == pending) {
                     rows.push(Row::item(pending, &event));
                 }
-                if decides.is_some() {
+                if chain.is_some() {
                     break;
                 }
             }

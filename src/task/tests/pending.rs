@@ -83,6 +83,9 @@ fn a_thread_that_went_to_somebody_else_waits_for_them() {
     let word = log.push(word.in_thread(root).to(addr("senator::alice")));
     let both = [row("carol", Answer, goes_on), row("alice", News, word)];
     assert_eq!(listed(&log, Some(Seq::ZERO)), both);
+    // She gives it away.
+    let since = log.push(assigned(root, "bob"));
+    assert_eq!(listed(&log, None), [row("bob", Answer, since)]);
     log.push(says(root, "carol", StatusState::Archived, |_| {}));
     assert_eq!(listed(&log, Some(Seq::ZERO)), []);
 }

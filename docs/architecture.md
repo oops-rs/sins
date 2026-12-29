@@ -458,7 +458,8 @@ this list, whoever holds it.
   thread.
 - `instead_of` says in whose place somebody is asked. When every agent that a
   question asks is away, that is for whoever covers for them. When no chair can
-  decide what was put to the chair while the switch is on, it is for the Speaker.
+  decide what was put to the chair while the switch is on, it is for the Speaker,
+  unless the Speaker may not read the committee.
 - A proposal waits for the office that has yet to put it forward, and at last for a
   person. Without the switch that is a person from the start.
 

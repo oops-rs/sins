@@ -83,15 +83,13 @@ async fn left_by_chair(
             continue;
         }
         let body = chair_body(hub.locale(), &p.title, &chair, phase, age_secs);
+        // The writer stores a note of the same ID once.
         let note = note(
             committee,
             &format!("{}:chair:{window}", p.root),
             since,
             body,
         );
-        if hub.get_by_id(committee, &note.id).await?.is_some() {
-            continue;
-        }
         let payload = WatchdogPayload {
             root: p.root,
             recipient: Address::Chair.to_string(),

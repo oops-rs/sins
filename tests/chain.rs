@@ -244,16 +244,26 @@ impl World {
 
     /// Take away the seat of `agent`, and with it any office.
     async fn unseat(&self, committee: &str, agent: &str) -> Reply<()> {
+        self.set_seat(committee, agent, CommitteeSeatAction::Unseat)
+            .await
+    }
+
+    async fn set_seat(
+        &self,
+        committee: &str,
+        agent: &str,
+        action: CommitteeSeatAction,
+    ) -> Reply<()> {
         let change = SetCommitteeSeat {
             id: EventId::new(),
             senator: seat(agent),
-            action: CommitteeSeatAction::Unseat,
+            action,
             acted_by: None,
             duty: None,
             keep_alias: false,
         };
-        let unseat = SetSeat(at(committee), change);
-        self.call("alice", unseat).await.map(drop)
+        let set = SetSeat(at(committee), change);
+        self.call(&runs(&senator(agent)), set).await.map(drop)
     }
 
     async fn docket(&self, committee: &str, role: DocketRole) -> Reply<Vec<DocketItem>> {

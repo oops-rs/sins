@@ -3,10 +3,12 @@
 use sins::{
     Awaiting, DocketPage, Pending,
     PendingReason::{self, Acceptance, Answer, Decision, Handoff, News},
-    api::{PendingQuery, SetAlias, StreamQuery},
+    api::{PendingQuery, SetAlias, SetCommitteeVisibility, StreamQuery},
     engine::{
         host::ops::secretary_work::work,
-        procedure::{AcceptHandoff, AssignAlias, ReadPending, ReplaceSecretaries, Subscribe},
+        procedure::{
+            AcceptHandoff, AssignAlias, ReadPending, ReplaceSecretaries, SetVisibility, Subscribe,
+        },
     },
     secretary_work::{
         IntelligentTaskKind, SecretaryWorkOp, SecretaryWorkReply, SecretaryWorkRequest,
@@ -262,6 +264,20 @@ async fn news_is_told_from_what_waits() {
         assert_eq!(news(Some("alice"), Seq::ZERO).await?, [answer]);
         assert_eq!(news(None, word.seq).await?, [desk]);
         assert_eq!(news(None, note.seq).await?, []);
+        // A request that waits for the chair has news too.
+        let handed = w
+            .put("senator::worker", Kind::Request, "senator::other")
+            .await?;
+        w.send(by(alice, Kind::Note).in_thread(handed.seq)).await?;
+        let word = by("senator::worker", Kind::Note).in_thread(handed.seq);
+        let word = w.send(word.to(senator("alice"))).await?;
+        let expected = [
+            (handed.seq, "chair".to_owned(), Handoff),
+            (word.seq, alice.to_owned(), News),
+        ];
+        assert_eq!(news(None, note.seq).await?, expected);
+        let refused = by("senator::lead", Kind::Answer).in_thread(handed.seq);
+        w.send(refused).await?;
         // The office has it on its docket until it says something.
         assert!(w.is_on_docket(DocketRole::Speaker, &note).await?);
 
@@ -528,7 +544,9 @@ async fn a_proposal_waits_for_one_level_after_the_other() {
         }
         assert_eq!(w.waiting(None).await?, []);
         // Until somebody puts it forward again.
-        w.send(revised(&root, "claude")).await?;
+        let again = office("ios", Kind::Note, "please").in_thread(root.seq);
+        let form = proposes("claude").meta.remove(meta::PROPOSAL).unwrap();
+        w.send(again.with_meta(meta::PROPOSAL, form)).await?;
         assert_eq!(on().await?, ["senator::alice"]);
         // Another Speaker has yet to say whether it asks her.
         let w = w.restart("other").await?;
@@ -768,6 +786,58 @@ async fn only_what_was_put_to_the_speaker_is_there_to_route() {
         let more = by(lead, Kind::Question).in_thread(own.seq);
         w.send(more.to(Address::Speaker)).await?;
         assert_eq!(to_route().await?, [Some(own.seq)]);
+        Ok(())
+    })
+    .await;
+}
+
+/// Nothing from a committee that the Speaker may not read is for its desk.
+#[tokio::test]
+async fn a_private_committee_keeps_to_itself() {
+    on_both(async |log| {
+        let w = World::commanded(log, "claude", None).await?;
+        let hide = async |members: &[&str]| -> Reply<()> {
+            let members = members.iter().map(|who| name(who)).collect();
+            let change = SetCommitteeVisibility {
+                private: true,
+                members: Some(members),
+                id: EventId::new(),
+            };
+            let set = SetVisibility(at("vault"), change);
+            w.call("bob", set).await.map(drop)
+        };
+        let list = async || -> Reply<Vec<Row>> {
+            let read = ReadPending(at("vault"), PendingQuery::default());
+            Ok(rows(&w.call("bob", read).await?.items))
+        };
+        // While Alice is a member, her agent may read it.
+        hide(&["alice"]).await?;
+        for agent in ["bobs", "worker"] {
+            w.join("vault", agent).await?;
+        }
+        w.appoint("vault", "bobs").await?;
+        let work = event("vault", Kind::Request, "worker", "build it");
+        let handed = w.send(work.to(Address::Chair)).await?;
+        assert_eq!(list().await?, [row(&handed, "chair", Handoff)]);
+        w.unseat("vault", "bobs").await?;
+        w.unseat("vault", "worker").await?;
+        let instead = stands_in(&handed, "speaker", Handoff, &["chair"]);
+        assert_eq!(list().await?, [instead]);
+        hide(&[]).await?;
+        let mut own = vec![row(&handed, "chair", Handoff)];
+        assert_eq!(list().await?, own);
+
+        w.set_seat("vault", "bobs", CommitteeSeatAction::Join)
+            .await?;
+        for to in [Address::Chair, senator("bobs")] {
+            let ask = event("vault", Kind::Question, "bob", "A or B?");
+            let asked = w.send(ask.to(to.clone())).await?;
+            own.push(row(&asked, &to.to_string(), Answer));
+        }
+        assert_eq!(list().await?, own);
+        // Neither when nobody chairs.
+        w.unseat("vault", "bobs").await?;
+        assert_eq!(list().await?[..2], own[..2]);
         Ok(())
     })
     .await;
