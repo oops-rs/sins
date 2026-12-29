@@ -38,7 +38,7 @@ const RETIRED: [&str; 12] = [
 ];
 
 /// No client.
-const SERVER: [&str; 28] = [
+const SERVER: [&str; 29] = [
     meta::ACTION_DISPATCH,
     meta::AGENDA,
     meta::CHAIR_DISCUSSION,
@@ -49,6 +49,7 @@ const SERVER: [&str; 28] = [
     meta::EXECUTION_REFUSED,
     meta::HANDOFF,
     meta::HANDOFF_ACCEPTED,
+    meta::IN_PERSON,
     meta::JOINT,
     meta::JOINT_AUTHORIZER,
     meta::JOINT_RECIPIENT,

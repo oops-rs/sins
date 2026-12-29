@@ -260,6 +260,11 @@ pub async fn put_child(
             Address::senator(&existing.speaker)
         )));
     }
+    // By the command chain a person decides which machines take part. One that
+    // does already registers itself whenever it starts.
+    if state.hub.child(&name).is_none() {
+        state.decides(&person)?;
+    }
     let child = ChildSenate::new(name, x.clone());
     Ok(state.hub.register_child(child).await?)
 }

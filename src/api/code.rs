@@ -6,6 +6,10 @@ pub const CONFLICT: &str = "conflict";
 /// What the request was decided on changed before it arrived, so nothing was
 /// written. Show the present state and ask again; a retry gets the same answer.
 pub const STATE_CHANGED: &str = "state_changed";
+/// The person has to decide this themselves, and a token does not show that they
+/// do. Nothing was written. A host that confirms it with them says so
+/// ([`InPerson`](crate::InPerson)) and sends it again.
+pub const IN_PERSON: &str = "in_person";
 pub const CURSOR_AHEAD: &str = "cursor_ahead";
 /// `senator::*` and several agents could get it;
 /// [`ApiError::candidates`](super::ApiError::candidates) lists them.

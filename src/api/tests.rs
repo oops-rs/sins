@@ -110,6 +110,7 @@ fn me_names_the_senate_and_the_persons_agents() {
         seat_duty_policy: crate::SeatDutyPolicy::Off,
         appointed_authority: false,
         command_chain: false,
+        in_person_actions: Default::default(),
     };
     let value = serde_json::to_value(&me).unwrap();
     assert!(

@@ -100,8 +100,9 @@ pub async fn put_agenda(
         .require_committee_access(&person, &committee, caller.as_ref())
         .await?;
     require_person(&state, &person)?;
+    let how = state.decides(&person)?;
     Ok(state
         .hub
-        .write_agenda(&person.0, &committee, &name, request)
+        .write_agenda(&person.0, how, &committee, &name, request)
         .await?)
 }

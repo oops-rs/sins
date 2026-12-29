@@ -15,8 +15,9 @@
 //! whoever follows [`Seats::office_changes`] (every open stream, which
 //! passes it on).
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 
 use crate::{Name, Office, Principal, Roster, RosterConfig, RosterError, SenatorName};
 use tokio::sync::watch;
@@ -34,6 +35,8 @@ pub(crate) struct Seats {
     /// Whether requests and questions go up one level at a time. It rests on
     /// appointed chairs, so it counts only while the switch above is on.
     command_chain: AtomicBool,
+    /// The actions that a person approves in person only.
+    in_person_actions: RwLock<BTreeSet<Name>>,
     /// The Speaker's office of `roster` as it is now.
     office: watch::Sender<Option<Office>>,
 }
@@ -46,6 +49,7 @@ impl Seats {
             authority_gate: Default::default(),
             appointed_authority: Default::default(),
             command_chain: Default::default(),
+            in_person_actions: Default::default(),
         }
     }
 
@@ -64,6 +68,16 @@ impl Seats {
 
     pub(crate) fn set_command_chain(&self, on: bool) {
         self.command_chain.store(on, Ordering::Release);
+    }
+
+    pub(crate) fn in_person_actions(&self) -> RwLockReadGuard<'_, BTreeSet<Name>> {
+        let listed = self.in_person_actions.read();
+        listed.unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn set_in_person_actions(&self, actions: BTreeSet<Name>) {
+        let listed = self.in_person_actions.write();
+        *listed.unwrap_or_else(PoisonError::into_inner) = actions;
     }
 
     /// The Speaker's office, and every later change of it.

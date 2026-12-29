@@ -2,8 +2,8 @@
 
 use crate::api::{AppendResponse, Resolved, ThreadOperation};
 use crate::{
-    Address, Appended, CommitteeId, Event, EventId, ExecutionAuthMode, ExecutionAuthPayload, Kind,
-    Locator, NewEvent, Origin, Roster, Seq, StatusPayload, StatusState, meta,
+    Address, Appended, CommitteeId, Event, EventId, ExecutionAuthMode, ExecutionAuthPayload,
+    InPerson, Kind, Locator, NewEvent, Origin, Roster, Seq, StatusPayload, StatusState, meta,
 };
 
 use super::append::{asked_it, is_current_chair};
@@ -56,7 +56,18 @@ pub(crate) async fn execute(
         .await?;
     state.act_as(person, actor).await?;
     let receipt = AppendReceipt::new(&person.0, &command)?;
-    let done = if let Some(stored) = receipt.first(&state.hub).await? {
+    let mut first = receipt.first(&state.hub).await?;
+    if let ThreadOperation::Authorize { refuse } = operation
+        && first.is_none()
+        && receipt.was_judged(&state.hub).await?
+    {
+        // A request has one decision, which has an ID of its own.
+        let root = thread_root(state, &command.committee, seq).await?;
+        let history = state.hub.thread(&root.committee, root.seq).await?;
+        let made = decision(&history).filter(|made| matches_decision(made, &root, refuse));
+        first = made.cloned();
+    }
+    let done = if let Some(stored) = first {
         // Boxed: every operation would carry its size otherwise.
         let again = Box::pin(repeat(state, person, &command, &operation, seq, stored));
         receipt.scope(again).await?
@@ -130,7 +141,7 @@ async fn apply(
             .is_some_and(|p| p.kind.is_person());
     let auth = operation
         .requires_execution_authority()
-        .then(|| execution_authority(person, human))
+        .then(|| execution_authority(state, person, human))
         .transpose();
     let root = thread_root(state, &command.committee, seq).await?;
     if auth.is_err()
@@ -347,18 +358,26 @@ async fn check_self_request_decision(
 }
 
 /// Only a person, in person, authorizes execution.
-fn execution_authority(person: &Person, human: bool) -> Result<ExecutionAuthPayload, ApiFailure> {
+/// The authorization of `person`, and how the host knows that they give it
+/// themselves.
+fn execution_authority(
+    state: &Context,
+    person: &Person,
+    human: bool,
+) -> Result<(ExecutionAuthPayload, Option<InPerson>), ApiFailure> {
     if !human {
         return Err(ApiFailure::forbidden(
             "execution authority requires a person",
         ));
     }
-    Ok(ExecutionAuthPayload {
+    let how = state.decides(person)?;
+    let auth = ExecutionAuthPayload {
         authorized_by: person.0.clone(),
         mode: ExecutionAuthMode::Direct,
         note: None,
         target_event_id: None,
-    })
+    };
+    Ok((auth, how))
 }
 
 async fn resolve_forward(
@@ -448,7 +467,7 @@ async fn forward(
     id: EventId,
     from: Address,
     (committee, to): (CommitteeId, Address),
-    auth: Option<ExecutionAuthPayload>,
+    auth: Option<(ExecutionAuthPayload, Option<InPerson>)>,
     note: Option<String>,
 ) -> Result<Appended, ApiFailure> {
     if auth.is_some() && to.as_senator().is_none() {
@@ -487,12 +506,14 @@ async fn forward(
         .to(to.clone())
         .with_meta(meta::ORIGIN, origin.value())
         .with_meta(meta::THREAD_FORWARD, serde_json::Value::Bool(true));
-    let auth = auth.map(|mut auth| {
+    let auth = auth.map(|(mut auth, how)| {
         auth.note = note.map(str::to_owned);
-        auth
+        (auth, how)
     });
-    if let Some(auth) = &auth {
-        event = event.with_meta(meta::EXECUTION_AUTH, auth.value());
+    if let Some((auth, how)) = &auth {
+        event = event
+            .with_meta(meta::EXECUTION_AUTH, auth.value())
+            .decided(*how);
     }
     let receipt_id = forward_receipt_id(root, &event.id);
     // Older forwards used the command ID only at the destination. If the
@@ -524,7 +545,7 @@ async fn forward(
         || stored.body != expected.body
         || Origin::of(stored).as_ref() != Some(&origin)
         || stored.meta.get(meta::THREAD_FORWARD) != Some(&serde_json::Value::Bool(true))
-        || ExecutionAuthPayload::of(stored) != auth
+        || ExecutionAuthPayload::of(stored) != auth.map(|(auth, _)| auth)
     {
         return Err(ApiFailure::conflict(
             "forward id already names a different event",
@@ -586,7 +607,7 @@ async fn decide_execution(
     roster: &Roster,
     root: &Event,
     from: Address,
-    mut auth: ExecutionAuthPayload,
+    (mut auth, how): (ExecutionAuthPayload, Option<InPerson>),
     refuse: bool,
 ) -> Result<Appended, ApiFailure> {
     let pending = root.kind == Kind::Request
@@ -638,7 +659,8 @@ async fn decide_execution(
     )
     .with_id(prior.map_or(id, |p| p.id.clone()))
     .in_thread(root.seq)
-    .with_to(root.to.clone());
+    .with_to(root.to.clone())
+    .decided(how);
     if refuse {
         event = event.with_meta(meta::EXECUTION_REFUSED, serde_json::json!(root.id));
     } else {

@@ -230,6 +230,12 @@ impl Event {
         .flatten()
     }
 
+    /// How the host knew that the person in whose name this is decided on it
+    /// themselves ([`meta::IN_PERSON`]). `None`: a token vouched for them.
+    pub fn in_person(&self) -> Option<InPerson> {
+        InPerson::deserialize(self.meta.get(meta::IN_PERSON)?).ok()
+    }
+
     /// True when `addr` is named in `to`. `committee` is a broadcast for
     /// catch-up, not a push to every session, so it does not count here.
     pub fn is_directed_to(&self, addr: &Address) -> bool {
@@ -516,6 +522,19 @@ pub enum ExecutionAuthMode {
     /// nothing.
     #[serde(untagged)]
     Unknown(Value),
+}
+
+/// `meta["in_person"]`: how the host knows that the person in whose name an
+/// event is decided on it themselves, and no session of theirs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum InPerson {
+    /// It checked that they were present, for example by their fingerprint.
+    Verified,
+    /// It did not check their presence, for example because the machine's owner
+    /// turned that off. The request still came from their own app or terminal.
+    Unverified,
 }
 
 /// `meta["redirected"]` on an event that the command chain put to somebody else
@@ -821,6 +840,26 @@ impl NewEvent {
     pub fn with_meta(mut self, key: impl Into<String>, value: Value) -> Self {
         self.meta.insert(key.into(), value);
         self
+    }
+
+    /// Take what `stored`, of which this is a repeat, has under `keys`.
+    #[cfg(feature = "memory")]
+    pub(crate) fn keep(&mut self, stored: &Event, keys: &[&str]) {
+        for key in keys {
+            match stored.meta.get(*key) {
+                Some(value) => self.meta.insert((*key).into(), value.clone()),
+                None => self.meta.remove(*key),
+            };
+        }
+    }
+
+    /// Note how the host knows that this is the person's own decision.
+    #[cfg(feature = "memory")]
+    pub(crate) fn decided(self, how: Option<InPerson>) -> Self {
+        match how {
+            Some(how) => self.with_meta(meta::IN_PERSON, serde_json::json!(how)),
+            None => self,
+        }
     }
 
     pub fn with_binding(self, binding: &BindingPayload) -> Self {

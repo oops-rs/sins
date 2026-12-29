@@ -148,6 +148,7 @@ pub(in crate::engine) async fn append_inner(
         return Err(outside_policy(person));
     }
     check_keys(&event, sender, person.machine_local()).map_err(ApiFailure::forbidden)?;
+    let how = check_in_person(state, person, &event)?;
     routing::check_children_addressed(state, &event).await?;
     // A secretary answers on its principal's behalf: `from` itself (which
     // the caller may act as), `on_behalf_of` a senator it is registered as
@@ -190,6 +191,7 @@ pub(in crate::engine) async fn append_inner(
     if let Some(inherited) = inherited {
         event = inherited;
     }
+    event = event.decided(how);
     #[cfg(feature = "rpc")]
     if let Some((key, value)) = exchange {
         if service_dispatch.is_none() {
@@ -228,6 +230,21 @@ pub(in crate::engine) async fn append_inner(
         }
     }
     Ok(answered(appended))
+}
+
+/// How the host knows that `event`, if it is in the name of `person`, is their
+/// own. What the Speaker's office says they chose at its desk has to be, while
+/// the command chain is on.
+fn check_in_person(
+    state: &Context,
+    person: &Person,
+    event: &NewEvent,
+) -> Result<Option<crate::InPerson>, ApiFailure> {
+    if event.meta.contains_key(meta::DESK_PERSON) {
+        return state.decides(person);
+    }
+    let theirs = (event.from.as_senator()).is_some_and(|from| from.name() == &person.0);
+    Ok(state.in_person(person).filter(|_| theirs))
 }
 
 fn answered(appended: Appended) -> AppendResponse {
@@ -365,7 +382,8 @@ fn service_request(
 /// [`MAX_PROPOSAL_BODY_BYTES`](crate::MAX_PROPOSAL_BODY_BYTES)). In a
 /// thread it revises the proposal at the thread's root: only while that is
 /// open (409 once resolved), and only by its opener, the committee's chair,
-/// or a person writing as themselves. The committee's writer checks the
+/// or a person writing as themselves; while the command chain is on also by the
+/// Speaker, who puts it to a person. The committee's writer checks the
 /// thread again as it commits.
 async fn check_proposal(
     state: &Context,
@@ -423,7 +441,11 @@ async fn check_proposal(
             .is_some_and(|p| p.kind.is_person());
     let chair = state.hub.chair(&event.committee).await?.chair;
     let as_chair = chair.is_some_and(|c| event.from.as_senator() == Some(&c));
-    if event.from != proposal.author && !as_chair && !as_person {
+    // By the command chain it is the Speaker that puts it to a person.
+    let as_speaker = state.hub.command_chain()
+        && (event.from == Address::Speaker
+            || crate::engine::authority::speaker(&roster, &event.from).is_some());
+    if event.from != proposal.author && !as_chair && !as_person && !as_speaker {
         return Err(ApiFailure::forbidden(format!(
             "proposal #{root} is revised by its opener, the chair, or a person"
         )));
@@ -797,6 +819,16 @@ async fn check_action_receipt(
         return Err(ApiFailure::forbidden(format!(
             "meta.{}: an action receipt is the dispatch's own seat's, written as itself in the dispatch's thread, naming exactly its id and action",
             meta::ACTION_RECEIPT
+        )));
+    }
+    let dispatch = crate::ActionDispatchPayload::of(&root);
+    if receipt.phase == crate::ActionReceiptPhase::Started
+        && root.in_person().is_none()
+        && let Some(action) = dispatch.map(|dispatch| dispatch.spec.action)
+        && state.hub.needs_in_person(&action)
+    {
+        return Err(ApiFailure::forbidden(format!(
+            "{action} counts here only if a person approved it in person, and that is not known of this approval: propose it again"
         )));
     }
     Ok(receipt.phase.is_terminal())

@@ -172,6 +172,11 @@ pub const REDIRECTED: &str = "redirected";
 pub const ACTED_BY: &str = "acted_by";
 /// The authenticated person who chose a desk action in person.
 pub const DESK_PERSON: &str = "desk_person";
+/// On what is written in a person's name: the host knew that they decided it
+/// themselves, and how ([`InPerson`](super::InPerson)). Without it a token was
+/// all there was to go by, which every agent of that person holds too. Also on
+/// the dispatch of an action they approved so. Written by the server only.
+pub const IN_PERSON: &str = "in_person";
 /// On a message to another committee's seat under a
 /// [`JointMandate`](crate::joint::JointMandate), and on its copy there: the
 /// mandate's name. Written by the server only.

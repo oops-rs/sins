@@ -4,8 +4,8 @@
 
 use crate::action::{ActionDispatchPayload, ActionSpec, outcome_memory_id, outcome_point};
 use crate::{
-    Address, CommitteeId, HubError, Kind, MemoryPayload, NewEvent, ProposalState, ProposalVote,
-    SenatorName, meta,
+    Address, CommitteeId, HubError, InPerson, Kind, MemoryPayload, NewEvent, ProposalState,
+    ProposalVote, SenatorName, meta,
 };
 use chrono::{DateTime, Utc};
 
@@ -23,7 +23,7 @@ pub struct ActionSweep {
 fn missing_dispatches(
     g: &crate::GovernanceFold,
     now: DateTime<Utc>,
-) -> impl Iterator<Item = ActionDispatchPayload> {
+) -> impl Iterator<Item = (ActionDispatchPayload, Option<InPerson>)> {
     g.proposals()
         .all()
         .filter(|p| p.state == ProposalState::Approved)
@@ -31,9 +31,9 @@ fn missing_dispatches(
             let Some(ProposalVote::Approved { by, .. }) = &p.vote else {
                 return None;
             };
-            ActionDispatchPayload::for_proposal(p, by.clone())
+            ActionDispatchPayload::for_proposal(p, by.clone()).map(|d| (d, p.in_person))
         })
-        .filter(move |d| !d.spec.expired(now) && g.actions().dispatch_seq(&d.id()).is_none())
+        .filter(move |(d, _)| !d.spec.expired(now) && g.actions().dispatch_seq(&d.id()).is_none())
 }
 
 fn missing_points(g: &crate::GovernanceFold) -> impl Iterator<Item = NewEvent> {
@@ -140,7 +140,7 @@ impl ServerHub {
                     missing_dispatches(g, now).collect::<Vec<_>>()
                 })
                 .await?;
-            for dispatch in missing {
+            for (dispatch, how) in missing {
                 if let Some(why) = self
                     .action_seat_refusal(committee, &dispatch.spec.seat)
                     .await?
@@ -148,9 +148,8 @@ impl ServerHub {
                     tracing::warn!(%committee, proposal = %dispatch.proposal, %why, "approved action not dispatched");
                     continue;
                 }
-                let appended = self
-                    .commit_server(dispatch.event(committee.clone()))
-                    .await?;
+                let event = dispatch.event(committee.clone()).decided(how);
+                let appended = self.commit_server(event).await?;
                 if !appended.duplicate {
                     tracing::info!(%committee, proposal = %dispatch.proposal, seq = %appended.event.seq, "recovered an action dispatch");
                     sweep.dispatched += 1;

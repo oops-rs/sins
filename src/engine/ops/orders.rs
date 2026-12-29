@@ -70,6 +70,7 @@ pub async fn run(
         .require_committee_access(&person, &committee, caller.as_ref())
         .await?;
     require_person(&state, &person)?;
+    state.decides(&person)?;
     Ok(orders
         .run_now(&committee, &name, &person.0, request.matters)
         .await?)
@@ -89,6 +90,11 @@ pub async fn put_state(
         .require_committee_access(&person, &committee, caller.as_ref())
         .await?;
     require_person(&state, &person)?;
+    // The others only take away.
+    let how = match request.change {
+        OrderStateChange::Resume => state.decides(&person)?,
+        OrderStateChange::Pause | OrderStateChange::Revoke => state.in_person(&person),
+    };
     let _gate = state.hub.governance_lock(&committee).await?;
     if !state.hub.may_enact_rules(&person.0, &committee).await? {
         return Err(ApiFailure::forbidden(format!(
@@ -124,7 +130,8 @@ pub async fn put_state(
         format!("Standing order {name}: {next:?}"),
     )
     .in_thread(current.proposal)
-    .with_meta(meta::STANDING_ORDER, record.value());
+    .with_meta(meta::STANDING_ORDER, record.value())
+    .decided(how);
     let appended = state.hub.commit_server(event).await?;
     drop(_gate);
     orders.wake();
@@ -178,6 +185,9 @@ pub async fn tokens(
         .require_committee_access(&person, &committee, caller.as_ref())
         .await?;
     require_person(&state, &person)?;
+    if let OrderTokenAdmin::Issue { .. } | OrderTokenAdmin::Rotate { .. } = &admin {
+        state.decides(&person)?;
+    }
     Ok(orders.tokens(&committee, &name, &person.0, admin).await?)
 }
 pub async fn claim(

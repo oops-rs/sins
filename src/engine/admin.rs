@@ -88,6 +88,41 @@ impl Admin {
             .set_command_chain(on)
             .await
     }
+    /// Name the actions that count only if a person approves them in person, for
+    /// example `publish` or `delete-repo`. The kernel does not know what they do.
+    /// It refuses to approve a proposal of one by a token alone
+    /// ([`code::IN_PERSON`](crate::api::code::IN_PERSON)), and to record that one
+    /// started whose approval was not in person
+    /// ([`Event::in_person`](crate::Event::in_person)). Clients read the list from
+    /// [`Me::in_person_actions`](crate::api::Me::in_person_actions).
+    ///
+    /// The list is stored, replaces the former one and is empty at first. It does
+    /// not depend on the command chain, which wants every decision of a person in
+    /// person. Like the switches above, the people of this Senate and its Speaker,
+    /// only the host can change it: confirm it with whoever leads the Senate.
+    pub async fn set_in_person_actions(
+        &self,
+        actions: std::collections::BTreeSet<Name>,
+    ) -> Result<(), HubError> {
+        self.govern()?;
+        self.live
+            .as_ref()
+            .ok_or_else(|| HubError::Unavailable("no running kernel".into()))?
+            .set_in_person_actions(actions)
+            .await
+    }
+    /// The same credentials for one call that the person makes themselves, as
+    /// this host knows. Say so once it has shown them what they decide by the
+    /// call, and never for a call that it passes on for an agent. See
+    /// [`InPerson`](crate::InPerson).
+    pub fn in_person(
+        &self,
+        who: &super::Credentials,
+        how: crate::InPerson,
+    ) -> Result<super::Credentials, HubError> {
+        self.govern()?;
+        Ok(who.clone().in_person(how))
+    }
     /// Set the chair as the host. This is no appointment: the chair
     /// coordinates, and it cannot replace one the Speaker appointed.
     pub async fn set_chair(

@@ -91,6 +91,16 @@ impl ApiFailure {
         Self::new(status::FORBIDDEN, code::FORBIDDEN, message)
     }
 
+    /// Only the person decides this, in person, and nobody but the host can say
+    /// that they do.
+    pub(crate) fn not_in_person() -> Self {
+        Self::new(
+            status::FORBIDDEN,
+            code::IN_PERSON,
+            "only the person decides this, in person: a token does not show who uses it, so the host has to confirm it with them",
+        )
+    }
+
     pub fn bad_request(message: impl Into<String>) -> Self {
         Self::new(status::BAD_REQUEST, code::BAD_REQUEST, message)
     }

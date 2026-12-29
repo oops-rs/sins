@@ -222,10 +222,15 @@ written by each release since 0.6.0.
 
 ### The command chain
 
-`waiting_on` in a `status` is new in 0.10.0, and so is the registry key
-`command-chain`. Earlier releases ignore both. To them a thread that waits for an
-office is suspended without saying on whom, so they count it as waiting on a
-person. No migration is needed.
+`waiting_on` in a `status` is new in 0.10.0, and so are the registry keys
+`command-chain` and `in-person-actions`. Earlier releases ignore them. To them a
+thread that waits for an office is suspended without saying on whom, so they count
+it as waiting on a person, and a token is enough to approve any action. No
+migration is needed.
+
+`in_person` in an event's metadata says that the host knew the person themselves
+to decide it. Earlier releases ignore it and do not write it. What they let through
+has no such word here: approve an action on the list again if it did not start yet.
 
 With the switch on, an event can have `redirected`: whom its sender named before
 the server put it to somebody else. Earlier releases ignore that too, and show the
@@ -243,6 +248,10 @@ They cannot read these values, so to them both are requests like any other. When
 their server starts, it asks the person who runs the addressed agent about each
 that nobody has written to yet. Those threads still wait on that person when you
 return to this release.
+
+An older client of this server cannot read them either: 0.9 gets an error for the
+whole of `ReadHandoffs` once one request has the new basis. Update every client
+before you switch the chain on.
 
 Before you go back to an earlier release, switch the chain off, and let what waits
 be finished or closed.

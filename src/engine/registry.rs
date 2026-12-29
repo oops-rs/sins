@@ -87,6 +87,7 @@ const APPOINTED_AUTHORITY: &str = "appointed-authority";
 /// Apart from the switch it rests on: an earlier version takes any value of
 /// that one but a boolean for damage, and knows nothing of this.
 const COMMAND_CHAIN: &str = "command-chain";
+const IN_PERSON_ACTIONS: &str = "in-person-actions";
 const SECRETARY_SCOPE: &str = "secretary-scope:";
 const ALIAS_RELEASE: &str = "alias-release:";
 
@@ -95,7 +96,12 @@ const ALIAS_RELEASE: &str = "alias-release:";
 pub(crate) fn is_privileged(key: &str) -> bool {
     matches!(
         key,
-        ORGANIZATION | COMMITTEE_ALIASES | GLOBAL_ALIASES | APPOINTED_AUTHORITY | COMMAND_CHAIN
+        ORGANIZATION
+            | COMMITTEE_ALIASES
+            | GLOBAL_ALIASES
+            | APPOINTED_AUTHORITY
+            | COMMAND_CHAIN
+            | IN_PERSON_ACTIONS
     ) || [
         SEAT,
         SECRETARIES,
@@ -216,6 +222,24 @@ pub(crate) async fn put_command_chain(store: &dyn LogStore, on: bool) -> Result<
     store
         .put_registry(COMMAND_CHAIN, on.then_some(Value::Bool(true)))
         .await
+}
+
+/// The actions that a person approves in person only.
+pub(crate) async fn in_person_actions(store: &dyn LogStore) -> Result<BTreeSet<Name>, LogError> {
+    let Some(listed) = store.registry_value(IN_PERSON_ACTIONS).await? else {
+        return Ok(BTreeSet::new());
+    };
+    serde_json::from_value(listed)
+        .map_err(|e| LogError::Corrupt(format!("the setting {IN_PERSON_ACTIONS}: {e}")))
+}
+
+/// An empty list leaves nothing behind.
+pub(crate) async fn put_in_person_actions(
+    store: &dyn LogStore,
+    actions: &BTreeSet<Name>,
+) -> Result<(), LogError> {
+    let listed = (!actions.is_empty()).then(|| serde_json::json!(actions));
+    store.put_registry(IN_PERSON_ACTIONS, listed).await
 }
 
 fn alias_release(committee: &CommitteeId, unseat: &EventId) -> String {
@@ -504,5 +528,12 @@ mod tests {
             assert!(is_privileged(key), "{key}");
         }
         assert!(!is_privileged("personal-notes:docs"));
+    }
+
+    #[test]
+    fn what_only_the_host_decides_has_an_operation_of_its_own() {
+        for key in ["appointed-authority", "command-chain", "in-person-actions"] {
+            assert!(is_privileged(key), "{key}");
+        }
     }
 }

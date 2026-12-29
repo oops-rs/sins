@@ -176,6 +176,8 @@ pub use routes::*;
 
 use serde::{Deserialize, Serialize};
 
+use std::collections::BTreeSet;
+
 use crate::address::Address;
 use crate::chair::ChairSource;
 use crate::continuity::{AgentPresence, PresenceState};
@@ -1010,6 +1012,11 @@ pub struct Me {
     /// clients older than 0.10.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub command_chain: bool,
+    /// The actions that count here only if a person approves them in person
+    /// ([`Event::in_person`](crate::Event::in_person)). Whoever is to do one
+    /// opens a proposal for it ([`crate::action`]) and waits for its dispatch.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub in_person_actions: BTreeSet<Name>,
 }
 
 impl Me {

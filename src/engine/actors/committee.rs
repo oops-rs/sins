@@ -1442,6 +1442,7 @@ impl CommitteeState {
             if let Some(budget) = stored.meta.get(BUDGET) {
                 event.meta.insert(BUDGET.into(), budget.clone());
             }
+            event.keep(stored, &[meta::IN_PERSON]);
             if !AppendReceipt::matches(event.clone(), stored) {
                 return Err(LogError::Invalid(APPEND_CONFLICT.into()));
             }

@@ -355,6 +355,60 @@ These stay as they are:
 - everything on a committee without an appointed chair that the Speaker may not
   read: nobody above could answer.
 
+### What a person decides in person
+
+Every agent of a person holds that person's token, so a token shows whose call it
+is and not who makes it. Only the host can tell a person from their sessions, for
+example because its own window showed them what they decide or their fingerprint
+confirmed it. It says so for that one call: `Person::in_person`, or
+`Admin::in_person` for the credentials of an embedded client. The log keeps the
+word on what the call wrote (`Event::in_person`): `Verified` if the host checked
+that the person was present, `Unverified` if it did not. Whether that second one
+is enough is the host's choice. It never says either for a call that it passes on
+for an agent. A service or a team decides nothing in person.
+
+While the switch is on, these need that word. Without it they answer 403 with the
+code `in_person`, and nothing is written:
+
+- approving or rejecting a proposal, and writing an agenda;
+- authorizing or refusing a request, also with a forward;
+- whatever the Speaker's office writes as the person's own act at its desk
+  (`desk_person`), such as a direct authorization;
+- resuming a standing order, running one at once, and issuing or renewing one of
+  its intake tokens;
+- registering a child Senate that is not known here yet.
+
+Pausing, revoking and dismissing only take away, so they need nothing more than
+before. What an `Admin` does in a person's name counts as `Unverified`: the host
+answers for it.
+
+**Actions that always need it.** `Admin::set_in_person_actions` lists actions by
+name, for example `publish`, `deploy` or `delete-repo`. An agent that is to do one
+opens a proposal for it (`ProposalEffect::Action`) and waits for the dispatch,
+which covers this one action once. A person approves one on the list in person
+only, whether the switch is on or not, and `started` is refused for a dispatch
+that was approved otherwise. The list is stored and empty at first. Clients read
+it from `Me::in_person_actions`. Only the host can change it, as it alone changes
+the switches, the principals and the Speaker: it should confirm each of these with
+whoever leads the Senate.
+
+**A proposal goes up one level at a time.** While the switch is on, one that an
+agent opens is put to its chair, and one of the chair to the Speaker. Whoever has
+it passes it on by a revision of its own, as it stands or changed, or closes it by
+archiving the thread. For that the Speaker can revise any open proposal here. Only
+one that the Speaker put forward waits for a person. A person can still decide on
+any that is open. The opener and whoever wrote the last revision are told.
+
+What this does not cover:
+
+- A message that is sent with a person's token is theirs, as before. What they ask
+  of their own agent starts at once, also when a session of theirs sent it. An
+  answer of a person that matters should have the word: look at
+  `Event::in_person`, and use a proposal for whatever must not happen without
+  them.
+- The kernel sees what goes through it. What an agent does in its own terminal,
+  such as `git push`, is up to the permissions it runs with.
+
 ### A question to an office
 
 An agent that needs a decision for its task writes a `status` with `waiting_on`:

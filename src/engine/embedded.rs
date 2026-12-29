@@ -189,6 +189,8 @@ impl Embedded {
 pub struct Credentials {
     token: String,
     caller: Option<CommitteeId>,
+    /// Only through [`Admin::in_person`](super::Admin::in_person).
+    in_person: Option<crate::InPerson>,
 }
 
 impl Credentials {
@@ -225,7 +227,13 @@ impl Credentials {
         Self {
             token: token.into(),
             caller: None,
+            in_person: None,
         }
+    }
+
+    pub(super) fn in_person(mut self, how: crate::InPerson) -> Self {
+        self.in_person = Some(how);
+        self
     }
 
     /// Call from `committee`, as an agent session acting from it does:
@@ -280,7 +288,8 @@ impl EmbeddedClient {
     ) -> Result<O::Output, ApiFailure> {
         self.ops.running()?;
         Box::pin(crate::engine::auth::request(async move {
-            let person = ops::identify(&self.ops, who.token()).await?;
+            let mut person = ops::identify(&self.ops, who.token()).await?;
+            person.4 = who.in_person;
             adapter::invoke(&self.ops, &person, who.caller.as_ref(), op).await
         }))
         .await

@@ -198,7 +198,7 @@ pub struct ServerHub {
     /// Serializes the governance endpoints (resolutions, agendas, order
     /// state changes), so a standing order's next revision is computed and
     /// written with nothing in between.
-    pub(crate) governance_gate: tokio::sync::Mutex<()>,
+    pub(crate) governance_gate: Arc<tokio::sync::Mutex<()>>,
     /// See [`ServerHub::seat_lock`].
     seat_gates: Mutex<HashMap<CommitteeId, Arc<tokio::sync::Mutex<()>>>>,
     /// The standing-order engine, once it runs (`orders::OrderEngine::start`).
@@ -1169,6 +1169,38 @@ impl ServerHub {
             seats.set_command_chain(false);
             registry::put_command_chain(store.as_ref(), on).await?;
             seats.set_command_chain(on);
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) fn in_person_actions(&self) -> BTreeSet<Name> {
+        self.seats.in_person_actions().clone()
+    }
+
+    /// Whether a person approves `action` in person only.
+    pub(crate) fn needs_in_person(&self, action: &Name) -> bool {
+        self.seats.in_person_actions().contains(action)
+    }
+
+    /// Replace the list of actions that a person approves in person only. No
+    /// vote that was let through by the former list is written after this.
+    pub(crate) async fn set_in_person_actions(
+        &self,
+        actions: BTreeSet<Name>,
+    ) -> Result<(), HubError> {
+        if let Some(action) = actions.iter().find(|action| !action.is_slug()) {
+            return Err(HubError::Rejected(format!(
+                "action {:?} must be a slug: [a-z0-9-]+",
+                action.as_str()
+            )));
+        }
+        let gate = self.governance_gate.clone().lock_owned().await;
+        let (store, seats) = (self.store.clone(), self.seats.clone());
+        finish(async move {
+            let _gate = gate;
+            registry::put_in_person_actions(store.as_ref(), &actions).await?;
+            seats.set_in_person_actions(actions);
             Ok(())
         })
         .await
@@ -3383,6 +3415,12 @@ impl AppendReceipt {
         Ok(())
     }
 
+    /// Whether this very command took its ID before.
+    pub(crate) async fn was_judged(&self, hub: &ServerHub) -> Result<bool, HubError> {
+        let bound = self.is_bound(hub.store.as_ref(), &self.committee).await;
+        bound.map_err(log_error)
+    }
+
     /// What this very command stored, if it did. A command is judged once:
     /// whom its names stand for now, who holds an office and what became of
     /// its thread do not matter. The caller has checked who sends it.
@@ -3433,10 +3471,7 @@ impl AppendReceipt {
         if self.command && event.meta.contains_key(meta::FORWARDED_TO) {
             secretary::keep_recipients(&mut event, stored);
         }
-        event.meta.remove(meta::HANDOFF);
-        if let Some(mark) = stored.meta.get(meta::HANDOFF) {
-            event.meta.insert(meta::HANDOFF.into(), mark.clone());
-        }
+        event.keep(stored, &[meta::HANDOFF, meta::IN_PERSON]);
         let given = crate::ExecutionAuthPayload::of(stored).filter(|auth| {
             use crate::ExecutionAuthMode::{Appointed, Speaker};
             matches!(auth.mode, Appointed { .. } | Speaker { .. })

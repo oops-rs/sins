@@ -10,8 +10,8 @@ use futures::FutureExt as _;
 use serde_json::json;
 use sins::{
     Address, Admin, Administration, CommitteeId, CommitteeSeatAction, DocketItem, Event, EventId,
-    Kind, Name, NewEvent, Principal, PrincipalKind, RosterConfig, SeatedAgent, SenatorName, Seq,
-    StatusPayload, StatusState, ThreadSummary, WaitsOn,
+    InPerson, Kind, Name, NewEvent, Principal, PrincipalKind, RosterConfig, SeatedAgent,
+    SenatorName, Seq, StatusPayload, StatusState, ThreadSummary, WaitsOn,
     api::{AppointChair, Heartbeat, Me, SetCommitteeSeat, ThreadsQuery},
     engine::{
         ApiFailure, Server, ServerConfig, TokenConfig, assembly,
@@ -161,6 +161,19 @@ impl World {
         Box::pin(invoke(&self.host.requests, &who, None, what)).await
     }
 
+    /// `person` makes a call themselves, which the host has checked.
+    fn in_person(&self, person: &str) -> host::ops::Person {
+        let who = &self.host.managed[&name(person)];
+        let who = who.identify(&self.host.requests).unwrap();
+        who.in_person(InPerson::Verified)
+    }
+
+    /// Like [`World::call`], but `person` does so in person.
+    async fn decide<P: Procedure>(&self, person: &str, what: P) -> Reply<P::Output> {
+        let who = self.in_person(person);
+        Box::pin(invoke(&self.host.requests, &who, None, what)).await
+    }
+
     async fn send(&self, event: NewEvent) -> Reply<Event> {
         let person = runs(&event.from);
         Ok(self.call(&person, AppendEvent(event)).await?.event)
@@ -281,6 +294,8 @@ impl World {
 
 #[path = "chain/ask.rs"]
 mod ask;
+#[path = "chain/decide.rs"]
+mod decide;
 // Its clock is a test control.
 #[cfg(feature = "fixture")]
 #[path = "chain/stall.rs"]

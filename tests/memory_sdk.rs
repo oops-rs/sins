@@ -47,6 +47,58 @@ async fn disk_requests_fail_before_opening_files() -> Result<(), Box<dyn std::er
     Ok(())
 }
 
+/// Every agent of a person holds the person's token. A program that shows them
+/// what they decide says so for that one call.
+#[tokio::test]
+async fn a_host_tells_a_person_from_their_token() -> Result<(), Box<dyn std::error::Error>> {
+    use sins::{InPerson, api::code, meta, procedure::ResolveProposal};
+
+    let alice = Credentials::generate()?;
+    let open = |grant| {
+        Senate::charter("demo")
+            .person("alice", &alice)
+            .agent("worker", "alice")
+            .appoint_speaker("alice")
+            .convene_administered(grant)
+    };
+    let (senate, admin) = open(Administration::Governance).await?;
+    let client = senate.client();
+    client.join_as_chair(&alice, "ios", "worker").await?;
+    admin
+        .set_in_person_actions(["publish".parse()?].into())
+        .await?;
+
+    let room = CommitteeId::new("ios")?;
+    let effect = serde_json::json!({"v": 1, "title": "t", "resolution": "r", "effect":
+        {"kind": "action", "spec": {"seat": "worker", "action": "publish"}}});
+    let asks = NewEvent::new(
+        room.clone(),
+        Kind::Note,
+        "senator::worker".parse()?,
+        "please",
+    );
+    let root = client.append(&alice, asks.with_meta(meta::PROPOSAL, effect));
+    let root = root.await?.event;
+    let approve = || {
+        let approve = serde_json::json!({"action": "approve", "expected_revision": root.id});
+        ResolveProposal(
+            room.clone(),
+            root.seq,
+            serde_json::from_value(approve).unwrap(),
+        )
+    };
+    let refused = client.invoke(&alice, approve()).await.unwrap_err();
+    assert_eq!((refused.status(), refused.code()), (403, code::IN_PERSON));
+    let herself = admin.in_person(&alice, InPerson::Verified)?;
+    let done = client.invoke(&herself, approve()).await?;
+    assert_eq!(done.proposal.in_person, Some(InPerson::Verified));
+    assert!(done.dispatch_seq.is_some());
+
+    let (_other, admin) = open(Administration::Services).await?;
+    assert!(admin.in_person(&alice, InPerson::Verified).is_err());
+    Ok(())
+}
+
 #[tokio::test]
 async fn embedded_subscription_keeps_conference_updates_and_checks_ownership()
 -> Result<(), Box<dyn std::error::Error>> {

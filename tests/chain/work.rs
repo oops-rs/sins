@@ -211,7 +211,8 @@ async fn what_carries_an_authority_of_its_own_stays_where_it_was_put() {
             .with_meta(meta::ORIGIN, origin.value())
             .with_meta(meta::DESK_PERSON, json!("alice"))
             .with_meta(meta::EXECUTION_AUTH, direct.value());
-        plain(&w.send(given).await?, senator("worker"));
+        let given = w.decide("alice", AppendEvent(given)).await?.event;
+        plain(&given, senator("worker"));
 
         let order = json!({"v": 1, "title": "t", "resolution": "r",
             "effect": {"kind": "standing_order", "spec": {
@@ -224,13 +225,13 @@ async fn what_carries_an_authority_of_its_own_stays_where_it_was_put() {
             expected_revision: order.id.clone(),
         };
         let approve = ResolveProposal(at("ios"), order.seq, approve);
-        w.call("alice", approve).await?;
-        let alice = w.host.managed[&name("alice")].identify(&w.host.requests);
+        w.decide("alice", approve).await?;
+        let alice = w.in_person("alice");
         let path = ("ios".into(), "nightly".into());
         let now = Ok(RunOrderRequest {
             matters: Vec::new(),
         });
-        let run = orders::run(w.host.requests.clone(), alice.unwrap(), None, Ok(path), now);
+        let run = orders::run(w.host.requests.clone(), alice, None, Ok(path), now);
         let run = log.get(&at("ios"), run.await?.run_seq).await?;
         plain(&run.expect("the run"), Address::Chair);
 
@@ -629,7 +630,7 @@ async fn what_the_speaker_passes_on_is_not_its_own_word() {
         assert_eq!(relayed.to, [senator("worker")]);
         // She sits at the desk of her agent, and did not authorize anything.
         let in_person = relay("lead").with_meta(meta::DESK_PERSON, json!("alice"));
-        let root = w.send(in_person).await?;
+        let root = w.decide("alice", AppendEvent(in_person)).await?.event;
         assert_eq!(w.handoff(&root).await?.accepted, None);
         assert!(ExecutionAuthPayload::of(&root).is_none());
         // Nobody else decides for the desk.
@@ -721,11 +722,10 @@ async fn a_request_in_a_conference_stays_as_it_is() {
 async fn what_a_child_senate_asks_goes_to_the_speakers_desk() {
     on_both(async |log| {
         let w = World::commanded(log.clone(), "claude", Some("lead")).await?;
-        let bob = w.host.managed[&name("bob")].identify(&w.host.requests);
         let speaker = "/senate::senator::bob".parse()?;
-        let ctx = w.host.requests.clone();
+        let (ctx, bob) = (w.host.requests.clone(), w.in_person("bob"));
         let body = Ok(RegisterChild { speaker });
-        Box::pin(put_child(ctx, bob.unwrap(), Ok("north".into()), body)).await?;
+        Box::pin(put_child(ctx, bob, Ok("north".into()), body)).await?;
         let north = Address::child(name("north"), at("ios"));
         let asks = NewEvent::new(at("ios"), Kind::Request, north, "build it");
         for to in ["senator::worker", "chair"] {

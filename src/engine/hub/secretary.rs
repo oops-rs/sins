@@ -371,10 +371,7 @@ pub(super) fn keep_signature(event: &mut NewEvent, stored: &Event) {
         return;
     }
     event.from.clone_from(&stored.from);
-    match stored.meta.get(meta::ACTED_BY) {
-        Some(by) => event.meta.insert(meta::ACTED_BY.into(), by.clone()),
-        None => event.meta.remove(meta::ACTED_BY),
-    };
+    event.keep(stored, &[meta::ACTED_BY]);
 }
 
 /// A repeat goes to whom the first write went to, and calls the secretary it
@@ -382,12 +379,7 @@ pub(super) fn keep_signature(event: &mut NewEvent, stored: &Event) {
 pub(super) fn keep_recipients(event: &mut NewEvent, stored: &Event) {
     event.to.clone_from(&stored.to);
     // The server writes the seat a name stands for into `intended`.
-    for key in [SUMMON, DELIVERY, meta::INTENDED] {
-        match stored.meta.get(key) {
-            Some(value) => event.meta.insert(key.into(), value.clone()),
-            None => event.meta.remove(key),
-        };
-    }
+    event.keep(stored, &[SUMMON, DELIVERY, meta::INTENDED]);
 }
 
 fn summoned_worker(event: &Event) -> Option<SenatorName> {

@@ -353,6 +353,7 @@ impl ServerBuilder {
         let seats = Arc::new(Seats::new(roster));
         seats.set_appointed_authority(registry::appointed_authority(store.as_ref()).await?);
         seats.set_command_chain(registry::command_chain(store.as_ref()).await?);
+        seats.set_in_person_actions(registry::in_person_actions(store.as_ref()).await?);
         let epoch = store
             .epoch()
             .await
@@ -433,7 +434,7 @@ impl ServerBuilder {
             chair_dockets: Mutex::default(),
             duties: Mutex::default(),
             governance: Mutex::default(),
-            governance_gate: tokio::sync::Mutex::new(()),
+            governance_gate: Default::default(),
             seat_gates: Default::default(),
             order_engine: std::sync::Mutex::new(std::sync::Weak::new()),
         });

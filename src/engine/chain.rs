@@ -20,7 +20,8 @@
 //! Whom any other event may name ([`Chain::lift`]): whoever is right above its
 //! sender, and anybody beside or below. Somebody further above is replaced by
 //! the one right above, unless they spoke in the thread themselves. A person may
-//! name anybody, and so may the Speaker.
+//! name anybody, and so may the Speaker. A proposal is put to the one right above
+//! in any case, who puts it to the next by a revision of their own.
 
 use std::collections::BTreeSet;
 
@@ -420,7 +421,10 @@ impl<'a> Chain<'a> {
         now.to.extend(told.filter(|told| !was.to.contains(told)));
         let (up, stay) = now.to.into_iter().partition::<Vec<_>, _>(beyond);
         now.to = stay;
-        for to in up.iter().map(instead) {
+        // A proposal waits for a person to decide, also when it names nobody.
+        let proposed = event.meta.contains_key(meta::PROPOSAL);
+        let proposed = proposed.then(|| above.clone());
+        for to in up.iter().map(instead).chain(proposed) {
             let holder = self.holder(&to);
             let mut known = now.to.iter();
             if !known.any(|known| *known == to || holder.is_some() && self.holder(known) == holder)

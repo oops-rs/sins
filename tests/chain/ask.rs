@@ -70,11 +70,10 @@ impl World {
     pub(super) async fn staffed(log: Arc<dyn LogStore>, speaker: &str) -> Result<Self> {
         let w = Self::commanded(log, speaker, Some("lead")).await?;
         w.cover("codex-clerk", "ios").await?;
-        let bob = w.host.managed[&name("bob")].identify(&w.host.requests);
         let speaker = "/senate::senator::bob".parse()?;
-        let ctx = w.host.requests.clone();
+        let (ctx, bob) = (w.host.requests.clone(), w.in_person("bob"));
         let body = Ok(RegisterChild { speaker });
-        Box::pin(put_child(ctx, bob.unwrap(), Ok("north".into()), body)).await?;
+        Box::pin(put_child(ctx, bob, Ok("north".into()), body)).await?;
         Ok(w)
     }
 
