@@ -513,9 +513,8 @@ impl LogStore for SqliteStore {
         let key = key.to_owned();
         self.run(move |conn| {
             let value: Option<String> = conn
-                .query_row("SELECT value FROM registry WHERE key = ?1", [&key], |r| {
-                    r.get(0)
-                })
+                .prepare_cached("SELECT value FROM registry WHERE key = ?1")?
+                .query_row([&key], |r| r.get(0))
                 .optional()?;
             value
                 .map(|v| {
@@ -554,10 +553,11 @@ impl LogStore for SqliteStore {
     async fn insert_registry(&self, key: &str, value: serde_json::Value) -> Result<bool, LogError> {
         let key = key.to_owned();
         self.run(move |conn| {
-            let inserted = conn.execute(
-                "INSERT INTO registry (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO NOTHING",
-                params![key, value.to_string()],
-            )?;
+            let inserted = conn
+                .prepare_cached(
+                    "INSERT INTO registry (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO NOTHING",
+                )?
+                .execute(params![key, value.to_string()])?;
             Ok(inserted == 1)
         })
         .await
