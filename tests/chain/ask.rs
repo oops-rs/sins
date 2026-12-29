@@ -35,12 +35,12 @@ const BELOW: [(&str, &str); 9] = [
 /// None of them reports on a thread.
 const NO_AGENTS: [&str; 3] = ["senator::ops", "senator::ci", "guest::im/helper"];
 
-fn address(s: &str) -> Address {
+pub(super) fn address(s: &str) -> Address {
     s.parse().unwrap()
 }
 
 /// `from` writes on `ios`.
-fn by(from: &str, kind: Kind) -> NewEvent {
+pub(super) fn by(from: &str, kind: Kind) -> NewEvent {
     let event = NewEvent::new(at("ios"), kind, address(from), "A or B?");
     if from != "committee" {
         return event;
@@ -52,13 +52,13 @@ fn by(from: &str, kind: Kind) -> NewEvent {
     event.with_meta(meta::ORIGIN, above.value())
 }
 
-fn report(from: &str, root: Seq, status: &StatusPayload) -> NewEvent {
+pub(super) fn report(from: &str, root: Seq, status: &StatusPayload) -> NewEvent {
     let event = by(from, Kind::Status).in_thread(root);
     event.with_meta(meta::STATUS, status.value())
 }
 
 /// A status in `state`, changed by `with`.
-fn says(state: StatusState, with: impl FnOnce(&mut StatusPayload)) -> StatusPayload {
+pub(super) fn says(state: StatusState, with: impl FnOnce(&mut StatusPayload)) -> StatusPayload {
     let mut status = StatusPayload::new(state);
     with(&mut status);
     status
@@ -67,7 +67,7 @@ fn says(state: StatusState, with: impl FnOnce(&mut StatusPayload)) -> StatusPayl
 impl World {
     /// `lead` is appointed on `ios`, `codex-clerk` is a secretary there, and
     /// `north` is a child Senate.
-    async fn staffed(log: Arc<dyn LogStore>, speaker: &str) -> Result<Self> {
+    pub(super) async fn staffed(log: Arc<dyn LogStore>, speaker: &str) -> Result<Self> {
         let w = Self::commanded(log, speaker, Some("lead")).await?;
         w.cover("codex-clerk", "ios").await?;
         let bob = w.host.managed[&name("bob")].identify(&w.host.requests);
@@ -97,7 +97,7 @@ impl World {
     }
 
     /// Store `event`. Only the host writes what comes from outside this Senate.
-    async fn write(&self, event: NewEvent) -> Result<Event> {
+    pub(super) async fn write(&self, event: NewEvent) -> Result<Event> {
         Ok(match event.from {
             Address::Committee | Address::Guest(_) => self.admin.append(event).await?.event,
             _ => self.send(event).await?,
@@ -119,7 +119,7 @@ impl World {
     }
 
     /// Who the thread at `root` waits for, unless that is the agents on it.
-    async fn waits(&self, root: &Event) -> Result<Option<WaitsOn>> {
+    pub(super) async fn waits(&self, root: &Event) -> Result<Option<WaitsOn>> {
         let waits = self.task(root).await?.waits();
         Ok(waits.filter(|on| *on != WaitsOn::Agents))
     }

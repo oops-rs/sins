@@ -281,6 +281,10 @@ impl World {
 
 #[path = "chain/ask.rs"]
 mod ask;
+// Its clock is a test control.
+#[cfg(feature = "fixture")]
+#[path = "chain/stall.rs"]
+mod stall;
 #[path = "chain/work.rs"]
 mod work;
 

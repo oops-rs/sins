@@ -133,6 +133,13 @@ pub(crate) fn sender(event: &NewEvent) -> Address {
     invite.map_or_else(|| event.from.clone(), |invite| invite.convener)
 }
 
+/// Who did not act, if `event` is the watchdog's report of that.
+fn stalled(event: &NewEvent) -> Option<Address> {
+    let report = event.meta.get(meta::WATCHDOG)?;
+    let report = task::WatchdogPayload::deserialize(report).ok()?;
+    report.recipient.parse().ok()
+}
+
 /// Who spoke in a thread themselves. Nobody goes through a superior to answer
 /// them there.
 #[derive(Default)]
@@ -381,7 +388,12 @@ impl<'a> Chain<'a> {
         by: &Address,
         thread: Option<&[Event]>,
     ) -> Result<Option<Redirected>, String> {
-        let Some(above) = self.above(by) else {
+        // The watchdog reports whoever did not act, so that is whose superior
+        // has to know. A person and the Speaker have none.
+        let stalled = stalled(event);
+        let over = stalled.as_ref().and_then(|stalled| self.above(stalled));
+        let told = over.clone().or(stalled);
+        let Some(above) = over.or_else(|| self.above(by)) else {
             return Ok(None);
         };
         let said = thread.unwrap_or_default();
@@ -399,8 +411,10 @@ impl<'a> Chain<'a> {
         };
         let was = Redirected::named_by(event);
         let mut now = was.clone();
-        now.to.retain(|to| !beyond(to));
-        for to in was.to.iter().filter(|to| beyond(to)).map(instead) {
+        now.to.extend(told.filter(|told| !was.to.contains(told)));
+        let (up, stay) = now.to.into_iter().partition::<Vec<_>, _>(beyond);
+        now.to = stay;
+        for to in up.iter().map(instead) {
             let holder = self.holder(&to);
             let mut known = now.to.iter();
             if !known.any(|known| *known == to || holder.is_some() && self.holder(known) == holder)

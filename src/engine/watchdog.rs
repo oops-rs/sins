@@ -19,11 +19,14 @@
 //!
 //! A report is one `note` from `committee` in the thread, carrying
 //! `meta["watchdog"]` ([`WatchdogPayload`]), to the chair and the person
-//! accountable. What was already reported is folded from those notes in the
-//! log ([`ThreadObligations::reported`]), never kept in memory: a restarted
-//! server reports nothing twice, and a follow-up `request`/`question` opens
-//! a new window that may be reported again. Each note's id is derived from
-//! its window too, so even a racing second writer stores it once.
+//! accountable. While the command chain is on, the committee's writer puts it
+//! to the one right above whoever did not act instead of a person who takes no
+//! part in the thread ([`chain`](super::chain)). What was already reported is
+//! folded from those notes in the log ([`ThreadObligations::reported`]), never
+//! kept in memory: a restarted server reports nothing twice, and a follow-up
+//! `request`/`question` opens a new window that may be reported again. Each
+//! note's id is derived from its window too, so even a racing second writer
+//! stores it once.
 //!
 //! The watchdog only ever writes notes. It never archives, accepts, cancels
 //! or replays anything.
@@ -349,7 +352,7 @@ fn window_at(obligations: &ThreadObligations, status: &RecipientStatus) -> DateT
 }
 
 /// The note reporting `stall`: to the chair, and to the person accountable
-/// when there is one.
+/// when there is one. The command chain has the last word on that.
 fn note(l: Locale, committee: &CommitteeId, thread: &ThreadSummary, stall: &Stall) -> NewEvent {
     let payload = WatchdogPayload {
         root: thread.root,

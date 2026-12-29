@@ -334,6 +334,8 @@ What follows from the rule:
   right above gets it. If there is none on the committee, the call is refused.
 - What an agent writes to the chair of another committee goes to the one right
   above it on its own committee if a person holds that chair.
+- When somebody does not act on a request, the watchdog tells the one right above
+  them. It tells a person only about a thread they take part in.
 
 These stay as they are:
 
