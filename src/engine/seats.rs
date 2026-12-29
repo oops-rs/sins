@@ -15,6 +15,7 @@
 //! whoever follows [`Seats::office_changes`] (every open stream, which
 //! passes it on).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use crate::{Name, Office, Principal, Roster, RosterConfig, RosterError, SenatorName};
@@ -25,11 +26,14 @@ pub(crate) struct Seats {
     /// copies it once.
     roster: RwLock<Arc<Roster>>,
     /// A committee's writer holds this for reading while it relies on something
-    /// outside its log that lets work start: the switch below, or a mandate
+    /// outside its log that lets work start: a switch below, or a mandate
     /// between committees. Whoever changes one holds it for writing.
     pub(crate) authority_gate: Arc<tokio::sync::RwLock<()>>,
     /// Whether chairs may authorize work under an appointment.
-    appointed_authority: std::sync::atomic::AtomicBool,
+    appointed_authority: AtomicBool,
+    /// Whether requests and questions go up one level at a time. It rests on
+    /// appointed chairs, so it counts only while the switch above is on.
+    command_chain: AtomicBool,
     /// The Speaker's office of `roster` as it is now.
     office: watch::Sender<Option<Office>>,
 }
@@ -41,17 +45,25 @@ impl Seats {
             roster: RwLock::new(Arc::new(roster)),
             authority_gate: Default::default(),
             appointed_authority: Default::default(),
+            command_chain: Default::default(),
         }
     }
 
     pub(crate) fn appointed_authority(&self) -> bool {
-        self.appointed_authority
-            .load(std::sync::atomic::Ordering::Acquire)
+        self.appointed_authority.load(Ordering::Acquire)
     }
 
     pub(crate) fn set_appointed_authority(&self, on: bool) {
-        self.appointed_authority
-            .store(on, std::sync::atomic::Ordering::Release);
+        self.appointed_authority.store(on, Ordering::Release);
+    }
+
+    /// Whether the command chain is in force.
+    pub(crate) fn command_chain(&self) -> bool {
+        self.appointed_authority() && self.command_chain.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_command_chain(&self, on: bool) {
+        self.command_chain.store(on, Ordering::Release);
     }
 
     /// The Speaker's office, and every later change of it.

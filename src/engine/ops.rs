@@ -509,6 +509,7 @@ pub async fn me(
         version: Some(state.product_version.to_owned()),
         seat_duty_policy: state.hub.seat_duty_policy(),
         appointed_authority: state.hub.appointed_authority(),
+        command_chain: state.hub.command_chain(),
     })
 }
 

@@ -1002,6 +1002,11 @@ pub struct Me {
     /// 0.6 cannot decode, so a host should turn such clients away.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub appointed_authority: bool,
+    /// Whether the command chain is in force here: work goes down and questions
+    /// go up one level at a time. While it is on, a host should turn away
+    /// clients older than 0.10.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub command_chain: bool,
 }
 
 impl Me {

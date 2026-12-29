@@ -72,6 +72,22 @@ impl Admin {
             .set_appointed_authority(on)
             .await
     }
+    /// Let work go down and questions go up one level at a time, or stop that:
+    /// an agent's superior is the appointed chair of its committee, the chair's
+    /// is the Speaker, and an agent Speaker's is its person. See the command
+    /// chain in `docs/architecture.md`.
+    ///
+    /// It needs appointed authority and ends with it. Switch it on only once
+    /// every client of this Senate is 0.10 or later. It is off until then, and
+    /// the choice is stored. What was decided before keeps its place either way.
+    pub async fn set_command_chain(&self, on: bool) -> Result<(), HubError> {
+        self.govern()?;
+        self.live
+            .as_ref()
+            .ok_or_else(|| HubError::Unavailable("no running kernel".into()))?
+            .set_command_chain(on)
+            .await
+    }
     /// Set the chair as the host. This is no appointment: the chair
     /// coordinates, and it cannot replace one the Speaker appointed.
     pub async fn set_chair(

@@ -46,6 +46,7 @@ async fn a_host_keeps_its_own(open: impl AsyncFn() -> Result<Arc<dyn LogStore>>)
         "append-receipt:ios:x",
         "personal-grants:x",
         "appointed-authority",
+        "command-chain",
     ] {
         assert!(
             admin.save_checkpoint(key, Some(json!(7))).await.is_err(),

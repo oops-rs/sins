@@ -1109,15 +1109,45 @@ impl ServerHub {
 
     /// Switch appointed authority on or off for the whole Senate. Off takes
     /// effect before it is stored and on only after, so a failure either way
-    /// leaves it off in this process.
+    /// leaves it off in this process. The command chain rests on it: it ends
+    /// with it, and does not come back by itself.
     pub async fn set_appointed_authority(&self, on: bool) -> Result<(), HubError> {
         let gate = self.seats.authority_gate.clone().write_owned().await;
         let (store, seats) = (self.store.clone(), self.seats.clone());
+        let chain = on && seats.command_chain();
         finish(async move {
             let _gate = gate;
             seats.set_appointed_authority(false);
+            if !chain {
+                seats.set_command_chain(false);
+                registry::put_command_chain(store.as_ref(), false).await?;
+            }
             registry::put_appointed_authority(store.as_ref(), on).await?;
             seats.set_appointed_authority(on);
+            Ok(())
+        })
+        .await
+    }
+
+    pub fn command_chain(&self) -> bool {
+        self.seats.command_chain()
+    }
+
+    /// Switch the command chain on or off, in the same order.
+    pub async fn set_command_chain(&self, on: bool) -> Result<(), HubError> {
+        let gate = self.seats.authority_gate.clone().write_owned().await;
+        if on && !self.seats.appointed_authority() {
+            return Err(HubError::Rejected(
+                "the command chain rests on appointed chairs: switch appointed authority on first"
+                    .into(),
+            ));
+        }
+        let (store, seats) = (self.store.clone(), self.seats.clone());
+        finish(async move {
+            let _gate = gate;
+            seats.set_command_chain(false);
+            registry::put_command_chain(store.as_ref(), on).await?;
+            seats.set_command_chain(on);
             Ok(())
         })
         .await

@@ -352,6 +352,7 @@ impl ServerBuilder {
         }
         let seats = Arc::new(Seats::new(roster));
         seats.set_appointed_authority(registry::appointed_authority(store.as_ref()).await?);
+        seats.set_command_chain(registry::command_chain(store.as_ref()).await?);
         let epoch = store
             .epoch()
             .await

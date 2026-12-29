@@ -84,6 +84,9 @@ pub(crate) const HOST: &str = "host:";
 pub(crate) const APPEND_RECEIPT: &str = "append-receipt:";
 const INTELLIGENT_GRANT: &str = "intelligent-grant:";
 const APPOINTED_AUTHORITY: &str = "appointed-authority";
+/// Apart from the switch it rests on: an earlier version takes any value of
+/// that one but a boolean for damage, and knows nothing of this.
+const COMMAND_CHAIN: &str = "command-chain";
 const SECRETARY_SCOPE: &str = "secretary-scope:";
 const ALIAS_RELEASE: &str = "alias-release:";
 
@@ -92,7 +95,7 @@ const ALIAS_RELEASE: &str = "alias-release:";
 pub(crate) fn is_privileged(key: &str) -> bool {
     matches!(
         key,
-        ORGANIZATION | COMMITTEE_ALIASES | GLOBAL_ALIASES | APPOINTED_AUTHORITY
+        ORGANIZATION | COMMITTEE_ALIASES | GLOBAL_ALIASES | APPOINTED_AUTHORITY | COMMAND_CHAIN
     ) || [
         SEAT,
         SECRETARIES,
@@ -176,16 +179,21 @@ pub(crate) async fn put_seat(
     Err(LogError::Invalid(format!("seat {agent} already reserved")))
 }
 
-/// Whether chairs may authorize work under an appointment. Off unless the host
-/// switched it on; a value that cannot be read is an error, never "on".
-pub(crate) async fn appointed_authority(store: &dyn LogStore) -> Result<bool, LogError> {
-    match store.registry_value(APPOINTED_AUTHORITY).await? {
+/// A choice of this Senate, off until it is switched on. A value that cannot be
+/// read is an error, never "on".
+async fn switch(store: &dyn LogStore, key: &str) -> Result<bool, LogError> {
+    match store.registry_value(key).await? {
         None => Ok(false),
         Some(Value::Bool(on)) => Ok(on),
-        Some(_) => Err(LogError::Corrupt(
-            "the appointed authority setting is not a boolean".into(),
-        )),
+        Some(_) => Err(LogError::Corrupt(format!(
+            "the setting {key} is not a boolean"
+        ))),
     }
+}
+
+/// Whether chairs may authorize work under an appointment.
+pub(crate) async fn appointed_authority(store: &dyn LogStore) -> Result<bool, LogError> {
+    switch(store, APPOINTED_AUTHORITY).await
 }
 
 pub(crate) async fn put_appointed_authority(
@@ -194,6 +202,19 @@ pub(crate) async fn put_appointed_authority(
 ) -> Result<(), LogError> {
     store
         .put_registry(APPOINTED_AUTHORITY, Some(Value::Bool(on)))
+        .await
+}
+
+/// Whether the command chain is switched on. It counts only together with
+/// appointed authority.
+pub(crate) async fn command_chain(store: &dyn LogStore) -> Result<bool, LogError> {
+    switch(store, COMMAND_CHAIN).await
+}
+
+/// Off leaves nothing behind.
+pub(crate) async fn put_command_chain(store: &dyn LogStore, on: bool) -> Result<(), LogError> {
+    store
+        .put_registry(COMMAND_CHAIN, on.then_some(Value::Bool(true)))
         .await
 }
 
