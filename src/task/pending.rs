@@ -17,7 +17,9 @@ pub enum PendingReason {
     Acceptance,
     /// A question to answer, or a request to carry out.
     Answer,
-    /// Something new to read. Nothing waits for it.
+    /// Something new to read in a task, or a note to an office. Nothing waits for
+    /// it. A note that opens a thread and names a person is not listed: they learn
+    /// of it when it is written ([`attention`]).
     News,
     /// A reason from a later version.
     #[serde(other)]
@@ -135,19 +137,24 @@ impl ThreadSummary {
                 out.push(row);
             }
             Some(WaitsOn::Agents) => {
-                let owed = owed.map_or(&[][..], |owed| &owed.recipients);
-                let mut owed: Vec<_> = owed.iter().filter(|f| f.relieved.is_none()).collect();
+                let all = owed.map_or(&[][..], |owed| &owed.recipients);
+                let mut open: Vec<_> = all.iter().filter(|f| f.relieved.is_none()).collect();
                 // Of several, those who did not answer yet.
-                if owed.iter().any(|facts| facts.answered.is_none()) {
-                    owed.retain(|facts| facts.answered.is_none());
+                if open.iter().any(|facts| facts.answered.is_none()) {
+                    open.retain(|facts| facts.answered.is_none());
                 }
-                // It was assigned to somebody who has no obligations of their own.
-                if owed.is_empty()
+                // It went to a person or an office. The log keeps obligations of
+                // agents only.
+                if open.is_empty()
                     && let Some(owner) = &self.next_owner
                 {
-                    out.push(self.waits_for(owner.clone(), PendingReason::Answer));
+                    let mut row = self.waits_for(owner.clone(), PendingReason::Answer);
+                    if let Some(assigned) = owed.and_then(|owed| owed.assigned_since) {
+                        (row.seq, row.since) = assigned;
+                    }
+                    out.push(row);
                 }
-                out.extend(owed.into_iter().map(|facts| Pending {
+                out.extend(open.into_iter().map(|facts| Pending {
                     seq: facts.addressed_seq,
                     since: facts.addressed_at,
                     ..self.waits_for(facts.recipient.clone(), PendingReason::Answer)

@@ -40,7 +40,7 @@
 - A host can say that a person makes a call themselves, with `Person::in_person` or, for an embedded client, `Admin::in_person`. The log keeps it: `Event::in_person`, `ProposalRecord::in_person`, `ProposalSummary::in_person`. `InPerson` tells whether the host checked that the person was present.
 - `Admin::set_in_person_actions` lists the actions that a person has to approve in person, such as `publish`, also without the command chain. The kernel refuses to approve one by a token alone, and to record that one started whose approval was not in person. `Me::in_person_actions` shows the list.
 - `Admin::appoint_chair` appoints a chair for a Speaker that is a service, and `Charter::convene_administered` opens a charter with an `Admin`. Both work with the `memory` feature alone. See [an organization without people](README.md#an-organization-without-people).
-- `ChairFold::chair_at` and `appointment_at` say who chaired at an earlier event, and `ThreadObligations::delivered_by` who delivered the work that awaits acceptance.
+- `ChairFold::chair_at` and `appointment_at` say who chaired at an earlier event, and `ThreadObligations` has two new fields: `delivered_by` for who delivered the work that awaits acceptance, and `assigned_since` for when the thread last went to somebody else.
 
 ### Changed
 

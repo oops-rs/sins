@@ -3,6 +3,8 @@ mod escalation;
 mod obligations;
 #[cfg(feature = "memory")]
 mod offered;
+#[cfg(feature = "memory")]
+mod pending;
 mod waiting;
 
 use super::*;

@@ -4,7 +4,13 @@ use sins::{
     Awaiting, Pending,
     PendingReason::{self, Acceptance, Answer, Decision, Handoff, News},
     api::{PendingQuery, StreamQuery},
-    engine::procedure::{AcceptHandoff, ReadPending, ReplaceSecretaries, Subscribe},
+    engine::{
+        host::ops::secretary_work::work,
+        procedure::{AcceptHandoff, ReadPending, ReplaceSecretaries, Subscribe},
+    },
+    secretary_work::{
+        IntelligentTaskKind, SecretaryWorkOp, SecretaryWorkReply, SecretaryWorkRequest,
+    },
 };
 
 use super::{ask::*, *};
@@ -518,6 +524,47 @@ async fn a_question_to_a_chair_that_is_no_agent_waits_for_the_speaker() {
             let list = w.pending("vault", PendingQuery::default()).await?;
             assert_eq!(rows(&list), [expected]);
         }
+        Ok(())
+    })
+    .await;
+}
+
+/// A secretary suggests who gets what was put to the Speaker. A question inside the
+/// thread of somebody else is no reason to move that thread.
+#[tokio::test]
+async fn only_what_was_put_to_the_speaker_is_there_to_route() {
+    on_both(async |log| {
+        let w = World::staffed(log, "claude").await?;
+        let _lead = w.there("ios", "lead").await?;
+        let to_route = async || -> Reply<Vec<Option<Seq>>> {
+            let list = SecretaryWorkOp::ListIntelligentTasks {
+                committee: Some(at("ios")),
+                kind: Some(IntelligentTaskKind::RouteSelection),
+                include_closed: false,
+            };
+            let request = SecretaryWorkRequest {
+                actor: seat("codex-clerk"),
+                principal: None,
+                operation: list,
+            };
+            let alice = &w.host.managed[&name("alice")];
+            let alice = alice.identify(&w.host.requests).unwrap();
+            let ctx = w.host.requests.clone();
+            match Box::pin(work(ctx, alice, Ok(request))).await? {
+                SecretaryWorkReply::IntelligentTasks { tasks } => {
+                    Ok(tasks.into_iter().map(|task| task.thread).collect())
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        let lead = "senator::lead";
+        let asked = w.put("senator::alice", Kind::Question, lead).await?;
+        let inside = by(lead, Kind::Question).in_thread(asked.seq);
+        w.send(inside.to(Address::Speaker)).await?;
+        assert_eq!(w.on_docket(DocketRole::Speaker).await?, [asked.seq]);
+        assert_eq!(to_route().await?, []);
+        let own = w.put(lead, Kind::Question, "speaker").await?;
+        assert_eq!(to_route().await?, [Some(own.seq)]);
         Ok(())
     })
     .await;

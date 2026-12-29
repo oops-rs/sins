@@ -201,6 +201,29 @@ async fn what_a_chair_leaves_is_reported_to_the_speaker() {
     .await;
 }
 
+/// The Speaker sees the prompt of a terminal itself while the chair is away.
+#[tokio::test]
+async fn a_prompt_is_reported_only_of_a_chair_that_is_there() {
+    on_both(async |log| {
+        let w = World::staffed(log, "claude").await?;
+        let prompt = by("senator::worker", Kind::Question).to(senator("alice"));
+        let prompt = prompt.with_meta(meta::HOSTED_APPROVAL, json!(true));
+        let prompt = w.send(prompt).await?;
+        let day = Duration::days(1);
+        assert!(w.is_on_docket(DocketRole::Speaker, &prompt).await?);
+        assert_eq!(w.watch(day).await?, []);
+
+        let _chair = w.there("ios", "lead").await?;
+        assert!(!w.is_on_docket(DocketRole::Speaker, &prompt).await?);
+        let to = vec![Address::Chair, Address::Speaker];
+        let phase = WatchdogPhase::SilentRequest;
+        let left = (Some(prompt.seq), "chair".to_owned(), phase, to);
+        assert_eq!(reported(&w.watch(day).await?), [left]);
+        Ok(())
+    })
+    .await;
+}
+
 /// Nothing is reported of a chair that has the Speaker for a chair or is a person,
 /// nor of what it does for somebody else, nor without the chain.
 #[tokio::test]
@@ -319,7 +342,8 @@ async fn a_person_is_told_once_that_the_speaker_is_away() {
 }
 
 /// It may never have been there, and it may have no person: the kernel tells only
-/// people that a Speaker is away, and only of an agent.
+/// people that a Speaker is away, and only of an agent. Each new Speaker counts for
+/// itself.
 #[tokio::test]
 async fn a_speaker_that_was_never_there_is_away_too() {
     on_both(async |log| {
@@ -327,6 +351,8 @@ async fn a_speaker_that_was_never_there_is_away_too() {
             ("first", "claude", true),
             ("second", "alice", false),
             ("third", "/acme::senator::boss", false),
+            ("fourth", "other", true),
+            ("fifth", "claude", true),
         ] {
             let w = World::open(log.clone(), speaker).await?;
             w.admin.set_appointed_authority(true).await?;

@@ -155,6 +155,10 @@ pub struct ThreadObligations {
     /// Who delivered the work that awaits it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivered_by: Option<Address>,
+    /// When the thread last went to somebody else
+    /// ([`ThreadSummary::next_owner`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_since: Option<(Seq, DateTime<Utc>)>,
     /// Watchdog notes already in the thread, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub watchdog: Vec<WatchdogMark>,
@@ -177,6 +181,7 @@ impl ThreadObligations {
             recipients,
             acceptance_since: None,
             delivered_by: None,
+            assigned_since: None,
             watchdog: Vec::new(),
         }
     }
@@ -195,6 +200,7 @@ impl ThreadObligations {
 
     /// From `event` on the thread is for `to` alone.
     pub(super) fn assign(&mut self, to: Option<&Address>, event: &Event) {
+        self.assigned_since = Some((event.seq, event.ts));
         for facts in &mut self.recipients {
             if Some(&facts.recipient) != to {
                 facts.relieved = Some(Relief::Reassigned);

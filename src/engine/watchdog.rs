@@ -473,9 +473,20 @@ mod tests {
     }
 
     async fn start_under(speaker: Option<&str>, store: Arc<dyn LogStore>) -> Running {
+        start_beside(None, speaker, store).await
+    }
+
+    /// `built_in` is the built-in session, at the desk of `claude`.
+    async fn start_beside(
+        built_in: Option<&str>,
+        speaker: Option<&str>,
+        store: Arc<dyn LogStore>,
+    ) -> Running {
+        let built_in: Option<SenatorName> = built_in.map(|session| session.parse().unwrap());
+        let desk = built_in.iter().cloned().collect();
         let roster = RosterConfig {
             speaker: speaker.map(|speaker| speaker.parse().unwrap()),
-            secretaries: Default::default(),
+            secretaries: [("claude".parse().unwrap(), desk)].into(),
             principals: ["alice", "bob"]
                 .into_iter()
                 .map(|h| Principal::new(name(h)))
@@ -488,10 +499,8 @@ mod tests {
         let mut config = ServerConfig::new(roster, Vec::new());
         // Driven by hand: no background ticks.
         config.watchdog.enabled = false;
-        Server::builder(config, store)
-            .start_embedded()
-            .await
-            .unwrap()
+        let server = Server::builder(config, store).built_in_session(built_in);
+        server.start_embedded().await.unwrap()
     }
 
     async fn post(hub: &ServerHub, event: NewEvent) -> Seq {
@@ -781,6 +790,25 @@ mod tests {
             assert_eq!(stays, [is_chain, false]);
         }
         running.shutdown().await.unwrap();
+    }
+
+    /// Nobody is told that a Speaker is away while the built-in session is there.
+    #[tokio::test]
+    async fn the_built_in_session_keeps_a_desk_occupied() {
+        for built_in in [None, Some("secretary")] {
+            let speaker = Some("senator::claude");
+            let running = start_beside(built_in, speaker, Arc::new(MemoryStore::new())).await;
+            let hub = running.test_hub();
+            hub.set_appointed_authority(true).await.unwrap();
+            hub.set_command_chain(true).await.unwrap();
+            let ask = NewEvent::new(committee(), Kind::Question, agent("codex"), "A or B?");
+            post(&hub, ask.to(Address::Speaker)).await;
+            let in_a_day = Utc::now() + chrono::Duration::days(1);
+            let report = Watchdog::run_once(&hub, &WatchdogConfig::default(), in_a_day).await;
+            let told = report.unwrap().emitted.len();
+            assert_eq!(told, usize::from(built_in.is_none()));
+            running.shutdown().await.unwrap();
+        }
     }
 
     #[tokio::test]

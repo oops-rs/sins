@@ -450,6 +450,9 @@ reason says what they have to do:
 Something that waits for two of them is there twice. An office stays an office on
 this list, whoever holds it.
 
+- An agent has its task until it answers. For an office or a person, their first
+  word in the thread takes the thing off the list, also when they only say that they
+  will see to it.
 - A question inside a thread is on the list too. It ends when whoever was asked
   says something in the thread, when whoever asked has an answer, or with the
   thread.
