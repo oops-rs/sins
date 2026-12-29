@@ -41,6 +41,7 @@
 
 - A command repeated with the same ID gets its first receipt, whatever has changed since: what an alias or `@secretary` stands for, who chairs or covers the committee, who has a seat, the state of the thread, a joint mandate or an archived committee. It is not judged a second time. Many such repeats answered 400, 403 or 409, also when the first call had stored its message and only the answer was lost. A repeat stores nothing new, except what the first call could not deliver to another committee or record in a thread. That still goes to those it was meant for then. Two things are still refused. The caller has to be allowed to act as the sender and to see the committees concerned, as for any call. And a changed command under an ID that is taken answers 409. This also covers what earlier versions stored. Events that a host wrote by itself, without a command, are compared by their content as before.
 - A conference or a joint mandate that ended is completed at once when all its records are stored and only the last save failed. It took up to 15 seconds.
+- A question or request in a thread that names nobody asks whoever has the thread by then. After the thread was assigned to another agent, it asked the earlier ones again too, and the watchdog reported them as silent. `RecipientFacts::relieved` is now also set for an agent that had answered before the thread was assigned to somebody else.
 
 ## 0.9.2 (2026-12-30)
 

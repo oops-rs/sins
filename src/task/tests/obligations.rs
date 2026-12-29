@@ -262,6 +262,48 @@ fn recipient_progress_cover_reassign_follow_up_and_acceptance() {
     assert!(ob.acceptance_since.is_none());
 }
 
+/// A follow-up that names nobody is for whoever has the thread by then, not for
+/// those it was taken from.
+#[test]
+fn a_follow_up_does_not_ask_those_whose_work_was_reassigned() {
+    for answered in [false, true] {
+        let mut log = Log(Vec::new());
+        let ask = NewEvent::new(c(), Kind::Request, Address::Speaker, "ship it");
+        let root = log.push(ask.to(addr("senator::claude")).to(addr("senator::codex")));
+        if answered {
+            let done = NewEvent::new(c(), Kind::Answer, addr("senator::claude"), "done");
+            log.push(done.in_thread(root));
+        }
+        let mut assign = StatusPayload::new(StatusState::Processing);
+        assign.next_owner = Some(addr("senator::gemini"));
+        let assign = status(root, Address::Committee, assign);
+        let gemini = serde_json::json!("senator::gemini");
+        log.push(assign.with_meta(meta::THREAD_ASSIGNEE, gemini));
+        let more = NewEvent::new(c(), Kind::Question, addr("senator::alice"), "how far?");
+        let more = log.push(more.in_thread(root));
+        let presence = no_presence();
+        let inputs = ObligationInputs {
+            presence: &presence,
+            roster: None,
+            now: Utc::now(),
+        };
+        let all = log.board().recipient_obligations(root, inputs);
+        let of = |who: &str| obligation_of(&all, who);
+        let gemini = of("senator::gemini");
+        assert_eq!(gemini.obligation, RecipientObligation::DeliveredSilent);
+        assert_eq!(gemini.window, more);
+        let left = [RecipientObligation::Relieved, RecipientObligation::Answered];
+        assert_eq!(
+            of("senator::claude").obligation,
+            left[usize::from(answered)]
+        );
+        assert_eq!(
+            of("senator::codex").obligation,
+            RecipientObligation::Relieved
+        );
+    }
+}
+
 #[test]
 fn a_solicited_bot_call_is_a_task_root_and_a_plain_speaker_note_to_a_guest_is_not() {
     let mut log = Log(Vec::new());

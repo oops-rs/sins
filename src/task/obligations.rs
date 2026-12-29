@@ -24,8 +24,7 @@ fn is_obligated(address: &Address, people: &People) -> bool {
     people.is_agent_address(address) || address.as_guest().is_some() || address.as_child().is_some()
 }
 
-/// Why a recipient no longer owes the thread anything, though it never
-/// answered.
+/// Why a recipient owes the thread nothing more, whether it answered or not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Relief {
@@ -193,7 +192,7 @@ impl ThreadObligations {
     /// From `event` on the thread is for `to` alone.
     pub(super) fn assign(&mut self, to: Option<&Address>, event: &Event) {
         for facts in &mut self.recipients {
-            if Some(&facts.recipient) != to && facts.answered.is_none() {
+            if Some(&facts.recipient) != to {
                 facts.relieved = Some(Relief::Reassigned);
             }
         }
@@ -443,23 +442,21 @@ impl TaskBoard {
                     facts.last_recipient_activity = event.ts;
                 }
             }
-            // A follow-up ask opens a new window for whom it names, or for
-            // every recipient when it names nobody.
+            // A follow-up ask opens a new window for whom it names. One that
+            // names nobody is for all that have the thread by then.
             Kind::Question | Kind::Request => {
-                let named: Vec<Address> = event
-                    .to
-                    .iter()
-                    .filter(|a| is_obligated(a, &self.people))
-                    .cloned()
-                    .collect();
-                if named.is_empty() && event.to.is_empty() {
-                    for facts in &mut ob.recipients {
-                        facts.ask_again(event);
-                    }
+                let asked: Vec<Address> = if !event.to.is_empty() {
+                    let named = event.to.iter().filter(|a| is_obligated(a, &self.people));
+                    named.cloned().collect()
+                } else if self.offered.contains(&root) {
+                    thread.agents.iter().map(Address::senator).collect()
                 } else {
-                    for to in &named {
-                        ob.ask(to, event);
-                    }
+                    let left = |r: &&RecipientFacts| r.relieved != Some(Relief::Reassigned);
+                    let still = ob.recipients.iter().filter(left);
+                    still.map(|r| r.recipient.clone()).collect()
+                };
+                for to in &asked {
+                    ob.ask(to, event);
                 }
             }
             _ => {}

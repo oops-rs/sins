@@ -158,6 +158,15 @@ fn an_answer_of_somebody_else_leaves_it_with_the_office() {
         chaired_by(&mut log, "lead", true);
         assert_eq!(owe(&log, root), chair_owes("lead", 6), "{from}");
     }
+
+    // A question that names nobody is for whoever chairs by then.
+    let (mut log, root) = offered();
+    let answer = NewEvent::new(c(), Kind::Answer, addr("speaker"), "do it so");
+    log.push(answer.in_thread(root));
+    chaired_by(&mut log, "next", true);
+    let more = NewEvent::new(c(), Kind::Question, addr("senator::worker"), "and this?");
+    let more = log.push(more.in_thread(root));
+    assert_eq!(owe(&log, root), chair_owes("next", more.0));
 }
 
 /// A reader with a part of the log goes by whom the request names.
