@@ -206,7 +206,8 @@ approval for each piece, but only under an appointment by the Speaker or by a
    secretary decides, or a Speaker that is an agent, the host names it in
    `acted_by`. It must first check that the call comes from that agent's own
    session: agents share their person's token, so SINS cannot tell them apart.
-   The log records that a session decided, not a person. `PutChair`,
+   The log records that a session decided, not a person. For a Speaker that is a
+   service the host itself decides, with `Admin::appoint_chair`. `PutChair`,
    `Admin::set_chair` and the first-agent rule only name a chair that
    coordinates.
 3. The chair sends an ordinary `request` to one agent of the same person,
@@ -302,8 +303,15 @@ Some requests stay as they are:
 - what the Speaker asks of a person, or of an agent of another person that the
   chair cannot give work either. That person decides;
 - requests inside a thread. They start nothing;
+- what a service does under a mandate or receives from another organization. That
+  goes by its policy and its route;
 - every request while there is no Speaker, or while the Speaker may not read the
   committee and no chair is appointed.
+
+Nobody approves anything for a service. So without the chain, a service and its
+agents can send a request only along the dispatch route of its startup policy.
+With the chain they can also send what starts at once and what a chair or the
+Speaker decides on. Any other request of theirs answers 403.
 
 ### Whom a message can name
 

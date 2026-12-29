@@ -102,6 +102,28 @@ impl Admin {
             .set_chair(committee, senator)
             .await
     }
+    /// Appoint `senator` chair of `committee` for a Speaker that is a service:
+    /// nobody else decides for it. The chair may then give work to the other
+    /// agents of whoever runs it.
+    ///
+    /// A person who is Speaker decides themselves, and so does an agent. The
+    /// host asks them and passes their word on with `ops::roles::appoint_chair`
+    /// of the `host` feature.
+    ///
+    /// Appointing the sitting chair again keeps its appointment and writes
+    /// nothing, so a service may do it at every start.
+    pub async fn appoint_chair(
+        &self,
+        committee: &CommitteeId,
+        senator: SenatorName,
+    ) -> Result<crate::api::AppointedChair, HubError> {
+        self.govern()?;
+        self.live
+            .as_ref()
+            .ok_or_else(|| HubError::Unavailable("no running kernel".into()))?
+            .appoint_chair_for_service(committee, senator)
+            .await
+    }
 
     #[cfg(feature = "log")]
     /// Offline migration of an existing database selected by its filesystem owner.

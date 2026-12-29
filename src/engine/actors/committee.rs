@@ -742,23 +742,27 @@ impl CommitteeState {
     /// With the command chain on, see that a new event is for nobody further
     /// above its sender than the one right above it. A room has no chair, a
     /// notice on a seat is the server's, the two sides of a direct discussion
-    /// were settled when it began, and what a service sends to a chair or its
-    /// worker goes by its policy.
+    /// were settled when it began, and the task of a service goes by its policy.
+    ///
+    /// Returns whether a request needs no approval any more.
     async fn follow_chain(
         &self,
         event: &mut NewEvent,
         receipt: Option<&AppendReceipt>,
-    ) -> Result<(), LogError> {
+    ) -> Result<bool, LogError> {
+        let by_policy =
+            |r: &AppendReceipt| r.is_atomic() || r.service_dispatch.is_some() && !r.service_request;
         if event.kind == Kind::Presence
             || event.meta.contains_key(crate::meta::CHAIR_DISCUSSION)
             || crate::is_conference_stream(&event.committee)
-            || receipt.is_some_and(|r| r.is_atomic() || r.service_dispatch.is_some())
+            || receipt.is_some_and(by_policy)
         {
-            return Ok(());
+            return Ok(false);
         }
         let by = chain::sender(event);
+        let mut decided = false;
         let mut names = self.with_chain(|chain| {
-            chain.route(event);
+            decided = chain.route(event);
             let new: Option<&[Event]> = event.thread.is_none().then_some(&[]);
             chain.lift(event, &by, new)
         });
@@ -772,7 +776,7 @@ impl CommitteeState {
         if let Some(names) = names.transpose().map_err(LogError::Invalid)?.flatten() {
             chain::redirect(event, names);
         }
-        Ok(())
+        Ok(decided)
     }
 
     fn owner_admitted(&self, roster: &crate::Roster, senator: &SenatorName) -> bool {
@@ -1626,16 +1630,20 @@ impl CommitteeState {
         self.check_mandate(&event).await?;
         self.stamp_handoff(&mut event).await?;
         // Not when the switch came on after the look above.
-        if _gate.is_some() {
+        let decided = if _gate.is_some() {
             // Boxed: every append would carry its size otherwise.
-            Box::pin(self.follow_chain(&mut event, receipt)).await?;
-        }
+            Box::pin(self.follow_chain(&mut event, receipt)).await?
+        } else {
+            false
+        };
         if proof.is_some_and(|p| !p.grants_current(&self.args.seats.snapshot(), &event)) {
             return refused(auth::GRANT_LAPSED);
         }
         // The writer owns chair, visibility and seat transitions. Check after
         // the last verifier await, before even reserving the receipt ID.
-        if let Some(receipt) = receipt {
+        if let Some(receipt) = receipt
+            && !(receipt.service_request && decided)
+        {
             self.check_service_route(receipt, &event)?;
         }
         // An asynchronous verifier can consume the remainder of a lease.
@@ -1713,12 +1721,19 @@ impl CommitteeState {
     }
 
     /// What a service sends goes to the chair its policy names, or to the
-    /// worker of its task, as both stand now.
+    /// worker of its task, as both stand now. Nobody approves anything else it
+    /// asks.
     fn check_service_route(
         &self,
         binding: &AppendReceipt,
         event: &NewEvent,
     ) -> Result<(), LogError> {
+        if binding.service_request && binding.service_dispatch.is_none() {
+            return Err(LogError::Invalid(format!(
+                "{}neither a chair nor the Speaker can decide on this request",
+                crate::engine::auth::SERVICE_REFUSED
+            )));
+        }
         if binding.service_dispatch.is_none()
             && binding.service_expiry.is_none()
             && binding.service_task.is_none()

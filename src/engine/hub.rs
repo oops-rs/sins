@@ -1309,7 +1309,39 @@ impl ServerHub {
         self.chair(committee).await
     }
 
-    #[cfg(feature = "host")]
+    /// Appoint `senator` as the host of a Speaker that is a service.
+    pub(crate) async fn appoint_chair_for_service(
+        &self,
+        committee: &CommitteeId,
+        senator: SenatorName,
+    ) -> Result<crate::api::AppointedChair, HubError> {
+        let roster = self.roster_now();
+        let service = roster.named_speaker().filter(|speaker| {
+            let kind = roster.kind_of(speaker);
+            kind.is_principal() && !kind.is_human_person()
+        });
+        let Some(service) = service else {
+            return Err(HubError::Rejected(
+                "the host appoints a chair only for a Speaker that is a service".into(),
+            ));
+        };
+        let senator = self.primary_name(&senator, committee).await?;
+        let chair = self.chair(committee).await?;
+        if let Some(appointment) = chair.appointment().filter(|a| a.chair == senator) {
+            return Ok(crate::api::AppointedChair {
+                appointment: appointment.clone(),
+                chair,
+            });
+        }
+        let appoint = Appoint {
+            id: EventId::new(),
+            expected: Some(chair.state()),
+            unverified: false,
+        };
+        self.appoint_chair(committee, senator, Address::senator(service), appoint)
+            .await
+    }
+
     pub(crate) async fn appoint_chair(
         &self,
         committee: &CommitteeId,
@@ -3202,6 +3234,8 @@ pub(crate) struct AppendReceipt {
     pub(crate) service_expiry: Option<chrono::DateTime<chrono::Utc>>,
     // In-flight admission only. Never serialized or restored from a receipt.
     pub(crate) service_dispatch: Option<(Name, crate::SenatorName)>,
+    /// A request that a service sends itself or as an agent it runs.
+    pub(crate) service_request: bool,
     committee: CommitteeId,
     id: EventId,
     digest: String,
@@ -3238,6 +3272,7 @@ impl AppendReceipt {
             exchange: None,
             window: None,
             service_dispatch: None,
+            service_request: false,
             delegation: None,
             revocation: None,
             service_task: None,

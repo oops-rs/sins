@@ -95,7 +95,7 @@ pub(in crate::engine) async fn append_inner(
     // somebody else.
     let mut event = event;
     address_wait(&mut event);
-    let service_dispatch = service_dispatch(state, person, &mut event)?;
+    let by_service = service_request(state, person, &mut event);
     let sender = match &event.from {
         Address::Senator(from) => {
             state.act_as(person, from).await?;
@@ -136,9 +136,15 @@ pub(in crate::engine) async fn append_inner(
         let again = Box::pin(finish(state, person, &event, stored));
         return Ok(answered(receipt.scope(again).await?));
     }
-    if let Some((service, chair)) = &service_dispatch
-        && !state.permits_dispatch(service, caller, &committee, chair)
-    {
+    let service_dispatch = by_service.as_ref().and_then(|request| match request {
+        ServiceRequest::Dispatch(chair) => {
+            let permitted = state.permits_dispatch(&person.0, caller, &committee, chair);
+            permitted.then(|| (person.0.clone(), chair.clone()))
+        }
+        ServiceRequest::Other => None,
+    });
+    // The writer sees whether the command chain decides on it.
+    if by_service.is_some() && service_dispatch.is_none() && !state.hub.command_chain() {
         return Err(outside_policy(person));
     }
     check_keys(&event, sender, person.machine_local()).map_err(ApiFailure::forbidden)?;
@@ -200,10 +206,11 @@ pub(in crate::engine) async fn append_inner(
     // Ordinary Speaker requests are exempt from triage. Record the actual
     // service as the sender so all existing readers apply normal request
     // triage. preside has checked and stamped the acting office identity.
-    if let Some((service, chair)) = service_dispatch {
-        event.from = Address::senior(&service);
-        receipt.service_dispatch = Some((service, chair));
+    if let Some(ServiceRequest::Dispatch(_)) = by_service {
+        event.from = Address::senior(&person.0);
     }
+    receipt.service_request = by_service.is_some();
+    receipt.service_dispatch = service_dispatch;
     let appended = receipt
         .scope(routing::append_intended(
             state, person, caller, &roster, sender, event,
@@ -282,9 +289,14 @@ pub(crate) fn check_room_post(
             "meta.{key} belongs on a committee, not in a conference"
         )));
     }
-    if let Some((service, chair)) = service_dispatch(state, person, &mut event)?
-        && !state.permits_dispatch(&service, None, &event.committee, &chair)
-    {
+    let permitted = match service_request(state, person, &mut event) {
+        Some(ServiceRequest::Dispatch(chair)) => {
+            state.permits_dispatch(&person.0, None, &event.committee, &chair)
+        }
+        Some(ServiceRequest::Other) => false,
+        None => true,
+    };
+    if !permitted {
         return Err(outside_policy(person));
     }
     check_keys(&event, Sender::Senator, person.machine_local()).map_err(ApiFailure::forbidden)?;
@@ -302,44 +314,49 @@ fn outside_policy(person: &Person) -> ApiFailure {
     ))
 }
 
-/// Only a direct, local request addressed to a policy-pinned agent is
-/// eligible. The caller checks the policy itself, the committee's writer the
-/// live chair and participation.
-fn service_dispatch(
+/// A request sent with the credentials of a service.
+enum ServiceRequest {
+    /// Direct and local, by the Speaker to this one agent. A startup policy may
+    /// allow it: the caller checks that, and the committee's writer the live
+    /// chair and participation.
+    Dispatch(crate::SenatorName),
+    /// Any other. Only the command chain decides on it.
+    Other,
+}
+
+fn service_request(
     state: &Context,
     person: &Person,
     event: &mut NewEvent,
-) -> Result<Option<(Name, crate::SenatorName)>, ApiFailure> {
+) -> Option<ServiceRequest> {
     if event.kind != Kind::Request {
-        return Ok(None);
+        return None;
     }
     let roster = state.hub.roster_now();
-    let Some(service) = roster
+    let service = roster
         .principal(&person.0)
-        .filter(|p| p.kind == crate::PrincipalKind::Service)
-    else {
-        return Ok(None);
-    };
-    let [Address::Senator(chair)] = event.to.as_slice() else {
-        return Err(outside_policy(person));
-    };
+        .filter(|p| p.kind == crate::PrincipalKind::Service)?;
     let actor = service.path();
-    if event.from != Address::Speaker
-        || event.thread.is_some()
-        || event.on_behalf_of.is_some()
-        || event.source.is_some()
-        || event.mirror.is_some()
-        || event.refs.is_some()
-        || !event.meta.is_empty()
-        || event.body.trim().is_empty()
-        || roster.named_speaker() != Some(&actor)
-    {
-        return Err(outside_policy(person));
+    let direct = event.from == Address::Speaker
+        && event.thread.is_none()
+        && event.on_behalf_of.is_none()
+        && event.source.is_none()
+        && event.mirror.is_none()
+        && event.refs.is_none()
+        && event.meta.is_empty()
+        && !event.body.trim().is_empty()
+        && roster.named_speaker() == Some(&actor);
+    let [Address::Senator(chair)] = event.to.as_slice() else {
+        return Some(ServiceRequest::Other);
+    };
+    if !direct {
+        return Some(ServiceRequest::Other);
     }
+    let chair = chair.clone();
     event
         .meta
         .insert(meta::ACTED_BY.into(), actor.to_string().into());
-    Ok(Some((person.0.clone(), chair.clone())))
+    Some(ServiceRequest::Dispatch(chair))
 }
 
 /// A v1 proposal ([`crate::ProposalPayload`], an object in

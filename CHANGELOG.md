@@ -28,10 +28,11 @@
 - The command chain, switched on with `Admin::set_command_chain` and off by default. Work goes down and requests go up one level at a time: from an agent to its appointed chair, to the Speaker, and only from there to a person. `Me::command_chain` says whether it is on. While it is:
   - An agent or a service that is Speaker starts its own chair, or an agent while no chair is appointed, by a plain request (`ExecutionAuthMode::Speaker`). `ReadDelegation` gives a permit for it.
   - A request that nobody above its sender gave goes to the appointed chair (`HandoffBasis::Chain`) or to the Speaker's desk, never to a person. `Redirected` keeps whom the sender wrote to. If the chair changes before one accepted it, the next one can. While there is none it is on the desk (`HandoffLapse::NoChair`).
-
   - Only the Speaker's office can make a thread wait for a person who has not spoken in it. Whatever else an agent writes to somebody further up goes to the one right above it: a question, a note, an answer, or whom a `status` names in `escalated_to`, `waiting_on` and `next_owner`. A `suspended` status that names nobody waits there too. An agent cannot assign a thread to a person. The watchdog tells the one right above whoever did not act.
+  - A Senate that a service leads works without any person. The service and its agents can send each request that starts at once or that a chair or the Speaker decides on. Before, they could send only what followed a dispatch route.
 
   See [who starts work](docs/architecture.md#who-starts-work) and [whom a message can name](docs/architecture.md#whom-a-message-can-name).
+- `Admin::appoint_chair` appoints a chair for a Speaker that is a service, and `Charter::convene_administered` opens a charter with an `Admin`. Both work with the `memory` feature alone. See [an organization without people](README.md#an-organization-without-people).
 - `ChairFold::chair_at` and `appointment_at` say who chaired at an earlier event.
 
 ### Changed

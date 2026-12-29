@@ -47,9 +47,27 @@ The default store is private memory. No network listener, config file, workspace
 
 `join_as_chair` explicitly announces a new agent session at cursor zero and then names that agent as chair. Each operation checks authority. If naming the chair fails, the heartbeat stays in place. Naming the agent that was named last writes nothing, so a service may do it at every start. Use the lower-level presence procedure to resume an existing session with its own cursor.
 
-A chair named this way coordinates its committee. It has no authority to assign work. What it asks of other agents waits for approval like any other request, except where a [standing mandate](docs/architecture.md#standing-mandates) between two committees covers it. An agent run by a service cannot send a request that waits for approval at all. A service lets its chair hand out work with [`delegable_mandate`](#delegating-from-a-chair).
+A chair named this way coordinates its committee. It has no authority to assign work. What it asks of other agents waits for approval like any other request, except where a [standing mandate](docs/architecture.md#standing-mandates) between two committees covers it. An agent run by a service cannot send a request that waits for approval at all: nobody approves for a service. Its chair hands out work under an appointment, as below, or within a budget with [`delegable_mandate`](#delegating-from-a-chair).
 
-An [appointed chair](docs/architecture.md#appointed-chairs) may assign work without an approval for each piece. Only a trusted host can have one: `engine::assembly::launch` returns the `Admin` that switches the rule on and the identity of the person at the machine who appoints. A Senate opened with `convene()` cannot appoint a chair, and neither can a service that is Speaker.
+An [appointed chair](docs/architecture.md#appointed-chairs) may assign work without an approval for each piece. Only a trusted host can have one: `engine::assembly::launch` returns the `Admin` that switches the rule on and the identity of the person at the machine who appoints. For a service that is Speaker, the `Admin` itself appoints.
+
+### An organization without people
+
+A service can lead a Senate in which work goes down without an approval: from the Speaker to the chair, and from the chair to its agents. The host opens the charter with `convene_administered`, switches the [command chain](docs/architecture.md#the-command-chain) on and appoints the chair. This needs no more than the `memory` feature.
+
+```rust,ignore
+let (senate, admin) = Senate::charter("isentinel")
+    .service("ci", &ci)
+    .agent("lead", "ci")
+    .agent("dev", "ci")
+    .appoint_speaker("ci")
+    .convene_administered(Administration::Governance).await?;
+admin.set_appointed_authority(true).await?;
+admin.set_command_chain(true).await?;
+admin.appoint_chair(&"ios".parse()?, "lead".parse()?).await?;
+```
+
+A `request` that `ci` sends as the Speaker to `lead`, or `lead` to `dev`, then carries its authorization when it is stored, and `ReadDelegation` gives a permit for it. What `dev` asks of anybody waits for `lead` to accept it, and what `lead` asks of somebody it does not lead is on the Speaker's docket. Both agents first need a seat: they join by a heartbeat or by their first message. The switches and the appointment are stored, and repeating these calls at every start changes nothing. There is no limit on runs in this. Use a [mandate](#mandate-registry) for work that needs a budget.
 
 ### Ownership
 

@@ -210,17 +210,18 @@ impl<'a> Chain<'a> {
     }
 
     /// See that the new request `event` waits for nobody but whoever is right
-    /// above its sender, unless its sender is the Speaker.
-    pub(crate) fn route(&self, event: &mut NewEvent) {
+    /// above its sender, unless its sender is the Speaker. Returns `false` if it
+    /// still needs the approval of whoever runs the agents it asks.
+    pub(crate) fn route(&self, event: &mut NewEvent) -> bool {
         if event.kind != Kind::Request || event.to.is_empty() || is_settled(event) {
-            return;
+            return true;
         }
         let (author, asked) = (author(event), asked(event));
-        let signed = event.from == Address::Speaker;
         // Not what it passes on for somebody, nor what a person chose to send
         // from its desk without an authorization.
         let own_word = event.on_behalf_of.is_none() && !event.meta.contains_key(meta::DESK_PERSON);
         let speaker = (author.as_ref()).filter(|by| own_word && self.is_speaker(by));
+        let office = event.from == Address::Speaker || speaker.is_some();
         if let Some(speaker) = speaker
             && let [to] = asked.as_slice()
             && let Some((worker, appointment)) = self.starts(speaker, to)
@@ -234,11 +235,12 @@ impl<'a> Chain<'a> {
             event
                 .meta
                 .insert(meta::EXECUTION_AUTH.into(), stamp.value());
-            return send(event, Address::senator(&worker));
+            send(event, Address::senator(&worker));
+            return true;
         }
         // A request inside a thread is a message there and starts nothing.
-        if event.thread.is_some() || !self.is_undecided(event, author.as_ref(), &asked) {
-            return;
+        if event.thread.is_some() || !self.is_undecided(event, author.as_ref(), office, &asked) {
+            return true;
         }
         let asker = handoffs::asker(&event.from, event.on_behalf_of.as_ref(), &event.meta);
         let down =
@@ -263,17 +265,21 @@ impl<'a> Chain<'a> {
             event.meta.remove(meta::TRIAGE);
             event.meta.insert(meta::HANDOFF.into(), handoff.value());
             send(event, Address::senator(&term.chair));
-        } else if self.desk && !signed && speaker.is_none() && !self.asks_speaker(&asked) {
+        } else if self.desk && !office && !self.asks_speaker(&asked) {
             send(event, Address::Speaker);
+        } else {
+            return false;
         }
+        true
     }
 
     /// Whether the new root `event` waits for somebody's word that its sender,
-    /// `author`, may not ask for itself.
+    /// `author`, may not ask for itself. `office`: it is the Speaker's.
     fn is_undecided(
         &self,
         event: &NewEvent,
         author: Option<&SenatorName>,
+        office: bool,
         asked: &[Address],
     ) -> bool {
         let now = crate::storage::now();
@@ -290,7 +296,7 @@ impl<'a> Chain<'a> {
             Address::Chair => true,
             Address::Speaker => author.is_some_and(|by| self.chair_over(by).is_some()),
             // What the office signs is not judged, and it may ask any person.
-            to if event.from == Address::Speaker => self.roster.is_agent_address(to),
+            to if office => self.roster.is_agent_address(to),
             to => self.roster.is_person_address(to),
         })
     }
