@@ -169,6 +169,25 @@ fn an_answer_of_somebody_else_leaves_it_with_the_office() {
     assert_eq!(owe(&log, root), chair_owes("next", more.0));
 }
 
+/// What a secretary puts to a chair is for that chair, under that appointment.
+#[test]
+fn any_other_request_stays_with_the_chair_it_names() {
+    let mut log = Log(Vec::new());
+    let term = chaired_by(&mut log, "lead", true);
+    let basis = HandoffBasis::Secretary {
+        secretary: path("worker"),
+        appointment: EventId::new(),
+        sending: None,
+    };
+    let mark = crate::Handoff::new(basis, term).value();
+    let ask = NewEvent::new(c(), Kind::Request, addr("senator::worker"), "do it");
+    let ask = ask.to(addr("senator::lead")).with_meta(meta::HANDOFF, mark);
+    let root = log.push(ask);
+    chaired_by(&mut log, "next", true);
+    assert_eq!(whose(&log, root), ["lead"]);
+    assert_eq!(owe(&log, root), chair_owes("lead", root.0));
+}
+
 /// A reader with a part of the log goes by whom the request names.
 #[test]
 fn without_the_chairs_of_the_log_it_is_for_whom_it_names() {

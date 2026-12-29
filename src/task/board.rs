@@ -196,7 +196,6 @@ impl TaskBoard {
         }
         let chair = self.appointed_at(event.seq);
         let answers = event.kind == Kind::Answer
-            && !is_provisional(event)
             && chair.is_some()
             && event.from.as_senator() == chair.as_ref();
         if answers

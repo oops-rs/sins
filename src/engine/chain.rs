@@ -51,10 +51,7 @@ pub(crate) fn commands(roster: &Roster, speaker: &Name, worker: &SenatorName) ->
     let holder = office.desk_owner().filter(|holder| *holder == speaker);
     holder.is_some_and(|speaker| {
         let owner = roster.owner_of(worker);
-        speaker != worker
-            && roster.kind_of(worker) == SenatorKind::Agent
-            && owner.is_some()
-            && owner == runs(roster, speaker)
+        speaker != worker && owner.is_some() && owner == runs(roster, speaker)
     })
 }
 
@@ -82,20 +79,10 @@ fn asked(event: &NewEvent) -> Vec<Address> {
     }
 }
 
-/// Whether somebody with the authority for it has settled what becomes of
-/// `event`, or who picks its recipient. The server writes as the committee.
+/// Whether `event` carries an authority of its own already: a stamp, or the
+/// approval that enacted the standing order it runs for.
 fn is_settled(event: &NewEvent) -> bool {
-    event.from == Address::Committee
-        || ExecutionAuthPayload::of_new(event).is_some()
-        || [
-            meta::ACTION_DISPATCH,
-            meta::CHAIR_DISCUSSION,
-            meta::HANDOFF,
-            meta::ORDER_RUN,
-            meta::PICK,
-        ]
-        .iter()
-        .any(|key| event.meta.contains_key(*key))
+    ExecutionAuthPayload::of_new(event).is_some() || event.meta.contains_key(meta::ORDER_RUN)
 }
 
 /// Send `event` to `to` instead, and keep what its sender wrote.
@@ -122,9 +109,7 @@ impl<'a> Chain<'a> {
         Some(Self {
             view,
             roster,
-            chair: view.appointment().filter(|term| {
-                roster.kind_of(&term.chair) == SenatorKind::Agent && takes_work(&term.chair)
-            }),
+            chair: view.appointment().filter(|term| takes_work(&term.chair)),
             desk: runner.is_some_and(reads),
             office,
             takes_work,
@@ -172,9 +157,7 @@ impl<'a> Chain<'a> {
         let signed = event.from == Address::Speaker;
         // Not what it passes on for somebody, nor what a person chose to send
         // from its desk without an authorization.
-        let own_word = event.on_behalf_of.is_none()
-            && event.source.is_none()
-            && !event.meta.contains_key(meta::DESK_PERSON);
+        let own_word = event.on_behalf_of.is_none() && !event.meta.contains_key(meta::DESK_PERSON);
         let speaker =
             (author.as_ref()).filter(|by| own_word && self.office.desk_owner() == Some(*by));
         if let Some(speaker) = speaker

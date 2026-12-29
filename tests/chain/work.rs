@@ -3,16 +3,19 @@
 use sins::{
     ConferenceCreateKey, DelegationPermit, ExecutionAuthMode, ExecutionAuthPayload, Handoff,
     HandoffBasis, HandoffLapse, Origin, Redirected,
-    api::{HandoffInfo, RegisterChild, SetAlias, SetCommitteeVisibility, SetSecretaryScope},
+    api::{
+        HandoffInfo, ProposalAction, RegisterChild, ResolveProposalRequest, RunOrderRequest,
+        SetAlias, SetCommitteeVisibility, SetSecretaryScope,
+    },
     attention,
     engine::{
         host::ops::{
-            conference,
+            conference, orders,
             roles::{put_child, set_secretary_scope},
         },
         procedure::{
             AcceptHandoff, AssignAlias, ReadDelegation, ReadHandoff, ReplaceSecretaries,
-            SetVisibility,
+            ResolveProposal, SetVisibility,
         },
     },
 };
@@ -132,6 +135,113 @@ async fn without_a_chair_the_speaker_gives_work_to_the_agents_of_its_person() {
     .await;
 }
 
+/// The Speaker gives itself nothing, nor an agent that has no seat there: its
+/// person decides, as before.
+#[tokio::test]
+async fn the_speaker_starts_neither_itself_nor_an_agent_without_a_seat() {
+    on_both(async |log| {
+        let w = World::commanded(log.clone(), "claude", Some("claude")).await?;
+        for to in ["senator::claude", "senator::web-worker"] {
+            let root = w.send(ask("claude", to)).await?;
+            assert_eq!(root.to, [to.parse()?]);
+            assert!(ExecutionAuthPayload::of(&root).is_none(), "{to}");
+            assert_eq!(w.permit("alice", &root).await?, None, "{to}");
+            assert_eq!(w.asks(&root).await?, ["alice"], "{to}");
+        }
+        Ok(())
+    })
+    .await;
+}
+
+/// It is the Speaker's work only while that one is Speaker, and only for an
+/// agent that still sits there.
+#[tokio::test]
+async fn work_that_the_speaker_gave_ends_with_the_office_or_the_seat() {
+    on_both(async |log| {
+        let w = World::commanded(log.clone(), "claude", None).await?;
+        let mut given = Vec::new();
+        for to in ["senator::worker", "senator::other"] {
+            given.push(w.send(ask("claude", to)).await?);
+        }
+        let started = async |w: &World| -> Result<Vec<bool>> {
+            let mut started = Vec::new();
+            for event in &given {
+                started.push(w.permit("alice", event).await?.is_some());
+            }
+            Ok(started)
+        };
+        assert_eq!(started(&w).await?, [true, true]);
+        w.unseat("ios", "worker").await?;
+        assert_eq!(started(&w).await?, [false, true]);
+        let w = w.restart("next").await?;
+        assert_eq!(started(&w).await?, [false, false]);
+        let w = w.restart("claude").await?;
+        assert_eq!(started(&w).await?, [false, true]);
+        Ok(())
+    })
+    .await;
+}
+
+/// What a person or a standing order already authorized is not decided again,
+/// and a request inside a thread is a message there.
+#[tokio::test]
+async fn what_carries_an_authority_of_its_own_stays_where_it_was_put() {
+    on_both(async |log| {
+        let w = World::commanded(log.clone(), "claude", Some("lead")).await?;
+        let plain = |root: &Event, to: Address| {
+            assert_eq!(root.to, [to]);
+            for key in [Redirected::META_KEY, meta::HANDOFF] {
+                assert_eq!(root.meta.get(key), None, "{key}");
+            }
+        };
+        // Alice, at the desk of her agent, authorizes what came from `web`.
+        let asked = event("web", Kind::Question, "web-worker", "may I?").to(senator("claude"));
+        let origin = Origin {
+            locator: format!("web::{}", senator("web-worker")).parse()?,
+            thread: w.send(asked).await?.seq,
+        };
+        let direct = ExecutionAuthPayload {
+            authorized_by: name("alice"),
+            mode: ExecutionAuthMode::Direct,
+            note: None,
+            target_event_id: None,
+        };
+        let given = office("ios", Kind::Request, "build it").to(senator("worker"));
+        let given = given
+            .with_meta(meta::ORIGIN, origin.value())
+            .with_meta(meta::DESK_PERSON, json!("alice"))
+            .with_meta(meta::EXECUTION_AUTH, direct.value());
+        plain(&w.send(given).await?, senator("worker"));
+
+        let order = json!({"v": 1, "title": "t", "resolution": "r",
+            "effect": {"kind": "standing_order", "spec": {
+                "name": "nightly", "title": "t", "prompt": "look",
+                "scope": {"kind": "advisory"}, "schedule": {"cron": "0 0 1 1 *"}}}});
+        let order = event("ios", Kind::Note, "lead", "please").with_meta(meta::PROPOSAL, order);
+        let order = w.send(order).await?;
+        let approve = ResolveProposalRequest {
+            action: ProposalAction::Approve,
+            expected_revision: order.id.clone(),
+        };
+        let approve = ResolveProposal(at("ios"), order.seq, approve);
+        w.call("alice", approve).await?;
+        let alice = w.host.managed[&name("alice")].identify(&w.host.requests);
+        let path = ("ios".into(), "nightly".into());
+        let now = Ok(RunOrderRequest {
+            matters: Vec::new(),
+        });
+        let run = orders::run(w.host.requests.clone(), alice.unwrap(), None, Ok(path), now);
+        let run = log.get(&at("ios"), run.await?.run_seq).await?;
+        plain(&run.expect("the run"), Address::Chair);
+
+        let root = w.send(ask("lead", "senator::worker")).await?;
+        let more = ask("worker", "chair").in_thread(root.seq);
+        plain(&w.send(more).await?, Address::Chair);
+        Ok(())
+    })
+    .await;
+}
+
 /// Whoever an agent asks, the appointed chair decides, and no person is told.
 #[tokio::test]
 async fn what_an_agent_asks_is_for_its_chair_to_take_on() {
@@ -162,6 +272,9 @@ async fn what_an_agent_asks_is_for_its_chair_to_take_on() {
             assert!(permit.allows(&root, &seat("lead"), &name("alice")));
             assert_eq!(w.asks(&root).await?, [""; 0], "{to}");
         }
+        let root = w.send(ask("worker", "senator::lead")).await?;
+        assert_eq!(root.meta.get(Redirected::META_KEY), None);
+        assert_eq!(Handoff::of(&root).unwrap().asked_for, None);
         // The same for somebody else's agent, and for a person who asks for
         // the work of an agent that is not its own.
         for from in ["bobs", "bob"] {
@@ -190,6 +303,11 @@ async fn what_the_chair_cannot_decide_goes_to_the_speakers_desk() {
             let named: Address = to.parse()?;
             assert_eq!(meant, (named != Address::Chair).then_some(named));
         }
+        let meant = ask("lead", "speaker").with_meta(meta::INTENDED, json!("ios::senator::bobs"));
+        let root = w.send(meant).await?;
+        assert_eq!(root.to, [Address::Speaker]);
+        let meant = root.meta.get(meta::INTENDED);
+        assert_eq!(meant, Some(&json!("/senate::ios::senator::bobs")));
         let own = w.send(ask("lead", "speaker")).await?;
         assert_eq!(
             (own.to, own.meta.get(Redirected::META_KEY)),
@@ -215,6 +333,12 @@ async fn a_request_that_nobody_took_on_stays_with_the_office() {
         };
         assert_eq!(agents(&w).await?, [seat("lead")]);
         assert!(!w.is_on_docket(DocketRole::Speaker, &root).await?);
+
+        w.admin.set_command_chain(false).await?;
+        let lapsed = w.handoff(&root).await?.lapsed;
+        assert_eq!(lapsed, Some(HandoffLapse::SwitchedOff));
+        assert!(w.accept(&root, "lead").await.is_err());
+        w.admin.set_command_chain(true).await?;
 
         // Whoever sits there now was not appointed.
         w.unseat("ios", "lead").await?;
@@ -251,6 +375,22 @@ async fn a_request_that_nobody_took_on_stays_with_the_office() {
         let lapsed = w.handoff(&root).await?.lapsed;
         assert_eq!(lapsed, Some(HandoffLapse::ChairReplaced));
         assert!(w.accept(&root, "worker").await.is_err());
+        Ok(())
+    })
+    .await;
+}
+
+/// What the Speaker answered while nobody chaired waits for nobody.
+#[tokio::test]
+async fn the_desk_is_done_with_a_request_it_answered() {
+    on_both(async |log| {
+        let w = World::commanded(log.clone(), "claude", Some("lead")).await?;
+        let root = w.send(ask("worker", "senator::other")).await?;
+        w.unseat("ios", "lead").await?;
+        assert!(w.is_on_docket(DocketRole::Speaker, &root).await?);
+        let no = office("ios", Kind::Answer, "no").in_thread(root.seq);
+        w.send(no).await?;
+        assert!(!w.is_on_docket(DocketRole::Speaker, &root).await?);
         Ok(())
     })
     .await;
@@ -334,6 +474,10 @@ async fn a_request_to_several_is_one_for_the_chair() {
             assert_eq!(Handoff::of(&root).unwrap().asked_for, None);
             assert_eq!(w.asks(&root).await?, [""; 0], "{from}");
         }
+        let both = ask("claude", "chair").to(senator("worker"));
+        let root = w.send(both).await?;
+        assert_eq!(root.to, [senator("lead")]);
+        assert!(Handoff::of(&root).is_some());
         let both = ask("lead", "senator::alice").to(senator("bobs"));
         let root = w.send(both).await?;
         assert_eq!(root.to, [Address::Speaker]);
@@ -470,6 +614,12 @@ async fn what_the_speaker_passes_on_is_not_its_own_word() {
             }
             assert_eq!(w.asks(&root).await?, [""; 0]);
         }
+        // The chair does not decide on its own request, whoever carries it.
+        let root = w.send(relay("other").on_behalf_of(senator("lead"))).await?;
+        assert_eq!(
+            (&root.to[..], Handoff::of(&root)),
+            (&[senator("other")][..], None)
+        );
         // Alice said this to her own agent, in a chat.
         let mut chat = relay("worker").on_behalf_of(senator("alice"));
         chat.source = Some(serde_json::from_value(
@@ -482,6 +632,10 @@ async fn what_the_speaker_passes_on_is_not_its_own_word() {
         let root = w.send(in_person).await?;
         assert_eq!(w.handoff(&root).await?.accepted, None);
         assert!(ExecutionAuthPayload::of(&root).is_none());
+        // Nobody else decides for the desk.
+        w.unseat("ios", "lead").await?;
+        let root = w.send(for_bob("worker")).await?;
+        assert_eq!(root.to, [senator("worker")]);
         Ok(())
     })
     .await;
@@ -611,6 +765,9 @@ async fn a_called_secretary_changes_nothing_about_who_decides() {
         assert_eq!(Handoff::of(&root).unwrap().asked_for, Some(seat("other")));
         let called = root.meta.get(meta::SECRETARY_SUMMON);
         assert_eq!(called, Some(&json!(clerk)));
+        // It works the desk, so it answers to nobody but the Speaker.
+        let root = w.send(ask(clerk, "senator::alice")).await?;
+        assert_eq!(root.to, [Address::Speaker]);
         // The notice that tells it does not depend on `to`.
         let notices = log.read(&at("office"), Seq::ZERO, 100).await?;
         assert!(notices.iter().any(|e| e.to == [senator(clerk)]));
@@ -639,6 +796,48 @@ async fn a_chair_of_another_person_takes_work_on_for_that_person() {
         // It cannot give Alice's agent anything.
         let root = w.send(ask("bobs", "senator::worker")).await?;
         assert_eq!(root.to, [Address::Speaker]);
+        Ok(())
+    })
+    .await;
+}
+
+/// It cannot take on what it wrote itself, though its person asks.
+#[tokio::test]
+async fn a_chair_does_not_decide_on_what_it_wrote_for_somebody() {
+    on_both(async |log| {
+        let w = World::commanded(log.clone(), "claude", Some("bobs")).await?;
+        let of_bob = serde_json::from_value(json!({"secretaries": ["bobs"]}))?;
+        w.call("bob", ReplaceSecretaries(seat("bob"), of_bob))
+            .await?;
+        let for_bob = ask("bobs", "senator::worker").on_behalf_of(senator("bob"));
+        let root = w.send(for_bob).await?;
+        assert_eq!(
+            (&root.to[..], Handoff::of(&root)),
+            (&[Address::Speaker][..], None)
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_chair_whose_person_may_not_read_the_committee_is_not_asked() {
+    on_both(async |log| {
+        let w = World::commanded(log.clone(), "alice", Some("bobs")).await?;
+        let root = w.send(ask("worker", "senator::other")).await?;
+        assert_eq!(root.to, [senator("bobs")]);
+        let only_alice = SetCommitteeVisibility {
+            private: true,
+            members: None,
+            id: EventId::new(),
+        };
+        w.call("alice", SetVisibility(at("ios"), only_alice))
+            .await?;
+        let root = w.send(ask("worker", "senator::other")).await?;
+        assert_eq!(
+            (&root.to[..], Handoff::of(&root)),
+            (&[senator("other")][..], None)
+        );
         Ok(())
     })
     .await;
