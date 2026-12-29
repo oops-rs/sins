@@ -24,6 +24,15 @@ fn status(from: &str, state: StatusState) -> NewEvent {
     event(Kind::Status, from, &[]).with_meta(meta::STATUS, StatusPayload::new(state).value())
 }
 
+/// From this thread of the Senate above.
+fn brought_down(kind: Kind, thread: u64, to: &[&str]) -> NewEvent {
+    let origin = Origin {
+        locator: "/acme::refund-v2::senator::carol".parse().unwrap(),
+        thread: Seq(thread),
+    };
+    event(kind, "committee", to).with_meta(meta::ORIGIN, origin.value())
+}
+
 struct Log(Asks);
 
 impl Log {
@@ -98,8 +107,11 @@ fn the_chairs_own_message_to_the_chair_waits_on_the_next_chair() {
     assert_eq!(log.open(), [(own, Address::Chair)]);
     let nexts = log.add(event(Kind::Question, "next", &["chair"]));
     assert_eq!(log.open(), [(own, Address::Chair)]);
+    let root = log.add(event(Kind::Request, "alice", &["worker"]));
+    let inside = log.within(root, event(Kind::Question, "next", &["chair"]));
+    assert_eq!(log.open(), [(own, Address::Chair)]);
     log.chaired("lead");
-    assert_eq!(log.open(), [(nexts, Address::Chair)]);
+    assert_eq!(log.open(), [nexts, inside].map(|own| (own, Address::Chair)));
 }
 
 #[test]
@@ -136,8 +148,10 @@ fn a_pick_waits_until_the_speaker_relays_it() {
     let from = |root: Seq| relay.clone().with_meta(meta::RELAYED_FROM, json!(root));
     log.add(from(Seq(1)));
     assert_eq!(log.open(), [(root, Address::Speaker)]);
+    // It gives away what opened the thread, not what was asked inside.
+    let inside = log.within(root, event(Kind::Question, "worker", &["speaker"]));
     log.add(from(root));
-    assert_eq!(log.open(), []);
+    assert_eq!(log.open(), [(inside, Address::Speaker)]);
 }
 
 /// Only what a bot asked by way of a worker waits for more than a guess.
@@ -159,13 +173,7 @@ fn a_provisional_answer_does_for_an_item_of_the_office() {
 /// thread above lands under it. An answer from another thread, or a note, leaves it.
 #[test]
 fn an_item_from_above_leaves_when_it_was_answered_there() {
-    let brought = |kind: Kind, thread: u64| {
-        let origin = Origin {
-            locator: "/acme::refund-v2::senator::carol".parse().unwrap(),
-            thread: Seq(thread),
-        };
-        event(kind, "committee", &["speaker"]).with_meta(meta::ORIGIN, origin.value())
-    };
+    let brought = |kind: Kind, thread: u64| brought_down(kind, thread, &["speaker"]);
     let mut log = Log::new();
     let [answered, noted, other] = [7, 9, 11].map(|at| log.add(brought(Kind::Question, at)));
     log.within(answered, brought(Kind::Answer, 7));
@@ -225,6 +233,11 @@ fn a_question_inside_a_thread_waits_until_it_is_dealt_with() {
     taken.takeover = Some(Name::new("alice").unwrap());
     let taken = event(Kind::Status, "alice", &[]).with_meta(meta::STATUS, taken.value());
     let refused = note("committee").with_meta(meta::EXECUTION_REFUSED, json!(true));
+    // What she said in a chat of the Senate above, brought down here.
+    let source = json!({"platform": "im", "group_id": "g"});
+    let mut above = brought_down(Kind::Note, 7, &[]);
+    above.source = Some(serde_json::from_value(source).unwrap());
+    above.on_behalf_of = Some(who("alice"));
     let early = |from: &str| note(from).with_meta(meta::SEEN, json!(2));
     for (to, then, ends) in [
         ("chair", note("lead"), true),
@@ -249,6 +262,7 @@ fn a_question_inside_a_thread_waits_until_it_is_dealt_with() {
         ("speaker", chat("speaker"), false),
         ("alice", note("alice"), true),
         ("alice", chat("alice"), true),
+        ("alice", above, true),
         ("alice", early("alice"), false),
         ("alice", note("speaker"), false),
         ("alice", guess, false),
@@ -393,6 +407,23 @@ fn a_report_is_over_once_somebody_acts() {
         let about = |who, to: &[&str]| Log::ends(&report(who, to), then.clone());
         assert_eq!(about("worker", &["chair"]), worker, "{then:?}");
         assert_eq!(about("chair", &["speaker"]), chair, "{then:?}");
+    }
+}
+
+/// Only a note that opens a thread says that a Speaker is away. A report inside one
+/// is about who did not act there, the Speaker too.
+#[test]
+fn the_last_note_on_an_absent_speaker_is_kept() {
+    let mut log = Log::new();
+    let told = |log: &Log| log.0.told_away().map(|(away, _)| away.clone());
+    let root = log.add(event(Kind::Question, "worker", &["speaker"]));
+    log.within(root, report("claude", &["alice"]));
+    assert_eq!(told(&log), None);
+    for speaker in ["claude", "next"] {
+        log.add(report(speaker, &["alice"]));
+        assert_eq!(told(&log), Some(who(speaker)));
+        log.within(root, report("worker", &["alice"]));
+        assert_eq!(told(&log), Some(who(speaker)));
     }
 }
 

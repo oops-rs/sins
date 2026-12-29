@@ -63,8 +63,8 @@ pub struct Pending {
 #[cfg(feature = "memory")]
 impl TaskBoard {
     /// What the task threads wait for, by the rule of [`ThreadSummary::waits`],
-    /// and for whom. With `news`, also what was said to a person after it that
-    /// they did not answer ([`ThreadSummary::directed`]).
+    /// and for whom: each that waits is there. With `news`, also what was said to a
+    /// person after it that they did not answer ([`ThreadSummary::directed`]).
     pub(crate) fn pending(&self, news: Option<Seq>) -> Vec<Pending> {
         let mut out = Vec::new();
         for (root, thread) in &self.threads {
@@ -91,6 +91,27 @@ impl ThreadSummary {
             title: self.title.clone(),
             text: None,
         }
+    }
+
+    /// Who has the thread while no agent does.
+    fn waits_for_no_agent(&self, owed: Option<&ThreadObligations>) -> Pending {
+        let is_taken = owed.is_some_and(|owed| {
+            let mut left = owed.recipients.iter().map(|facts| facts.relieved);
+            left.any(|relief| relief == Some(Relief::TakenOver))
+        });
+        if let Some(person) = self.takeover.as_ref().filter(|_| is_taken) {
+            return self.waits_for(Address::senior(person), PendingReason::Answer);
+        }
+        // It went to a person or an office. The log keeps obligations of agents only.
+        if let Some(owner) = &self.next_owner {
+            let mut row = self.waits_for(owner.clone(), PendingReason::Answer);
+            if let Some(assigned) = owed.and_then(|owed| owed.assigned_since) {
+                (row.seq, row.since) = assigned;
+            }
+            return row;
+        }
+        // Somebody has to say who gets it.
+        self.waits_for(Address::Speaker, PendingReason::Decision)
     }
 
     fn pending(&self, owed: Option<&ThreadObligations>, news: Option<Seq>, out: &mut Vec<Pending>) {
@@ -143,16 +164,8 @@ impl ThreadSummary {
                 if open.iter().any(|facts| facts.answered.is_none()) {
                     open.retain(|facts| facts.answered.is_none());
                 }
-                // It went to a person or an office. The log keeps obligations of
-                // agents only.
-                if open.is_empty()
-                    && let Some(owner) = &self.next_owner
-                {
-                    let mut row = self.waits_for(owner.clone(), PendingReason::Answer);
-                    if let Some(assigned) = owed.and_then(|owed| owed.assigned_since) {
-                        (row.seq, row.since) = assigned;
-                    }
-                    out.push(row);
+                if open.is_empty() {
+                    out.push(self.waits_for_no_agent(owed));
                 }
                 out.extend(open.into_iter().map(|facts| Pending {
                     seq: facts.addressed_seq,

@@ -72,6 +72,12 @@ fn chair_owes(who: &str, since: u64) -> Vec<(String, Seq)> {
     vec![(format!("senator::{who}"), Seq(since))]
 }
 
+/// For whom the thread is on the list of what waits, and why.
+fn listed(log: &Log) -> Vec<(String, PendingReason)> {
+    let rows = log.board().pending(None).into_iter();
+    rows.map(|p| (p.on.to_string(), p.reason)).collect()
+}
+
 #[test]
 fn until_a_chair_takes_it_on_it_is_for_whoever_is_appointed() {
     let (mut log, root) = offered();
@@ -87,6 +93,9 @@ fn until_a_chair_takes_it_on_it_is_for_whoever_is_appointed() {
     chaired_by(&mut log, "stand-in", false);
     assert_eq!(whose(&log, root), [""; 0]);
     assert_eq!(owe(&log, root), []);
+    // The Speaker says who gets it.
+    let given = ("speaker".to_owned(), PendingReason::Decision);
+    assert_eq!(listed(&log), [given]);
     chaired_by(&mut log, "alice", true);
     assert_eq!(whose(&log, root), [""; 0]);
     assert_eq!(owe(&log, root), []);
@@ -94,6 +103,8 @@ fn until_a_chair_takes_it_on_it_is_for_whoever_is_appointed() {
     chaired_by(&mut log, "lead", true);
     assert_eq!(whose(&log, root), ["lead"]);
     assert_eq!(owe(&log, root), chair_owes("lead", 6));
+    let lead = ("senator::lead".to_owned(), PendingReason::Answer);
+    assert_eq!(listed(&log), [lead]);
     accepted_by(&mut log, root, "lead");
     chaired_by(&mut log, "next", true);
     assert_eq!(whose(&log, root), ["lead"]);

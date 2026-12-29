@@ -452,8 +452,8 @@ mod tests {
     use crate::storage::{LogStore, MemoryStore};
     use crate::task::{TriagePayload, TriageVerdict};
     use crate::{
-        CommitteeSeatAction, CommitteeSeatChange, Event, Principal, RosterConfig, SeatedAgent,
-        StatusPayload, meta,
+        CommitteeSeatAction, CommitteeSeatChange, Event, Principal, PrincipalKind, RosterConfig,
+        SeatedAgent, StatusPayload, meta,
     };
 
     fn name(s: &str) -> Name {
@@ -473,20 +473,13 @@ mod tests {
     }
 
     async fn start_under(speaker: Option<&str>, store: Arc<dyn LogStore>) -> Running {
-        start_beside(None, speaker, store).await
+        start_with(roster(speaker), None, store).await
     }
 
-    /// `built_in` is the built-in session, at the desk of `claude`.
-    async fn start_beside(
-        built_in: Option<&str>,
-        speaker: Option<&str>,
-        store: Arc<dyn LogStore>,
-    ) -> Running {
-        let built_in: Option<SenatorName> = built_in.map(|session| session.parse().unwrap());
-        let desk = built_in.iter().cloned().collect();
-        let roster = RosterConfig {
+    fn roster(speaker: Option<&str>) -> RosterConfig {
+        RosterConfig {
             speaker: speaker.map(|speaker| speaker.parse().unwrap()),
-            secretaries: [("claude".parse().unwrap(), desk)].into(),
+            secretaries: Default::default(),
             principals: ["alice", "bob"]
                 .into_iter()
                 .map(|h| Principal::new(name(h)))
@@ -495,7 +488,14 @@ mod tests {
                 .into_iter()
                 .map(|(a, o)| SeatedAgent::new(a.parse().unwrap(), name(o)))
                 .collect(),
-        };
+        }
+    }
+
+    async fn start_with(
+        roster: RosterConfig,
+        built_in: Option<SenatorName>,
+        store: Arc<dyn LogStore>,
+    ) -> Running {
         let mut config = ServerConfig::new(roster, Vec::new());
         // Driven by hand: no background ticks.
         config.watchdog.enabled = false;
@@ -792,12 +792,25 @@ mod tests {
         running.shutdown().await.unwrap();
     }
 
-    /// Nobody is told that a Speaker is away while the built-in session is there.
+    /// Nobody is told that a Speaker is away while the built-in session works the
+    /// desk, nor when no person runs the Speaker.
     #[tokio::test]
-    async fn the_built_in_session_keeps_a_desk_occupied() {
-        for built_in in [None, Some("secretary")] {
-            let speaker = Some("senator::claude");
-            let running = start_beside(built_in, speaker, Arc::new(MemoryStore::new())).await;
+    async fn a_person_is_told_of_an_empty_desk_only() {
+        let speaker = Some("senator::claude");
+        let claude: SenatorName = "claude".parse().unwrap();
+        let session: SenatorName = "secretary".parse().unwrap();
+        let mut staffed = roster(speaker);
+        let desk = vec![session.clone()];
+        staffed.secretaries.insert(claude, desk);
+        let mut of_service = roster(speaker);
+        of_service.principals[0].kind = PrincipalKind::Service;
+        for (roster, built_in, tells) in [
+            (roster(speaker), None, 1),
+            (staffed, Some(session), 0),
+            (of_service, None, 0),
+        ] {
+            let store = Arc::new(MemoryStore::new());
+            let running = start_with(roster, built_in, store).await;
             let hub = running.test_hub();
             hub.set_appointed_authority(true).await.unwrap();
             hub.set_command_chain(true).await.unwrap();
@@ -805,8 +818,7 @@ mod tests {
             post(&hub, ask.to(Address::Speaker)).await;
             let in_a_day = Utc::now() + chrono::Duration::days(1);
             let report = Watchdog::run_once(&hub, &WatchdogConfig::default(), in_a_day).await;
-            let told = report.unwrap().emitted.len();
-            assert_eq!(told, usize::from(built_in.is_none()));
+            assert_eq!(report.unwrap().emitted.len(), tells);
             running.shutdown().await.unwrap();
         }
     }

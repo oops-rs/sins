@@ -5,6 +5,9 @@ use PendingReason::{Acceptance, Answer, Decision, News};
 /// For whom, why and since which event, for each thing that waits.
 type Row = (String, PendingReason, Seq);
 
+/// Something that happens to a task, by the event it adds to the thread.
+type Step = (&'static str, Box<dyn Fn(Seq) -> NewEvent>);
+
 fn row(on: &str, reason: PendingReason, seq: Seq) -> Row {
     (format!("senator::{on}"), reason, seq)
 }
@@ -21,12 +24,24 @@ fn request(log: &mut Log, to: &[&str]) -> Seq {
 }
 
 /// `who` does the work from now on.
-fn assigned(log: &mut Log, root: Seq, who: &str) -> Seq {
+fn assigned(root: Seq, who: &str) -> NewEvent {
     let who = format!("senator::{who}");
     let mut assign = StatusPayload::new(StatusState::Processing);
     assign.next_owner = Some(addr(&who));
     let assign = status(root, Address::Committee, assign);
-    log.push(assign.with_meta(meta::THREAD_ASSIGNEE, serde_json::json!(who)))
+    assign.with_meta(meta::THREAD_ASSIGNEE, serde_json::json!(who))
+}
+
+/// `who` says that the thread is in `state`, changed by `with`.
+fn says(
+    root: Seq,
+    who: &str,
+    state: StatusState,
+    with: impl FnOnce(&mut StatusPayload),
+) -> NewEvent {
+    let mut says = StatusPayload::new(state);
+    with(&mut says);
+    status(root, addr(&format!("senator::{who}")), says)
 }
 
 #[test]
@@ -53,19 +68,100 @@ fn of_several_agents_those_who_did_not_answer_have_to() {
 fn a_thread_that_went_to_somebody_else_waits_for_them() {
     let mut log = Log(Vec::new());
     let root = request(&mut log, &["claude", "codex"]);
-    let since = assigned(&mut log, root, "gemini");
+    let since = log.push(assigned(root, "gemini"));
     assert_eq!(listed(&log, None), [row("gemini", Answer, since)]);
     // No agent has it now.
-    let since = assigned(&mut log, root, "bob");
+    let since = log.push(assigned(root, "bob"));
     assert_eq!(listed(&log, None), [row("bob", Answer, since)]);
 
-    let mut taken = StatusPayload::new(StatusState::Suspended);
-    taken.takeover = Some(name("carol"));
-    let taken = log.push(status(root, addr("senator::carol"), taken));
+    let takes = |state| says(root, "carol", state, |s| s.takeover = Some(name("carol")));
+    let taken = log.push(takes(StatusState::Suspended));
     assert_eq!(listed(&log, None), [row("carol", Answer, taken)]);
-    let closed = StatusPayload::new(StatusState::Archived);
-    log.push(status(root, addr("senator::carol"), closed));
+    let goes_on = log.push(says(root, "carol", StatusState::Processing, |_| {}));
+    assert_eq!(listed(&log, None), [row("carol", Answer, goes_on)]);
+    let word = NewEvent::new(c(), Kind::Note, addr("senator::carol"), "nearly there");
+    let word = log.push(word.in_thread(root).to(addr("senator::alice")));
+    let both = [row("carol", Answer, goes_on), row("alice", News, word)];
+    assert_eq!(listed(&log, Some(Seq::ZERO)), both);
+    log.push(says(root, "carol", StatusState::Archived, |_| {}));
     assert_eq!(listed(&log, Some(Seq::ZERO)), []);
+}
+
+/// However a task got there, as long as it waits somebody has it.
+#[test]
+fn each_task_that_waits_is_there_for_somebody() {
+    use StatusState::{Active, Archived, Processing, Suspended};
+    let says = |who, state, with: fn(&mut StatusPayload)| {
+        move |root| says(root, who, state, with) as NewEvent
+    };
+    let word = |who: &'static str, kind: Kind| {
+        move |root| NewEvent::new(c(), kind.clone(), addr(who), "x").in_thread(root)
+    };
+    let steps: [Step; 16] = [
+        ("answers", Box::new(word("senator::claude", Kind::Answer))),
+        (
+            "answers too",
+            Box::new(word("senator::codex", Kind::Answer)),
+        ),
+        (
+            "the Speaker answers",
+            Box::new(word("speaker", Kind::Answer)),
+        ),
+        (
+            "asks again",
+            Box::new(word("senator::alice", Kind::Question)),
+        ),
+        ("works", Box::new(says("claude", Processing, |_| {}))),
+        ("goes on", Box::new(says("claude", Active, |_| {}))),
+        ("parks", Box::new(says("codex", Suspended, |_| {}))),
+        ("waits for the chair", {
+            let waits = says("claude", Suspended, |s| s.waiting_on = Some(Address::Chair));
+            Box::new(waits)
+        }),
+        ("escalates", {
+            let up = says("codex", Suspended, |s| s.escalated_to = Some(name("alice")));
+            Box::new(up)
+        }),
+        (
+            "delivers",
+            Box::new(says("claude", Active, |s| s.awaiting_acceptance = true)),
+        ),
+        ("takes it over", {
+            let takes = says("carol", Suspended, |s| s.takeover = Some(name("carol")));
+            Box::new(takes)
+        }),
+        ("takes it on", {
+            let takes = says("carol", Processing, |s| s.takeover = Some(name("carol")));
+            Box::new(takes)
+        }),
+        (
+            "a person works",
+            Box::new(says("carol", Processing, |_| {})),
+        ),
+        (
+            "goes to an agent",
+            Box::new(|root| assigned(root, "gemini")),
+        ),
+        ("goes to a person", Box::new(|root| assigned(root, "bob"))),
+        ("ends", Box::new(says("alice", Archived, |_| {}))),
+    ];
+    for one in &steps {
+        for two in &steps {
+            for three in &steps {
+                let mut log = Log(Vec::new());
+                let root = request(&mut log, &["claude", "codex"]);
+                for (_, step) in [one, two, three] {
+                    log.push(step(root));
+                }
+                let (waits, listed) = (waits(&log, root), listed(&log, None));
+                let story = [one.0, two.0, three.0];
+                assert_eq!(waits.is_some(), !listed.is_empty(), "{story:?}: {waits:?}");
+                let twice = listed.iter().enumerate();
+                let twice = twice.filter(|(at, row)| listed[..*at].contains(row));
+                assert_eq!(twice.count(), 0, "{story:?}: {listed:?}");
+            }
+        }
+    }
 }
 
 /// Whoever parks a thread and names nobody asks the one it is done for.

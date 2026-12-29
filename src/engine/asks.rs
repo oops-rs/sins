@@ -94,7 +94,7 @@ impl Asks {
         let by_chair = self.chair().is_some() && self.chair() == event.from.as_senator();
         self.follow_child(event);
         self.deal_with(event, by_chair);
-        if let Some(ask) = self.put(event, by_chair) {
+        if let Some(ask) = self.put(event) {
             let at = event.thread.filter(|_| ask.is_inside());
             let at = self.open.entry(at.unwrap_or(event.seq)).or_default();
             at.push(ask);
@@ -142,7 +142,7 @@ impl Asks {
     }
 
     /// What `event` puts to an office or a person, if anything.
-    fn put(&self, event: &Event, by_chair: bool) -> Option<Ask> {
+    fn put(&self, event: &Event) -> Option<Ask> {
         let people = self.chair.people();
         let is_prompt = event.is_hosted_approval(people);
         let asks = matches!(event.kind, Kind::Question | Kind::Request);
@@ -150,8 +150,7 @@ impl Asks {
         let is_for = |to: &Address| match to {
             _ if is_prompt => true,
             Address::Speaker => event.from != Address::Speaker && (asks || opens),
-            // Its own message is for the next chair, if it opens a thread.
-            Address::Chair => opens || asks && !by_chair,
+            Address::Chair => asks || opens,
             to => asks && people.is_person_address(to) && event.from != *to,
         };
         let about = (event.thread.and(task::WatchdogPayload::of(event)))

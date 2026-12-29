@@ -13,7 +13,7 @@ use super::*;
 use crate::api::{PendingPage, PendingQuery};
 use crate::engine::asks::{Ask, Asks};
 use crate::engine::chain::{self, Chain};
-use crate::{HandoffBasis, HandoffLapse, Pending, PendingReason, PickPayload, Waiting, WaitsOn};
+use crate::{HandoffLapse, Pending, PendingReason, PickPayload, Waiting, WaitsOn};
 
 impl Fold for Asks {
     fn fresh(_: &CommitteeId, roster: &Roster) -> Self {
@@ -128,10 +128,16 @@ fn awaiting(event: &Event, instead_of: &[Address]) -> Awaiting {
 /// What the task threads wait for. A request that was `handed` to the chair and
 /// that nobody took on waits for that office, not for the agent it names.
 fn task_rows(board: &TaskBoard, handed: &[(Seq, bool)], news: Option<Seq>) -> Vec<Row> {
+    // Not while it waits for something else, nor once it was answered.
+    let handed = handed.iter().filter_map(|(root, is_stuck)| {
+        let thread = board.get(*root)?;
+        (thread.waits() == Some(WaitsOn::Agents)).then_some((thread, *is_stuck))
+    });
+    let handed: Vec<_> = handed.collect();
     let mut rows = Vec::new();
     for pending in board.pending(news) {
-        let is_handed = handed.iter().any(|(root, _)| *root == pending.root);
-        if is_handed && pending.reason == PendingReason::Answer {
+        let is_handed = handed.iter().any(|(thread, _)| thread.root == pending.root);
+        if is_handed && pending.reason.waits() {
             continue;
         }
         let asks = board.get(pending.root).is_some_and(|t| t.waiting.is_some());
@@ -141,16 +147,11 @@ fn task_rows(board: &TaskBoard, handed: &[(Seq, bool)], news: Option<Seq>) -> Ve
         };
         rows.push(Row { pending, docket });
     }
-    for (root, is_stuck) in handed {
-        let thread = board.get(*root);
-        // Not while it waits for something else, nor once it was answered.
-        let Some(thread) = thread.filter(|t| t.waits() == Some(WaitsOn::Agents)) else {
-            continue;
-        };
+    for (thread, is_stuck) in handed {
         let pending = thread.waits_for(Address::Chair, PendingReason::Handoff);
         let docket = OnDocket::No;
         let mut row = Row { pending, docket };
-        if *is_stuck {
+        if is_stuck {
             row = row.passed_to(Address::Speaker);
             row.docket = OnDocket::Item(None);
         }
@@ -429,10 +430,8 @@ impl ServerHub {
         let view = self.folded(&self.chairs, committee).await?;
         let roster = self.seats.snapshot();
         let reads = |who: &Name| admits(&visible, who, None);
-        let takes_work = |worker: &SenatorName| {
-            !self.presence.is_unseated(committee, worker)
-                && roster.owner_of(worker).is_some_and(reads)
-        };
+        // An appointment ends with the seat.
+        let takes_work = |worker: &SenatorName| roster.owner_of(worker).is_some_and(reads);
         let reads = |who: Option<&Name>| who.map_or(!visible.private, reads);
         Ok(Chain::new(&view, &roster, &takes_work, reads).map(|chain| ask(&chain)))
     }
@@ -510,20 +509,19 @@ impl ServerHub {
         &self,
         committee: &CommitteeId,
     ) -> Result<Vec<(Seq, bool)>, HubError> {
+        // None that was accepted or has ended, whenever that was.
         let list = |reply| CommitteeMsg::ListHandoffs {
-            since: Utc::now(),
+            since: DateTime::<Utc>::MAX_UTC,
             reply,
         };
         let (held, _) = self.ask_writer(committee, list).await?.map_err(log_error)?;
-        let waiting = held
-            .into_iter()
-            .filter(|held| held.state.accepted.is_none());
-        let waiting = waiting.filter_map(|held| match held.state.lapsed {
-            None => Some((held.root, false)),
-            Some(HandoffLapse::NoChair | HandoffLapse::Ineligible) => {
-                (held.handoff.basis == HandoffBasis::Chain).then_some((held.root, true))
-            }
-            Some(_) => None,
+        let waiting = held.into_iter().filter_map(|held| {
+            let is_stuck = match held.state.lapsed {
+                None => false,
+                Some(HandoffLapse::NoChair | HandoffLapse::Ineligible) => true,
+                Some(_) => return None,
+            };
+            Some((held.root, is_stuck))
         });
         Ok(waiting.collect())
     }
@@ -711,3 +709,6 @@ impl ServerHub {
         )
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -1,12 +1,12 @@
 //! What waits on a committee, for whom and why: one list, of which the dockets of
 //! the chair and the Speaker show their part.
 use sins::{
-    Awaiting, Pending,
+    Awaiting, DocketPage, Pending,
     PendingReason::{self, Acceptance, Answer, Decision, Handoff, News},
-    api::{PendingQuery, StreamQuery},
+    api::{PendingQuery, SetAlias, StreamQuery},
     engine::{
         host::ops::secretary_work::work,
-        procedure::{AcceptHandoff, ReadPending, ReplaceSecretaries, Subscribe},
+        procedure::{AcceptHandoff, AssignAlias, ReadPending, ReplaceSecretaries, Subscribe},
     },
     secretary_work::{
         IntelligentTaskKind, SecretaryWorkOp, SecretaryWorkReply, SecretaryWorkRequest,
@@ -76,6 +76,18 @@ impl World {
 
     pub(super) async fn put(&self, from: &str, kind: Kind, to: &str) -> Result<Event> {
         self.write(by(from, kind).to(address(to))).await
+    }
+
+    /// `secretary` works for `agent` from now on.
+    async fn assists(&self, agent: &str, secretary: &str) -> Result {
+        let secretaries = serde_json::from_value(json!({"secretaries": [secretary]}))?;
+        let set = ReplaceSecretaries(seat(agent), secretaries);
+        self.call("alice", set).await?;
+        Ok(())
+    }
+
+    async fn page(&self, role: DocketRole) -> Reply<DocketPage> {
+        self.call("alice", ReadDocket(at("ios"), role)).await
     }
 
     /// The roots on the docket of an office.
@@ -302,19 +314,17 @@ async fn one_office_covers_for_an_agent_that_is_away() {
         );
 
         // A secretary of its own comes first.
-        let secretary = serde_json::from_value(json!({"secretaries": ["other"]}))?;
-        let set = ReplaceSecretaries(seat("worker"), secretary);
-        w.call("alice", set).await?;
+        w.assists("worker", "other").await?;
         let other = w.there("ios", "other").await?;
         expected[1] = cover(&asked, "senator::other", worker);
         assert_eq!(w.waiting(None).await?, expected, "its secretary is there");
         assert_eq!((chair().await?, speaker().await?), (vec![], vec![]));
-        let page = ReadDocket(at("ios"), DocketRole::Chair);
-        let covered = w.call("alice", page).await?.covered;
+        let covered = w.page(DocketRole::Chair).await?.covered;
         assert_eq!(covered, [(asked.seq, seat("other"))].into());
+        w.admin.set_command_chain(false).await?;
+        assert_eq!(w.waiting(None).await?, expected, "one for both offices");
         drop(other);
 
-        w.admin.set_command_chain(false).await?;
         assert_eq!(
             w.waiting(None).await?,
             [
@@ -337,6 +347,138 @@ async fn one_office_covers_for_an_agent_that_is_away() {
         w.send(word.on_behalf_of(senator("worker"))).await?;
         w.send(by(alice, Kind::Answer).in_thread(own.seq)).await?;
         assert_eq!(w.waiting(None).await?, []);
+
+        // One who only sits in the chair has no part in the chain.
+        w.unseat("ios", "lead").await?;
+        w.chaired("ios", "next").await?;
+        let _next = w.there("ios", "next").await?;
+        let asked = w.put(alice, Kind::Question, worker).await?;
+        let expected = [
+            row(&asked, worker, Answer),
+            cover(&asked, "speaker", worker),
+        ];
+        assert_eq!(w.waiting(None).await?, expected);
+        Ok(())
+    })
+    .await;
+}
+
+/// Somebody stands in only for an agent with a seat that owes an answer.
+#[tokio::test]
+async fn nobody_covers_for_what_needs_no_answer() {
+    on_both(async |log| {
+        let w = World::staffed(log, "claude").await?;
+        let (alice, worker) = ("senator::alice", "senator::worker");
+        let covered = async || -> Reply<Vec<Row>> {
+            let mut rows = w.waiting(None).await?;
+            rows.retain(|(.., instead_of)| !instead_of.is_empty());
+            Ok(rows)
+        };
+        let mut asked = Vec::new();
+        for _ in 0..4 {
+            asked.push(w.put(alice, Kind::Question, worker).await?);
+        }
+        let [open, closed, answered, parked] = &asked[..] else {
+            unreachable!()
+        };
+        w.put(alice, Kind::Request, worker).await?;
+        let both = by(alice, Kind::Question).to(senator("worker"));
+        let both = w.send(both.to(senator("other"))).await?;
+        let archive = StatusPayload::new(StatusState::Archived);
+        w.send(report(alice, closed.seq, &archive)).await?;
+        let answer = by(worker, Kind::Answer).in_thread(answered.seq);
+        w.send(answer).await?;
+        let goes_on = StatusPayload::new(StatusState::Processing);
+        w.send(report(worker, answered.seq, &goes_on)).await?;
+        let mut waits = waits_for("chair");
+        waits.state = StatusState::Processing;
+        w.send(report(worker, parked.seq, &waits)).await?;
+        let speaker = |root, who: &[&str]| stands_in(root, "speaker", Answer, who);
+        let everybody = [worker, "senator::other"];
+        let expected = [speaker(open, &[worker]), speaker(&both, &everybody)];
+        assert_eq!(covered().await?, expected);
+
+        w.unseat("ios", "worker").await?;
+        assert_eq!(covered().await?, [speaker(&both, &["senator::other"])]);
+        Ok(())
+    })
+    .await;
+}
+
+/// The Speaker's secretary finds what is at the desk, also by an alias.
+#[tokio::test]
+async fn a_secretary_at_the_desk_finds_what_is_the_speakers() {
+    on_both(async |log| {
+        let w = World::staffed(log, "claude").await?;
+        let clerk = "codex-clerk";
+        let up = w.put("senator::lead", Kind::Question, "speaker").await?;
+        assert_eq!(w.waiting(Some(clerk)).await?, []);
+        w.assists("claude", clerk).await?;
+        let alias = SetAlias {
+            alias: seat("secretary"),
+            initial: false,
+            committee: Some(at("ios")),
+            acted_by: None,
+        };
+        w.call("alice", AssignAlias(seat(clerk), alias)).await?;
+        for who in [clerk, "secretary"] {
+            assert_eq!(
+                w.waiting(Some(who)).await?,
+                [row(&up, "speaker", Answer)],
+                "{who}"
+            );
+        }
+        Ok(())
+    })
+    .await;
+}
+
+/// A message to any of several agents waits for somebody who says which.
+#[tokio::test]
+async fn who_gets_a_message_is_something_to_decide() {
+    on_both(async |log| {
+        let w = World::staffed(log, "claude").await?;
+        let anybody = w
+            .put("senator::alice", Kind::Question, "senator::*")
+            .await?;
+        let expected = [row(&anybody, "speaker", Decision)];
+        assert_eq!(w.waiting(None).await?, expected);
+        let item = &w.docket("ios", DocketRole::Speaker).await?[0];
+        let Awaiting::Pick { owner, candidates } = &item.awaiting else {
+            panic!("{item:?}");
+        };
+        assert_eq!((owner, candidates.contains(&seat("worker"))), (&None, true));
+        Ok(())
+    })
+    .await;
+}
+
+/// What is asked inside a thread is told with the title that the thread has.
+#[tokio::test]
+async fn a_question_inside_a_thread_comes_with_its_title() {
+    on_both(async |log| {
+        let w = World::staffed(log, "claude").await?;
+        let plan = event("ios", Kind::Note, "worker", "The plan\nin short");
+        let plan = w.send(plan).await?;
+        let task = w
+            .put("senator::alice", Kind::Question, "senator::worker")
+            .await?;
+        let named = says(StatusState::Processing, |s| {
+            s.title = Some("Ship it".into())
+        });
+        w.send(report("senator::worker", task.seq, &named)).await?;
+        for root in [&plan, &task] {
+            let ask = event("ios", Kind::Question, "worker", "When?");
+            let ask = ask.in_thread(root.seq).to(Address::Chair);
+            w.send(ask).await?;
+        }
+        let list = w.pending("ios", PendingQuery::default()).await?;
+        let of_chair = list.iter().filter(|p| p.on == Address::Chair);
+        let told: Vec<_> = of_chair
+            .map(|p| (p.title.as_str(), p.text.as_deref()))
+            .collect();
+        let when = Some("When?");
+        assert_eq!(told, [("The plan", when), ("Ship it", when)]);
         Ok(())
     })
     .await;
@@ -385,6 +527,43 @@ async fn a_proposal_waits_for_one_level_after_the_other() {
             w.send(close).await?;
         }
         assert_eq!(w.waiting(None).await?, []);
+        // Until somebody puts it forward again.
+        w.send(revised(&root, "claude")).await?;
+        assert_eq!(on().await?, ["senator::alice"]);
+        // Another Speaker has yet to say whether it asks her.
+        let w = w.restart("other").await?;
+        let rows = w.waiting_in(&root).await?;
+        assert_eq!(rows, [row(&root, "speaker", Decision)]);
+
+        // One of the form before 0.5 is confirmed in its thread.
+        let old = event("ios", Kind::Note, "worker", "Two spaces");
+        let old = old.with_meta(meta::PROPOSAL, json!("decision"));
+        let old = w.admin.append(old).await?.event;
+        assert_eq!(w.waiting_in(&old).await?, []);
+        Ok(())
+    })
+    .await;
+}
+
+/// The person who decides is the Speaker, or runs it. Is that nobody, it is the
+/// owner of the Senate.
+#[tokio::test]
+async fn a_proposal_is_for_the_person_behind_the_speaker() {
+    on_both(async |log| {
+        for (speaker, person) in [
+            ("bob", "bob"),
+            ("bobs", "bob"),
+            ("claude", "alice"),
+            ("ci", "alice"),
+            ("/acme::senator::boss", "alice"),
+        ] {
+            let w = World::open(log.clone(), speaker).await?;
+            let proposal = w.send(proposes("worker")).await?;
+            let on = format!("senator::{person}");
+            let rows = w.waiting_in(&proposal).await?;
+            assert_eq!(rows, [row(&proposal, &on, Decision)], "{speaker}");
+            w.host.runtime.shutdown().await?;
+        }
         Ok(())
     })
     .await;
@@ -443,12 +622,19 @@ async fn the_dockets_change_only_from_the_switch_on() {
             on,
             [(root.seq, Some(again.seq)), (other.seq, Some(first.seq))]
         );
+        // What the task itself waits for comes before a question.
+        let parks = status("ios", "worker", root.seq, &waits_for("chair"));
+        let parks = w.send(parks).await?;
+        let items = w.docket("ios", DocketRole::Chair).await?;
+        let waiting = items[0].waiting.as_ref().expect("a question");
+        assert_eq!((items.len(), waiting.seq), (2, parks.seq));
 
-        // It stays there while the server starts again, and goes with the switch.
+        // It stays there while the server starts again, and a question goes with the
+        // switch.
         let w = w.restart("claude").await?;
         assert_eq!(w.on_docket(DocketRole::Chair).await?, [root.seq, other.seq]);
         w.admin.set_command_chain(false).await?;
-        assert_eq!(w.on_docket(DocketRole::Chair).await?, []);
+        assert_eq!(w.on_docket(DocketRole::Chair).await?, [root.seq]);
         Ok(())
     })
     .await;
@@ -482,8 +668,16 @@ async fn what_no_chair_can_decide_waits_for_the_speaker() {
         let mut expected = on("speaker", &["chair"]);
         expected[2] = row(&asked, "chair", Answer);
         assert_eq!(w.waiting(None).await?, expected);
-        let decides = [handed.seq, given.seq];
-        assert_eq!(w.on_docket(DocketRole::Speaker).await?, decides);
+        let page = w.page(DocketRole::Speaker).await?;
+        let waiting = |item: &DocketItem| {
+            let waiting = item.waiting.as_ref();
+            (item.event.seq, waiting.map(|waiting| waiting.on.clone()))
+        };
+        let decides: Vec<_> = page.items.iter().map(waiting).collect();
+        let expected = [(handed.seq, None), (given.seq, Some(Address::Chair))];
+        assert_eq!(decides, expected);
+        let seats: Vec<_> = page.seats.iter().map(|s| s.agent.as_str()).collect();
+        assert!(!seats.contains(&"lead") && seats.contains(&"next"));
         assert_eq!(w.on_docket(DocketRole::Chair).await?, [asked.seq]);
         w.appoint("ios", "next").await?;
         assert_eq!(w.waiting(None).await?, on("chair", &[]));
@@ -513,17 +707,23 @@ async fn a_question_to_a_chair_that_is_no_agent_waits_for_the_speaker() {
         assert_eq!(w.on_docket(DocketRole::Speaker).await?, [agents.seq]);
 
         w.join("vault", "bobs").await?;
-        let asked = event("vault", Kind::Question, "alice", "A or B?").to(Address::Chair);
-        let asked = w.send(asked).await?;
+        let ask = event("vault", Kind::Question, "alice", "A or B?").to(Address::Chair);
+        let both = ask.clone().with_id(EventId::new()).to(Address::Speaker);
+        let (asked, both) = (w.send(ask).await?, w.send(both).await?);
         w.unseat("vault", "bobs").await?;
-        for (on, expected) in [
-            (true, stands_in(&asked, "speaker", Answer, &["chair"])),
-            (false, row(&asked, "chair", Answer)),
-        ] {
-            w.admin.set_command_chain(on).await?;
+        let list = async || -> Reply<_> {
             let list = w.pending("vault", PendingQuery::default()).await?;
-            assert_eq!(rows(&list), [expected]);
-        }
+            Ok(rows(&list))
+        };
+        let instead = |root| stands_in(root, "speaker", Answer, &["chair"]);
+        assert_eq!(list().await?, [&asked, &both].map(instead), "one of two");
+        w.admin.set_command_chain(false).await?;
+        let expected = [
+            row(&asked, "chair", Answer),
+            row(&both, "chair", Answer),
+            row(&both, "speaker", Answer),
+        ];
+        assert_eq!(list().await?, expected);
         Ok(())
     })
     .await;
@@ -564,6 +764,9 @@ async fn only_what_was_put_to_the_speaker_is_there_to_route() {
         assert_eq!(w.on_docket(DocketRole::Speaker).await?, [asked.seq]);
         assert_eq!(to_route().await?, []);
         let own = w.put(lead, Kind::Question, "speaker").await?;
+        assert_eq!(to_route().await?, [Some(own.seq)]);
+        let more = by(lead, Kind::Question).in_thread(own.seq);
+        w.send(more.to(Address::Speaker)).await?;
         assert_eq!(to_route().await?, [Some(own.seq)]);
         Ok(())
     })

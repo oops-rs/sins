@@ -1195,6 +1195,14 @@ async fn a_question_to_the_secretary_is_triaged_and_covered_as_any_other() {
             listed.push(item.event.seq);
         }
         assert_eq!(listed, asked);
+
+        // Nobody stands in for the other side of a discussion.
+        w.discuss(Kind::Question, "web").await?;
+        for role in [DocketRole::Chair, DocketRole::Speaker] {
+            let read = ReadDocket(at("web"), role);
+            let page = Box::pin(invoke(&w.host.requests, &w.person("alice"), None, read)).await?;
+            assert_eq!(page.items, []);
+        }
         Ok(())
     })
     .await;

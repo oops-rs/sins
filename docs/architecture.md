@@ -466,7 +466,8 @@ The dockets of the chair and the Speaker (`ReadDocket`) show the part of the lis
 that is for their office to decide or to answer, with the events and what is known
 of each seat. The switch makes two differences there. A docket also has what the
 office was asked inside a thread since the switch is on. And only one office covers
-for an agent that is away: the chair if it is connected, or else the Speaker.
+for an agent that is away: the appointed chair if it is connected, or else the
+Speaker.
 
 ### When an office does not act
 
