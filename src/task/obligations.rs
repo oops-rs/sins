@@ -2,9 +2,9 @@
 use super::*;
 
 /// `meta` key naming a solicited external-bot call on a Speaker root.
-pub const BOT_CALL_ID_META: &str = "bot_call_id";
+pub const BOT_CALL_ID_META: &str = meta::BOT_CALL_ID;
 /// `meta` key of a server watchdog note ([`WatchdogPayload`]).
-pub const WATCHDOG_META: &str = "watchdog";
+pub const WATCHDOG_META: &str = meta::WATCHDOG;
 
 /// Whether `event` is the root of a solicited external-bot call: a
 /// `question` or `request` the Speaker wrote to a guest, carrying

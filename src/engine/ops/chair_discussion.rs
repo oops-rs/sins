@@ -440,9 +440,10 @@ async fn refusal(
 /// A key of `event` other than `key` and the bridge's own.
 fn other_key<'a>(event: &'a NewEvent, key: &str) -> Option<&'a String> {
     // The HTTP append guard restricts these keys to the verified local bridge.
-    event.meta.keys().find(|candidate| {
-        *candidate != key && !crate::engine::rules::BRIDGE_KEYS.contains(&candidate.as_str())
-    })
+    event
+        .meta
+        .keys()
+        .find(|candidate| *candidate != key && *candidate != meta::VERIFIED_ORIGIN)
 }
 
 /// Store a participant's reply here and its copy at `peer`. The caller has

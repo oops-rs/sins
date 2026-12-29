@@ -1,6 +1,6 @@
-//! Where an append goes once it is admitted: the keys only an office
-//! writes, a child Senate's office, a message meant for a seat outside its
-//! committee ([`meta::INTENDED`]), and a wildcard put to someone to pick.
+//! Where an append goes once it is admitted: a child Senate's office, a
+//! message meant for a seat outside its committee ([`meta::INTENDED`]), and a
+//! wildcard put to someone to pick.
 
 use crate::api::{ChildSenate, Resolved};
 use crate::{
@@ -10,64 +10,6 @@ use crate::{
 
 use super::{ApiFailure, Context, Person, Sender, chair_discussion};
 use crate::engine::hub::{Sight, Viewer};
-
-/// Keys only the Speaker's office (or a child's) writes: who acted for it,
-/// where a forwarded message started, where it was forwarded, who answered
-/// it there. A senator carrying one could pass a message off as the
-/// desk's, or have the server relay a "Speaker's" answer into another
-/// committee's thread.
-const OFFICE_KEYS: [&str; 15] = [
-    meta::ACTED_BY,
-    meta::INITIATED_BY,
-    meta::ORIGIN,
-    meta::FORWARDED_TO,
-    meta::ANSWERED_BY,
-    meta::DESK_PERSON,
-    meta::DESK_OUTCOME,
-    meta::EXECUTION_AUTH,
-    meta::RELAYED_EVENT_ID,
-    meta::CONFERENCE_ID,
-    meta::CONFERENCE_INVITE,
-    meta::CONFERENCE_DECISION,
-    meta::CONFERENCE_REPORT,
-    meta::CONFERENCE_STATE,
-    crate::conference::PUSH_TARGETS,
-];
-
-pub(crate) fn reject_office_keys(event: &NewEvent, sender: Sender) -> Result<(), ApiFailure> {
-    if sender != Sender::Speaker
-        && [
-            meta::DESK_PERSON,
-            meta::DESK_OUTCOME,
-            meta::EXECUTION_AUTH,
-            meta::INITIATED_BY,
-        ]
-        .iter()
-        .any(|key| event.meta.contains_key(*key))
-    {
-        return Err(ApiFailure::forbidden(
-            "only the Speaker's office writes desk receipts and execution authorizations",
-        ));
-    }
-    if sender != Sender::Senator {
-        return Ok(());
-    }
-    // A senator's escalation points back at the thread it is about, on its
-    // own committee: an origin there is no claim to speak for the office.
-    let own_thread = crate::Origin::of_new(event).is_some_and(|origin| {
-        origin.locator.committee() == Some(&event.committee)
-            && origin.locator.as_address().is_none()
-    });
-    match OFFICE_KEYS
-        .iter()
-        .find(|k| event.meta.contains_key(**k) && !(own_thread && **k == crate::meta::ORIGIN))
-    {
-        Some(key) => Err(ApiFailure::forbidden(format!(
-            "meta.{key} is written by the Speaker's office, not by senators"
-        ))),
-        None => Ok(()),
-    }
-}
 
 /// `from: <child>::<committee>::speaker` is written only by the child's
 /// registered Speaker.
@@ -89,19 +31,13 @@ pub(crate) fn speak_for_child(
     }
 }
 
-/// A child Senate's office does not decide (people decide) and runs no
-/// work, as the Speaker's office does not.
+/// A child Senate's office does not decide (people decide), as the Speaker's
+/// office does not.
 pub(crate) fn check_child_write(event: &NewEvent) -> Result<(), ApiFailure> {
     if event.kind == Kind::Decision {
         return Err(ApiFailure::forbidden(
             "a Speaker's office does not decide; people decide",
         ));
-    }
-    if event.meta.contains_key(meta::WORK) {
-        return Err(ApiFailure::forbidden(format!(
-            "meta.{} is the built-in session's",
-            meta::WORK
-        )));
     }
     Ok(())
 }

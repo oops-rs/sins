@@ -3501,7 +3501,7 @@ impl ServerHub {
                     *name = primary;
                 }
             }
-            if changed || event.meta.contains_key(secretary::SUMMON) {
+            if changed || event.meta.contains_key(meta::SECRETARY_SUMMON) {
                 let mut seen = std::collections::BTreeSet::new();
                 event.to.retain(|address| seen.insert(address.clone()));
             }
@@ -3514,8 +3514,8 @@ impl ServerHub {
     /// and a sender that may not change state (a guest) cannot write a kind
     /// or a meta key that does.
     pub(super) async fn append(&self, mut event: NewEvent) -> Result<Appended, HubError> {
-        event.meta.remove(secretary::SUMMON);
-        event.meta.remove(secretary::DELIVERY);
+        event.meta.remove(meta::SECRETARY_SUMMON);
+        event.meta.remove(meta::SECRETARY_DELIVERY);
         self.sign_secretary_reply(&mut event).await?;
         self.settle_recipients(&mut event).await?;
         if !event.is_resolved() {

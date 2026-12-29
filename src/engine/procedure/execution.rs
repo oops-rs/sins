@@ -210,7 +210,7 @@ fn root_event(
     )
     .with_id(id)
     .with_meta(meta::ACTED_BY, json!(service))
-    .with_meta("service_task", marker)
+    .with_meta(meta::SERVICE_TASK, marker)
 }
 
 // Never take execution authority from the shape of historical metadata.
@@ -220,7 +220,7 @@ pub(super) async fn binding(
 ) -> Result<Option<(Mandate, Option<DelegationLink>)>, ApiFailure> {
     let Some(marker) = root
         .meta
-        .get("service_task")
+        .get(meta::SERVICE_TASK)
         .filter(|_| root.kind == Kind::Note)
     else {
         return Ok(None);
@@ -331,7 +331,7 @@ async fn lookup(
     {
         return Err(denied());
     }
-    let run = claim.meta.get("service_run").ok_or_else(mismatch)?;
+    let run = claim.meta.get(meta::SERVICE_RUN).ok_or_else(mismatch)?;
     if claim.thread.is_some()
         || claim.kind != Kind::Note
         || run["policy"] != json!(m.policy_id)
@@ -352,7 +352,7 @@ async fn lookup(
         Some(e) if e.thread == Some(claim.seq) && e.from == claim.from && e.kind == Kind::Note => {
             let ok = e
                 .meta
-                .get("service_result")
+                .get(meta::SERVICE_RESULT)
                 .and_then(|x| x.as_bool())
                 .ok_or_else(mismatch)?;
             (
@@ -418,7 +418,7 @@ async fn run(
     )
     .with_id(id.clone())
     .with_meta(meta::ACTED_BY, json!(p.0))
-    .with_meta("service_run", marker);
+    .with_meta(meta::SERVICE_RUN, marker);
     let mut receipt = autonomous::guarded_receipt(&p.0, &claim, executor, link.clone())?;
     receipt.service_task = task.clone();
     if ctx.hub.get_by_id(room, &outcome_id).await?.is_some()
@@ -459,7 +459,7 @@ async fn run(
     )
     .with_id(outcome_id)
     .in_thread(accepted.event.seq)
-    .with_meta("service_result", json!(ok));
+    .with_meta(meta::SERVICE_RESULT, json!(ok));
     let receipt = AppendReceipt::new(&p.0, &note)?;
     auth::consequence(ctx.hub.service_note(note, receipt)).await?;
     Ok(ServiceRun {

@@ -73,9 +73,7 @@ async fn existing_receipt(
         || root.body != event.body
         || root.refs != event.refs
         || root.meta.get(meta::INTENDED) != event.meta.get(meta::INTENDED)
-        || crate::engine::rules::BRIDGE_KEYS
-            .iter()
-            .any(|&key| root.meta.get(key) != event.meta.get(key))
+        || root.meta.get(meta::VERIFIED_ORIGIN) != event.meta.get(meta::VERIFIED_ORIGIN)
     {
         return Err(conflict(hub));
     }
@@ -103,7 +101,7 @@ pub(crate) async fn route(
         || !event
             .meta
             .keys()
-            .all(|k| k == meta::INTENDED || crate::engine::rules::BRIDGE_KEYS.contains(&k.as_str()))
+            .all(|k| k == meta::INTENDED || k == meta::VERIFIED_ORIGIN)
     {
         return Ok(None);
     }

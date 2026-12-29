@@ -7,8 +7,11 @@ use crate::{
 };
 
 use super::append::{asked_it, is_current_chair};
-use super::{ApiFailure, Context, Person};
-use crate::engine::hub::{AppendReceipt, Sight, secretary::wrote};
+use super::{ApiFailure, Context, Person, Sender};
+use crate::engine::{
+    hub::{AppendReceipt, Sight, secretary::wrote},
+    rules::check_keys,
+};
 
 pub(crate) async fn execute(
     state: &Context,
@@ -35,7 +38,10 @@ pub(crate) async fn execute(
         .filter(|_| {
             command.kind == Kind::Status
                 && command.meta.keys().all(|key| {
-                    matches!(key.as_str(), ThreadOperation::META_KEY | "verified_origin")
+                    matches!(
+                        key.as_str(),
+                        ThreadOperation::META_KEY | meta::VERIFIED_ORIGIN
+                    )
                 })
                 && command.on_behalf_of.is_none()
                 && command.to.is_empty()
@@ -55,6 +61,8 @@ pub(crate) async fn execute(
         let again = Box::pin(repeat(state, person, &command, &operation, seq, stored));
         receipt.scope(again).await?
     } else {
+        check_keys(&command, Sender::Senator, person.machine_local())
+            .map_err(ApiFailure::forbidden)?;
         let first = apply(state, person, caller, command, operation, seq);
         receipt.scope(first).await?
     };

@@ -97,7 +97,7 @@ pub(crate) fn seat_command(
 ) -> NewEvent {
     change
         .event(committee.clone(), request.id.clone())
-        .with_meta("seat_request", serde_json::json!(request))
+        .with_meta(crate::meta::SEAT_REQUEST, serde_json::json!(request))
 }
 
 /// What a person reads when an appointment was made without that check.
@@ -412,8 +412,8 @@ fn service_route_current(
     let addressed = match execution_expiry {
         Some(deadline) => {
             let marker = match (
-                event.meta.get("service_task"),
-                event.meta.get("service_run"),
+                event.meta.get(crate::meta::SERVICE_TASK),
+                event.meta.get(crate::meta::SERVICE_RUN),
             ) {
                 (Some(task), None) | (None, Some(task)) => task,
                 _ => return false,
@@ -460,7 +460,7 @@ fn open_task<'a>(
     action: &NewEvent,
 ) -> Option<&'a serde_json::Value> {
     let [root] = history else { return None };
-    let spec = root.meta.get("service_task")?;
+    let spec = root.meta.get(crate::meta::SERVICE_TASK)?;
     (root.seq == task.root
         && root.id == task.id
         && root.committee == task.committee
@@ -477,7 +477,7 @@ fn open_task<'a>(
 }
 
 fn task_open_for_claim(history: &[Event], task: &TaskRef, claim: &NewEvent) -> bool {
-    let Some(run) = claim.meta.get("service_run") else {
+    let Some(run) = claim.meta.get(crate::meta::SERVICE_RUN) else {
         return false;
     };
     let Some(spec) = open_task(history, task, claim) else {
@@ -542,8 +542,8 @@ impl CommitteeState {
         }
         let marker = claim
             .meta
-            .get("service_run")
-            .or_else(|| claim.meta.get("service_task"));
+            .get(crate::meta::SERVICE_RUN)
+            .or_else(|| claim.meta.get(crate::meta::SERVICE_TASK));
         if let Some(link) = &binding.delegation {
             let marker = marker.ok_or_else(lapsed)?;
             if binding.revocation.is_none()
@@ -567,7 +567,7 @@ impl CommitteeState {
         let Some(task) = &binding.service_task else {
             if claim
                 .meta
-                .get("service_run")
+                .get(crate::meta::SERVICE_RUN)
                 .and_then(|v| v.get("task"))
                 .is_some()
             {
@@ -3087,9 +3087,10 @@ mod service_tests {
         request.to.push(Address::senator(&other));
         assert!(!allowed(&roster, &chair, &request));
         request.to.pop();
-        let mut claim = request
-            .clone()
-            .with_meta("service_run", serde_json::json!({"chair":"lead"}));
+        let mut claim = request.clone().with_meta(
+            crate::meta::SERVICE_RUN,
+            serde_json::json!({"chair":"lead"}),
+        );
         claim.kind = Kind::Note;
         let can_execute = |event: &NewEvent, expiry| {
             service_route_current(
@@ -3109,7 +3110,7 @@ mod service_tests {
         assert!(can_execute(&claim, later));
         assert!(!can_execute(&claim, now));
         assert!(!allowed(&roster, &chair, &claim));
-        claim.meta.remove("service_run");
+        claim.meta.remove(crate::meta::SERVICE_RUN);
         assert!(!can_execute(&claim, later));
         roster.name_speaker(None)?;
         assert!(!allowed(&roster, &chair, &request));
@@ -3138,12 +3139,12 @@ mod service_tests {
             .clone()
             .with_id(task.id.clone())
             .with_meta(
-                "service_task",
+                crate::meta::SERVICE_TASK,
                 serde_json::json!({"policy":policy,"slot":0,"chair":"lead"}),
             )
             .into_event(task.root, crate::storage::now());
         let mut claim = note.with_meta(
-            "service_run",
+            crate::meta::SERVICE_RUN,
             serde_json::json!({"policy":policy,"slot":0,"chair":"lead","task":task}),
         );
         let one = std::slice::from_ref(&root);
@@ -3160,7 +3161,7 @@ mod service_tests {
         assert!(!parent_open(one, &link, &claim, &child));
         child["slot"] = serde_json::json!(1);
         let mut nested = root.clone();
-        nested.meta["service_task"]["delegation"] = serde_json::json!(link);
+        nested.meta[crate::meta::SERVICE_TASK]["delegation"] = serde_json::json!(link);
         assert!(!parent_open(
             std::slice::from_ref(&nested),
             &link,
@@ -3194,7 +3195,7 @@ mod service_tests {
             &task,
             &claim
         ));
-        claim.meta["service_run"]["slot"] = serde_json::json!(1);
+        claim.meta[crate::meta::SERVICE_RUN]["slot"] = serde_json::json!(1);
         assert!(!task_open_for_claim(one, &task, &claim));
         Ok(())
     }

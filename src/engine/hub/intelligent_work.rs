@@ -1529,10 +1529,13 @@ impl ServerHub {
                         ]))
                         .with_meta(meta::BRIEF_TOP, serde_json::json!(true))
                         .with_meta(
-                            "brief_top_revision",
+                            meta::BRIEF_TOP_REVISION,
                             serde_json::json!(item.input_revision.0),
                         )
-                        .with_meta("brief_top_through", serde_json::json!(item.through_seq.0))
+                        .with_meta(
+                            meta::BRIEF_TOP_THROUGH,
+                            serde_json::json!(item.through_seq.0),
+                        )
                         .with_meta(meta::ACTED_BY, serde_json::json!(actor));
                 let appended = write(note, head).await?;
                 Ok(Some(appended.event.seq))
@@ -1575,7 +1578,7 @@ impl ServerHub {
                             &item.through_seq.to_string(),
                         ]))
                         .with_meta(meta::PROPOSAL, proposal_value)
-                        .with_meta("candidate_refs", serde_json::json!(refs))
+                        .with_meta(meta::CANDIDATE_REFS, serde_json::json!(refs))
                         .with_meta(meta::ACTED_BY, serde_json::json!(actor));
                 commit(note).await
             }

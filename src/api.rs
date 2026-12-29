@@ -1117,7 +1117,7 @@ pub enum ThreadOperation {
 }
 
 impl ThreadOperation {
-    pub const META_KEY: &'static str = "thread_operation";
+    pub const META_KEY: &'static str = crate::meta::THREAD_OPERATION;
 
     pub fn requires_execution_authority(&self) -> bool {
         matches!(

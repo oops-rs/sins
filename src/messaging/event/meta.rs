@@ -168,11 +168,17 @@ pub const HANDOFF_ACCEPTED: &str = "handoff_accepted";
 pub const ACTED_BY: &str = "acted_by";
 /// The authenticated person who chose a desk action in person.
 pub const DESK_PERSON: &str = "desk_person";
+/// On a message to another committee's seat under a
+/// [`JointMandate`](crate::joint::JointMandate), and on its copy there: the
+/// mandate's name. Written by the server only.
+pub const JOINT: &str = "joint";
+/// On such a message: the seat it is delivered to there. Written by the server
+/// only.
+pub const JOINT_RECIPIENT: &str = "joint_recipient";
+/// With [`JOINT`]: who enacted the mandate. Written by the server only.
+pub const JOINT_AUTHORIZER: &str = "joint_authorizer";
 /// Server-verified execution authorization for a forwarded request root;
 /// written only by the Speaker's office.
-pub const JOINT: &str = "joint";
-pub const JOINT_RECIPIENT: &str = "joint_recipient";
-pub const JOINT_AUTHORIZER: &str = "joint_authorizer";
 pub const EXECUTION_AUTH: &str = "execution_auth";
 /// On a person's in-person desk act ([`DESK_PERSON`], with a direct
 /// [`EXECUTION_AUTH`] when it carries one) and its receipt: the desk
@@ -233,14 +239,14 @@ pub const SEAT_REMOVED: &str = "seat_removed";
 /// seat among the question's recipients, so the question stays open
 /// when the replaced seat is unseated instead of being closed as gone.
 pub const HANDED_TO: &str = "handed_to";
-/// Identifier of a cross-committee [`ConferenceId`](crate::ConferenceId)
-/// (`conf-<ulid>`), written by the server on conference room events,
-/// committee invitations, and adjournment reports.
 /// A step of the Speaker's multi-hop orchestration of a person's
 /// question: an [`OrchestrationMeta`](crate::OrchestrationMeta) on a
 /// relay it dispatches or on its closing note. Speaker only; the server
 /// refuses the key from senators.
 pub const ORCHESTRATION: &str = "orchestration";
+/// Identifier of a cross-committee [`ConferenceId`](crate::ConferenceId)
+/// (`conf-<ulid>`), written by the server on conference room events,
+/// committee invitations, and adjournment reports.
 pub const CONFERENCE_ID: &str = "conference_id";
 /// Invitation payload ([`ConferenceInvitePayload`](crate::ConferenceInvitePayload))
 /// written by the server when notifying an invited committee chair.
@@ -291,3 +297,45 @@ pub const ACTION_DISPATCH: &str = "action_dispatch";
 /// that it started, completed or failed exactly that dispatch. Only the
 /// dispatch's one addressee writes it, as itself.
 pub const ACTION_RECEIPT: &str = "action_receipt";
+/// On the committee's note of a change to a seat: the request that asked for
+/// it, so that a repeat of the request can be told from another one. Written by
+/// the server only.
+pub const SEAT_REQUEST: &str = "seat_request";
+/// With [`BRIEF_TOP`]: the memory's revision that the lines were written from.
+/// They do not count if a person has corrected the memory since.
+pub const BRIEF_TOP_REVISION: &str = "brief_top_revision";
+/// With [`BRIEF_TOP`]: the last event that the lines take into account.
+pub const BRIEF_TOP_THROUGH: &str = "brief_top_through";
+/// On a proposal that the Speaker drew from a discussion: the messages that
+/// show the agreement.
+pub const CANDIDATE_REFS: &str = "candidate_refs";
+/// On a `note` from `committee`: what a watchdog found overdue in the thread, a
+/// [`WatchdogPayload`](crate::task::WatchdogPayload). Only the server's note
+/// counts.
+pub const WATCHDOG: &str = "watchdog";
+/// On a message whose text calls the secretary: the agent it was put to.
+/// Written by the server only.
+pub const SECRETARY_SUMMON: &str = "secretary_summon";
+/// On such a message whether a person wrote it, and on the notice to the
+/// secretary where the message is. Written by the server only.
+pub const SECRETARY_DELIVERY: &str = "secretary_delivery";
+/// On an event of a conference: who is woken by it. Written by the server only.
+pub const CONFERENCE_PUSH_TARGETS: &str = "conference_push_targets";
+/// How the machine bridge of a person knows who typed a message. Only a machine
+/// that the server knows by its own identity writes it.
+pub const VERIFIED_ORIGIN: &str = "verified_origin";
+/// On a `status` sent as a command: the
+/// [`ThreadOperation`](crate::api::ThreadOperation) to carry out. What it stores
+/// does not have the key.
+pub const THREAD_OPERATION: &str = "thread_operation";
+/// On the request of a service to a chair: the mandate that lets it run.
+/// Written by the server only.
+pub const SERVICE_TASK: &str = "service_task";
+/// On the claim of such a task: the run it takes from the mandate. Written by
+/// the server only.
+pub const SERVICE_RUN: &str = "service_run";
+/// On the answer to such a task: whether the run succeeded. Written by the
+/// server only.
+pub const SERVICE_RESULT: &str = "service_result";
+/// On the note that ends a mandate: its ID. Written by the server only.
+pub const MANDATE_REVOKED: &str = "mandate_revoked";

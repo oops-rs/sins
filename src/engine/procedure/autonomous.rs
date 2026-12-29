@@ -164,7 +164,7 @@ async fn revoke(
     )
     .with_id(revocation_id(id))
     .with_meta(meta::ACTED_BY, json!(p.0))
-    .with_meta("mandate_revoked", json!(id));
+    .with_meta(meta::MANDATE_REVOKED, json!(id));
     let receipt = AppendReceipt::new(&p.0, &note)?;
     Ok(ctx.hub.service_note(note, receipt).await?.event.seq)
 }

@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use super::*;
 
-pub(crate) const SUMMON: &str = "secretary_summon";
-pub(crate) const DELIVERY: &str = "secretary_delivery";
+const SUMMON: &str = meta::SECRETARY_SUMMON;
+const DELIVERY: &str = meta::SECRETARY_DELIVERY;
 const ALIAS: &str = "secretary";
 const OFFICE: &str = "office";
 

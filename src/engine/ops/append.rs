@@ -12,10 +12,7 @@ use crate::{
 };
 
 use super::{ApiFailure, Context, Person, chair_discussion, routing, seat_duty, thread_ops};
-use crate::engine::{
-    hub::AppendReceipt,
-    rules::{SPEAKER_KEYS, check_retired_keys},
-};
+use crate::engine::{hub::AppendReceipt, rules::check_keys};
 
 /// `POST .../events`: `person` appends `event` to `committee`, from the
 /// committee the caller acts from. Only an engine-issued machine identity
@@ -51,15 +48,12 @@ pub(in crate::engine) async fn append_inner(
     #[cfg(feature = "federation")] treaty: Option<std::sync::Arc<crate::federation::Permit>>,
 ) -> Result<AppendResponse, ApiFailure> {
     person.check(state)?;
-    reject_service_receipts(&event)?;
     super::require_committee(&committee)?;
     if state.mandates.reserved(&committee, &event.id) {
         return Err(ApiFailure::conflict(
             "event id reserved for an execution receipt",
         ));
     }
-    crate::engine::rules::check_bridge_origin(&event, person.machine_local())
-        .map_err(ApiFailure::forbidden)?;
     if event.committee != committee {
         return Err(ApiFailure::bad_request(format!(
             "body committee {} does not match path committee {committee}",
@@ -97,7 +91,6 @@ pub(in crate::engine) async fn append_inner(
     // Speaker's office, naming who acts; or for a child Senate's office,
     // as its registered Speaker. Not as the committee, a guest, or
     // somebody else.
-    reject_issued_keys(&event)?;
     let mut event = event;
     let service_dispatch = service_dispatch(state, person, &mut event)?;
     let sender = match &event.from {
@@ -145,7 +138,7 @@ pub(in crate::engine) async fn append_inner(
     {
         return Err(outside_policy(person));
     }
-    check_retired_keys(&event).map_err(ApiFailure::forbidden)?;
+    check_keys(&event, sender, person.machine_local()).map_err(ApiFailure::forbidden)?;
     routing::check_children_addressed(state, &event).await?;
     // A secretary answers on its principal's behalf: `from` itself (which
     // the caller may act as), `on_behalf_of` a senator it is registered as
@@ -156,7 +149,6 @@ pub(in crate::engine) async fn append_inner(
             if state.hub.roster_now().secretaries_of(principal).contains(from)
     );
     reject_server_provenance(&event, sender == Sender::Speaker || as_secretary)?;
-    routing::reject_office_keys(&event, sender)?;
     // Only now: a sender that may name no origin learns nothing about it.
     // A committee of another Senate may have the name of one here.
     if let Some(origin) = crate::Origin::of_new(&event)
@@ -174,14 +166,8 @@ pub(in crate::engine) async fn append_inner(
             check_speaker_write(&event)?;
             check_execution_auth_grant(state, &event).await?;
         }
-        Sender::Child => {
-            routing::check_child_write(&event)?;
-            reject_speaker_keys(&event)?;
-        }
-        Sender::Senator => {
-            reject_brief_top_and_agent_decisions(&roster, &event)?;
-            reject_speaker_keys(&event)?;
-        }
+        Sender::Child => routing::check_child_write(&event)?,
+        Sender::Senator => reject_agent_decisions(&roster, &event)?,
     }
     check_self_request(state, &event, &event.to).await?;
     check_memory(&roster, sender, &event)?;
@@ -283,7 +269,6 @@ pub(crate) fn check_room_post(
     );
     event.to = post.to.clone();
     event.meta = post.meta.clone();
-    check_retired_keys(&event).map_err(ApiFailure::forbidden)?;
     let roster = state.hub.roster_now();
     // They rest on the threads of a committee. A room has none.
     if let Some(key) = [crate::api::ThreadOperation::META_KEY, meta::ACTION_RECEIPT]
@@ -294,65 +279,17 @@ pub(crate) fn check_room_post(
             "meta.{key} belongs on a committee, not in a conference"
         )));
     }
-    reject_service_receipts(&event)?;
-    crate::engine::rules::check_bridge_origin(&event, person.machine_local())
-        .map_err(ApiFailure::forbidden)?;
-    reject_issued_keys(&event)?;
     if let Some((service, chair)) = service_dispatch(state, person, &mut event)?
         && !state.permits_dispatch(&service, None, &event.committee, &chair)
     {
         return Err(outside_policy(person));
     }
+    check_keys(&event, Sender::Senator, person.machine_local()).map_err(ApiFailure::forbidden)?;
     reject_server_provenance(&event, false)?;
-    routing::reject_office_keys(&event, Sender::Senator)?;
-    reject_brief_top_and_agent_decisions(&roster, &event)?;
-    reject_speaker_keys(&event)?;
+    reject_agent_decisions(&roster, &event)?;
     check_memory(&roster, Sender::Senator, &event)?;
     check_checkpoint(&roster, &event)?;
     check_companion(&roster, &event)
-}
-
-fn reject_service_receipts(event: &NewEvent) -> Result<(), ApiFailure> {
-    if [
-        "mandate_revoked",
-        "service_task",
-        "service_run",
-        "service_result",
-    ]
-    .iter()
-    .any(|key| event.meta.contains_key(*key))
-    {
-        return Err(ApiFailure::forbidden(
-            "service execution receipts are issued by the kernel",
-        ));
-    }
-    Ok(())
-}
-
-/// Keys of the server's own mailbox and governance operations, refused from
-/// everyone.
-fn reject_issued_keys(event: &NewEvent) -> Result<(), ApiFailure> {
-    if [
-        meta::EXECUTION_REFUSED,
-        meta::THREAD_FORWARD,
-        meta::THREAD_ASSIGNEE,
-    ]
-    .iter()
-    .any(|key| event.meta.contains_key(*key))
-    {
-        return Err(ApiFailure::forbidden(
-            "mailbox provenance is issued by the server",
-        ));
-    }
-    if let Some(key) = crate::engine::rules::GOVERNANCE_KEYS
-        .iter()
-        .find(|key| event.meta.contains_key(**key))
-    {
-        return Err(ApiFailure::forbidden(format!(
-            "meta.{key} is written by the server's governance endpoints"
-        )));
-    }
-    Ok(())
 }
 
 fn outside_policy(person: &Person) -> ApiFailure {
@@ -596,74 +533,11 @@ pub(crate) enum Sender {
 ///
 /// The Speaker speaks for others (`on_behalf_of`): when a senator holds its
 /// seat, its writes may carry it ([`check_speaker_write`] says for whom).
-/// [`meta::PICK`] is the server's own: it is set when a message is put to
-/// the Speaker, never by a writer.
 fn reject_server_provenance(event: &NewEvent, as_speaker: bool) -> Result<(), ApiFailure> {
-    if [
-        crate::engine::hub::secretary::SUMMON,
-        crate::engine::hub::secretary::DELIVERY,
-    ]
-    .iter()
-    .any(|key| event.meta.contains_key(*key))
-    {
-        return Err(ApiFailure::forbidden(
-            "secretary summon provenance is issued by the server",
-        ));
-    }
-    if event.meta.contains_key(meta::COMMITTEE_ARCHIVE) {
-        return Err(ApiFailure::forbidden(format!(
-            "meta.{} is set by the server when the Speaker archives a committee",
-            meta::COMMITTEE_ARCHIVE
-        )));
-    }
-    if event.meta.contains_key(meta::COMMITTEE_VISIBILITY) {
-        return Err(ApiFailure::forbidden(format!(
-            "meta.{} is set by the server when committee visibility changes",
-            meta::COMMITTEE_VISIBILITY
-        )));
-    }
-    if event.meta.contains_key(meta::COMMITTEE_SEAT) {
-        return Err(ApiFailure::forbidden(format!(
-            "meta.{} is set by the server for committee seat changes",
-            meta::COMMITTEE_SEAT
-        )));
-    }
     if matches!(event.kind, Kind::Binding | Kind::Presence | Kind::Chat) {
         return Err(ApiFailure::forbidden(format!(
             "{} events are written by the server, not by senators",
             event.kind
-        )));
-    }
-    if event.meta.contains_key(meta::PICK) {
-        return Err(ApiFailure::forbidden(format!(
-            "meta.{} is set by the server when it puts a message to the Speaker",
-            meta::PICK
-        )));
-    }
-    if [meta::JOINT, meta::JOINT_RECIPIENT, meta::JOINT_AUTHORIZER]
-        .iter()
-        .any(|key| event.meta.contains_key(*key))
-    {
-        return Err(ApiFailure::forbidden(
-            "joint provenance is issued by the server",
-        ));
-    }
-    if let Some(key) = [
-        meta::SECRETARY_APPOINTMENT,
-        meta::HANDOFF,
-        meta::HANDOFF_ACCEPTED,
-    ]
-    .iter()
-    .find(|key| event.meta.contains_key(**key))
-    {
-        return Err(ApiFailure::forbidden(format!(
-            "meta.{key} is written by the server when it checks a secretary's appointment"
-        )));
-    }
-    if event.meta.contains_key(meta::CHAIR_DISCUSSION) {
-        return Err(ApiFailure::forbidden(format!(
-            "meta.{} is set by the server for cross-committee chair discussions",
-            meta::CHAIR_DISCUSSION
         )));
     }
     let claimed = [
@@ -679,22 +553,10 @@ fn reject_server_provenance(event: &NewEvent, as_speaker: bool) -> Result<(), Ap
     Ok(())
 }
 
-/// The rules about decisions and the brief. The "top three" header of the
-/// brief is the Speaker's note ([`meta::BRIEF_TOP`]); a senator carrying the
-/// key at all is refused, whatever its value, so no event in the log looks
-/// like one that a bridge wrote. And agents only *propose* decisions (a
-/// `note` with [`meta::PROPOSAL`]); a person confirms them, so a `decision`
-/// from an agent is refused while one from a person stands.
-fn reject_brief_top_and_agent_decisions(
-    roster: &Roster,
-    event: &NewEvent,
-) -> Result<(), ApiFailure> {
-    if event.meta.contains_key(meta::BRIEF_TOP) {
-        return Err(ApiFailure::forbidden(format!(
-            "meta.{} is written by the Speaker, not by senators",
-            meta::BRIEF_TOP
-        )));
-    }
+/// Agents only *propose* decisions (a `note` with [`meta::PROPOSAL`]); a person
+/// confirms them, so a `decision` from an agent is refused while one from a
+/// person stands.
+fn reject_agent_decisions(roster: &Roster, event: &NewEvent) -> Result<(), ApiFailure> {
     if event.kind == Kind::Decision && roster.is_agent_address(&event.from) {
         return Err(ApiFailure::forbidden(format!(
             "agents propose decisions (a note with meta.{} = \"{}\"); people decide",
@@ -714,22 +576,6 @@ fn reject_brief_top_and_agent_decisions(
             "{} is not a person: only a person confirms a decision",
             event.from
         )));
-    }
-    Ok(())
-}
-
-/// Triage verdicts and the output level are the Speaker's
-/// ([`crate::task`]). A bridge holds a root until a verdict arrives,
-/// so a senator able to write one could release its own question unjudged.
-/// So are work runs ([`crate::work`]) and provisional answers; a
-/// senator writing one could fake a run's card or its PR link.
-fn reject_speaker_keys(event: &NewEvent) -> Result<(), ApiFailure> {
-    for key in SPEAKER_KEYS {
-        if event.meta.contains_key(key) {
-            return Err(ApiFailure::forbidden(format!(
-                "meta.{key} is written by the Speaker, not by senators"
-            )));
-        }
     }
     Ok(())
 }
@@ -778,19 +624,12 @@ fn check_memory(roster: &Roster, sender: Sender, event: &NewEvent) -> Result<(),
 }
 
 /// What a senator holding the Speaker's seat may not write as `speaker`:
-/// work runs (the built-in Speaker's hands alone) and decisions (people
-/// decide). It speaks `on_behalf_of` a senator of this Senate (a listed
-/// person, or an agent: the away agent it covers, which need not have
+/// decisions (people decide). It speaks `on_behalf_of` a senator of this Senate
+/// (a listed person, or an agent: the away agent it covers, which need not have
 /// connected yet; the person whose message it relays) or a guest; and, in
 /// an answer for a child Senate that is offline
 /// ([`meta::CHILD_OFFLINE`]), of that child's desk.
 fn check_speaker_write(event: &NewEvent) -> Result<(), ApiFailure> {
-    if event.meta.contains_key(meta::WORK) {
-        return Err(ApiFailure::forbidden(format!(
-            "meta.{} is the built-in Speaker's: a senator presiding does no work runs",
-            meta::WORK
-        )));
-    }
     if event.kind == Kind::Decision {
         return Err(ApiFailure::forbidden(
             "the Speaker does not decide; people decide",
@@ -1294,9 +1133,10 @@ fn is_plain_archive_envelope(event: &NewEvent) -> bool {
         && event.source.is_none()
         && event.mirror.is_none()
         && event.to.is_empty()
-        && event.meta.keys().all(|key| {
-            key == meta::STATUS || crate::engine::rules::BRIDGE_KEYS.contains(&key.as_str())
-        })
+        && event
+            .meta
+            .keys()
+            .all(|key| key == meta::STATUS || key == meta::VERIFIED_ORIGIN)
 }
 
 /// What an asker may say of its own thread: that it is archived, and
