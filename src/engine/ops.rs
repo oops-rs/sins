@@ -346,6 +346,7 @@ impl Context {
                     return Err(ApiFailure::forbidden(crate::engine::authority::RETIRED));
                 }
                 crate::ExecutionAuthMode::Appointed { .. }
+                | crate::ExecutionAuthMode::Speaker { .. }
                 | crate::ExecutionAuthMode::Unknown(_) => {
                     return Err(ApiFailure::forbidden(
                         "this kind of execution authorization is issued by the server",

@@ -9,16 +9,16 @@ use std::{panic::AssertUnwindSafe, sync::Arc};
 use futures::FutureExt as _;
 use serde_json::json;
 use sins::{
-    Address, Admin, Administration, CommitteeId, DocketItem, Event, Kind, Name, NewEvent,
-    Principal, RosterConfig, SeatedAgent, SenatorName, Seq, StatusPayload, StatusState,
-    ThreadSummary, WaitsOn,
-    api::{Heartbeat, Me, ThreadsQuery},
+    Address, Admin, Administration, CommitteeId, CommitteeSeatAction, DocketItem, Event, EventId,
+    Kind, Name, NewEvent, Principal, RosterConfig, SeatedAgent, SenatorName, Seq, StatusPayload,
+    StatusState, ThreadSummary, WaitsOn,
+    api::{AppointChair, Heartbeat, Me, SetCommitteeSeat, ThreadsQuery},
     engine::{
         ApiFailure, Server, ServerConfig, TokenConfig, assembly,
-        host::{self, procedure::invoke},
+        host::{self, ops::roles::appoint_chair, procedure::invoke},
         procedure::{
             AppendEvent, DocketRole, GetTask, Procedure, PutChair, ReadDocket, ReadThreads,
-            ResolveTask, SendHeartbeat, WhoAmI,
+            ResolveTask, SendHeartbeat, SetSeat, WhoAmI,
         },
     },
     meta,
@@ -35,7 +35,7 @@ const AGENTS: [(&str, &str, &[&str]); 9] = [
     ("worker", "alice", &["ios"]),
     ("other", "alice", &["ios"]),
     ("next", "alice", &["ios"]),
-    ("clerk", "alice", &["ios"]),
+    ("codex-clerk", "alice", &["ios"]),
     ("web-lead", "alice", &["web"]),
     ("web-worker", "alice", &["web"]),
     ("bobs", "bob", &["ios"]),
@@ -179,21 +179,88 @@ impl World {
         self.call("alice", put).await.map(drop)
     }
 
+    /// `chair` is appointed by the Speaker, and the chain is on.
+    async fn commanded(log: Arc<dyn LogStore>, speaker: &str, chair: Option<&str>) -> Result<Self> {
+        let w = Self::seated(log, speaker).await?;
+        w.admin.set_appointed_authority(true).await?;
+        if let Some(chair) = chair {
+            w.appoint("ios", chair).await?;
+        }
+        w.admin.set_command_chain(true).await?;
+        Ok(w)
+    }
+
+    /// The Speaker appoints `chair`. Returns the appointment.
+    async fn appoint(&self, committee: &str, chair: &str) -> Reply<EventId> {
+        let roster = self.admin.roster().await?;
+        let speaker = roster.named_speaker().filter(|s| roster.is_agent(s));
+        let change = AppointChair {
+            id: EventId::new(),
+            committee: at(committee),
+            senator: seat(chair),
+            acted_by: speaker.cloned(),
+            expected: None,
+            unverified: false,
+        };
+        let local = self.host.local.as_ref().unwrap();
+        let local = local.identify(&self.host.requests).unwrap();
+        let done = Box::pin(appoint_chair(&self.host.requests, &local, change)).await?;
+        let term = done.chair.appointment().expect("an appointment");
+        Ok(term.id.clone())
+    }
+
+    /// Take away the seat of `agent`, and with it any office.
+    async fn unseat(&self, committee: &str, agent: &str) -> Reply<()> {
+        let change = SetCommitteeSeat {
+            id: EventId::new(),
+            senator: seat(agent),
+            action: CommitteeSeatAction::Unseat,
+            acted_by: None,
+            duty: None,
+            keep_alias: false,
+        };
+        let unseat = SetSeat(at(committee), change);
+        self.call("alice", unseat).await.map(drop)
+    }
+
     async fn docket(&self, committee: &str, role: DocketRole) -> Reply<Vec<DocketItem>> {
         let page = self.call("alice", ReadDocket(at(committee), role)).await?;
         Ok(page.items)
     }
 
+    async fn is_on_docket(&self, role: DocketRole, root: &Event) -> Reply<bool> {
+        let items = self.docket(root.committee.as_str(), role).await?;
+        Ok(items.iter().any(|item| item.event.seq == root.seq))
+    }
+
     async fn task(&self, root: &Event) -> Reply<ThreadSummary> {
+        Ok(self.find_task(root).await?.expect("a task"))
+    }
+
+    async fn find_task(&self, root: &Event) -> Reply<Option<ThreadSummary>> {
         let all = ThreadsQuery {
             include_archived: true,
             ..Default::default()
         };
         let page = self.call("alice", ReadThreads(root.committee.clone(), all));
         let mut threads = page.await?.threads.into_iter();
-        Ok(threads.find(|t| t.root == root.seq).expect("a task"))
+        Ok(threads.find(|t| t.root == root.seq))
+    }
+
+    /// The task as folded from its own thread, not from the whole log.
+    async fn task_alone(&self, root: &Event) -> Reply<ThreadSummary> {
+        let find = ResolveTask {
+            epoch: self.me().await?.epoch,
+            committee: root.committee.clone(),
+            id: root.id.clone(),
+        };
+        let found = self.call("alice", find).await?.expect("the task");
+        Ok(self.call("alice", GetTask(found)).await?.summary)
     }
 }
+
+#[path = "chain/work.rs"]
+mod work;
 
 /// Run `case` on a store of each kind.
 async fn on_both(case: impl AsyncFn(Arc<dyn LogStore>) -> Result) {
@@ -337,13 +404,7 @@ async fn a_task_read_alone_knows_that_an_earlier_chair_decided() {
         w.send(event("ios", Kind::Note, "lead", "B").in_thread(root.seq))
             .await?;
         w.chaired("ios", "next").await?;
-        let find = ResolveTask {
-            epoch: w.me().await?.epoch,
-            committee: at("ios"),
-            id: root.id.clone(),
-        };
-        let found = w.call("alice", find).await?.expect("the task");
-        let alone = w.call("alice", GetTask(found)).await?.summary;
+        let alone = w.task_alone(&root).await?;
         assert_eq!(alone.waiting, None);
         assert_eq!(alone, w.task(&root).await?);
         Ok(())

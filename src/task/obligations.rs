@@ -190,6 +190,18 @@ impl ThreadObligations {
             .any(|m| m.phase == phase && m.recipient == recipient && m.seq > window)
     }
 
+    /// From `event` on the thread is for `to` alone.
+    pub(super) fn assign(&mut self, to: Option<&Address>, event: &Event) {
+        for facts in &mut self.recipients {
+            if Some(&facts.recipient) != to && facts.answered.is_none() {
+                facts.relieved = Some(Relief::Reassigned);
+            }
+        }
+        if let Some(to) = to {
+            self.ask(to, event);
+        }
+    }
+
     fn ask(&mut self, recipient: &Address, event: &Event) {
         match self
             .recipients
@@ -397,14 +409,8 @@ impl TaskBoard {
             return;
         }
         if let Some(assignee) = mailbox_assignee(event) {
-            for facts in ob.recipients.iter_mut().filter(|r| r.recipient != assignee) {
-                if facts.answered.is_none() {
-                    facts.relieved = Some(Relief::Reassigned);
-                }
-            }
-            if is_obligated(&assignee, &self.people) {
-                ob.ask(&assignee, event);
-            }
+            let assignee = Some(&assignee).filter(|to| is_obligated(to, &self.people));
+            ob.assign(assignee, event);
             return;
         }
         let by_recipient = |r: &RecipientFacts| r.recipient == event.from;

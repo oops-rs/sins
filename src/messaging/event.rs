@@ -504,10 +504,41 @@ pub enum ExecutionAuthMode {
         chair: crate::SenatorName,
         appointment: EventId,
     },
+    /// Work the Speaker gave to whoever is right below it while the command
+    /// chain was on: the appointed chair or, where no chair stands between
+    /// them, an agent. Nobody approved it one by one: `authorized_by` names the
+    /// Speaker. `appointment` is that of the chair, when it went to one.
+    Speaker {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        appointment: Option<EventId>,
+    },
     /// A mode this version does not know, kept as written. It authorizes
     /// nothing.
     #[serde(untagged)]
     Unknown(Value),
+}
+
+/// `meta["redirected"]` on an event that the command chain sent to somebody else
+/// than its sender named: what the sender wrote. Whoever is named only here was
+/// not told.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Redirected {
+    /// [`Event::to`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub to: Vec<Address>,
+}
+
+impl Redirected {
+    pub const META_KEY: &'static str = meta::REDIRECTED;
+
+    pub fn of(event: &Event) -> Option<Self> {
+        serde_json::from_value(event.meta.get(Self::META_KEY)?.clone()).ok()
+    }
+
+    pub fn value(&self) -> Value {
+        serde_json::to_value(self).unwrap_or(Value::Null)
+    }
 }
 
 impl ExecutionAuthPayload {
@@ -552,6 +583,7 @@ impl ExecutionAuthPayload {
                             | ExecutionAuthMode::PersonalSecretary { .. }
                             | ExecutionAuthMode::Delegated { .. }
                             | ExecutionAuthMode::Appointed { .. }
+                            | ExecutionAuthMode::Speaker { .. }
                             | ExecutionAuthMode::Unknown(_) => false,
                         }))
         })
@@ -575,6 +607,7 @@ impl ExecutionAuthPayload {
             ExecutionAuthMode::Joint { .. } => "joint",
             ExecutionAuthMode::SecretaryProxy { .. } => "secretary_proxy",
             ExecutionAuthMode::Appointed { .. } => "appointed",
+            ExecutionAuthMode::Speaker { .. } => "speaker",
             ExecutionAuthMode::Unknown(_) => "unknown",
         }
     }
@@ -610,6 +643,10 @@ impl ExecutionAuthPayload {
                     format!("assigned by chair {chair}, appointed by {who}"),
                 )
             }
+            ExecutionAuthMode::Speaker { .. } => locale.pick(
+                format!("议长 {who} 派工"),
+                format!("assigned by the Speaker, {who}"),
+            ),
             ExecutionAuthMode::Unknown(_) => locale.pick(
                 "授权方式未知，不予认可".to_string(),
                 "unknown kind of authorization, not accepted".to_string(),

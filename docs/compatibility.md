@@ -227,6 +227,22 @@ written by each release since 0.6.0.
 office is suspended without saying on whom, so they count it as waiting on a
 person. No migration is needed.
 
+With the switch on, a log can also hold these. Earlier releases start no work on
+either:
+
+- `{"speaker": {…}}` as the mode of an `execution_auth`: work that the Speaker
+  gave an agent.
+- `{"kind": "chain"}` as the basis of a `handoff`, and `redirected` beside it: a
+  request for the chair to take on.
+
+They cannot read these values, so to them both are requests like any other. When
+their server starts, it asks the person who runs the addressed agent about each
+that nobody has written to yet. Those threads still wait on that person when you
+return to this release.
+
+Before you go back to an earlier release, switch the chain off, and let what waits
+be finished or closed.
+
 ### Standing-order runs
 
 Since 0.7.0, an order's entry in the registry (`order-state:<committee>:<name>`)

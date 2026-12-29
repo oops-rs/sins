@@ -1,0 +1,170 @@
+//! Requests that the command chain put to the chair: whose they are until a
+//! chair deals with them.
+use super::*;
+use crate::{AppointmentBasis, ChairFold, ChairPayload, EventId, HandoffBasis};
+
+/// `who` chairs from now on, by appointment or without one.
+fn chaired_by(log: &mut Log, who: &str, appointed: bool) -> EventId {
+    let mut chair = ChairPayload::new(path(who));
+    chair.basis = appointed.then(|| AppointmentBasis::Speaker {
+        speaker: path("wendell"),
+        session: false,
+        unverified: false,
+    });
+    let set = NewEvent::new(c(), Kind::Note, Address::Committee, "");
+    let seq = log.push(set.with_meta(meta::CHAIR, chair.value()));
+    log.0[seq.0 as usize - 1].id.clone()
+}
+
+/// `worker` asked for something while `lead` was appointed.
+fn offered() -> (Log, Seq) {
+    let mut log = Log(Vec::new());
+    let term = chaired_by(&mut log, "lead", true);
+    let ask = NewEvent::new(c(), Kind::Request, addr("senator::worker"), "do it");
+    let mark = crate::Handoff::new(HandoffBasis::Chain, term).value();
+    let ask = ask.to(addr("senator::lead")).with_meta(meta::HANDOFF, mark);
+    let root = log.push(ask);
+    (log, root)
+}
+
+fn accepted_by(log: &mut Log, root: Seq, chair: &str) -> Seq {
+    let working = StatusPayload::new(StatusState::Processing);
+    let taken = status(root, addr(&format!("senator::{chair}")), working);
+    log.push(taken.with_meta(meta::HANDOFF_ACCEPTED, serde_json::json!("term")))
+}
+
+/// Whose the thread is. A board of this thread alone says the same.
+fn whose(log: &Log, root: Seq) -> Vec<String> {
+    let mut alone = TaskBoard::new(people()).chaired_by(ChairFold::of(&log.0));
+    for event in &log.0 {
+        if event.seq == root || event.thread == Some(root) {
+            alone.observe(event);
+        }
+    }
+    let whole = log.board();
+    let agents = |board: &TaskBoard| -> Vec<_> {
+        let thread = board.get(root).expect("a task");
+        thread.agents().map(ToString::to_string).collect()
+    };
+    assert_eq!(agents(&whole), agents(&alone));
+    agents(&whole)
+}
+
+/// Who owes something on it, and since which event.
+fn owe(log: &Log, root: Seq) -> Vec<(String, Seq)> {
+    let presence = no_presence();
+    let inputs = ObligationInputs {
+        presence: &presence,
+        roster: None,
+        now: Utc::now(),
+    };
+    let all = log.board().recipient_obligations(root, inputs);
+    let open = all.into_iter().filter(|r| {
+        matches!(
+            r.obligation,
+            RecipientObligation::DeliveredSilent | RecipientObligation::Active
+        )
+    });
+    open.map(|r| (r.recipient.to_string(), r.window)).collect()
+}
+
+fn chair_owes(who: &str, since: u64) -> Vec<(String, Seq)> {
+    vec![(format!("senator::{who}"), Seq(since))]
+}
+
+#[test]
+fn until_a_chair_takes_it_on_it_is_for_whoever_is_appointed() {
+    let (mut log, root) = offered();
+    assert_eq!(whose(&log, root), ["lead"]);
+    assert_eq!(owe(&log, root), chair_owes("lead", root.0));
+
+    chaired_by(&mut log, "next", true);
+    assert_eq!(whose(&log, root), ["next"]);
+    assert_eq!(owe(&log, root), chair_owes("next", 3));
+
+    // One who chairs without an appointment decides nothing, and neither does
+    // a person.
+    chaired_by(&mut log, "stand-in", false);
+    assert_eq!(whose(&log, root), [""; 0]);
+    assert_eq!(owe(&log, root), []);
+    chaired_by(&mut log, "alice", true);
+    assert_eq!(whose(&log, root), [""; 0]);
+    assert_eq!(owe(&log, root), []);
+
+    chaired_by(&mut log, "lead", true);
+    assert_eq!(whose(&log, root), ["lead"]);
+    assert_eq!(owe(&log, root), chair_owes("lead", 6));
+    accepted_by(&mut log, root, "lead");
+    chaired_by(&mut log, "next", true);
+    assert_eq!(whose(&log, root), ["lead"]);
+    assert_eq!(owe(&log, root), chair_owes("lead", 6));
+}
+
+#[test]
+fn it_stays_with_the_chair_that_dealt_with_it() {
+    let archive = |root| {
+        let closed = StatusPayload::new(StatusState::Archived);
+        status(root, addr("senator::worker"), closed)
+    };
+    let take_over = |root| {
+        let mut taken = StatusPayload::new(StatusState::Suspended);
+        taken.takeover = Some(name("wendell"));
+        status(root, addr("senator::wendell"), taken)
+    };
+    let answer = |root| {
+        let no = NewEvent::new(c(), Kind::Answer, addr("senator::next"), "no");
+        no.in_thread(root)
+    };
+    for end in [archive, take_over, answer] {
+        let (mut log, root) = offered();
+        chaired_by(&mut log, "next", true);
+        log.push(end(root));
+        chaired_by(&mut log, "lead", true);
+        assert_eq!(whose(&log, root), ["next"]);
+        assert_eq!(owe(&log, root), []);
+    }
+
+    let (mut log, root) = offered();
+    let assign = status(
+        root,
+        addr("senator::wendell"),
+        StatusPayload::new(StatusState::Processing),
+    );
+    let other = serde_json::json!("senator::other");
+    log.push(assign.with_meta(meta::THREAD_ASSIGNEE, other));
+    chaired_by(&mut log, "next", true);
+    assert_eq!(whose(&log, root), ["other"]);
+}
+
+/// Words of others do not settle it, and once the Speaker has answered no later
+/// chair owes an answer.
+#[test]
+fn an_answer_of_somebody_else_leaves_it_with_the_office() {
+    for from in ["senator::other", "senator::worker", "speaker"] {
+        let (mut log, root) = offered();
+        let answer = NewEvent::new(c(), Kind::Answer, addr(from), "do it so");
+        log.push(answer.in_thread(root));
+        chaired_by(&mut log, "next", true);
+        assert_eq!(whose(&log, root), ["next"], "{from}");
+        assert_eq!(owe(&log, root), [], "{from}");
+        // Until the one who asked wants more.
+        let more = NewEvent::new(c(), Kind::Note, addr("senator::worker"), "and this?");
+        let more = if from == "senator::worker" {
+            continue;
+        } else {
+            more.in_thread(root)
+        };
+        log.push(more);
+        chaired_by(&mut log, "lead", true);
+        assert_eq!(owe(&log, root), chair_owes("lead", 6), "{from}");
+    }
+}
+
+/// A reader with a part of the log goes by whom the request names.
+#[test]
+fn without_the_chairs_of_the_log_it_is_for_whom_it_names() {
+    let (log, root) = offered();
+    let mut part = TaskBoard::new(people());
+    part.observe(&log.0[root.0 as usize - 1]);
+    assert!(part.get(root).unwrap().is_for(&path("lead")));
+}

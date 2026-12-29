@@ -259,6 +259,48 @@ there to the Speaker's person.
 off, ends with it, and does not come back by itself. It is off by default, the
 choice is stored, and `Me::command_chain` says which it is.
 
+### Who starts work
+
+While the switch is on, the committee's writer looks at every new `request` that
+opens a thread, unless it already has an authorization or came from an order run:
+
+- What the Speaker gives to those right below it starts at once: to the appointed
+  chair or, while none is appointed, to any agent. The person or service that
+  runs the Speaker also has to run that agent. The writer stamps the request with
+  `ExecutionAuthMode::Speaker`, inside a thread too. A chair gives its agents
+  work [as before](#appointed-chairs).
+- Any other request is for the appointed chair to take on, whomever its sender
+  named: another agent, the Speaker or a person. That holds for what an agent
+  asks, for what somebody asks of an agent it does not run, and for what the
+  Speaker asks of an agent below the chair. It becomes
+  [a handoff](#requests-a-chair-decides-on) with the basis `HandoffBasis::Chain`,
+  and work starts once the chair has accepted it. The one who asks may belong to
+  another person: the chair decides for its own, and can only give work to that
+  person's agents.
+- What no chair can decide goes to the Speaker's desk: what the chair itself or a
+  secretary asks of anybody else, what the office of a child Senate asks, and
+  every request while no chair is appointed.
+
+No person is asked by any of these. `Redirected` in the stored event says whom
+the sender wrote to. A handoff also has `asked_for`, and an item on the desk
+`intended`, when the sender named one senator.
+
+A request that waits for the chair waits for the office. If the chair changes,
+the next one has it: on its board, and to accept. While nobody is appointed, it
+is on the Speaker's docket. Once a chair accepted or answered it, it is that
+chair's, and ends with its appointment like any other of its work.
+
+Some requests stay as they are:
+
+- what a person asks of its own agents, of an office or of another person;
+- what a person who is Speaker does. Its agents still ask that person directly
+  while no chair is appointed, and so does the chair;
+- what the Speaker asks of a person, or of an agent of another person that the
+  chair cannot give work either. That person decides;
+- requests inside a thread. They start nothing;
+- every request while there is no Speaker, or while the Speaker may not read the
+  committee and no chair is appointed.
+
 ### A question to an office
 
 An agent that needs a decision for its task writes a `status` with `waiting_on`:
@@ -442,6 +484,10 @@ listing after a start also checks which of the requests sent earlier arrived.
 One person must run both the sender and the chair. Another person's chair still
 needs that person's consent. Without that, an appointed chair or something both
 committees share, the request goes to the Speaker's desk as before.
+
+The [command chain](#who-starts-work) also hands requests to the chair, from
+anybody on its committee. Two rules differ there: the sender may belong to
+another person, and what no chair has accepted yet passes to the next one.
 
 Questions and notes under a standing mandate are unchanged. So are its requests
 while appointed authority is off: the mandate itself authorizes them, for any

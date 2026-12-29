@@ -1185,7 +1185,7 @@ impl ServerHub {
             })
             .await?
             .map_err(log_error)?;
-        let info = |handoff, chair, state: Option<HandoffState>| HandoffInfo {
+        let info = |handoff, chair: SenatorName, state: Option<HandoffState>| HandoffInfo {
             handoff,
             chair,
             delivered: state.is_some(),
@@ -1200,7 +1200,7 @@ impl ServerHub {
                 peer: r.handoff.source.as_ref().map(|s| s.committee.clone()),
                 from: r.from,
                 title: r.title,
-                info: info(r.handoff, r.chair, Some(r.state)),
+                info: info(r.handoff, r.state.chair.clone(), Some(r.state)),
                 settled: r.settled,
             })
             .collect();
@@ -1600,12 +1600,53 @@ impl ServerHub {
                     waiting: None,
                 }),
         );
+        for root in self.without_chair(committee).await? {
+            if let Some(event) = self.get(committee, root).await? {
+                items.push(DocketItem {
+                    intended: crate::locator::intended(&event),
+                    event,
+                    awaiting: Awaiting::Addressed,
+                    waiting: None,
+                });
+            }
+        }
         // Covering for an absent agent is the desk's duty toward other
         // agents: what is addressed to the seat's holder is that agent's
         // own question, delivered when its session opens.
         let holder = self.desk_seat().and_then(|seat| seat.senator().cloned());
         self.docket_page(committee, items, &Address::Speaker, holder)
             .await
+    }
+
+    /// The requests the command chain put to the chair that no chair can take
+    /// now: they are for whoever is above it.
+    async fn without_chair(&self, committee: &CommitteeId) -> Result<Vec<Seq>, HubError> {
+        if !self.seats.command_chain() {
+            return Ok(Vec::new());
+        }
+        let (held, _) = self
+            .ask_writer(committee, |reply| CommitteeMsg::ListHandoffs {
+                since: chrono::Utc::now(),
+                reply,
+            })
+            .await?
+            .map_err(log_error)?;
+        let stuck: Vec<_> = held
+            .into_iter()
+            .filter(|held| {
+                use crate::HandoffLapse::{Ineligible, NoChair};
+                held.handoff.basis == crate::HandoffBasis::Chain
+                    && held.state.accepted.is_none()
+                    && matches!(held.state.lapsed, Some(NoChair | Ineligible))
+            })
+            .map(|held| held.root)
+            .collect();
+        // One that was answered waits for nobody.
+        self.with_tasks(committee, |board| {
+            let open = |root: &Seq| board.get(*root).is_none_or(|t| t.waits().is_some());
+            stuck.into_iter().filter(open).collect()
+        })
+        .await
     }
 
     /// What awaits the committee's chair: the roots addressed to `chair`
@@ -1627,6 +1668,11 @@ impl ServerHub {
         holder: Option<SenatorName>,
     ) -> Result<DocketPage, HubError> {
         let head = self.head(committee).await?;
+        // What an agent asked of a chair that is gone comes to the desk.
+        let for_no_chair = *office == Address::Speaker
+            && self.seats.command_chain()
+            && (self.folded(&self.chairs, committee).await?.appointment())
+                .is_none_or(|term| !self.seats.snapshot().is_agent(&term.chair));
         let (open_threads, unanswered, undecided) = self
             .with_tasks(committee, |board| {
                 let mut open = HashMap::<SenatorName, usize>::new();
@@ -1646,8 +1692,9 @@ impl ServerHub {
                     .into_iter()
                     .map(|t| (t.root, t.agents.clone()))
                     .collect();
+                let is_ours = |on: &Address| on == office || for_no_chair && *on == Address::Chair;
                 let undecided: Vec<(Seq, crate::Waiting)> = board
-                    .threads_where(|t| t.waiting.as_ref().is_some_and(|w| &w.on == office))
+                    .threads_where(|t| t.waiting.as_ref().is_some_and(|w| is_ours(&w.on)))
                     .into_iter()
                     .filter_map(|t| Some((t.root, t.waiting.clone()?)))
                     .collect();
@@ -3342,12 +3389,26 @@ impl AppendReceipt {
         if let Some(mark) = stored.meta.get(meta::HANDOFF) {
             event.meta.insert(meta::HANDOFF.into(), mark.clone());
         }
-        let appointed = crate::ExecutionAuthPayload::of(stored)
-            .filter(|auth| matches!(auth.mode, crate::ExecutionAuthMode::Appointed { .. }));
-        if let Some(stamp) = appointed {
+        let given = crate::ExecutionAuthPayload::of(stored).filter(|auth| {
+            use crate::ExecutionAuthMode::{Appointed, Speaker};
+            matches!(auth.mode, Appointed { .. } | Speaker { .. })
+        });
+        if let Some(stamp) = given {
             event
                 .meta
                 .insert(meta::EXECUTION_AUTH.into(), stamp.value());
+        }
+        event.meta.remove(meta::REDIRECTED);
+        if let Some(was) = crate::Redirected::of(stored).filter(|was| was.to == event.to) {
+            event.to.clone_from(&stored.to);
+            event
+                .meta
+                .insert(crate::Redirected::META_KEY.into(), was.value());
+            // The desk is told whom it was meant for.
+            if let Some(meant) = stored.meta.get(meta::INTENDED) {
+                let named = event.meta.entry(meta::INTENDED);
+                named.or_insert_with(|| meant.clone());
+            }
         }
         Self::matches(event, stored)
     }

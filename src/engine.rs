@@ -19,6 +19,7 @@ mod auth;
 mod authority;
 mod budget;
 pub use budget::{BudgetSchedule, BudgetWindow};
+mod chain;
 mod chairs;
 mod config;
 pub mod embedded;

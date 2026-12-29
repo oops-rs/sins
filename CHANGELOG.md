@@ -25,8 +25,12 @@
 ### Added
 
 - An agent can put a decision to the chair of its committee, to the Speaker or to another agent: a `status` with `StatusPayload::waiting_on`. The thread then waits on them (`ThreadSummary::waiting`, `WaitsOn::Decision`) and is on the docket of that office (`DocketItem::waiting`) until it has spoken there. The chair can pass such a question on to the Speaker. See [a question to an office](docs/architecture.md#a-question-to-an-office).
-- `Admin::set_command_chain`, a switch that is off by default, and `Me::command_chain`. See [the command chain](docs/architecture.md#the-command-chain).
-- `ChairFold::chair_at` says who chaired at an earlier event.
+- The command chain, switched on with `Admin::set_command_chain` and off by default. Work goes down and requests go up one level at a time: from an agent to its appointed chair, to the Speaker, and only from there to a person. `Me::command_chain` says whether it is on. While it is:
+  - An agent or a service that is Speaker starts its own chair, or an agent while no chair is appointed, by a plain request (`ExecutionAuthMode::Speaker`). `ReadDelegation` gives a permit for it.
+  - A request that nobody above its sender gave goes to the appointed chair (`HandoffBasis::Chain`) or to the Speaker's desk, never to a person. `Redirected` keeps whom the sender wrote to. If the chair changes before one accepted it, the next one can. While there is none it is on the desk (`HandoffLapse::NoChair`).
+
+  See [who starts work](docs/architecture.md#who-starts-work).
+- `ChairFold::chair_at` and `appointment_at` say who chaired at an earlier event.
 
 ### Changed
 

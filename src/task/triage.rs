@@ -159,6 +159,7 @@ pub fn is_untriaged_speaker_request_relay(event: &Event, roster: &Roster) -> boo
         && Origin::of(event).is_none()
         && !crate::access::authority::authorizes(event)
         && !event.is_chair_discussion()
+        && crate::Handoff::of(event).is_none()
         && event.to.iter().any(|a| roster.is_agent_address(a))
         && !event.meta.contains_key(meta::TRIAGE)
 }
@@ -200,6 +201,13 @@ fn human_request_caller<'a>(
     }
     .filter(|caller| roster.is_human_person(caller))
     .map(SenatorName::name)
+}
+
+/// Whether a person makes the request `event` as themselves.
+#[cfg(feature = "memory")]
+pub(crate) fn is_by_person(event: &Event, roster: &Roster) -> bool {
+    let (behalf, source) = (event.on_behalf_of.as_ref(), event.source.as_ref());
+    human_request_caller(&event.from, behalf, source, roster).is_some()
 }
 
 fn own_agent_triage(

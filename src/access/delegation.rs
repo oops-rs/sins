@@ -1,8 +1,9 @@
-//! Whether work that a chair's appointment covers may start now.
+//! Whether work that a chair or the Speaker answers for may start now.
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Address, Event, EventId, ExecutionAuthMode, ExecutionAuthPayload, Kind, Name, SenatorName,
+    Address, Event, EventId, ExecutionAuthMode, ExecutionAuthPayload, HandoffBasis, Kind, Name,
+    SenatorName,
 };
 
 /// The server's answer for one request, as things stand when it is asked.
@@ -11,7 +12,8 @@ use crate::{
 #[non_exhaustive]
 pub struct DelegationPermit {
     pub event_id: EventId,
-    /// The chair's [`Appointment`](crate::Appointment).
+    /// What [`grant_id`] names. For a request that the command chain put to
+    /// the chair: the appointment of the one that took it on.
     pub grant_id: EventId,
     pub owner: Name,
     pub seat: SenatorName,
@@ -25,23 +27,32 @@ pub fn is_self_request(kind: &Kind, from: &Address, to: &[Address]) -> bool {
 }
 
 /// ID of the committee event a permit rests on: the chair's appointment, also
-/// when the chair accepted the work from elsewhere.
+/// when the chair accepted the work from elsewhere. Work that the Speaker gave
+/// an agent itself rests on nothing but the request.
 pub fn grant_id(event: &Event) -> Option<EventId> {
     if let Some(handoff) = crate::Handoff::of(event) {
         return Some(handoff.term);
     }
     match ExecutionAuthPayload::of(event)?.mode {
         ExecutionAuthMode::Appointed { appointment, .. } => Some(appointment),
+        ExecutionAuthMode::Speaker { appointment } => {
+            Some(appointment.unwrap_or_else(|| event.id.clone()))
+        }
         _ => None,
     }
 }
 
 impl DelegationPermit {
     pub fn allows(&self, event: &Event, seat: &SenatorName, owner: &Name) -> bool {
+        // What the chain put to the chair is for whoever holds the office when it
+        // is taken on, which may be a later one than the request names.
+        let of_office =
+            || crate::Handoff::of(event).is_some_and(|h| h.basis == HandoffBasis::Chain);
+        let as_written = grant_id(event).as_ref() == Some(&self.grant_id)
+            && event.to == [Address::senator(seat)];
         self.event_id == event.id
-            && grant_id(event).as_ref() == Some(&self.grant_id)
             && &self.owner == owner
             && &self.seat == seat
-            && event.to == [Address::senator(seat)]
+            && (as_written || of_office())
     }
 }

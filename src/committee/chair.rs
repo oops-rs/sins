@@ -265,6 +265,13 @@ impl ChairFold {
         self.appointments.last().filter(|a| a.ended.is_none())
     }
 
+    /// The appointment in force once the event at `seq` was written.
+    pub fn appointment_at(&self, seq: Seq) -> Option<&Appointment> {
+        let begun = self.appointments.partition_point(|a| a.since <= seq);
+        let last = self.appointments[..begun].last()?;
+        last.ended.is_none_or(|end| end > seq).then_some(last)
+    }
+
     /// Every appointment on this committee, oldest first.
     pub fn appointments(&self) -> &[Appointment] {
         &self.appointments

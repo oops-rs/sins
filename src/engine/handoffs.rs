@@ -12,17 +12,22 @@ use chrono::{DateTime, Utc};
 
 use super::chairs::ChairView;
 use super::ops::chair_discussion::{copy_id, pinned_chair};
+use crate::handoff::closes;
 use crate::{
     Address, CommitteeId, CommitteeSeatChange, Event, EventId, Handoff, HandoffBasis, Kind,
-    SenatorName, Seq, StatusPayload, StatusState, meta,
+    SenatorName, Seq, meta,
 };
 
 pub(crate) struct Held {
     pub handoff: Handoff,
     /// The senator who asked, here or on the committee it came from.
     pub from: SenatorName,
+    /// Who it waits for or was accepted by. What [is of the
+    /// office](Self::is_of_office) moves on with it, and `handoff.term` too.
     pub chair: SenatorName,
     pub accepted: Option<(Seq, DateTime<Utc>)>,
+    /// That chair answered it.
+    answered: bool,
     /// Its thread was archived, refused or taken over.
     pub closed: bool,
     /// When it first ended for good.
@@ -44,6 +49,7 @@ impl Held {
             from,
             chair,
             accepted: None,
+            answered: false,
             closed: false,
             ended: None,
             id: id.clone(),
@@ -60,8 +66,17 @@ impl Held {
         self.ended.or(self.accepted.map(|(_, at)| at))
     }
 
+    /// Whether it is for whoever is appointed chair: it came by the command
+    /// chain, and no chair has dealt with it.
+    pub(crate) fn is_of_office(&self) -> bool {
+        self.handoff.basis == HandoffBasis::Chain && self.accepted.is_none() && !self.answered
+    }
+
     /// Whether an appointment it depends on has ended. That is final.
     fn appointment_ended(&self, chair: &ChairView) -> bool {
+        if self.is_of_office() {
+            return false;
+        }
         chair.appointment().map(|a| &a.id) != Some(&self.handoff.term)
             || self.accepted.is_none()
                 && matches!(&self.handoff.basis,
@@ -69,6 +84,17 @@ impl Held {
                         if chair.secretaries().current(secretary).map(|a| &a.id)
                             != Some(appointment))
     }
+}
+
+/// The senator who asks by an event: the one it is written for, else its author.
+pub(crate) fn asker(
+    from: &Address,
+    on_behalf_of: Option<&Address>,
+    meta: &serde_json::Map<String, serde_json::Value>,
+) -> Option<SenatorName> {
+    let named = on_behalf_of.into_iter().chain([from]);
+    let named = named.filter_map(Address::as_senator).next().cloned();
+    named.or_else(|| meta.get(meta::ACTED_BY)?.as_str()?.parse().ok())
 }
 
 /// The sending side of a request to another committee's chair.
@@ -120,6 +146,10 @@ impl Handoffs {
                     self.settled.insert((event.ts, root));
                 }
             }
+            held.answered |= event.kind == Kind::Answer
+                && !crate::is_provisional(event)
+                && event.from.as_senator() == Some(&held.chair)
+                && chair.appointment().map(|a| &a.id) == Some(&held.handoff.term);
             if closes(event) {
                 held.closed = true;
                 self.end(root, event.ts);
@@ -129,6 +159,15 @@ impl Handoffs {
         let moved = self.term.as_ref() != term;
         if moved {
             self.term = term.cloned();
+            for root in &self.waiting {
+                if let Some(now) = chair.appointment()
+                    && let Some(held) = self.held.get_mut(root)
+                    && held.is_of_office()
+                {
+                    held.chair = now.chair.clone();
+                    held.handoff.term = now.id.clone();
+                }
+            }
         }
         // Whatever may end an appointment. Nothing else needs a look at all.
         let ended: Vec<_> = if moved
@@ -176,15 +215,14 @@ impl Handoffs {
             }
             return false;
         }
-        let from = event.on_behalf_of.as_ref().unwrap_or(&event.from);
-        let ([Address::Senator(chair)], Some(from)) = (event.to.as_slice(), from.as_senator())
-        else {
+        let from = asker(&event.from, event.on_behalf_of.as_ref(), &event.meta);
+        let ([Address::Senator(chair)], Some(from)) = (event.to.as_slice(), from) else {
             return false;
         };
         if self.held.contains_key(&event.seq) {
             return false;
         }
-        let held = Held::new(handoff, from.clone(), chair.clone(), &event.id, &event.body);
+        let held = Held::new(handoff, from, chair.clone(), &event.id, &event.body);
         if held.source().is_some() {
             self.copies.insert(event.id.clone());
         }
@@ -245,11 +283,4 @@ impl Handoffs {
         }
         Some(sent.clone())
     }
-}
-
-/// Whether `event` archives, refuses or takes over the thread it is in.
-pub(crate) fn closes(event: &Event) -> bool {
-    event.meta.contains_key(meta::EXECUTION_REFUSED)
-        || StatusPayload::of(event)
-            .is_some_and(|s| s.state == StatusState::Archived || s.takeover.is_some())
 }

@@ -113,7 +113,7 @@ pub use commission::*;
 pub use obligations::*;
 pub use status::*;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -701,8 +701,11 @@ pub struct TaskBoard {
     obligations: BTreeMap<Seq, ThreadObligations>,
     /// The latest explicit seat change of each agent on the committee.
     seat_changes: BTreeMap<SenatorName, (Seq, DateTime<Utc>, crate::CommitteeSeatAction)>,
-    /// Whose word ends a wait on `chair`.
+    /// Whose word ends a wait on `chair`, and who has what is `offered`.
     chair: crate::ChairFold,
+    /// Requests that the command chain put to the chair, until one deals with
+    /// them. Whoever is appointed has them, whom the root names or not.
+    offered: BTreeSet<Seq>,
 }
 
 /// Something an event says to a person: what `senate inbox --follow` prints and the

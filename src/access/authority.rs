@@ -19,13 +19,14 @@ pub(crate) fn accepts(auth: &ExecutionAuthPayload) -> bool {
         | ExecutionAuthMode::Delegated { .. }
         | ExecutionAuthMode::Joint { .. }
         | ExecutionAuthMode::SecretaryProxy { .. }
-        | ExecutionAuthMode::Appointed { .. } => true,
+        | ExecutionAuthMode::Appointed { .. }
+        | ExecutionAuthMode::Speaker { .. } => true,
         ExecutionAuthMode::Unknown(_) => false,
     }
 }
 
 /// The person who approved this piece of work, whose task it therefore is.
-/// Nobody approved work a chair assigned under its own appointment.
+/// Nobody approved work that a chair or the Speaker assigned.
 pub(crate) fn approver(auth: &ExecutionAuthPayload) -> Option<&Name> {
     match auth.mode {
         ExecutionAuthMode::Direct
@@ -33,7 +34,9 @@ pub(crate) fn approver(auth: &ExecutionAuthPayload) -> Option<&Name> {
         | ExecutionAuthMode::Delegated { .. }
         | ExecutionAuthMode::Joint { .. }
         | ExecutionAuthMode::SecretaryProxy { .. } => Some(&auth.authorized_by),
-        ExecutionAuthMode::Appointed { .. } | ExecutionAuthMode::Unknown(_) => None,
+        ExecutionAuthMode::Appointed { .. }
+        | ExecutionAuthMode::Speaker { .. }
+        | ExecutionAuthMode::Unknown(_) => None,
     }
 }
 

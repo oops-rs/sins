@@ -114,6 +114,8 @@ fn unverified_note(basis: Option<&crate::AppointmentBasis>, locale: Locale) -> &
 }
 
 pub(crate) struct HandoffState {
+    /// The chair it waits for or was accepted by.
+    pub chair: SenatorName,
     pub accepted: Option<chrono::DateTime<chrono::Utc>>,
     pub lapsed: Option<crate::HandoffLapse>,
 }
@@ -129,7 +131,6 @@ pub(crate) struct HandoffListed {
     pub from: SenatorName,
     pub title: String,
     pub handoff: crate::Handoff,
-    pub chair: SenatorName,
     pub state: HandoffState,
     pub settled: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -715,6 +716,31 @@ impl CommitteeState {
             && self.views.archive.archived().is_none()
     }
 
+    /// Whether the agent `worker` can be given work here.
+    fn takes_work(&self, roster: &crate::Roster, worker: &SenatorName) -> bool {
+        self.accepts_work(worker) && self.owner_admitted(roster, worker)
+    }
+
+    /// With the command chain on, see who decides on a new request that nobody
+    /// above its sender gave. A room has no chair, and what a service sends to a
+    /// chair or its worker goes by its policy.
+    fn route(&self, event: &mut NewEvent, receipt: Option<&AppendReceipt>) {
+        if event.kind != Kind::Request
+            || !self.args.seats.command_chain()
+            || crate::is_conference_stream(&event.committee)
+            || receipt.is_some_and(|r| r.is_atomic() || r.service_dispatch.is_some())
+        {
+            return;
+        }
+        let roster = self.args.seats.snapshot();
+        let takes_work = |worker: &SenatorName| self.takes_work(&roster, worker);
+        let reads = |person: &Name| self.views.visibility.allows_person(person);
+        let view = &self.views.chair;
+        if let Some(chain) = crate::engine::chain::Chain::new(view, &roster, &takes_work, reads) {
+            chain.route(event);
+        }
+    }
+
     fn owner_admitted(&self, roster: &crate::Roster, senator: &SenatorName) -> bool {
         roster
             .owner_of(senator)
@@ -726,7 +752,7 @@ impl CommitteeState {
         let thread = self.args.store.thread(&self.args.committee, root).await?;
         Ok(thread
             .iter()
-            .any(|later| later.seq > seq && crate::engine::handoffs::closes(later)))
+            .any(|later| later.seq > seq && crate::handoff::closes(later)))
     }
 
     /// Whether `event` may carry a [`crate::Handoff`]: the server's copy of a
@@ -756,19 +782,27 @@ impl CommitteeState {
         let roster = self.args.seats.snapshot();
         let view = &self.views.chair;
         let handoff = &held.handoff;
-        if !self.args.seats.appointed_authority() {
+        let chain = handoff.basis == crate::HandoffBasis::Chain;
+        if !self.args.seats.appointed_authority() || chain && !self.args.seats.command_chain() {
             return Ok(Some(Lapse::SwitchedOff));
         }
         if self.views.archive.archived().is_some() {
             return Ok(Some(Lapse::Archived));
         }
         if view.appointment().is_none_or(|a| a.id != handoff.term) {
-            return Ok(Some(Lapse::ChairReplaced));
+            return Ok(Some(if held.is_of_office() {
+                Lapse::NoChair
+            } else {
+                Lapse::ChairReplaced
+            }));
         }
-        if !crate::engine::authority::receives(view, &roster, &held.from, &held.chair)
-            || !self.accepts_work(&held.chair)
-            || !self.owner_admitted(&roster, &held.chair)
-        {
+        // The chain asks the chair about anybody's request but its own.
+        let receives = if chain {
+            held.from != held.chair
+        } else {
+            crate::engine::authority::receives(view, &roster, &held.from, &held.chair)
+        };
+        if !receives || !self.takes_work(&roster, &held.chair) {
             return Ok(Some(Lapse::Ineligible));
         }
         if held.accepted.is_some() {
@@ -795,6 +829,7 @@ impl CommitteeState {
                 };
                 covers.is_none().then_some(Lapse::JointEnded)
             }
+            crate::HandoffBasis::Chain => None,
         })
     }
 
@@ -879,7 +914,9 @@ impl CommitteeState {
                         || joint.mandate.participants == crate::joint::JointParticipants::AllMembers
                             && self.accepts_work(from)
                 }),
-            crate::HandoffBasis::Secretary { sending: None, .. } => false,
+            crate::HandoffBasis::Secretary { sending: None, .. } | crate::HandoffBasis::Chain => {
+                false
+            }
         })
     }
 
@@ -955,6 +992,7 @@ impl CommitteeState {
             lapsed => lapsed,
         };
         Ok(HandoffState {
+            chair: held.chair.clone(),
             accepted: held.accepted.map(|(_, at)| at),
             lapsed,
         })
@@ -1020,7 +1058,6 @@ impl CommitteeState {
                 from: held.from.clone(),
                 title: held.title.clone(),
                 handoff: held.handoff.clone(),
-                chair: held.chair.clone(),
                 state,
                 settled,
             });
@@ -1245,6 +1282,43 @@ impl CommitteeState {
         )
     }
 
+    /// Whether work that the Speaker gave may still start: `speaker` still holds
+    /// the office, and the chair it went to, if it went to one, its own.
+    async fn order_permit(
+        &self,
+        event: &Event,
+        speaker: &Name,
+        term: Option<&EventId>,
+        owner: &Name,
+    ) -> Result<Option<crate::DelegationPermit>, LogError> {
+        let [Address::Senator(worker)] = event.to.as_slice() else {
+            return Ok(None);
+        };
+        let roster = self.args.seats.snapshot();
+        let chairs = |term: &EventId| {
+            let now = self.views.chair.appointment();
+            now.is_some_and(|now| &now.id == term && &now.chair == worker)
+        };
+        if !self.args.seats.command_chain()
+            || !term.is_none_or(chairs)
+            || !crate::engine::chain::commands(&roster, speaker, worker)
+            || !self.takes_work(&roster, worker)
+            || roster.owner_of(worker) != Some(owner)
+            || self
+                .closed_after(event.thread.unwrap_or(event.seq), event.seq)
+                .await?
+        {
+            return Ok(None);
+        }
+        let grant = crate::delegation::grant_id(event);
+        Ok(grant.map(|grant_id| crate::DelegationPermit {
+            event_id: event.id.clone(),
+            grant_id,
+            owner: owner.clone(),
+            seat: worker.clone(),
+        }))
+    }
+
     /// The answer to [`ReadDelegation`](crate::engine::procedure::ReadDelegation).
     async fn delegation(
         &self,
@@ -1258,9 +1332,16 @@ impl CommitteeState {
         if event.meta.contains_key(crate::meta::HANDOFF) {
             return self.handoff_permit(&event, owner).await;
         }
-        match crate::ExecutionAuthPayload::of(&event).map(|auth| auth.mode) {
-            Some(crate::ExecutionAuthMode::Appointed { chair, appointment }) => {
+        let Some(auth) = crate::ExecutionAuthPayload::of(&event) else {
+            return Ok(None);
+        };
+        match auth.mode {
+            crate::ExecutionAuthMode::Appointed { chair, appointment } => {
                 self.assignment_permit(&event, &chair, &appointment, owner)
+                    .await
+            }
+            crate::ExecutionAuthMode::Speaker { appointment } => {
+                self.order_permit(&event, &auth.authorized_by, appointment.as_ref(), owner)
                     .await
             }
             _ => Ok(None),
@@ -1493,6 +1574,7 @@ impl CommitteeState {
         // Never wait on a host verifier while holding the gate: what this event
         // rests on must not end before it is stored.
         let _gate = if event.meta.contains_key(meta::EXPECTED_APPOINTMENT)
+            || event.kind == Kind::Request && self.args.seats.command_chain()
             || self.may_be_assignment(&event)
             || self.may_be_handoff(&event)
             || delivered_under(&event).is_some()
@@ -1509,6 +1591,10 @@ impl CommitteeState {
         self.stamp_assignment(&mut event)?;
         self.check_mandate(&event).await?;
         self.stamp_handoff(&mut event).await?;
+        // Not when the switch came on after the look above.
+        if _gate.is_some() {
+            self.route(&mut event, receipt);
+        }
         if proof.is_some_and(|p| !p.grants_current(&self.args.seats.snapshot(), &event)) {
             return refused(auth::GRANT_LAPSED);
         }

@@ -276,24 +276,34 @@ async fn require_thread_editor(
             "use the hosted approval workflow for this thread",
         ));
     }
-    if human || asked_it(root, from) || root.to.contains(from) {
-        return Ok(());
-    }
-    if state
-        .hub
-        .thread(&root.committee, root.seq)
-        .await?
-        .iter()
-        .rev()
-        .find_map(crate::task::mailbox_assignee)
-        .as_ref()
-        == Some(from)
-    {
+    if human || asked_it(root, from) || works_on(state, root, from).await? {
         return Ok(());
     }
     Err(ApiFailure::forbidden(
         "only a participant or a person can update this thread",
     ))
+}
+
+/// Whether the thread at `root` is for `who`: the root names it, the thread was
+/// last assigned to it, or it is the chair that has the request.
+pub(super) async fn works_on(
+    state: &Context,
+    root: &Event,
+    who: &Address,
+) -> Result<bool, ApiFailure> {
+    if root.to.contains(who) {
+        return Ok(true);
+    }
+    let thread = state.hub.thread(&root.committee, root.seq).await?;
+    let assignee = thread.iter().rev().find_map(crate::task::mailbox_assignee);
+    if assignee.as_ref() == Some(who) {
+        return Ok(true);
+    }
+    if crate::Handoff::of(root).is_none() {
+        return Ok(false);
+    }
+    let held = state.hub.handoff_state(&root.committee, root.seq).await?;
+    Ok(held.is_some_and(|held| Some(&held.chair) == who.as_senator()))
 }
 
 /// Only the chair's own person, in person and locally, decides what the chair

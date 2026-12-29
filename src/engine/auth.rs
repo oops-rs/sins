@@ -214,6 +214,11 @@ impl Proof {
             Some(ExecutionAuthMode::Appointed { chair, .. }) => {
                 roster.owner_of(&chair) == Some(&self.person)
             }
+            // Under its own name. What the office signs is checked above.
+            Some(ExecutionAuthMode::Speaker { .. }) if event.from != Address::Speaker => {
+                (event.from.as_senator())
+                    .is_some_and(|speaker| roster.may_act_as(&self.person, speaker).is_ok())
+            }
             _ => true,
         }
     }

@@ -883,19 +883,7 @@ async fn check_status(
         return check_child_status(state, roster, event, root, senate, &payload).await;
     }
     if roster.is_agent_address(&event.from) {
-        let assigned = if root.to.contains(&event.from) {
-            true
-        } else {
-            state
-                .hub
-                .thread(&event.committee, thread)
-                .await?
-                .iter()
-                .rev()
-                .find_map(crate::task::mailbox_assignee)
-                .is_some_and(|assignee| assignee == event.from)
-        };
-        if !assigned {
+        if !super::thread_ops::works_on(state, root, &event.from).await? {
             // The asker closes its own thread once the answer settles it:
             // `archived` and nothing else, exactly as the addressee could.
             // So does the committee's current chair, which inherits what a

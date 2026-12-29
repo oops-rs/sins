@@ -29,7 +29,9 @@
 //!   is in the thread, the child has replied there, or the child is back.
 //!
 //! The page also lists every task thread that waits for the office to decide
-//! something ([`DocketItem::waiting`]), until it says something there.
+//! something ([`DocketItem::waiting`]), until it says something there. While the
+//! command chain is on, what waits for a chair comes to the office too when no
+//! agent is appointed that could decide it, until one is.
 //!
 //! An item leaves the docket when the Speaker writes in its thread, relays
 //! it, or the thread is archived; and an item that came from the Senate

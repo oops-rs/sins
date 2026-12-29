@@ -76,6 +76,7 @@ pub(crate) fn key(key: &str) -> Option<(MayWrite, bool)> {
         | meta::JOINT_RECIPIENT
         | meta::MANDATE_REVOKED
         | meta::PICK
+        | meta::REDIRECTED
         | meta::SECRETARY_DELIVERY
         | meta::SECRETARY_SUMMON
         | meta::SERVICE_RESULT

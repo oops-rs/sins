@@ -1,6 +1,8 @@
 mod commissions;
 mod escalation;
 mod obligations;
+#[cfg(feature = "memory")]
+mod offered;
 mod waiting;
 
 use super::*;

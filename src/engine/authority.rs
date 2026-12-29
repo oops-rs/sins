@@ -132,16 +132,16 @@ pub(crate) const RETIRED: &str =
     "this older kind of authorization is no longer issued: appoint a chair or a secretary instead";
 
 /// An assignment is stamped by the writer of its committee and by nobody else.
-pub(crate) const NOT_ISSUED: &str = "only the server stamps work under an appointment";
+pub(crate) const NOT_ISSUED: &str = "only the server stamps work that a chair or the Speaker gives";
 
 /// Why the sender of `event` may not write the stamp it carries.
 pub(crate) fn refuses_stamp(event: &NewEvent) -> Option<&'static str> {
     use crate::ExecutionAuthMode::{
-        Appointed, Delegated, Direct, Joint, PersonalSecretary, SecretaryProxy, Unknown,
+        Appointed, Delegated, Direct, Joint, PersonalSecretary, SecretaryProxy, Speaker, Unknown,
     };
     match crate::ExecutionAuthPayload::of_new(event)?.mode {
         PersonalSecretary { .. } | Delegated { .. } | SecretaryProxy { .. } => Some(RETIRED),
-        Appointed { .. } => Some(NOT_ISSUED),
+        Appointed { .. } | Speaker { .. } => Some(NOT_ISSUED),
         Direct | Joint { .. } | Unknown(_) => None,
     }
 }

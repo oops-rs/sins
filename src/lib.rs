@@ -168,8 +168,8 @@ pub use duty::{
 };
 pub use event::{
     BindingAction, BindingPayload, Carried, CarriedHow, Event, ExecutionAuthMode,
-    ExecutionAuthPayload, GroupRole, Kind, Mirror, NewEvent, PROPOSAL_DECISION, Refs, Source,
-    StatusState, is_companion, is_provisional, is_takeover, meta, thread_participants,
+    ExecutionAuthPayload, GroupRole, Kind, Mirror, NewEvent, PROPOSAL_DECISION, Redirected, Refs,
+    Source, StatusState, is_companion, is_provisional, is_takeover, meta, thread_participants,
 };
 pub use external_bot_seat::{
     DEFAULT_BOT_REPLY_TIMEOUT_SECS, ExternalBotSeat, ExternalBotSeatChange, ExternalBotSeatError,

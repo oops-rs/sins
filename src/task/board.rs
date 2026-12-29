@@ -125,9 +125,13 @@ impl TaskBoard {
         self.head = event.seq;
         // A part of a log comes with the chairs of the whole.
         if event.seq > self.chair.head() {
+            let term = self.chair.appointment().map(|term| term.since);
             self.chair.observe(event);
             if let Some(agent) = self.people.as_agent(&event.from) {
                 self.chair.observe_agent(agent, event.seq);
+            }
+            if self.chair.appointment().map(|term| term.since) != term {
+                self.pass_on_offered(event);
             }
         }
         // Raw bot messages must never reopen a task or change who owes a
@@ -146,6 +150,7 @@ impl TaskBoard {
             None => self.observe_root(event),
             Some(root) => {
                 let was_awaiting = self.threads.get(&root).map(|t| t.awaiting_acceptance);
+                self.settle_offered(root, event);
                 self.observe_reply(root, event);
                 self.fold_obligation(root, event, was_awaiting);
             }
@@ -154,6 +159,56 @@ impl TaskBoard {
 
     fn observe_root(&mut self, event: &Event) {
         self.fold_root(event, false);
+    }
+
+    /// The agent that was appointed chair once the event at `seq` was written.
+    fn appointed_at(&self, seq: Seq) -> Option<SenatorName> {
+        let chair = &self.chair.appointment_at(seq)?.chair;
+        (!self.people.is_person(chair)).then(|| chair.clone())
+    }
+
+    /// `event` began or ended a chair's appointment: what no chair has dealt
+    /// with is for the next one, or for nobody until there is one.
+    fn pass_on_offered(&mut self, event: &Event) {
+        if self.offered.is_empty() {
+            return;
+        }
+        let chair = self.appointed_at(event.seq);
+        let to = chair.as_ref().map(Address::senator);
+        for root in &self.offered {
+            let Some(thread) = self.threads.get_mut(root) else {
+                continue;
+            };
+            thread.agents = chair.iter().cloned().collect();
+            // Nobody owes another answer to what was answered.
+            let owes = to.as_ref().filter(|_| !thread.answered || thread.reopened);
+            if let Some(obligations) = self.obligations.get_mut(root) {
+                obligations.assign(owes, event);
+            }
+        }
+    }
+
+    /// Whether `event` leaves the request at `root` with the chair of that
+    /// moment for good: taken on, answered, closed or assigned to somebody.
+    fn settle_offered(&mut self, root: Seq, event: &Event) {
+        if !self.offered.contains(&root) {
+            return;
+        }
+        let chair = self.appointed_at(event.seq);
+        let answers = event.kind == Kind::Answer
+            && !is_provisional(event)
+            && chair.is_some()
+            && event.from.as_senator() == chair.as_ref();
+        if answers
+            || event.meta.contains_key(meta::HANDOFF_ACCEPTED)
+            || mailbox_assignee(event).is_some()
+            || crate::handoff::closes(event)
+        {
+            self.offered.remove(&root);
+            if let Some(thread) = self.threads.get_mut(&root) {
+                thread.agents = chair.into_iter().collect();
+            }
+        }
     }
 
     // Only the authenticated query path calls this after verifying the
@@ -176,11 +231,19 @@ impl TaskBoard {
                     .any(|a| self.people.is_agent_address(a) || a.as_child().is_some()))
             || is_bot_call_root(event)
             || crate::work::is_work_root(event);
-        let mut agents: Vec<_> = event
-            .to
-            .iter()
-            .filter_map(|a| self.people.as_agent(a).cloned())
-            .collect();
+        // A part of a log may not tell who was appointed.
+        let offered = is_task
+            && crate::Handoff::of(event).is_some_and(|handoff| {
+                let mut terms = self.chair.appointments().iter();
+                handoff.basis == crate::HandoffBasis::Chain && terms.any(|a| a.id == handoff.term)
+            });
+        let mut agents: Vec<_> = if offered {
+            self.offered.insert(event.seq);
+            self.appointed_at(self.chair.head()).into_iter().collect()
+        } else {
+            let named = event.to.iter().filter_map(|a| self.people.as_agent(a));
+            named.cloned().collect()
+        };
         agents.shrink_to_fit();
         let threads = if is_task {
             &mut self.threads

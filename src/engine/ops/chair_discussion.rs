@@ -178,7 +178,7 @@ pub(crate) async fn handoff_info(
         return Ok(None);
     };
     let pinned = pinned_chair(&event);
-    let (chair, received) = if let Some(pinned) = &pinned {
+    let (named, received) = if let Some(pinned) = &pinned {
         let target = pinned.committee().ok_or_else(id_conflict)?;
         let copy = hub.joint_event(target, &copy_id(&event)).await?;
         (pinned.address(), copy.map(|copy| (target, copy.seq)))
@@ -188,7 +188,7 @@ pub(crate) async fn handoff_info(
         };
         (chair, Some((committee, root)))
     };
-    let Some(chair) = chair.as_senator().cloned() else {
+    let Some(named) = named.as_senator().cloned() else {
         return Ok(None);
     };
     let state = match received {
@@ -197,7 +197,7 @@ pub(crate) async fn handoff_info(
     };
     Ok(Some(HandoffInfo {
         handoff,
-        chair,
+        chair: state.as_ref().map_or(named, |state| state.chair.clone()),
         delivered: received.is_some(),
         accepted: state.as_ref().and_then(|s| s.accepted),
         lapsed: state.and_then(|s| s.lapsed),

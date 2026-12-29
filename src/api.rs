@@ -259,7 +259,9 @@ pub struct AppointChair {
 #[non_exhaustive]
 pub struct HandoffInfo {
     pub handoff: crate::Handoff,
-    /// The chair it was put to.
+    /// The chair that may accept it or did. By the command chain
+    /// ([`HandoffBasis::Chain`](crate::HandoffBasis::Chain)) that is whoever is
+    /// appointed now, until one of them accepts it or answers.
     pub chair: SenatorName,
     /// `false`: recorded where it was sent, but the delivery was cut off.
     /// Repeating the request finishes it or says why it cannot be.
@@ -278,7 +280,8 @@ pub struct HandoffEntry {
     /// Its root on the committee that was asked about.
     pub root: Seq,
     pub direction: HandoffDirection,
-    /// The other committee. `None`: a secretary put it to the chair of its own.
+    /// The other committee. `None`: it was asked on the committee itself, by a
+    /// secretary or by the command chain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer: Option<CommitteeId>,
     /// The senator who asked.
