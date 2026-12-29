@@ -330,6 +330,9 @@ stored on one side only still returns that message.
 
 A valid reply is stored on its own committee first. If the other one then cannot
 take the copy, the call fails: repeat it with the same ID to complete it.
+This also holds for a participant who is the office's secretary: once the thread
+has called it, its notes and answers there are signed as the office, and a repeat
+keeps the signature of the first write.
 
 A first message or a reply may call the secretary with `@secretary`. The server
 then adds the secretary to the recipients on the committee where it is written.

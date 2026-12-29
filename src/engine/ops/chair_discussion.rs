@@ -12,7 +12,7 @@ use crate::{
 use serde_json::Value;
 
 use super::ApiFailure;
-use crate::engine::hub::ServerHub;
+use crate::engine::hub::{ServerHub, secretary::wrote};
 
 pub(crate) fn can_start(roster: &Roster, event: &NewEvent) -> bool {
     matches!(event.kind, Kind::Question | Kind::Note) && opens(roster, event)
@@ -215,13 +215,17 @@ pub(crate) fn copy_id(source: &Event) -> EventId {
 /// [`Event::is_chair_discussion`] this includes a participant's message whose
 /// text calls the secretary, whom the server adds to its recipients. To
 /// everybody else that is a message to the secretary like any other: it is
-/// triaged, and it waits for an answer here.
+/// triaged, and it waits for an answer here. It also includes the reply of a
+/// participant who is that secretary, signed as the office.
 pub(crate) fn is_filed(event: &Event) -> bool {
     // Before the server reserved the marker, a sender could write it. An
     // intended message then went to the desk, a child's office, or a seat on
     // the committee it names.
     let calls = || {
-        event.from.as_senator().is_some()
+        let signed = event.thread.is_some()
+            && event.from == Address::Speaker
+            && event.meta.contains_key(meta::ACTED_BY);
+        (signed || event.from.as_senator().is_some())
             && event.to.iter().all(|to| to.as_senator().is_some())
             && crate::locator::intended(event)
                 .is_some_and(|to| to.committee().is_some_and(|c| c != &event.committee))
@@ -474,7 +478,7 @@ async fn append_receipt(
         .append(event.with_meta(meta::CHAIR_DISCUSSION, marker))
         .await?;
     if receipt.duplicate
-        && (receipt.event.from != author
+        && (!wrote(&author, &receipt.event)
             || receipt.event.kind != kind
             || receipt.event.thread != thread
             || !is_filed(&receipt.event))

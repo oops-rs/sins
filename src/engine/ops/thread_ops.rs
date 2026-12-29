@@ -8,7 +8,7 @@ use crate::{
 
 use super::append::{asked_it, is_current_chair};
 use super::{ApiFailure, Context, Person};
-use crate::engine::hub::{AppendReceipt, Sight};
+use crate::engine::hub::{AppendReceipt, Sight, secretary::wrote};
 
 pub(crate) async fn execute(
     state: &Context,
@@ -552,7 +552,7 @@ async fn forward(
     })?;
     if audit.event.thread != receipt.thread
         || audit.event.kind != receipt.kind
-        || audit.event.from != receipt.from
+        || !wrote(&receipt.from, &audit.event)
         || audit.event.body != receipt.body
         || audit.event.meta.get(meta::FORWARDED_TO) != receipt.meta.get(meta::FORWARDED_TO)
     {

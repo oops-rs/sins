@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- The office's secretary can repeat a note or answer with the same ID after its thread has called it. In a discussion with another committee every repeat of a reply signed as the office answered 409, so a copy that had not reached the other committee could not be completed. In any thread a repeat answered 409 if the thread had called the secretary since the first write, or the reply was signed and the office had got another secretary. The signature no longer makes a repeat a different message: it returns the first receipt, signed as it was stored.
+- The office's secretary can forward a thread that has called it. The forward was delivered, but the call and every repeat answered 409.
+
 ## 0.9.0 (2026-12-27)
 
 Calls that succeeded without the effect they reported now either have it or are refused. The directory and `WhoAmI` stay available when a committee does not answer.
