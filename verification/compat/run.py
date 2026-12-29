@@ -25,6 +25,7 @@ RELEASES = {
     "published-0.8.0": ("0.8.0", "4ae66138277e5fb8fcca1ca586180d26d6b68faccf99e846b217449a5d5cecc1"),
     "published-0.8.1": ("0.8.1", "6ab5033750b2b0a6b4f9cd3b834509e39d151d533b123f2531c5e655d127f077"),
     "published-0.9.0": ("0.9.0", "6232bf998071a75a7a90b7e3c5edb8eeaf98308f4f83021753de1e94698ebec4"),
+    "published-0.9.1": ("0.9.1", "e5329ca89abe006c82814e3b6db80ab8437506120bf80a7fb3ef2cc4622c7602"),
 }
 
 
