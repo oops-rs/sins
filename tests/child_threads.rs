@@ -19,7 +19,7 @@ use sins::{
     engine::{
         ApiFailure, Server, ServerBuilder, ServerConfig, TokenConfig,
         host::{self, ops::roles, procedure::invoke},
-        procedure::{AppendEvent, ReadThreads, SetVisibility},
+        procedure::{AppendEvent, PutChair, ReadThreads, SetVisibility},
     },
     meta,
     storage::{CursorOwner, HeartbeatRecord, LogError, LogStore},
@@ -144,12 +144,14 @@ fn people() -> Vec<Principal> {
     ]
 }
 
-/// Alice is the Speaker of `acme` and owns the agent `scout`. Bob and carol
-/// run child Senates. Dave may not use `plans`.
+/// Alice is the Speaker of `acme` and owns the agents `scout` and `pilot`. Bob
+/// and carol run child Senates. Dave may not use `plans`.
 fn server(log: Arc<dyn LogStore>) -> ServerBuilder {
     let roster = RosterConfig {
         principals: people(),
-        agents: vec![SeatedAgent::new("scout".parse().unwrap(), name("alice"))],
+        agents: ["scout", "pilot"]
+            .map(|agent| SeatedAgent::new(agent.parse().unwrap(), name("alice")))
+            .into(),
         speaker: Some("senator::alice".parse().unwrap()),
         ..Default::default()
     };
@@ -1093,11 +1095,21 @@ async fn an_office_that_was_asked_later_puts_a_question_to_the_chair() {
         let task = w.task(root).await;
         assert_eq!((task.waiting, task.state), (None, StatusState::Processing));
 
-        // Once the chair has decided, the thread is free again.
+        // Once the chair has decided, the thread is free again. Who chairs is
+        // no matter of the thread: scout was the first agent to speak in it.
+        let word = |from| event(Kind::Note, person(from), "ten").in_thread(root);
+        w.say("alice", word("scout")).await?;
+        let put = PutChair {
+            committee: at("plans"),
+            senator: "pilot".parse().unwrap(),
+            acted_by: None,
+        };
+        Box::pin(invoke(&w.h().requests, &w.who("alice"), None, put)).await?;
         w.say("bob", status(&plans, root, &asks)).await?;
-        let word = event(Kind::Note, person("scout"), "ten").in_thread(root);
-        w.say("alice", word).await?;
-        assert_eq!(w.task(root).await.waiting, None, "scout chairs");
+        w.say("alice", word("scout")).await?;
+        assert!(w.task(root).await.waiting.is_some(), "scout does not chair");
+        w.say("alice", word("pilot")).await?;
+        assert_eq!(w.task(root).await.waiting, None);
         w.say("bob", waits_on(&ledger, root, "alice")).await?;
         Ok(())
     })
