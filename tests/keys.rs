@@ -281,6 +281,25 @@ async fn each_key_has_its_writer() -> Result {
     Ok(())
 }
 
+/// So an escalation points back at what it is about. A thread somewhere else is
+/// the office's to name, and so is an office.
+#[tokio::test]
+async fn a_senator_names_the_origin_only_on_its_own_committee() -> Result {
+    let senate = Senate::open().await?;
+    let root = senate.note(&PERSON, None).await?;
+    for (from, theirs) in [
+        ("ios::senator::scout", true),
+        ("web::senator::scout", false),
+        ("north::ios::speaker", false),
+    ] {
+        let origin = json!({"locator": from, "thread": root});
+        let reply = senate.note(&PERSON, Some((meta::ORIGIN, origin))).await;
+        assert_eq!(reply.is_ok(), theirs, "{from}: {reply:?}");
+        assert_eq!(is_not_theirs(&reply, meta::ORIGIN), !theirs, "{from}");
+    }
+    Ok(())
+}
+
 /// Where a message goes makes no difference.
 #[tokio::test]
 async fn a_room_and_a_command_take_no_more_than_a_committee() -> Result {
