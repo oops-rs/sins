@@ -344,7 +344,7 @@ let request = RequestTask {
 let receipt = kernel.client().invoke(&ci, request.clone()).await?;
 ```
 
-The same builder option is available on the Senate HTTP adapter. No ambient or serialized policy is read. Omit the option on restart to disable dispatch. Revoking the credential or changing the current chair also stops further dispatch. Naming the configured agent as chair again can restore eligibility. Policy is pinned to the primary name, not to a particular term of office.
+The same builder option is available on the Senate HTTP adapter. No ambient or serialized policy is read. Omit the option on restart to disable dispatch. Revoking the credential or changing the current chair also stops further dispatch. A repeat of a request that was stored before still gets its receipt, and stores nothing. Naming the configured agent as chair again can restore eligibility. Policy is pinned to the primary name, not to a particular term of office.
 
 Only a nonempty local root request with one named recipient is eligible. The engine rejects caller-supplied metadata, provenance, references, forwarding and thread context. It verifies the current office and checks the final recipient, joined seat and committee visibility at the writer. A committed request remains in the append-only log.
 

@@ -165,14 +165,10 @@ async fn service_dispatch_is_bound_to_the_current_office_route_and_runtime() {
         .invoke(bob, chair(ios.clone(), "desk"))
         .await
         .unwrap();
-    assert_eq!(
-        client
-            .invoke(ci, dispatch.clone())
-            .await
-            .unwrap_err()
-            .status(),
-        403
-    );
+    // The route is closed for new work. What was filed before keeps its receipt.
+    let repeat = client.invoke(ci, dispatch.clone()).await.unwrap();
+    assert!(repeat.duplicate);
+    assert_eq!(repeat.event, root);
     for target in ["codex", "desk"] {
         assert_eq!(
             client
@@ -192,8 +188,16 @@ async fn service_dispatch_is_bound_to_the_current_office_route_and_runtime() {
     // Same roster, same SQLite log, same chair. Omit only the policy.
     let reopened = open(dir.path(), false).await;
     let c = reopened.client();
-    for request in [dispatch, task("ios", "codex")] {
-        assert_eq!(c.invoke(ci, request).await.unwrap_err().status(), 403);
+    let refused = c.invoke(ci, task("ios", "codex")).await.unwrap_err();
+    assert_eq!(refused.status(), 403);
+    let repeat = c.invoke(ci, dispatch.clone()).await.unwrap();
+    assert!(repeat.duplicate);
+    assert_eq!(repeat.event, root);
+    // Somebody else's call, and other work under the same ID, are no repeat.
+    let mut changed = dispatch.clone();
+    changed.body = "different issue".into();
+    for (actor, request) in [(bob, dispatch), (ci, changed)] {
+        assert_eq!(c.invoke(actor, request).await.unwrap_err().status(), 403);
     }
     let page = c
         .invoke(bob, ReadEvents(ios, Default::default()))
