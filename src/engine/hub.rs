@@ -3444,16 +3444,21 @@ impl AppendReceipt {
         {
             // Whom a name or `@secretary` stands for may have changed since.
             // The same command still means whom it reached.
-            let mut again = event.clone();
-            secretary::keep_recipients(&mut again, stored);
+            let repeats = {
+                let mut again = event.clone();
+                secretary::keep_recipients(&mut again, stored);
+                Self::repeats(again, stored)
+            };
+            // Every message to the writer pays for what this future holds:
+            // keep no copy of the event in it, and box the rare lookup.
             let same = if event.id == self.id {
-                self.is_bound(store, &event.committee).await?
+                repeats && Box::pin(self.is_bound(store, &event.committee)).await?
             } else {
                 // The receipt of a forward. Its ID comes from the command,
                 // which was checked when the forward itself was written.
-                self.command && event.meta.contains_key(meta::FORWARDED_TO)
+                repeats && self.command && event.meta.contains_key(meta::FORWARDED_TO)
             };
-            if !same || !Self::repeats(again, stored) {
+            if !same {
                 return Err(Self::conflict());
             }
         }
