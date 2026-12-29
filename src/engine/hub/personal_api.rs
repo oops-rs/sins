@@ -1,12 +1,9 @@
-//! Trusted local host operations for person-appointed sessions.
-use super::{Appoint, log_error};
+//! Trusted local host operations with which the Speaker appoints chairs and
+//! secretaries.
+use super::Appoint;
 use crate::api::{AppointChair, AppointedChair};
-use crate::engine::{
-    ops::{self, ApiFailure, Context, Person},
-    personal,
-};
-use crate::secretary_work::SecretaryGrant;
-use crate::{Address, EventId, HubError, SenatorName};
+use crate::engine::ops::{self, ApiFailure, Context, Person};
+use crate::{Address, SenatorName};
 
 fn local(ctx: &Context, person: &Person) -> Result<(), ApiFailure> {
     ops::require_person(ctx, person)?;
@@ -171,39 +168,4 @@ async fn speaker_here(
     let by = decided_by(ctx, person, acted_by).await?;
     crate::engine::authority::speaker(&ctx.hub.roster_now(), &Address::senator(&by))
         .ok_or_else(|| ApiFailure::forbidden("only the Speaker decides what a secretary covers"))
-}
-
-/// Retire the grant and all outstanding permits issued under it.
-pub async fn revoke_grant(ctx: &Context, person: &Person, id: &EventId) -> Result<(), ApiFailure> {
-    local(ctx, person)?;
-    let hub = ctx.hub.clone();
-    let gate = hub.seats.personal_gate.clone().write_owned().await;
-    person.check(ctx)?;
-    let (principal, id) = (person.0.clone(), id.clone());
-    tokio::spawn(async move {
-        let _gate = gate;
-        personal::revoke(hub.store.as_ref(), &principal, &id).await
-    })
-    .await
-    .map_err(|e| HubError::Other(e.into()))?
-    .map_err(|e| log_error(e).into())
-}
-
-/// The calling person's own registered grants, unused ones included. Expired,
-/// revoked and dismissed grants are absent, as is an interrupted issue.
-///
-/// This is a reading, not an authorization. It checks neither the current Chair,
-/// seats, committee access nor used slots, and it can be stale once returned.
-/// Execution still needs a fresh delegation permit.
-pub async fn list_grants(
-    ctx: &Context,
-    person: &Person,
-) -> Result<Vec<SecretaryGrant>, ApiFailure> {
-    local(ctx, person)?;
-    // Wait for a grant change whose caller has already gone away.
-    let _gate = ctx.hub.seats.personal_gate.read().await;
-    person.check(ctx)?;
-    personal::list(ctx.hub.store.as_ref(), &person.0)
-        .await
-        .map_err(|e| log_error(e).into())
 }

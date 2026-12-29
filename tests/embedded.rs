@@ -131,7 +131,6 @@ fn config() -> ServerConfig {
     let roster = RosterConfig {
         speaker: None,
         secretaries: Default::default(),
-        execution_proxies: Default::default(),
         principals: vec![
             Principal::new(name("alice")),
             Principal::new(name("bob")),

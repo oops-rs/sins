@@ -3,7 +3,7 @@ use super::*;
 use crate::engine::hub::{ActionSweep, LiveStream, NewIntelligentTask};
 use crate::{
     DigestTrigger, DocketPage, Locale, RosterError,
-    api::{ChairInfo, ChildSeat, ChildSenate, ExecutionProxyGrant, Heartbeat, Secretaries},
+    api::{ChairInfo, ChildSeat, ChildSenate, Heartbeat, Secretaries},
     secretary_work::IntelligentTaskItem,
 };
 use chrono::{DateTime, Utc};
@@ -55,20 +55,6 @@ impl Admin {
     }
     pub fn secretaries(&self) -> Secretaries {
         ServerHub::secretaries(self.live())
-    }
-    pub async fn set_secretaries_with_proxies(
-        &self,
-        principal: SenatorName,
-        secretaries: Vec<SenatorName>,
-        execution_proxies: Option<Vec<ExecutionProxyGrant>>,
-    ) -> Result<Secretaries, HubError> {
-        ServerHub::set_secretaries_with_proxies(
-            self.live(),
-            principal,
-            secretaries,
-            execution_proxies,
-        )
-        .await
     }
     pub async fn duties(
         &self,

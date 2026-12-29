@@ -147,7 +147,7 @@ impl From<HubError> for ApiFailure {
             HubError::Rejected(message)
                 if message == crate::engine::auth::GRANT_LAPSED
                     || message.starts_with(crate::engine::auth::SERVICE_REFUSED)
-                    || message == crate::engine::delegation::LAPSED
+                    || message == crate::engine::authority::NOT_ISSUED
                     || message == crate::engine::authority::RETIRED
                     || message.ends_with(crate::engine::rules::RETIRED_KEY) =>
             {

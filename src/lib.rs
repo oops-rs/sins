@@ -152,7 +152,7 @@ pub use continuity::{
     Checkpoints, PresenceBoard, PresencePayload, PresenceState, manual_pull, presence_event,
     presence_label,
 };
-pub use delegation::{Delegation, DelegationBudget, DelegationPermit, DelegationUsage};
+pub use delegation::DelegationPermit;
 pub use derived_ids::{
     OPERATION_ID_MAX, content_operation_id, derived_event_id, operation_id,
     presence_card_operation_id, unbound_operation_id,
@@ -198,9 +198,9 @@ pub use proposal::{
     ProposalRecord, ProposalState, ProposalSummary, ProposalVote,
 };
 pub use roster::{
-    Account, AgentOf, DEFAULT_SENATE_NAME, DelegationPresence, ExecutionProxyGrant, Office, People,
-    PersonNames, Principal, PrincipalKind, ResolveError, Roster, RosterConfig, RosterError,
-    SeatedAgent, SenatorKind, SpeakerName, SpeakerSeat,
+    Account, AgentOf, DEFAULT_SENATE_NAME, DelegationPresence, Office, People, PersonNames,
+    Principal, PrincipalKind, ResolveError, Roster, RosterConfig, RosterError, SeatedAgent,
+    SenatorKind, SpeakerName, SpeakerSeat,
 };
 pub use seat_grant::{
     DEFAULT_GRANT_DAYS, MAX_GRANT_DAYS, MatchedSeatGrant, RULE_SEAT_GRANT, SeatGrant,

@@ -1,4 +1,4 @@
-//! Speaker identity, secretaries and execution proxies.
+//! Speaker identity and secretaries.
 
 use super::*;
 
@@ -69,22 +69,6 @@ impl<'de> Deserialize<'de> for SpeakerName {
     }
 }
 
-/// A Speaker's explicit execution proxy grant to one of its secretaries.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExecutionProxyGrant {
-    pub secretary: SenatorName,
-    /// Optional UTC expiry (TTL); `None` stays active until explicitly revoked.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
-}
-
-impl ExecutionProxyGrant {
-    /// Whether this grant is active at `now`.
-    pub fn is_active(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
-        self.expires_at.is_none_or(|exp| exp > now)
-    }
-}
-
 /// The Speaker's office of one Senate: who the Speaker is, and who works
 /// its desk.
 ///
@@ -103,9 +87,6 @@ pub struct Office {
     /// Who works the desk, in order.
     #[serde(default)]
     pub desk: Vec<SenatorName>,
-    /// Execution proxy grants currently held by secretaries on the desk.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub execution_proxies: Vec<ExecutionProxyGrant>,
     /// The daemon's built-in session, by name, when it runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub built_in: Option<SenatorName>,
@@ -126,20 +107,6 @@ impl Office {
     /// of another Senate: its desk is where it is seated.
     pub fn desk_owner(&self) -> Option<&SenatorName> {
         (self.speaker.senate().is_none() || self.kind.is_principal()).then(|| self.speaker.name())
-    }
-
-    /// Whether `secretary` currently works this desk AND holds an active,
-    /// unexpired execution proxy grant at `now`.
-    pub fn has_active_execution_proxy(
-        &self,
-        secretary: &SenatorName,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> bool {
-        self.works_desk(secretary)
-            && self
-                .execution_proxies
-                .iter()
-                .any(|grant| &grant.secretary == secretary && grant.is_active(now))
     }
 
     /// Whether `senator` works the desk (the Speaker itself when it is an

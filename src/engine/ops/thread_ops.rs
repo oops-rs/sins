@@ -134,14 +134,7 @@ async fn apply(
         ));
     }
     let auth = auth?;
-    if matches!(
-        operation,
-        ThreadOperation::Delegate { .. } | ThreadOperation::RevokeDelegation
-    ) && (caller.is_some_and(|c| c != &root.committee) || seq != root.seq)
-    {
-        return Err(ApiFailure::forbidden("delegation requires a local root"));
-    }
-    check_mandate_decision(state, &roster, person, caller, &root, &operation, human).await?;
+    check_self_request_decision(state, &roster, person, caller, &root, &operation, human).await?;
     let from = command.from;
     Ok(match operation {
         ThreadOperation::Forward { to, note, .. } => {
@@ -162,56 +155,6 @@ async fn apply(
         ThreadOperation::Authorize { refuse } => {
             let auth = auth.ok_or_else(|| ApiFailure::forbidden("execution authority required"))?;
             decide_execution(state, &roster, &root, from, auth, refuse).await?
-        }
-        ThreadOperation::Delegate { worker, body } => {
-            if body.trim().is_empty() {
-                return Err(ApiFailure::bad_request("empty child request"));
-            }
-            let history = state.hub.thread(&root.committee, root.seq).await?;
-            let mandate = crate::engine::delegation::Mandate::read(&history)
-                .ok_or_else(|| ApiFailure::forbidden(crate::engine::delegation::LAPSED))?;
-            // Admit a request under the parent. Only the serialized
-            // writer can decide whether this worker may use a slot.
-            let authority = mandate.authority(None);
-            if from != Address::senator(mandate.chair)
-                || &worker == mandate.chair
-                || roster.owner_of(&worker) != Some(&mandate.owner)
-                || !authority.holds(&roster, &person.0)
-                || !mandate.active(&history, &roster)
-                || !is_current_chair(state, &root.committee, &from).await?
-            {
-                return Err(ApiFailure::forbidden(crate::engine::delegation::LAPSED));
-            }
-            crate::engine::auth::rely(authority);
-            state
-                .hub
-                .append(
-                    NewEvent::new(root.committee.clone(), Kind::Request, from, body)
-                        .with_id(command.id)
-                        .to(Address::senator(&worker))
-                        .with_meta(meta::DELEGATION_PENDING, serde_json::json!(root.seq)),
-                )
-                .await?
-        }
-        ThreadOperation::RevokeDelegation => {
-            let history = state.hub.thread(&root.committee, root.seq).await?;
-            let mandate = crate::engine::delegation::Mandate::read(&history)
-                .filter(|m| human && m.owner == person.0)
-                .ok_or_else(|| ApiFailure::forbidden("only the grantor may revoke delegation"))?;
-            let id = command.id;
-            let event = NewEvent::new(
-                root.committee.clone(),
-                Kind::Note,
-                from,
-                "Delegation revoked.",
-            )
-            .in_thread(root.seq)
-            .with_id(id)
-            .with_meta(
-                meta::DELEGATION_REVOKED,
-                serde_json::json!(mandate.grant.id),
-            );
-            state.hub.append(event).await?
         }
         ThreadOperation::ReplyTo { to, body } => {
             if body.trim().is_empty() {
@@ -345,11 +288,10 @@ async fn require_thread_editor(
     ))
 }
 
-/// A chair's request to itself is the mandate its person authorizes before
-/// it delegates. Only that person, in person and locally, decides it: no
-/// Speaker forward authorizes it. Approval also needs the sender to chair the
-/// committee still.
-async fn check_mandate_decision(
+/// Only the chair's own person, in person and locally, decides what the chair
+/// asked itself: no Speaker forward authorizes it. Approval also needs the
+/// sender to chair the committee still.
+async fn check_self_request_decision(
     state: &Context,
     roster: &Roster,
     person: &Person,
@@ -360,7 +302,6 @@ async fn check_mandate_decision(
 ) -> Result<(), ApiFailure> {
     if !crate::delegation::is_self_request(&root.kind, &root.from, &root.to)
         || !operation.requires_execution_authority()
-        || matches!(operation, ThreadOperation::RevokeDelegation)
     {
         return Ok(());
     }
@@ -374,13 +315,15 @@ async fn check_mandate_decision(
         || owner != Some(&person.0)
     {
         return Err(ApiFailure::forbidden(
-            "only the chair's own person decides its mandate request",
+            "only the chair's own person decides what it asked itself",
         ));
     }
     if !matches!(operation, ThreadOperation::Authorize { refuse: true })
         && !is_current_chair(state, &root.committee, &root.from).await?
     {
-        return Err(ApiFailure::forbidden(crate::engine::delegation::LAPSED));
+        return Err(ApiFailure::forbidden(
+            "the chair that asked this no longer chairs the committee",
+        ));
     }
     Ok(())
 }

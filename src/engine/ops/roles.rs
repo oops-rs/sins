@@ -127,7 +127,6 @@ pub async fn put_secretaries(
     let senator = state.hub.primary_name_for(&senator, &person.0).await?;
     let SetSecretaries {
         mut secretaries,
-        mut execution_proxies,
         acted_by,
     } = body?;
     let roster = state.hub.roster_now();
@@ -149,27 +148,6 @@ pub async fn put_secretaries(
             Address::senator(&senator)
         )));
     }
-    let is_human = roster
-        .principal(&person.0)
-        .is_some_and(|principal| principal.kind.is_person());
-    if let Some(ref mut grants) = execution_proxies {
-        if !(itself && acted_by.is_none() && is_human) {
-            return Err(ApiFailure::forbidden(
-                "only the human principal in person may grant or revoke execution proxy rights",
-            ));
-        }
-        for grant in grants.iter_mut() {
-            grant.secretary = state
-                .hub
-                .primary_name_for(&grant.secretary, &person.0)
-                .await?;
-            if state.hub.built_in() == Some(&grant.secretary) {
-                return Err(ApiFailure::bad_request(
-                    "the built-in session cannot hold a secretary execution proxy",
-                ));
-            }
-        }
-    }
     // A secretary not seated yet (a daemon-provided one, say) is seated now,
     // run by whoever registers it, when they may act as it.
     for secretary in &secretaries {
@@ -183,15 +161,9 @@ pub async fn put_secretaries(
         }
     }
     let result = if add {
-        state
-            .hub
-            .add_secretaries_with_proxies(senator, secretaries, execution_proxies)
-            .await?
+        state.hub.add_secretaries(senator, secretaries).await?
     } else {
-        state
-            .hub
-            .set_secretaries_with_proxies(senator, secretaries, execution_proxies)
-            .await?
+        state.hub.set_secretaries(senator, secretaries).await?
     };
     Ok(result)
 }

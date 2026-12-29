@@ -451,7 +451,7 @@ let sender: SenatorName = "alice".parse()?;
 let message = NewEvent::new(committee, Kind::Chat, Address::Senator(sender), "Ready");
 ```
 
-The prelude includes the common event and address types. Import specialized capabilities explicitly, for example `sins::DelegationBudget`.
+The prelude includes the common event and address types. Import specialized capabilities explicitly, for example `sins::DelegationPermit`.
 
 ## Enable storage
 

@@ -147,7 +147,6 @@ async fn member_reads_and_office_boundaries() {
     );
     let change = || api::SetSecretaries {
         secretaries: vec![],
-        execution_proxies: None,
         acted_by: None,
     };
     denied!(bob, AddSecretaries("alice".parse().unwrap(), change()));

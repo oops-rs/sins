@@ -77,7 +77,6 @@ impl World {
                 .into(),
             speaker: Some("senator::alice".parse()?),
             secretaries: [("alice".parse()?, vec![seat("claude-desk")])].into(),
-            ..Default::default()
         };
         let tokens = vec![TokenConfig::with_token(name("alice"), "test-only")];
         let mut config = ServerConfig::new(roster, tokens);

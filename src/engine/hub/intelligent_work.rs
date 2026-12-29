@@ -1683,7 +1683,6 @@ mod tests {
                 SeatedAgent::new(desk.clone(), person.clone()),
             ],
             secretaries: [(principal.clone(), vec![desk.clone()])].into(),
-            ..Default::default()
         };
         let running = Server::builder(
             ServerConfig::new(roster, Vec::new()),

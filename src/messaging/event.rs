@@ -478,13 +478,13 @@ pub struct ExecutionAuthPayload {
 pub enum ExecutionAuthMode {
     /// Confirmed directly by the human principal via signed App / Touch ID.
     Direct,
-    /// A root request issued by the kernel under a personal appointment.
+    /// Versions before 0.6: a personal secretary's request, under its person's grant.
     PersonalSecretary {
         secretary: crate::SenatorName,
         grant_id: EventId,
         slot: u32,
     },
-    /// One approved child of an authorized Chair request in this committee.
+    /// Versions before 0.6: a request that a person's approval of its parent allowed.
     Delegated {
         parent: Seq,
         grant_id: EventId,
@@ -494,7 +494,7 @@ pub enum ExecutionAuthMode {
     },
     /// Issued by the server under an active standing mandate.
     Joint { name: CommitteeId },
-    /// Issued by a Secretary holding an active execution proxy grant from the Speaker.
+    /// Versions before 0.6: approved by a secretary as the Speaker's proxy.
     SecretaryProxy { secretary: crate::SenatorName },
     /// Work the committee's chair assigned on its own authority. Nobody
     /// approved it one by one: `authorized_by` names who appointed the chair.

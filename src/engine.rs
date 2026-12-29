@@ -21,7 +21,6 @@ mod budget;
 pub use budget::{BudgetSchedule, BudgetWindow};
 mod chairs;
 mod config;
-mod delegation;
 pub mod embedded;
 mod handoffs;
 #[cfg(feature = "host")]
@@ -29,7 +28,6 @@ pub mod host;
 mod hub;
 mod office;
 mod ops;
-pub(crate) mod personal;
 pub mod procedure;
 mod registry;
 mod rules;

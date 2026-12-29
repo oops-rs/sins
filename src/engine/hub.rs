@@ -30,8 +30,8 @@ use crate::alias::{AliasMatch, AliasName, CommitteeAliases, QualifiedAlias};
 #[cfg(feature = "host")]
 use crate::api::ChildSeat;
 use crate::api::{
-    ChairInfo, ChildSenate, CommitteeSeatInfo, ExecutionProxyGrant, HandoffDirection, HandoffEntry,
-    HandoffInfo, Heartbeat, PresencePage, Resolved, Secretaries,
+    ChairInfo, ChildSenate, CommitteeSeatInfo, HandoffDirection, HandoffEntry, HandoffInfo,
+    Heartbeat, PresencePage, Resolved, Secretaries,
 };
 use crate::hub::SCAN_PAGE;
 use crate::storage::{CursorOwner, LogError, LogStore};
@@ -660,32 +660,19 @@ impl ServerHub {
     /// store. The roster's rules apply ([`Roster::set_secretaries`]), and a
     /// secretary is an agent seated here or the built-in session. The
     /// caller has checked who may.
-    #[cfg(feature = "fixture")]
     pub async fn set_secretaries(
         &self,
         principal: SenatorName,
         secretaries: Vec<SenatorName>,
     ) -> Result<Secretaries, HubError> {
-        self.set_secretaries_with_proxies(principal, secretaries, None)
-            .await
-    }
-
-    pub async fn set_secretaries_with_proxies(
-        &self,
-        principal: SenatorName,
-        secretaries: Vec<SenatorName>,
-        execution_proxies: Option<Vec<ExecutionProxyGrant>>,
-    ) -> Result<Secretaries, HubError> {
         let guard = self.secretary_updates.clone().lock_owned().await;
-        self.write_secretaries(guard, principal, secretaries, execution_proxies)
-            .await
+        self.write_secretaries(guard, principal, secretaries).await
     }
 
-    pub(crate) async fn add_secretaries_with_proxies(
+    pub(crate) async fn add_secretaries(
         &self,
         principal: SenatorName,
         additions: Vec<SenatorName>,
-        execution_proxies: Option<Vec<ExecutionProxyGrant>>,
     ) -> Result<Secretaries, HubError> {
         let guard = self.secretary_updates.clone().lock_owned().await;
         let mut secretaries = self.seats.snapshot().secretaries_of(&principal).to_vec();
@@ -694,8 +681,7 @@ impl ServerHub {
                 secretaries.push(secretary);
             }
         }
-        self.write_secretaries(guard, principal, secretaries, execution_proxies)
-            .await
+        self.write_secretaries(guard, principal, secretaries).await
     }
 
     async fn write_secretaries(
@@ -703,17 +689,11 @@ impl ServerHub {
         guard: tokio::sync::OwnedMutexGuard<()>,
         principal: SenatorName,
         secretaries: Vec<SenatorName>,
-        execution_proxies: Option<Vec<ExecutionProxyGrant>>,
     ) -> Result<Secretaries, HubError> {
-        // Keep principal refresh from changing the grantor or delegate
+        // Keep principal refresh from changing the principal or an agent
         // between validation, persistence and publication.
         let principals = self.aliases.clone().read_owned().await;
         let mut check = Roster::clone(&self.seats.snapshot());
-        if execution_proxies.is_some() && !check.is_human_person(&principal) {
-            return Err(HubError::Rejected(
-                "only a human principal may change execution proxy grants".into(),
-            ));
-        }
         for secretary in &secretaries {
             if check.owner_of(secretary).is_none() && check.built_in() != Some(secretary) {
                 return Err(HubError::Rejected(format!(
@@ -725,39 +705,12 @@ impl ServerHub {
         check
             .set_secretaries(principal.clone(), secretaries.clone())
             .map_err(|e| HubError::Rejected(e.to_string()))?;
-        if let Some(wanted) = &execution_proxies
-            && !crate::engine::authority::proxies_within(
-                wanted,
-                check.execution_proxies_of(&principal),
-            )
-        {
-            return Err(HubError::Rejected(crate::engine::authority::RETIRED.into()));
-        }
-        let final_proxies = match execution_proxies {
-            Some(grants) => {
-                check
-                    .set_execution_proxies(principal.clone(), grants.clone())
-                    .map_err(|e| HubError::Rejected(e.to_string()))?;
-                grants
-            }
-            None => check.execution_proxies_of(&principal).to_vec(),
-        };
-        // A crash between the two legacy registry keys must never pair a
-        // new desk with an old, possibly orphaned, execution grant.
         let (store, seats) = (self.store.clone(), self.seats.clone());
         finish(async move {
             let _guards = (guard, principals);
-            let store = store.as_ref();
-            registry::put_execution_proxies(store, &principal, &[]).await?;
-            registry::put_secretaries(store, &principal, &secretaries).await?;
-            if !final_proxies.is_empty() {
-                registry::put_execution_proxies(store, &principal, &final_proxies).await?;
-            }
+            registry::put_secretaries(store.as_ref(), &principal, &secretaries).await?;
             seats
-                .update(|roster| -> Result<(), crate::RosterError> {
-                    roster.set_secretaries(principal.clone(), secretaries)?;
-                    roster.set_execution_proxies(principal, final_proxies)
-                })
+                .update(|roster| roster.set_secretaries(principal, secretaries))
                 .map_err(|e| LogError::Invalid(e.to_string()))
         })
         .await?;
@@ -1174,7 +1127,7 @@ impl ServerHub {
     /// effect before it is stored and on only after, so a failure either way
     /// leaves it off in this process.
     pub async fn set_appointed_authority(&self, on: bool) -> Result<(), HubError> {
-        let gate = self.seats.personal_gate.clone().write_owned().await;
+        let gate = self.seats.authority_gate.clone().write_owned().await;
         let (store, seats) = (self.store.clone(), self.seats.clone());
         finish(async move {
             let _gate = gate;
@@ -2014,10 +1967,7 @@ impl ServerHub {
     /// is still listed stay seated; the named Speaker is kept. Refused,
     /// changing nothing, when the new people break the roster's rules.
     ///
-    /// Every committee then records which delegations that ended. The new
-    /// people are in force also when one of them could not. This finishes
-    /// although its caller goes away: whoever is added again next must not
-    /// find an old delegation that no log says has ended.
+    /// This finishes although its caller goes away.
     pub async fn set_principals(
         self: &Arc<Self>,
         principals: Vec<Principal>,
@@ -2037,7 +1987,6 @@ impl ServerHub {
         let next_roster = preview.snapshot();
         let mut next = aliases.clone();
         next.retain(|primary| next_roster.owner_of(primary).is_some());
-        let committees = self.committees().await?;
         let hub = self.clone();
         tokio::spawn(async move {
             let _guard = guard;
@@ -2048,20 +1997,7 @@ impl ServerHub {
             };
             hub.seats
                 .replace_principals(principals)
-                .map_err(|e| HubError::Rejected(e.to_string()))?;
-            // Noted first: a writer that cannot be asked now must still learn
-            // of this change after the next one.
-            for committee in &committees {
-                let people = next_roster.clone();
-                hub.seats.owed(committee, |owed| owed.check(people));
-            }
-            let recheck = committees.iter().map(|committee| async {
-                hub.ask_writer(committee, CommitteeMsg::RecheckOwners)
-                    .await?
-                    .map_err(log_error)
-            });
-            let done = futures::future::join_all(recheck).await;
-            done.into_iter().collect()
+                .map_err(|e| HubError::Rejected(e.to_string()))
         })
         .await
         .map_err(|e| HubError::Other(Box::new(e)))?
@@ -3463,15 +3399,10 @@ impl AppendReceipt {
 
     /// Authorization uses a single stored decision across issuers.
     fn grants(&self, event: &NewEvent) -> bool {
-        use crate::{ExecutionAuthMode, ExecutionAuthPayload};
-        let mode = || ExecutionAuthPayload::of_new(event).map(|auth| auth.mode);
         self.command
+            && event.thread.is_some()
             && (event.meta.contains_key(meta::EXECUTION_REFUSED)
-                || event.meta.contains_key(meta::DELEGATION_REVOKED)
-                || (event.thread.is_some()
-                    && crate::access::authority::is_stamped(&event.meta)
-                    && !matches!(mode(), Some(ExecutionAuthMode::Appointed { .. })))
-                || matches!(mode(), Some(ExecutionAuthMode::Delegated { .. })))
+                || crate::access::authority::is_stamped(&event.meta))
     }
 
     /// Whether another command has stored an event under the ID of this one,

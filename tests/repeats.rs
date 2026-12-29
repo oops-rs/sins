@@ -113,7 +113,6 @@ impl World {
                 .into(),
             speaker: Some(format!("senator::{speaker}").parse()?),
             secretaries: [(seat("lead"), vec![seat("next")])].into(),
-            ..Default::default()
         };
         let tokens = people
             .iter()

@@ -88,7 +88,6 @@ impl Log {
         let roster = RosterConfig {
             speaker: Some("senator::ci".parse().unwrap()),
             secretaries: Default::default(),
-            execution_proxies: Default::default(),
             principals: vec![
                 service("ci"),
                 // May not read the committee of these policies.

@@ -241,8 +241,8 @@ pub fn deterministic_root_triage(
     if !is_triage_candidate(event, roster) {
         return None;
     }
-    // A chair's mandate request to itself waits for its person: no
-    // own-agent rule, seat grant or Speaker judgment releases it.
+    // A chair's request to itself waits for its person: no own-agent rule,
+    // seat grant or Speaker judgment releases it.
     if crate::delegation::is_self_request(&event.kind, &event.from, &event.to) {
         return Some(request_triage(None, locale));
     }
@@ -258,8 +258,8 @@ pub fn deterministic_root_triage(
     if event.kind != Kind::Request {
         return None;
     }
-    // Exhausted delegation must not fall back to a separate grant.
-    let matched = if event.meta.contains_key(meta::DELEGATION_PENDING) {
+    // Versions before 0.10 held it for a person: no grant releases it.
+    let matched = if event.meta.contains_key("delegation_pending") {
         None
     } else {
         authorize_seat_grant_event(event, seat_grants, roster, committee_agents, now)

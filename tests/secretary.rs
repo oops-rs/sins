@@ -851,7 +851,7 @@ async fn a_chair_starts_on_a_secretarys_request_only_once_it_accepts() -> Result
     );
     let permit = s.permit(&root).await?.expect("may start");
     let alice = Name::new("alice")?;
-    assert!(permit.allows(&root, &seat("ios-lead"), &alice, Utc::now()));
+    assert!(permit.allows(&root, &seat("ios-lead"), &alice));
 
     // A secretary works through the chair, and never past another person.
     let direct = s.send(request("ios", "clerk", "worker")).await?;
@@ -2704,12 +2704,13 @@ mod tasks {
             }
         }
 
-        async fn drop_task_grant(&self, worker: &str) -> Reply<()> {
+        async fn grant_tasks(
+            &self,
+            worker: &str,
+            grant: Option<IntelligentTaskGrant>,
+        ) -> Reply<()> {
             let worker = seat(worker);
-            let set = SecretaryWorkOp::SetIntelligentGrant {
-                worker,
-                grant: None,
-            };
+            let set = SecretaryWorkOp::SetIntelligentGrant { worker, grant };
             self.work("alice", set).await.map(drop)
         }
     }
@@ -2862,8 +2863,42 @@ mod tasks {
 
         let task = s.task("ios", Task::RouteSelection).await?;
         let claimed = s.claim("clerk", &task, &EventId::new()).await?;
-        s.drop_task_grant("clerk").await?;
+        s.grant_tasks("clerk", None).await?;
         assert_eq!(s.submit("clerk", &claimed).await.unwrap_err().status(), 403);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_task_grant_can_only_shrink() -> Result {
+        let grant = |kinds: &[Task], committees: Option<&str>| IntelligentTaskGrant {
+            kinds: kinds.iter().copied().collect(),
+            committees: committees.map(|c| [at(c)].into()),
+        };
+        let held = grant(&[Task::RouteSelection, Task::BriefTop], Some("ios"));
+        let less = grant(&[Task::RouteSelection], Some("ios"));
+        for on in [false, true] {
+            // As an earlier version stored it.
+            let store = memory();
+            store
+                .put_registry("intelligent-grant:clerk", Some(serde_json::json!(held)))
+                .await?;
+            let s = Senate::ready(store).await?;
+            s.1.set_appointed_authority(on).await?;
+            let refused = async |wanted: &IntelligentTaskGrant| {
+                let refused = s.grant_tasks("clerk", Some(wanted.clone())).await;
+                let refused = refused.unwrap_err();
+                assert_eq!(refused.status(), 403, "{refused}");
+                assert!(refused.message().contains("no longer issued"), "{refused}");
+            };
+            s.grant_tasks("clerk", Some(held.clone())).await?;
+            let more = [Task::RouteSelection, Task::BriefTop, Task::MemoryDigest];
+            refused(&grant(&more, Some("ios"))).await;
+            refused(&grant(&[Task::RouteSelection], None)).await;
+            s.grant_tasks("clerk", Some(less.clone())).await?;
+            refused(&held).await;
+            s.grant_tasks("clerk", None).await?;
+            refused(&less).await;
+        }
         Ok(())
     }
 

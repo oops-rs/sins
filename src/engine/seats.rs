@@ -15,53 +15,23 @@
 //! whoever follows [`Seats::office_changes`] (every open stream, which
 //! passes it on).
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 
-use crate::{
-    CommitteeId, EventId, Name, Office, Principal, Roster, RosterConfig, RosterError, SenatorName,
-    Seq,
-};
+use crate::{Name, Office, Principal, Roster, RosterConfig, RosterError, SenatorName};
 use tokio::sync::watch;
 
 pub(crate) struct Seats {
     /// Shared with those who read it. A change while one of them still holds it
     /// copies it once.
     roster: RwLock<Arc<Roster>>,
-    /// Serialize personal grants and team changes against writer admission.
-    pub(crate) personal_gate: Arc<tokio::sync::RwLock<()>>,
-    /// Whether chairs may authorize work under an appointment. Changed only
-    /// under `personal_gate`, which writers hold while they rely on it.
+    /// A committee's writer holds this for reading while it relies on something
+    /// outside its log that lets work start: the switch below, or a mandate
+    /// between committees. Whoever changes one holds it for writing.
+    pub(crate) authority_gate: Arc<tokio::sync::RwLock<()>>,
+    /// Whether chairs may authorize work under an appointment.
     appointed_authority: std::sync::atomic::AtomicBool,
     /// The Speaker's office of `roster` as it is now.
     office: watch::Sender<Option<Office>>,
-    /// Only committees that owe something.
-    owed: Mutex<HashMap<CommitteeId, OwedEnds>>,
-}
-
-/// What a committee's log does not say yet about changes of the people. Kept
-/// here and not by the committee's writer: the writer may be unable to read the
-/// log, or to run at all, until the people have changed back.
-#[derive(Default)]
-pub(crate) struct OwedEnds {
-    /// People that the committee's delegations were not compared with yet.
-    pub(crate) unchecked: Vec<Arc<Roster>>,
-    /// Delegations that a change ended, by grant and with the thread of each.
-    /// None of them grants anything, whoever the people are by then.
-    pub(crate) ended: BTreeMap<EventId, Seq>,
-}
-
-impl OwedEnds {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.unchecked.is_empty() && self.ended.is_empty()
-    }
-
-    /// Have the delegations compared with these people too.
-    pub(crate) fn check(&mut self, people: Arc<Roster>) {
-        if !self.unchecked.contains(&people) {
-            self.unchecked.push(people);
-        }
-    }
 }
 
 impl Seats {
@@ -69,25 +39,9 @@ impl Seats {
         Self {
             office: watch::Sender::new(roster.office()),
             roster: RwLock::new(Arc::new(roster)),
-            personal_gate: Default::default(),
+            authority_gate: Default::default(),
             appointed_authority: Default::default(),
-            owed: Default::default(),
         }
-    }
-
-    /// Look at what `committee` owes its log, or change it.
-    pub(crate) fn owed<T>(
-        &self,
-        committee: &CommitteeId,
-        look: impl FnOnce(&mut OwedEnds) -> T,
-    ) -> T {
-        let mut all = self.owed.lock().unwrap_or_else(PoisonError::into_inner);
-        let owed = all.entry(committee.clone()).or_default();
-        let out = look(owed);
-        if owed.is_empty() {
-            all.remove(committee);
-        }
-        out
     }
 
     pub(crate) fn appointed_authority(&self) -> bool {

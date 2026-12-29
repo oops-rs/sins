@@ -45,13 +45,8 @@ macro_rules! dispatch {
 }
 impl Admin {
     /// Replace the people of this Senate. The engine still owns seat and roster
-    /// validation: people it refuses change nothing.
-    ///
-    /// After any other error the new people may be in force while a committee
-    /// has not recorded which older delegations that ended. They grant nothing,
-    /// also after another change, and are recorded once its log can be read and
-    /// written. Only the record outlasts a restart.
-    /// Repeat the call with the same people until it succeeds.
+    /// validation: people it refuses change nothing. The same is true if the
+    /// aliases of those who leave cannot be released, so repeat the call then.
     pub async fn set_principals(&self, principals: Vec<crate::Principal>) -> Result<(), HubError> {
         self.govern()?;
         self.live

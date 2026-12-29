@@ -59,8 +59,7 @@ use super::lease::{LeaseTiming, Leases};
 use super::presence::{ConnId, Listing, Presence};
 use super::proxy::{AgentProxy, ProxyArgs, ProxyMsg};
 use crate::engine::hub::AppendReceipt;
-use crate::engine::personal;
-use crate::engine::seats::{OwedEnds, Seats};
+use crate::engine::seats::Seats;
 use crate::procedure::{DelegationLink, TaskRef};
 
 /// What a change of visibility was decided on.
@@ -260,9 +259,6 @@ pub(crate) enum CommitteeMsg {
     Relays(RpcReplyPort<crate::engine::hub::relay::Relays>),
     /// Whether the committee is archived: the seq it was archived at.
     IsArchived(RpcReplyPort<Option<Seq>>),
-    /// The people changed: write which delegations that ended. [`Seats::owed`]
-    /// has what they changed to, since they may have changed back by now.
-    RecheckOwners(RpcReplyPort<Result<(), LogError>>),
     #[cfg(feature = "host")]
     /// Read behind any pending append, even if its RPC caller was cancelled.
     ReadEffect(Seq, RpcReplyPort<Result<Option<Event>, LogError>>),
@@ -382,7 +378,7 @@ pub(crate) struct CommitteeState {
     /// Streams of people who are only reading (carrying who opened each).
     watchers: Vec<(ConnId, Option<Name>, mpsc::Sender<Arc<Event>>)>,
     leases: Leases,
-    /// What the log says about seats, chair, delegations and policy.
+    /// What the log says about seats, chair, handoffs and policy.
     views: CommitteeViews,
     /// Restored from durable heartbeats and explicit seats, independent of leases.
     joined: BTreeSet<SenatorName>,
@@ -641,53 +637,10 @@ impl CommitteeState {
         self.service_refused(binding, &why)
     }
 
-    /// Serialized with revocations and seat changes. Read the durable
-    /// thread even on duplicate admission and after a lost append reply.
-    async fn current_personal(
-        &self,
-        mandate: &crate::engine::delegation::Mandate<'_>,
-    ) -> Result<bool, LogError> {
-        let Some((actor, id, slot)) = mandate.personal() else {
-            return Ok(true);
-        };
-        let Some((g, tenure)) = personal::load(self.args.store.as_ref(), &id).await? else {
-            return Ok(false);
-        };
-        if let Some(tenure) = &tenure
-            && !self.in_tenure(tenure, &self.args.store.epoch().await?)
-        {
-            return Ok(false);
-        }
-        Ok(g.principal == mandate.owner
-            && g.committee == self.args.committee
-            && g.secretary == actor
-            && g.chair == *mandate.chair
-            && slot < g.max_requests
-            && mandate.root.id == personal::root_id(&id, slot)
-            && mandate.budget.limit <= g.max_children
-            && mandate.budget.expires_at <= g.expires_at
-            && !self.views.seats.is_unseated(&actor)
-            && !self.views.seats.is_unseated(&g.chair))
-    }
-
-    /// Whether the Chair appointed at `tenure` has chaired without a break
-    /// since. Only an explicit appointment qualifies: every later change to
-    /// it is a chair or seat event this writer commits itself, so the live
-    /// fold and a replay agree. A fallback Chair also depends on the roster.
-    /// `epoch` is the log's identity, which is fixed for its life.
-    fn in_tenure(&self, tenure: &personal::Tenure, epoch: &str) -> bool {
-        self.views
-            .chair
-            .chair()
-            .is_some_and(|(_, source)| source == crate::ChairSource::Set)
-            && self.views.chair.since() <= tenure.head
-            && tenure.epoch == epoch
-    }
-
     /// Stamp a chair's assignment with the appointment it is made under. A
     /// request that does not qualify is left as it is, to be judged like any
     /// other.
-    async fn stamp_assignment(&self, event: &mut NewEvent) -> Result<(), LogError> {
+    fn stamp_assignment(&self, event: &mut NewEvent) -> Result<(), LogError> {
         use crate::engine::authority::{assigns, plain_request};
         let expected = event.meta.get(crate::meta::EXPECTED_APPOINTMENT).cloned();
         if expected.is_none() && !self.may_be_assignment(event) {
@@ -702,11 +655,7 @@ impl CommitteeState {
         let Some((chair, worker)) = plain_request(event) else {
             return expected.map_or(Ok(()), |_| Err(lapsed()));
         };
-        let store = self.args.store.as_ref();
-        let stamp = if !self.args.seats.appointed_authority()
-            || !self.accepts_work(worker)
-            || personal::privileged(store, worker).await?
-        {
+        let stamp = if !self.args.seats.appointed_authority() || !self.accepts_work(worker) {
             None
         } else {
             let roster = self.args.seats.snapshot();
@@ -850,7 +799,7 @@ impl CommitteeState {
     }
 
     /// The standing mandate `name`, if it covers this kind between the two
-    /// committees now. Its end is stored under `personal_gate`, which the
+    /// committees now. Its end is stored under `authority_gate`, which the
     /// caller holds. A name is never used again.
     async fn mandate(
         &self,
@@ -868,7 +817,7 @@ impl CommitteeState {
 
     /// What the server delivers here under a standing mandate is stored only
     /// while that mandate covers it, and a request only while appointed
-    /// authority is off. The caller holds `personal_gate`.
+    /// authority is off. The caller holds `authority_gate`.
     async fn check_mandate(&self, event: &NewEvent) -> Result<(), LogError> {
         let Some(mandate) = delivered_under(event) else {
             return Ok(());
@@ -1002,7 +951,7 @@ impl CommitteeState {
     }
 
     async fn read_handoff(&self, root: Seq) -> Result<Option<HandoffState>, LogError> {
-        let _gate = self.args.seats.personal_gate.read().await;
+        let _gate = self.args.seats.authority_gate.read().await;
         match self.views.handoffs.get(root) {
             Some(held) => self.handoff_state(held).await.map(Some),
             None => Ok(None),
@@ -1016,7 +965,7 @@ impl CommitteeState {
         from: Option<CommitteeId>,
         since: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<HandoffListed>, LogError> {
-        let gate = self.args.seats.personal_gate.clone();
+        let gate = self.args.seats.authority_gate.clone();
         let _gate = gate.read().await;
         let current = |state: &Self| -> Vec<Seq> {
             let all = state.views.handoffs.current(since);
@@ -1085,7 +1034,7 @@ impl CommitteeState {
         root: Seq,
         chair: SenatorName,
     ) -> Result<Appended, LogError> {
-        let gate = self.args.seats.personal_gate.clone();
+        let gate = self.args.seats.authority_gate.clone();
         let _gate = gate.read().await;
         let refused = |why: &str| Err(LogError::Invalid(format!("request #{root}: {why}")));
         let Some(held) = self.views.handoffs.get(root).filter(|h| h.chair == chair) else {
@@ -1139,7 +1088,6 @@ impl CommitteeState {
             grant_id: held.handoff.term.clone(),
             owner: owner.clone(),
             seat: held.chair.clone(),
-            expires_at: None,
         }))
     }
 
@@ -1151,7 +1099,7 @@ impl CommitteeState {
         change: SecretaryChange,
         locale: Locale,
     ) -> Result<(), LogError> {
-        let gate = self.args.seats.personal_gate.clone();
+        let gate = self.args.seats.authority_gate.clone();
         let _gate = gate.read().await;
         let committee = self.args.committee.clone();
         let refused = |why: String| Err(LogError::Invalid(why));
@@ -1265,14 +1213,12 @@ impl CommitteeState {
         let [crate::Address::Senator(worker)] = event.to.as_slice() else {
             return Ok(None);
         };
-        let store = self.args.store.as_ref();
         if self
             .closed_after(event.thread.unwrap_or(event.seq), event.seq)
             .await?
             || event.from != Address::senator(chair)
             || !self.args.seats.appointed_authority()
             || !self.accepts_work(worker)
-            || personal::privileged(store, worker).await?
         {
             return Ok(None);
         }
@@ -1289,43 +1235,11 @@ impl CommitteeState {
                     grant_id: now.id.clone(),
                     owner: owner.clone(),
                     seat: worker.clone(),
-                    expires_at: None,
                 }),
         )
     }
 
-    async fn delegation_permit(
-        &self,
-        event: &Event,
-        parent: Seq,
-    ) -> Result<Option<crate::DelegationPermit>, LogError> {
-        let history = self.args.store.thread(&self.args.committee, parent).await?;
-        let Some(mandate) = crate::engine::delegation::Mandate::read(&history) else {
-            return Ok(None);
-        };
-        if event.id != mandate.grant.id
-            && let Some(worker) = event.to.first().and_then(Address::as_senator)
-            && personal::privileged(self.args.store.as_ref(), worker).await?
-        {
-            return Ok(None);
-        }
-        if self.assignments(&mandate.grant.id).is_none()
-            || !self.current_personal(&mandate).await?
-            || self.views.chair.since() > mandate.grant.seq
-            || self.views.archive.archived().is_some()
-            || !self.views.visibility.allows_person(&mandate.owner)
-        {
-            return Ok(None);
-        }
-        Ok(mandate.permit(
-            event,
-            &history,
-            &self.args.seats.snapshot(),
-            self.views.chair.chair().map(|(seat, _)| seat),
-            |seat| self.joined.contains(seat),
-        ))
-    }
-
+    /// The answer to [`ReadDelegation`](crate::engine::procedure::ReadDelegation).
     async fn delegation(
         &self,
         seq: Seq,
@@ -1334,201 +1248,17 @@ impl CommitteeState {
         let Some(event) = self.args.store.get(&self.args.committee, seq).await? else {
             return Ok(None);
         };
+        let _gate = self.args.seats.authority_gate.read().await;
         if event.meta.contains_key(crate::meta::HANDOFF) {
-            let _gate = self.args.seats.personal_gate.read().await;
             return self.handoff_permit(&event, owner).await;
         }
-        let Some(auth) = crate::ExecutionAuthPayload::of(&event) else {
-            return Ok(None);
-        };
-        if let crate::ExecutionAuthMode::Appointed { chair, appointment } = &auth.mode {
-            let _gate = self.args.seats.personal_gate.read().await;
-            return self
-                .assignment_permit(&event, chair, appointment, owner)
-                .await;
-        }
-        let Some(parent) = crate::engine::delegation::parent(
-            &auth,
-            event.thread,
-            event.meta.contains_key(crate::meta::DELEGATION_BUDGET),
-            seq,
-        ) else {
-            return Ok(None);
-        };
-        if &auth.authorized_by != owner {
-            return Ok(None);
-        }
-        let _gate = self.args.seats.personal_gate.read().await;
-        self.delegation_permit(&event, parent).await
-    }
-
-    async fn allocate_delegation(
-        &self,
-        event: &mut NewEvent,
-    ) -> Result<Option<(Seq, crate::DelegationUsage)>, LogError> {
-        let Some(parent) = event.meta.get(crate::meta::DELEGATION_PENDING) else {
-            return Ok(None);
-        };
-        let lapsed = || LogError::Invalid(crate::engine::delegation::LAPSED.into());
-        let parent: Seq = serde_json::from_value(parent.clone()).map_err(|_| lapsed())?;
-        let history = self.args.store.thread(&self.args.committee, parent).await?;
-        let mandate = crate::engine::delegation::Mandate::read(&history).ok_or_else(lapsed)?;
-        let assignments = self.assignments(&mandate.grant.id).ok_or_else(lapsed)?;
-        let worker = event
-            .to
-            .first()
-            .and_then(Address::as_senator)
-            .ok_or_else(lapsed)?;
-        let joined = self.joined.contains(worker);
-        if self.views.seats.is_unseated(worker) {
-            return Err(lapsed());
-        }
-        let held = self
-            .args
-            .store
-            .get_by_id(&event.committee, &event.id)
-            .await?
-            .is_some_and(|prior| prior.meta.contains_key(crate::meta::DELEGATION_PENDING));
-        if worker == mandate.chair
-            || self.views.chair.since() > mandate.grant.seq
-            || self.views.archive.archived().is_some()
-            || !self.views.visibility.allows_person(&mandate.owner)
-            || !self.current_personal(&mandate).await?
-        {
-            return Err(lapsed());
-        }
-        // The writer owns this history and holds personal_gate through commit.
-        // Snapshot the roster after the last registry read and validate the
-        // exact envelope synchronously, including on retries of allocated slots.
-        let personal_worker = personal::privileged(self.args.store.as_ref(), worker).await?;
-        let roster = self.args.seats.snapshot();
-        if roster.owner_of(worker) != Some(&mandate.owner) {
-            return Err(lapsed());
-        }
-        let held = held
-            || personal_worker
-            || crate::engine::authority::privileged(&roster, &mandate.owner, worker);
-        let usage = mandate.allocate(assignments, joined, held, event)?;
-        let candidate;
-        let check = if usage.slot.is_some() {
-            if personal_worker {
-                return Err(lapsed());
+        match crate::ExecutionAuthPayload::of(&event).map(|auth| auth.mode) {
+            Some(crate::ExecutionAuthMode::Appointed { chair, appointment }) => {
+                self.assignment_permit(&event, &chair, &appointment, owner)
+                    .await
             }
-            candidate = event
-                .clone()
-                .into_event(self.fanned.next(), crate::storage::now());
-            &candidate
-        } else {
-            // A child awaiting separate approval still needs a live parent.
-            mandate.grant
-        };
-        mandate
-            .permit(
-                check,
-                &history,
-                &roster,
-                self.views.chair.chair().map(|(seat, _)| seat),
-                |seat| self.joined.contains(seat),
-            )
-            .ok_or_else(lapsed)?;
-        Ok(Some((parent, usage)))
-    }
-
-    async fn record_usage(
-        &mut self,
-        parent: Seq,
-        mut usage: crate::DelegationUsage,
-        appended: &Appended,
-    ) -> Result<(), LogError> {
-        let child = &appended.event;
-        usage.child = child.seq;
-        // Only a retry can already have a usage note for this child.
-        if appended.duplicate {
-            let history = self.args.store.thread(&child.committee, parent).await?;
-            if history.iter().any(|e| {
-                e.meta
-                    .get(crate::meta::DELEGATION_USAGE)
-                    .is_some_and(|u| u.get("child") == Some(&serde_json::json!(child.seq)))
-            }) {
-                return Ok(());
-            }
+            _ => Ok(None),
         }
-        let disposition = if usage.slot.is_some() {
-            "delegated"
-        } else {
-            "awaiting approval"
-        };
-        let body = format!(
-            "Child #{} for {} ({disposition}). Delegation budget at submission: {} used, {} remaining.",
-            child.seq, usage.worker, usage.used, usage.remaining
-        );
-        let note = NewEvent::new(
-            child.committee.clone(),
-            Kind::Note,
-            Address::Committee,
-            body,
-        )
-        .in_thread(parent)
-        .with_meta(crate::meta::DELEGATION_USAGE, serde_json::json!(usage));
-        self.commit(note).await.map(|_| ())
-    }
-
-    /// What was assigned under a grant that no log entry and no change of the
-    /// people ended.
-    fn assignments(&self, grant: &EventId) -> Option<&crate::engine::delegation::Assignments> {
-        self.views
-            .delegations
-            .get(grant)
-            .filter(|_| !self.owed(|owed| owed.ended.contains_key(grant)))
-    }
-
-    fn owed<T>(&self, look: impl FnOnce(&mut OwedEnds) -> T) -> T {
-        self.args.seats.owed(&self.args.committee, look)
-    }
-
-    /// A change of roster is outside the committee log. Find what it ended,
-    /// so re-adding the person cannot revive their old assignments. The views
-    /// must hold the whole log, and nothing may be granted before.
-    fn check_owners(&self) {
-        self.owed(|owed| {
-            for people in std::mem::take(&mut owed.unchecked) {
-                let changes = self.views.delegations.changed_owners(&people);
-                let changes = changes.into_iter().map(|(parent, id)| (id, parent));
-                owed.ended.extend(changes);
-            }
-        });
-    }
-
-    /// Write the ends the log does not have. What fails stays owed, and the
-    /// next tick tries it again.
-    async fn record_ended(&mut self) -> Result<(), LogError> {
-        let mut result = Ok(());
-        for (id, parent) in self.owed(|owed| owed.ended.clone()) {
-            if self.views.delegations.get(&id).is_some() {
-                let note = NewEvent::new(
-                    self.args.committee.clone(),
-                    Kind::Note,
-                    Address::Committee,
-                    "Delegation ended after an ownership change.",
-                )
-                .in_thread(parent)
-                .with_meta(crate::meta::DELEGATION_REVOKED, serde_json::json!(id));
-                // The log may have it although the append failed.
-                if let Err(error) = self.commit(note).await
-                    && self.views.delegations.get(&id).is_some()
-                {
-                    tracing::warn!(
-                        committee = %self.args.committee,
-                        %error,
-                        "the end of a delegation was not recorded (tried again next tick)"
-                    );
-                    result = Err(error);
-                    continue;
-                }
-            }
-            self.owed(|owed| owed.ended.remove(&id));
-        }
-        result
     }
 
     /// What is stored under the ID of `event` answers a repeat and refuses
@@ -1570,57 +1300,28 @@ impl CommitteeState {
         let Some(parent) = event.thread else {
             return Ok(None);
         };
-        let revoking = event.meta.contains_key(meta::DELEGATION_REVOKED);
-        if !revoking
-            && !event.meta.contains_key(meta::EXECUTION_REFUSED)
+        if !event.meta.contains_key(meta::EXECUTION_REFUSED)
             && !crate::access::authority::is_stamped(&event.meta)
         {
             return Ok(None);
         }
         let history = self.args.store.thread(&event.committee, parent).await?;
         let prior = history.into_iter().find(|e| {
-            if revoking {
-                e.meta.get(meta::DELEGATION_REVOKED) == event.meta.get(meta::DELEGATION_REVOKED)
-            } else {
-                e.meta.contains_key(meta::EXECUTION_REFUSED)
-                    || ExecutionAuthPayload::grant_of(e).is_some()
-            }
+            e.meta.contains_key(meta::EXECUTION_REFUSED)
+                || ExecutionAuthPayload::grant_of(e).is_some()
         });
         if let Some(stored) = &prior {
             event.id = stored.id.clone();
-            if revoking {
-                // The grantor can repeat a revocation already recorded by
-                // the committee on an ownership change. Keep its provenance.
-                event.from.clone_from(&stored.from);
-                event.body.clone_from(&stored.body);
-            } else if let Some(stamp) = stored.meta.get(meta::DELEGATION_BUDGET) {
-                event
-                    .meta
-                    .insert(meta::DELEGATION_BUDGET.into(), stamp.clone());
+            // Versions before 0.6 added this to a person's approval.
+            const BUDGET: &str = "delegation_budget";
+            if let Some(budget) = stored.meta.get(BUDGET) {
+                event.meta.insert(BUDGET.into(), budget.clone());
             }
             if !AppendReceipt::matches(event.clone(), stored) {
                 return Err(LogError::Invalid(APPEND_CONFLICT.into()));
             }
         }
         Ok(prior)
-    }
-
-    async fn check_delegation(&self, event: &NewEvent) -> Result<(), LogError> {
-        let Some(parent) =
-            crate::ExecutionAuthPayload::of_new(event).and_then(|auth| match auth.mode {
-                crate::ExecutionAuthMode::Delegated { parent, .. } => Some(parent),
-                _ => None,
-            })
-        else {
-            return Ok(());
-        };
-        let candidate = event
-            .clone()
-            .into_event(self.fanned.next(), crate::storage::now());
-        self.delegation_permit(&candidate, parent)
-            .await?
-            .ok_or_else(|| LogError::Invalid(crate::engine::delegation::LAPSED.into()))?;
-        Ok(())
     }
 
     async fn proxy(
@@ -1693,7 +1394,7 @@ impl CommitteeState {
         proof: Option<Arc<crate::engine::auth::Proof>>,
         receipt: Option<Arc<AppendReceipt>>,
     ) -> Result<Appended, LogError> {
-        use crate::{ExecutionAuthMode, ExecutionAuthPayload, engine::auth, meta};
+        use crate::{engine::auth, meta};
         let (proof, receipt) = (proof.as_deref(), receipt.as_deref());
         let refused = |why: &str| Err(LogError::Invalid(why.into()));
         const LATE: &str = "task lease expired while waiting for the writer";
@@ -1780,43 +1481,23 @@ impl CommitteeState {
             let checked = proof.check(|| self.args.seats.snapshot()).await;
             checked.map_err(|why| LogError::Invalid(why.into()))?;
         }
-        // Never wait on a host verifier while holding the personal grant lock.
-        // Serialize dismissal and revocation through durable admission.
-        let _personal = if event.meta.contains_key(meta::DELEGATION_PENDING)
-            || crate::engine::authority::issues_retired(&event)
-            || event.meta.contains_key(meta::EXPECTED_APPOINTMENT)
+        // Never wait on a host verifier while holding the gate: what this event
+        // rests on must not end before it is stored.
+        let _gate = if event.meta.contains_key(meta::EXPECTED_APPOINTMENT)
             || self.may_be_assignment(&event)
             || self.may_be_handoff(&event)
             || delivered_under(&event).is_some()
         {
-            Some(self.args.seats.personal_gate.clone().read_owned().await)
+            Some(self.args.seats.authority_gate.clone().read_owned().await)
         } else {
             None
         };
-        if crate::engine::authority::issues_retired(&event) {
-            return refused(crate::engine::authority::RETIRED);
-        }
-        let usage = self.allocate_delegation(&mut event).await?;
-        if usage.is_none() {
-            // A delegated envelope must originate in this writer's allocation,
-            // never a copied or directly submitted root.
-            if let Some(auth) = ExecutionAuthPayload::of_new(&event)
-                && matches!(
-                    auth.mode,
-                    ExecutionAuthMode::Delegated { .. } | ExecutionAuthMode::Appointed { .. }
-                )
-            {
-                return refused(crate::engine::delegation::LAPSED);
-            }
-            if event.meta.contains_key(meta::DELEGATION_BUDGET)
-                || crate::access::authority::is_stamped(&event.meta)
-            {
-                self.check_delegation(&event).await?;
-            }
+        if let Some(why) = crate::engine::authority::refuses_stamp(&event) {
+            return refused(why);
         }
         // After every check of what the caller supplied: only this writer
         // stamps an assignment.
-        self.stamp_assignment(&mut event).await?;
+        self.stamp_assignment(&mut event)?;
         self.check_mandate(&event).await?;
         self.stamp_handoff(&mut event).await?;
         if proof.is_some_and(|p| !p.grants_current(&self.args.seats.snapshot(), &event)) {
@@ -1836,9 +1517,6 @@ impl CommitteeState {
         let people = self.args.seats.snapshot().people();
         let by_agent = !self.seat_logged && people.as_agent(&event.from).is_some();
         let appended = self.commit_scoped(event, receipt).await?;
-        if let Some((parent, usage)) = usage {
-            self.record_usage(parent, usage, &appended).await?;
-        }
         self.seat_logged |= by_agent;
         Ok(appended)
     }
@@ -2310,9 +1988,9 @@ impl CommitteeState {
         appoint: Option<Appoint>,
         locale: Locale,
     ) -> Result<Seq, LogError> {
-        // An appointment relies on the switch. Naming a chair must not wait
-        // for a personal grant that is being issued.
-        let gate = self.args.seats.personal_gate.clone();
+        // An appointment relies on the switch. Naming a chair does not, and must
+        // not wait for a change of it.
+        let gate = self.args.seats.authority_gate.clone();
         let _gate = if appoint.is_some() {
             Some(gate.read().await)
         } else {
@@ -2899,7 +2577,7 @@ impl CommitteeState {
     }
 
     fn sync_ticker(&mut self, myself: &ActorRef<CommitteeMsg>) {
-        if self.leases.needs_tick(!self.proxies.is_empty()) || !self.owed(|owed| owed.is_empty()) {
+        if self.leases.needs_tick(!self.proxies.is_empty()) {
             self.ticker.get_or_insert_with(|| {
                 myself.send_interval(self.leases.timing().tick(), || CommitteeMsg::PresenceTick)
             });
@@ -3049,10 +2727,6 @@ impl Actor for CommitteeActor {
         // What the downtime made due is written now, not a tick later. A log
         // that takes no writes is no reason to stop: it can still be read, and
         // the next writer would find the same.
-        let people = state.args.seats.snapshot();
-        state.owed(|owed| owed.check(people));
-        state.check_owners();
-        let _ = state.record_ended().await;
         state.check_leases().await;
         state.sync_ticker(&myself);
         Ok(())
@@ -3084,7 +2758,6 @@ impl Actor for CommitteeActor {
             state.sync_ticker(&myself);
             return Ok(());
         }
-        state.check_owners();
         let message = if let CommitteeMsg::Guarded(proof, denied, inner) = message {
             if let Err(reason) = proof.check(|| state.args.seats.snapshot()).await {
                 // Signal before dropping the inner reply port.
@@ -3190,10 +2863,7 @@ impl Actor for CommitteeActor {
                 state.watchers.push((conn, person, sender));
                 reply_or_log(reply, ());
             }
-            CommitteeMsg::PresenceTick => {
-                let _ = state.record_ended().await;
-                state.check_leases().await;
-            }
+            CommitteeMsg::PresenceTick => state.check_leases().await,
             CommitteeMsg::Heartbeat(heartbeat, reply) => {
                 reply_or_log(reply, state.heartbeat(heartbeat).await);
             }
@@ -3220,9 +2890,6 @@ impl Actor for CommitteeActor {
                 seats.sort_by_key(|(_, seq)| std::cmp::Reverse(*seq));
                 seats.truncate(12);
                 reply_or_log(reply, seats);
-            }
-            CommitteeMsg::RecheckOwners(reply) => {
-                reply_or_log(reply, state.record_ended().await);
             }
             CommitteeMsg::Delegation(seq, owner, reply) => {
                 reply_or_log(reply, state.delegation(seq, &owner).await);

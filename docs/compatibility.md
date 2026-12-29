@@ -348,28 +348,24 @@ Later versions read it, and store the office in a field of its own:
 
 ### Older authorizations
 
-Earlier versions issued child budgets on a person's approval, execution proxies
-and, since 0.4.0, personal Secretary grants (`personal_secretary`). This version
-issues none of them and reads all of them. What is stored keeps its terms, apart
-from two limits: an unused slot of a personal grant can no longer be used, and a
-proxy decides nothing.
+Versions before 0.6.0 let work start on a budget for child requests that came
+with a person's approval, on the approval of an execution proxy and, since 0.4.0,
+on a personal secretary grant. From 0.10.0 on nothing starts on them. Their
+stamps `delegated`, `secretary_proxy` and `personal_secretary` still count as
+authorized, so every thread keeps its state.
 
-Until appointed authority is turned on, the log can go back to 0.5.0. The older
-authorizations still in force there work again, unused slots and proxies
-included. Revoke what should not return. Once it has been on, see
-[appointed chairs and secretaries](#appointed-chairs-and-secretaries).
+Until appointed authority is turned on, the log can go back to 0.5.0. Once it has
+been on, see [appointed chairs and secretaries](#appointed-chairs-and-secretaries).
+An earlier version goes on from what it finds:
 
-Going back further:
-
-- 0.4.0 cannot read a grant that is bound to a Chair's tenure. Using it there
-  fails, usually with 500, and it is never taken for an unbound one. Dismiss the
-  session to retire it. A later upgrade finds it as it was left.
-- Releases before 0.4.0 give no permit for any personal grant and retire none: a
-  session dismissed and appointed again there finds its unexpired grants usable
-  after an upgrade. Revoke every grant before such a downgrade. With a Speaker,
-  their triage also suspends a personal request no child was started for.
-- An ended tenure stays ended.
-
-`verification/tenure` lets 0.5.0 write such a log, opens it with every published
-release and this version, and goes back to 0.5.0. Keep readers that know the
-modes for as long as the log holds them.
+- What has not run out works there again. This version has no call that revokes
+  it. Before the update, use the earlier version to revoke what should not
+  return: a personal grant with `revoke_grant`, a budget with
+  `ThreadOperation::RevokeDelegation`, and a proxy with an empty
+  `execution_proxies` list.
+- What ends here stays ended there. Another chair ends what the former one held.
+  Dismissing a session removes its personal grants, and a change of somebody's
+  secretaries removes the proxies among them.
+- One thing is not recorded here: a budget also ended when its person was removed
+  from the Senate. If that person is added again before the log goes back, the
+  budget works there again until it runs out.

@@ -1,9 +1,8 @@
 //! Whether an actor's standing still holds, judged against one roster.
 //!
-//! [`auth`](crate::engine::auth) says who sent a request and remembers which
-//! [`Grant`]s it relied on. This module says whether those grants hold. Every
-//! check takes the roster to judge against, so a caller that awaited must
-//! pass a fresh one.
+//! [`auth`](crate::engine::auth) says who sent a request and remembers for whom
+//! it acts at the Speaker's desk. Every check here takes the roster to judge
+//! against, so a caller that awaited must pass a fresh one.
 
 use crate::engine::chairs::ChairView;
 use crate::{
@@ -18,7 +17,6 @@ pub(crate) fn privileged(roster: &Roster, owner: &Name, seat: &SenatorName) -> b
         .secretaries()
         .values()
         .any(|list| list.contains(seat))
-        || roster.is_active_execution_proxy(seat, chrono::Utc::now())
         || roster.may_act_for_office(owner, seat)
 }
 
@@ -87,8 +85,6 @@ pub(crate) fn plain_request(event: &NewEvent) -> Option<(&SenatorName, &SenatorN
     };
     let carries_other = [
         meta::EXECUTION_AUTH,
-        meta::DELEGATION,
-        meta::DELEGATION_PENDING,
         meta::ORIGIN,
         meta::INTENDED,
         meta::CHAIR_DISCUSSION,
@@ -130,85 +126,32 @@ pub(crate) fn speaker_basis(
 /// gets it as [`STATE_CHANGED`](crate::api::code::STATE_CHANGED).
 pub(crate) const STALE: &str = "changed after this was decided";
 
-/// Appointments replaced the older grants. No new one is issued or widened.
-/// What an earlier version issued runs out by its own rules, and can be
-/// narrowed or revoked.
+/// Appointments replaced the older kinds of authorization. None is issued any
+/// more. Work that one of them authorized is on record and stays authorized.
 pub(crate) const RETIRED: &str =
     "this older kind of authorization is no longer issued: appoint a chair or a secretary instead";
 
-/// Whether `event` would issue an older kind of authorization: a budget for
-/// child requests, a personal secretary's request, or a proxy's approval.
-pub(crate) fn issues_retired(event: &NewEvent) -> bool {
-    event.meta.contains_key(meta::DELEGATION_BUDGET)
-        || crate::ExecutionAuthPayload::of_new(event).is_some_and(|auth| {
-            matches!(
-                auth.mode,
-                crate::ExecutionAuthMode::PersonalSecretary { .. }
-                    | crate::ExecutionAuthMode::SecretaryProxy { .. }
-            )
-        })
-}
+/// An assignment is stamped by the writer of its committee and by nobody else.
+pub(crate) const NOT_ISSUED: &str = "only the server stamps work under an appointment";
 
-/// Whether every proxy in `wanted` was held before and lasts no longer.
-pub(crate) fn proxies_within(
-    wanted: &[crate::ExecutionProxyGrant],
-    held: &[crate::ExecutionProxyGrant],
-) -> bool {
-    wanted.iter().all(|new| {
-        held.iter().any(|old| {
-            old.secretary == new.secretary
-                && old
-                    .expires_at
-                    .is_none_or(|end| new.expires_at.is_some_and(|new| new <= end))
-        })
-    })
-}
-
-/// A grant an authenticated operation was admitted on, besides the
-/// principal itself. Recorded where the HTTP layer checks it, rechecked
-/// wherever the bearer is: the writer, a guarded command, a direct write.
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) enum Grant {
-    /// Acting for the Speaker's office as this senator.
-    Office(crate::SenatorName),
-    Delegation {
-        owner: Name,
-        chair: crate::SenatorName,
-        worker: Option<crate::SenatorName>,
-        expires_at: chrono::DateTime<chrono::Utc>,
-    },
-}
-
-impl Grant {
-    pub(crate) fn holds(&self, roster: &crate::Roster, person: &Name) -> bool {
-        match self {
-            Self::Delegation {
-                owner,
-                chair,
-                worker,
-                expires_at,
-            } => {
-                person == owner
-                    && roster.principal(owner).is_some_and(|p| p.kind.is_person())
-                    && roster.owner_of(chair) == Some(owner)
-                    && worker.as_ref().is_none_or(|seat| {
-                        seat != chair
-                            && roster.owner_of(seat) == Some(owner)
-                            && !privileged(roster, owner, seat)
-                    })
-                    && chrono::Utc::now() < *expires_at
-            }
-            Self::Office(acted_by) => roster.may_act_for_office(person, acted_by),
-        }
+/// Why the sender of `event` may not write the stamp it carries.
+pub(crate) fn refuses_stamp(event: &NewEvent) -> Option<&'static str> {
+    use crate::ExecutionAuthMode::{
+        Appointed, Delegated, Direct, Joint, PersonalSecretary, SecretaryProxy, Unknown,
+    };
+    match crate::ExecutionAuthPayload::of_new(event)?.mode {
+        PersonalSecretary { .. } | Delegated { .. } | SecretaryProxy { .. } => Some(RETIRED),
+        Appointed { .. } => Some(NOT_ISSUED),
+        Direct | Joint { .. } | Unknown(_) => None,
     }
 }
 
-/// Whether `person` may act for the Speaker's office as `acted_by`; when it
-/// may, the current request is admitted on that grant from now on.
+/// Whether `person` may act for the Speaker's office as `acted_by`. When it may,
+/// the current request rests on that from now on.
 pub(crate) fn office(roster: &crate::Roster, person: &Name, acted_by: &crate::SenatorName) -> bool {
-    let grant = Grant::Office(acted_by.clone());
-    grant.holds(roster, person) && {
-        crate::engine::auth::rely(grant);
-        true
+    let may = roster.may_act_for_office(person, acted_by);
+    if may {
+        crate::engine::auth::rely(acted_by);
     }
+    may
 }

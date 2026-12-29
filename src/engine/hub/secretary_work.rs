@@ -136,14 +136,13 @@ impl ServerHub {
         } else if !request.appointed {
             list.retain(|member| member != &senator);
         }
-        // Retire authority before membership.
-        let personal = self.seats.personal_gate.clone().write_owned().await;
         let store = self.store.clone();
         let owner = principal.clone();
         let mut list = super::finish(async move {
-            let _guards = (guard, personal);
+            let _guard = guard;
             if !request.appointed {
-                crate::engine::personal::dismiss(store.as_ref(), owner.name(), &senator).await?;
+                // First, so that a change cut off here has taken them.
+                registry::drop_personal_grants(store.as_ref(), &senator).await?;
             }
             registry::put_team_members(store.as_ref(), &owner, &list).await?;
             Ok(list)

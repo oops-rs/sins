@@ -6,7 +6,6 @@
 
 use crate::engine::actors::presence::Listing;
 use crate::engine::chairs::ChairView;
-use crate::engine::delegation::Index;
 use crate::engine::handoffs::Handoffs;
 use crate::engine::hub::relay::Relays;
 use crate::roster::People;
@@ -18,7 +17,6 @@ use crate::{
 pub(crate) struct CommitteeViews {
     pub seats: CommitteeSeats,
     pub chair: ChairView,
-    pub delegations: Index,
     pub handoffs: Handoffs,
     pub relays: Relays,
     /// Whether the committee is archived ([`crate::CommitteeArchive`]).
@@ -38,7 +36,6 @@ impl CommitteeViews {
         Self {
             seats: CommitteeSeats::default(),
             chair: ChairView::new(people),
-            delegations: Index::default(),
             handoffs: Handoffs::default(),
             relays: Relays::default(),
             archive: ArchiveFold::default(),
@@ -54,7 +51,6 @@ impl CommitteeViews {
         let seat =
             CommitteeSeatChange::of(event).filter(|change| self.seats.apply(change, event.seq));
         self.chair.observe(event);
-        self.delegations.observe(event);
         self.handoffs.observe(event, &self.chair);
         self.relays.observe(event);
         self.archive.observe(event);

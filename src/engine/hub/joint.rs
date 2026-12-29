@@ -138,7 +138,7 @@ impl ServerHub {
     /// let them store no more until the guard is gone: they rely on a
     /// mandate only while they hold the other side of this lock.
     pub(crate) async fn mandate_users(&self) -> MandateUsers {
-        self.seats.personal_gate.clone().write_owned().await
+        self.seats.authority_gate.clone().write_owned().await
     }
 
     /// Store what a call decided under `gate` and `users`. A mandate that will

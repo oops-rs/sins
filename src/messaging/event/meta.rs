@@ -174,12 +174,6 @@ pub const JOINT: &str = "joint";
 pub const JOINT_RECIPIENT: &str = "joint_recipient";
 pub const JOINT_AUTHORIZER: &str = "joint_authorizer";
 pub const EXECUTION_AUTH: &str = "execution_auth";
-pub const DELEGATION: &str = "delegation";
-/// Parent seq for a request beyond the limit. Forces the human review path.
-pub const DELEGATION_PENDING: &str = "delegation_pending";
-pub const DELEGATION_BUDGET: &str = "delegation_budget";
-pub const DELEGATION_USAGE: &str = "delegation_usage";
-pub const DELEGATION_REVOKED: &str = "delegation_revoked";
 /// On a person's root `note`: a [`SeatGrant`](crate::seat_grant::SeatGrant),
 /// the seat owner's collaborator grant allowing `grantee` (and optionally
 /// their agents) to send `Kind::Request` directly to one primary agent seat.

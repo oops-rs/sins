@@ -461,7 +461,6 @@ mod tests {
         let roster = RosterConfig {
             speaker: None,
             secretaries: Default::default(),
-            execution_proxies: Default::default(),
             principals: ["alice", "bob"]
                 .into_iter()
                 .map(|h| Principal::new(name(h)))

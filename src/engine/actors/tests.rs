@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ractor::{Actor, ActorRef, RpcReplyPort};
-use serde_json::json;
 use tokio::sync::{broadcast, mpsc};
 
 use super::committee::{CommitteeActor, CommitteeArgs, CommitteeMsg};
@@ -16,14 +15,12 @@ use crate::engine::{auth::GRANT_LAPSED, hub::AppendReceipt, seats::Seats};
 use crate::storage::{LogStore, MemoryStore};
 use crate::{
     Address, CommitteeArchive, CommitteeId, CommitteeVisibility, Event, EventId, Kind, Locale,
-    Name, NewEvent, Principal, Roster, SeatedAgent, SenatorName, Seq, meta,
+    Name, NewEvent, Principal, Roster, SeatedAgent, SenatorName, Seq,
 };
 
 struct Writer {
     actor: ActorRef<CommitteeMsg>,
-    store: Arc<MemoryStore>,
     presence: Arc<Presence>,
-    seats: Arc<Seats>,
 }
 
 fn ios() -> CommitteeId {
@@ -34,43 +31,30 @@ fn seat(name: &str) -> SenatorName {
     name.parse().unwrap()
 }
 
-/// Bob, if he is here, runs `lead` and `asker`.
-fn roster(bob: bool) -> Roster {
-    let name = |name| Name::new(name).unwrap();
-    let mut people = vec![Principal::new(name("carol"))];
-    let mut agents = vec![];
-    if bob {
-        people.push(Principal::new(name("bob")));
-        agents = ["lead", "asker"]
-            .map(|agent| SeatedAgent::new(seat(agent), name("bob")))
-            .into();
-    }
-    Roster::new(people, agents).unwrap()
+/// Bob runs `lead`.
+fn roster() -> Roster {
+    let [bob, carol] = ["bob", "carol"].map(|name| Name::new(name).unwrap());
+    let lead = SeatedAgent::new(seat("lead"), bob.clone());
+    Roster::new([carol, bob].map(Principal::new).into(), vec![lead]).unwrap()
 }
 
 impl Writer {
     async fn over(store: Arc<MemoryStore>, lease: Duration) -> Self {
         let presence = Arc::new(Presence::new(Duration::from_millis(1)));
-        let seats = Arc::new(Seats::new(roster(true)));
         let args = CommitteeArgs {
             maintenance: Default::default(),
             committee: ios(),
-            store: store.clone(),
+            store,
             events: broadcast::channel(16).0,
             presence: presence.clone(),
             leases: LeaseTiming {
                 disconnected: Duration::from_millis(1),
                 lease,
             },
-            seats: seats.clone(),
+            seats: Arc::new(Seats::new(roster())),
         };
         let (actor, _) = Actor::spawn(None, CommitteeActor, args).await.unwrap();
-        Self {
-            actor,
-            store,
-            presence,
-            seats,
-        }
+        Self { actor, presence }
     }
 
     async fn ask<T: Send + 'static>(
@@ -171,39 +155,6 @@ async fn a_closed_stream_is_forgotten_when_the_next_one_opens() {
     let _third = watch(3).await;
     assert!(closed.upgrade().is_none());
     assert!(open.upgrade().is_some());
-}
-
-/// The writer was busy while the people changed and changed back.
-#[tokio::test]
-async fn a_change_of_the_people_counts_although_it_was_undone_meanwhile() {
-    let store = Arc::new(MemoryStore::new());
-    let mode = json!({"kind": "personal_secretary", "secretary": "asker",
-        "grant_id": EventId::new(), "slot": 0});
-    let budget = json!({"expires_at": "2100-01-01T00:00:00Z", "limit": 2});
-    let from = Address::senator(&seat("asker"));
-    let granted = NewEvent::new(ios(), Kind::Request, from, "review")
-        .to(Address::senator(&seat("lead")))
-        .with_meta(meta::DELEGATION_BUDGET, budget)
-        .with_meta(
-            meta::EXECUTION_AUTH,
-            json!({"authorized_by": "bob", "mode": mode}),
-        );
-    let granted = store.append(granted).await.unwrap().event;
-    let writer = Writer::over(store, HOUR).await;
-    let ends = async || {
-        let later = writer.store.read(&ios(), granted.seq, 10).await.unwrap();
-        let ends = later
-            .iter()
-            .filter(|e| e.meta.get(meta::DELEGATION_REVOKED) == Some(&json!(granted.id)));
-        ends.count()
-    };
-    for (bob, expected) in [(true, 0), (false, 1), (false, 1)] {
-        writer
-            .seats
-            .owed(&ios(), |owed| owed.check(roster(bob).into()));
-        writer.ask(CommitteeMsg::RecheckOwners).await.unwrap();
-        assert_eq!(ends().await, expected);
-    }
 }
 
 /// It may read the committee when its request is let in and no longer when the

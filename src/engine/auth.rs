@@ -19,8 +19,7 @@
 //! in constant time without an early exit, so neither the match position nor
 //! the token length leaks through timing.
 
-use crate::Name;
-use crate::engine::authority::Grant;
+use crate::{Name, SenatorName};
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, OnceLock};
@@ -126,19 +125,20 @@ pub(crate) struct Proof {
     person: Name,
     kind: Option<crate::roster::PrincipalKind>,
     committees: Option<std::collections::BTreeSet<crate::CommitteeId>>,
-    /// Grants beyond the principal that this request was admitted on.
-    relied: std::sync::Mutex<Vec<Grant>>,
+    /// For whom it was admitted at the Speaker's desk.
+    offices: std::sync::Mutex<Vec<SenatorName>>,
 }
 
-/// Record that the current request relies on `grant` (no bearer: nothing).
-pub(crate) fn rely(grant: Grant) {
+/// Record that the current request acts for the Speaker's office as `acted_by`
+/// (no bearer: nothing).
+pub(crate) fn rely(acted_by: &SenatorName) {
     if let Some(proof) = Proof::current() {
-        let mut relied = proof
-            .relied
+        let mut offices = proof
+            .offices
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !relied.contains(&grant) {
-            relied.push(grant);
+        if !offices.contains(acted_by) {
+            offices.push(acted_by.clone());
         }
     }
 }
@@ -179,7 +179,7 @@ impl Proof {
                         person: person.clone(),
                         kind: principal.map(|p| p.kind),
                         committees: principal.and_then(|p| p.committees.clone()),
-                        relied: std::sync::Mutex::default(),
+                        offices: std::sync::Mutex::default(),
                     })
                 });
                 (Arc::ptr_eq(&proof.verifier, verifier)
@@ -195,12 +195,11 @@ impl Proof {
         REQUEST.try_with(|slot| slot.get().cloned()).ok().flatten()
     }
 
-    /// The grants the HTTP layer checked against the roster before the
-    /// bearer was looked up again. Office, delegation and secretary
-    /// authority can be withdrawn or expire while
-    /// the verifier runs, so the writer asks again with the roster of now.
+    /// What the HTTP layer checked against the roster before the bearer was
+    /// looked up again. An office can be withdrawn while the verifier runs, so
+    /// the writer asks again with the roster of now.
     pub(crate) fn grants_current(&self, roster: &crate::Roster, event: &crate::NewEvent) -> bool {
-        use crate::{Address, ExecutionAuthMode, ExecutionAuthPayload, SenatorName, meta};
+        use crate::{Address, ExecutionAuthMode, ExecutionAuthPayload, meta};
         if event.from == Address::Speaker
             && let Some(acted_by) = event
                 .meta
@@ -211,37 +210,20 @@ impl Proof {
         {
             return false;
         }
-        // The writer decides whether to spend a slot or hold for human
-        // approval. Recheck that choice after the async verifier.
-        if event.meta.contains_key(meta::DELEGATION_PENDING) {
-            return event
-                .to
-                .first()
-                .and_then(Address::as_senator)
-                .and_then(|seat| roster.owner_of(seat))
-                == Some(&self.person);
-        }
-        if let Some(auth) = ExecutionAuthPayload::of_new(event) {
-            match &auth.mode {
-                ExecutionAuthMode::Delegated { worker, .. } => {
-                    return roster.owner_of(worker) == Some(&self.person)
-                        && !crate::engine::authority::privileged(roster, &self.person, worker);
-                }
-                ExecutionAuthMode::Appointed { chair, .. } => {
-                    return roster.owner_of(chair) == Some(&self.person);
-                }
-                _ => {}
+        match ExecutionAuthPayload::of_new(event).map(|auth| auth.mode) {
+            Some(ExecutionAuthMode::Appointed { chair, .. }) => {
+                roster.owner_of(&chair) == Some(&self.person)
             }
+            _ => true,
         }
-        true
     }
 
     pub(crate) async fn valid(&self, roster: impl FnOnce() -> Arc<crate::Roster>) -> bool {
         self.check(roster).await.is_ok()
     }
 
-    /// The bearer still names the admitted principal, unchanged, and every
-    /// grant the request relied on still holds. Errs with [`REVOKED`] or
+    /// The bearer still names the admitted principal, unchanged, and that
+    /// principal may still act for everyone it did. Errs with [`REVOKED`] or
     /// [`GRANT_LAPSED`].
     pub(crate) async fn check(
         &self,
@@ -263,14 +245,13 @@ impl Proof {
         {
             return Err(REVOKED);
         }
-        let relied = self
-            .relied
+        let offices = self
+            .offices
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if relied
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if offices
             .iter()
-            .all(|grant| grant.holds(&roster, &self.person))
+            .all(|acted_by| roster.may_act_for_office(&self.person, acted_by))
         {
             Ok(())
         } else {

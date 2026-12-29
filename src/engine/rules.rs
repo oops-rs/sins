@@ -28,17 +28,23 @@ pub(crate) fn check_bridge_origin(event: &NewEvent, local: bool) -> Result<(), S
     Ok(())
 }
 
-/// Keys that versions before 0.10 used and this one does not: batch plans, and
-/// the origin of a configured trigger's message.
+/// Keys that versions before 0.10 used and this one does not: batch plans, the
+/// child requests a person's approval allowed, and the origin of a configured
+/// trigger's message.
 ///
 /// They mean nothing here. An older version that opens the log after this one
 /// would still take them for what they were, a grant among them. So nobody
 /// writes them any more, the server included.
-const RETIRED_KEYS: [&str; 5] = [
+const RETIRED_KEYS: [&str; 10] = [
     "batch_dispatch",
     "batch_plan",
     "batch_plan_revoke",
     "batch_receipt",
+    "delegation",
+    "delegation_budget",
+    "delegation_pending",
+    "delegation_revoked",
+    "delegation_usage",
     "trigger",
 ];
 
@@ -86,12 +92,7 @@ const STATE_KINDS: [Kind; 6] = [
 /// the Speaker writes (triage, level, work runs, provisional answers,
 /// takeover), and an external bot seat change. [`meta::BOT_CALL_ID`] is
 /// not one: it only correlates a solicited bot reply with its call.
-pub(crate) const STATE_KEYS: [&str; 32] = [
-    meta::DELEGATION,
-    meta::DELEGATION_PENDING,
-    meta::DELEGATION_BUDGET,
-    meta::DELEGATION_USAGE,
-    meta::DELEGATION_REVOKED,
+pub(crate) const STATE_KEYS: [&str; 27] = [
     meta::DIGEST,
     meta::MEMORY,
     meta::BINDING,

@@ -339,11 +339,6 @@ fn reject_service_receipts(event: &NewEvent) -> Result<(), ApiFailure> {
 /// everyone.
 fn reject_issued_keys(event: &NewEvent) -> Result<(), ApiFailure> {
     if [
-        meta::DELEGATION,
-        meta::DELEGATION_PENDING,
-        meta::DELEGATION_BUDGET,
-        meta::DELEGATION_USAGE,
-        meta::DELEGATION_REVOKED,
         meta::EXECUTION_REFUSED,
         meta::THREAD_FORWARD,
         meta::THREAD_ASSIGNEE,
@@ -1500,8 +1495,8 @@ async fn written_by_chair(state: &Context, event: &NewEvent) -> Result<bool, Api
     is_current_chair(state, &event.committee, &event.from).await
 }
 
-/// A request to oneself is only a chair's delegation mandate: one new
-/// request, to the chair alone, while it still chairs the committee. `to` are
+/// A request to oneself is only how a chair asks its person to approve a task:
+/// one new request, to the chair alone, while it chairs the committee. `to` are
 /// the recipients of `event`, as written or as they would be stored.
 pub(super) async fn check_self_request(
     state: &Context,
@@ -1517,7 +1512,7 @@ pub(super) async fn check_self_request(
         || !is_current_chair(state, &event.committee, &event.from).await?
     {
         return Err(ApiFailure::forbidden(
-            "only the current chair may send a request to itself, as one new request for its delegation mandate",
+            "only the current chair may send a request to itself, as one new request for its person to approve",
         ));
     }
     Ok(())

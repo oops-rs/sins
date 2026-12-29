@@ -9,7 +9,7 @@ use sins::{
     api::{ProposalAction, ResolveProposalRequest},
     engine::{host::ops::Frame, procedure::Subscribe},
     procedure::ResolveProposal,
-    secretary_work::{SecretaryWorkOp, SecretaryWorkRequest},
+    secretary_work::{SecretaryWorkOp, SecretaryWorkRequest, SetSecretarySession},
 };
 
 use super::*;
@@ -63,6 +63,14 @@ async fn up_to(frames: &mut Frames, last: Seq) -> Result<Vec<Event>> {
         }
     }
     Ok(events)
+}
+
+/// `call`, started and waiting for what the store holds up.
+async fn behind<F: Future>(call: F) -> Pin<Box<F>> {
+    let mut call = Box::pin(call);
+    let early = tokio::time::timeout(Duration::from_millis(50), &mut call).await;
+    assert!(early.is_err(), "it did not wait");
+    call
 }
 
 /// Each connection brought exactly what the log holds after `before`.
@@ -139,6 +147,36 @@ async fn work_closed_with_a_lost_reply_gives_no_permit() -> Result {
         assert!(s.permit(&root).await?.is_none());
         assert_eq!(s.events("ios").await?.len(), before + 2);
         missed_nothing(&s, "ios", before, &mut streams).await?;
+        s.stop().await?;
+    }
+    Ok(())
+}
+
+/// Another chair is stored and the reply to it is lost, while somebody already
+/// waits to hear whether the work of the former one may start.
+#[tokio::test]
+async fn a_chair_replaced_with_a_lost_reply_starts_no_more_work() -> Result {
+    let dir = tempfile::tempdir()?;
+    for inner in stores(&dir).await? {
+        let inner = Faulty::over(inner);
+        let store = Faulty::over(inner.clone());
+        let s = Senate::staffed(store.clone()).await?;
+        let work = s.send(request("ios", "ios-lead", "worker")).await?;
+        assert!(s.permit(&work).await?.is_some());
+        let chair =
+            |w: &Write<'_>| matches!(w, Write::Append(e) if e.meta.contains_key(meta::CHAIR));
+        store.next(1, Act::LoseReply, chair);
+        inner.next(1, Act::Hold, chair);
+        let (replaced, permit) = tokio::join!(s.appoint("ios", "next"), async {
+            inner.held.notified().await;
+            let permit = behind(s.permit(&work)).await;
+            inner.go_on.notify_one();
+            permit.await
+        });
+        assert!(replaced.is_err() && store.spent());
+        assert!(permit?.is_none());
+        assert!(s.permit(&work).await?.is_none());
+        assert_eq!(s.info("ios").await?.chair, Some(seat("next")));
         s.stop().await?;
     }
     Ok(())
@@ -280,6 +318,52 @@ async fn a_switch_given_up_midway_does_not_undo_a_later_one() -> Result {
     Ok(())
 }
 
+/// Once the switch is off, nothing is assigned under it: an assignment that is
+/// being stored comes first. Once it is on, that is stored before any is made.
+#[tokio::test]
+async fn the_switch_and_an_assignment_wait_for_each_other() -> Result {
+    let dir = tempfile::tempdir()?;
+    for inner in stores(&dir).await? {
+        let store = Faulty::over(inner);
+        let s = Senate::staffed(store.clone()).await?;
+        let assign = || s.send(request("ios", "ios-lead", "worker"));
+        let stamped = |event: &Event| event.meta.contains_key(meta::EXECUTION_AUTH);
+
+        store.next(
+            1,
+            Act::Hold,
+            |w| matches!(w, Write::Append(e) if e.kind == Kind::Request),
+        );
+        let (work, off) = tokio::join!(assign(), async {
+            store.held.notified().await;
+            let off = behind(s.1.set_appointed_authority(false)).await;
+            store.go_on.notify_one();
+            off.await
+        });
+        let (work, ()) = (work?, off?);
+        assert!(stamped(&work));
+        assert!(s.permit(&work).await?.is_none());
+        assert!(!stamped(&assign().await?));
+
+        store.next(
+            1,
+            Act::Late,
+            |w| matches!(w, Write::Put(key, _) if key.starts_with("appointed-authority")),
+        );
+        let (on, later) = tokio::join!(s.1.set_appointed_authority(true), async {
+            store.held.notified().await;
+            let later = behind(assign()).await;
+            store.late.release.notify_one();
+            later.await
+        });
+        on?;
+        assert!(stamped(&later?));
+        assert!(s.permit(&work).await?.is_some());
+        s.stop().await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_alias_given_up_midway_does_not_undo_a_later_one() -> Result {
     let dir = tempfile::tempdir()?;
@@ -314,42 +398,86 @@ async fn an_alias_given_up_midway_does_not_undo_a_later_one() -> Result {
     Ok(())
 }
 
-/// Who may speak and act for a person, both withdrawn.
+/// Who may speak for a person, withdrawn. What an earlier version let one of
+/// them approve goes with it, or that version would find it again.
 #[tokio::test]
-async fn a_proxy_given_up_midway_does_not_come_back() -> Result {
+async fn a_desk_given_up_midway_does_not_come_back() -> Result {
     let dir = tempfile::tempdir()?;
     for inner in stores(&dir).await? {
-        for key in ["secretaries:", "execution-proxies:"] {
-            // As an earlier version stored them. No call issues a proxy.
-            let (clerk, proxy) = (["next"], [serde_json::json!({"secretary": "next"})]);
-            for (key, held) in [
-                ("secretaries:alice", serde_json::json!(clerk)),
-                ("execution-proxies:alice", serde_json::json!(proxy)),
-            ] {
-                inner.put_registry(key, Some(held)).await?;
-            }
-            let store = Faulty::over(inner.clone());
-            let s = Senate::ready(store.clone()).await?;
-            let set = async |body: serde_json::Value| {
-                let body = Ok(serde_json::from_value(body).unwrap());
-                let ctx = s.0.requests.clone();
-                let who = Ok("alice".to_owned());
-                roles::put_secretaries(false, ctx, s.remote("alice"), who, body).await
-            };
-            let same = serde_json::json!({"secretaries": clerk, "execution_proxies": proxy});
-            let none = serde_json::json!({"secretaries": [], "execution_proxies": []});
-            let left = overtaken(&store, key, set(same), set(none)).await?;
-            assert!(left.is_empty(), "{left:?}");
-            s.stop().await?;
-
-            let s = Senate::open(inner.clone(), "alice").await?;
-            let left = roles::secretaries(s.0.requests.clone(), s.remote("alice")).await?;
-            assert!(left.is_empty(), "after a restart: {left:?}");
-            s.stop().await?;
-            for (key, stored) in inner.registry(key).await? {
-                assert_eq!(stored, serde_json::json!([]), "{key}");
-            }
+        let proxy = serde_json::json!([{"secretary": "next"}]);
+        for (key, held) in [
+            ("secretaries:alice", serde_json::json!(["next"])),
+            ("execution-proxies:alice", proxy.clone()),
+        ] {
+            inner.put_registry(key, Some(held)).await?;
         }
+        let store = Faulty::over(inner.clone());
+        let s = Senate::ready(store.clone()).await?;
+        let set = async |secretaries: &[&str]| {
+            let body = serde_json::json!({"secretaries": secretaries, "execution_proxies": proxy});
+            let body = Ok(serde_json::from_value(body).unwrap());
+            let ctx = s.0.requests.clone();
+            let who = Ok("alice".to_owned());
+            roles::put_secretaries(false, ctx, s.remote("alice"), who, body).await
+        };
+        let left = overtaken(&store, "secretaries:", set(&["next"]), set(&[])).await?;
+        assert!(left.is_empty(), "{left:?}");
+        assert_eq!(inner.registry_value("execution-proxies:alice").await?, None);
+        s.stop().await?;
+
+        let s = Senate::open(inner.clone(), "alice").await?;
+        let left = roles::secretaries(s.0.requests.clone(), s.remote("alice")).await?;
+        assert!(left.is_empty(), "after a restart: {left:?}");
+        s.stop().await?;
+    }
+    Ok(())
+}
+
+/// A change that fails halfway has already taken what an earlier version would
+/// find again: what it let the desk approve, and what it granted a session.
+#[tokio::test]
+async fn what_an_earlier_version_granted_goes_first() -> Result {
+    let dir = tempfile::tempdir()?;
+    for inner in stores(&dir).await? {
+        let store = Faulty::over(inner.clone());
+        let s = Senate::ready(store.clone()).await?;
+        let session = Address::senator(&seat("claude-1"));
+        s.send(NewEvent::new(at("ios"), Kind::Note, session, "ready"))
+            .await?;
+        let who = || Ok("alice".to_owned());
+        let desk = async || {
+            let body = Ok(serde_json::from_value(serde_json::json!({"secretaries": []})).unwrap());
+            let ctx = s.0.requests.clone();
+            (roles::put_secretaries(false, ctx, s.remote("alice"), who(), body).await).map(drop)
+        };
+        let member = async |appointed: bool| {
+            let senator = seat("claude-1");
+            let body = Ok(SetSecretarySession { senator, appointed });
+            let ctx = s.0.requests.clone();
+            let set = secretary_work::put_session(ctx, s.remote("alice"), who(), body);
+            Box::pin(set).await.map(drop)
+        };
+        member(true).await?;
+        for key in ["execution-proxies:alice", "personal-grants:claude-1"] {
+            let held = Some(serde_json::json!([]));
+            inner.put_registry(key, held).await?;
+        }
+
+        store.next(
+            2,
+            Act::Fail,
+            |w| matches!(w, Write::Put(key, _) if key.starts_with("secretar")),
+        );
+        assert!(desk().await.is_err() && member(false).await.is_err());
+        assert!(store.spent());
+        for key in ["execution-proxies:alice", "personal-grants:claude-1"] {
+            assert_eq!(inner.registry_value(key).await?, None, "{key}");
+        }
+        let team = inner.registry_value("secretary-team:alice").await?;
+        assert_eq!(team, Some(serde_json::json!(["claude-1"])));
+        desk().await?;
+        member(false).await?;
+        s.stop().await?;
     }
     Ok(())
 }

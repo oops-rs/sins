@@ -573,8 +573,6 @@ pub struct CommitteeSeatPolicyInfo {
 /// secretaries in order.
 pub type Secretaries = std::collections::BTreeMap<SenatorName, Vec<SenatorName>>;
 
-pub use crate::roster::ExecutionProxyGrant;
-
 /// `PUT /v1/secretaries/{senator}`: `senator`'s secretaries, in order
 /// (empty removes them). `POST` at the same path appends new secretaries
 /// in order. Allowed for the senator itself, the principal
@@ -582,10 +580,6 @@ pub use crate::roster::ExecutionProxyGrant;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetSecretaries {
     pub secretaries: Vec<SenatorName>,
-    /// Optional execution proxy grants (subset of `secretaries`); `None` keeps
-    /// existing grants for retained secretaries.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub execution_proxies: Option<Vec<ExecutionProxyGrant>>,
     /// Writing for the Speaker's office: who acts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acted_by: Option<SenatorName>,
@@ -1105,11 +1099,6 @@ pub enum ThreadOperation {
         #[serde(default)]
         refuse: bool,
     },
-    RevokeDelegation,
-    Delegate {
-        worker: crate::SenatorName,
-        body: String,
-    },
     Assign {
         to: Locator,
     },
@@ -1137,7 +1126,6 @@ impl ThreadOperation {
                 authorize: true,
                 ..
             } | Self::Authorize { .. }
-                | Self::RevokeDelegation
         )
     }
 

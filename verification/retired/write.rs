@@ -1,10 +1,11 @@
-//! Writes a log with what SINS 0.10 removed, using the last release that had
-//! it: batch plans, seat grants and a configured trigger. Prints the task board
-//! of that release and some of the commands it stored, as JSON.
+//! The logs of `tests/retired.rs`, as the last release before SINS 0.10 writes
+//! and shows them.
 //!
-//! usage: write <new log.db>
-use std::sync::Arc;
-
+//! usage: write log <new log.db>
+//!            Write a log with batch plans, seat grants and a message of a
+//!            configured trigger. Print the task board and the commands.
+//!        write board <log.db of 0.5.0> <its notes>
+//!            Print the notes with the task board added.
 use chrono::{Duration, Utc};
 use serde_json::{Value, json};
 use sins::{
@@ -17,15 +18,23 @@ use sins::{
         host::{self, procedure::invoke},
         procedure::{AppendEvent, Procedure, ReadThreads, SendHeartbeat, TaskCommand},
     },
-    meta,
-    storage::{self, LogStore},
+    meta, storage,
 };
 
 type Host = host::Hosted<(), ()>;
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 const SHA: &str = "0a6e8a10c0ffee0a6e8a10c0ffee0a6e8a10c0ff";
 const PEOPLE: [&str; 2] = ["alice", "bob"];
-const AGENTS: [(&str, &str); 3] = [("lead", "alice"), ("runner", "alice"), ("scout", "bob")];
+/// The agents of each log, and who owns them.
+type Agents = &'static [(&'static str, &'static str)];
+const AGENTS: Agents = &[("lead", "alice"), ("runner", "alice"), ("scout", "bob")];
+const OLDER: Agents = &[
+    ("lead", "alice"),
+    ("worker", "alice"),
+    ("asker", "alice"),
+    ("desk", "alice"),
+    ("codex-assistant", "alice"),
+];
 
 fn name(s: &str) -> Name {
     Name::new(s).unwrap()
@@ -48,17 +57,18 @@ fn request(from: &str, to: &str, body: &str) -> NewEvent {
 
 struct Lab {
     host: Host,
+    agents: Agents,
     /// Commands as they were sent, with the sequence each is stored at.
     sent: Vec<Value>,
 }
 
 impl Lab {
-    async fn open(store: Arc<dyn LogStore>) -> Result<Self> {
+    async fn open(path: &str, agents: Agents) -> Result<Self> {
+        let store = storage::connect(&format!("sqlite:{path}")).await?;
+        let seated = |(agent, owner): &(&str, &str)| SeatedAgent::new(seat(agent), name(owner));
         let roster = RosterConfig {
             principals: PEOPLE.map(|p| Principal::new(name(p))).into(),
-            agents: AGENTS
-                .map(|(agent, owner)| SeatedAgent::new(seat(agent), name(owner)))
-                .into(),
+            agents: agents.iter().map(seated).collect(),
             speaker: Some("senator::alice".parse()?),
             ..Default::default()
         };
@@ -78,12 +88,13 @@ impl Lab {
         .await?;
         Ok(Self {
             host,
+            agents,
             sent: Vec::new(),
         })
     }
 
     fn who(&self, agent: &str) -> host::ops::Person {
-        let owner = AGENTS.iter().find(|(a, _)| *a == agent);
+        let owner = self.agents.iter().find(|(a, _)| *a == agent);
         let id = match owner.map_or(agent, |(_, owner)| owner) {
             "alice" => self.host.local.as_ref().unwrap(),
             other => &self.host.managed[&name(other)],
@@ -191,9 +202,25 @@ fn seat_grant(target: &str) -> NewEvent {
 
 #[tokio::main]
 async fn main() -> Result {
-    let path = std::env::args().nth(1).expect("usage: write <new log.db>");
-    let store = storage::connect(&format!("sqlite:{path}")).await?;
-    let mut lab = Lab::open(store).await?;
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let notes = match args[..] {
+        ["log", path] => write(path).await?,
+        ["board", path, notes] => {
+            let mut notes: Value = serde_json::from_reader(std::fs::File::open(notes)?)?;
+            let lab = Lab::open(path, OLDER).await?;
+            notes["threads"] = json!(lab.board().await?);
+            lab.host.runtime.shutdown().await?;
+            notes
+        }
+        _ => return Err("usage: write log <new log.db> | board <log.db> <notes>".into()),
+    };
+    println!("{}", serde_json::to_string_pretty(&notes)?);
+    Ok(())
+}
+
+async fn write(path: &str) -> Result<Value> {
+    let mut lab = Lab::open(path, AGENTS).await?;
     for (agent, owner) in AGENTS {
         lab.send(event(Kind::Note, agent, "here")).await?;
         let beat = Heartbeat {
@@ -299,8 +326,8 @@ async fn main() -> Result {
         undecided.push(store.append(event).await?.event.seq);
     }
     store.close().await?;
-    let notes = json!({"version": sins::VERSION, "threads": board, "sent": sent,
-        "undecided": undecided});
-    println!("{}", serde_json::to_string_pretty(&notes)?);
-    Ok(())
+    Ok(
+        json!({"version": sins::VERSION, "threads": board, "sent": sent,
+        "undecided": undecided}),
+    )
 }

@@ -681,10 +681,6 @@ async fn load_registry(
     for worker in registry::granted_workers(store).await? {
         reserve_name(roster, &worker);
     }
-    // The checked writer always records the secretary list, even for an
-    // older client omitting execution_proxies. Never apply a standalone
-    // proxy record to a configured or otherwise unrelated desk.
-    let mut grants = registry::execution_proxies(store).await?;
     for (principal, mut secretaries) in registry::secretaries(store).await? {
         reserve_name(roster, &principal);
         for secretary in &secretaries {
@@ -696,13 +692,6 @@ async fn load_registry(
             .map_err(|e| crate::storage::LogError::Invalid(e.to_string()))?;
         if let Err(e) = roster.set_secretaries(principal.clone(), secretaries) {
             tracing::warn!(%principal, "kept secretaries are not registered again: {e}");
-            continue;
-        }
-        if let Some(proxies) = grants.remove(&principal)
-            && roster.is_human_person(&principal)
-            && let Err(e) = roster.set_execution_proxies(principal.clone(), proxies)
-        {
-            tracing::warn!(%principal, "kept execution proxies are not registered again: {e}");
         }
     }
     Ok(match registry::children(store).await {

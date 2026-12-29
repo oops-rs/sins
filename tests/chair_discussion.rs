@@ -135,7 +135,6 @@ impl World {
             secretaries: ["ios-lead", "web-lead", "bob"]
                 .map(|who| (seat(who), vec![seat("next")]))
                 .into(),
-            ..Default::default()
         };
         let mut config = ServerConfig::new(
             roster,

@@ -14,8 +14,7 @@ See the [standalone service](../verification/standalone/src/main.rs) for a bound
 
 ## Budget boundaries
 
-A person's approval carries no child budget. One that an earlier version
-stamped keeps its count and deadline.
+A person's approval covers one request and carries no budget for others.
 An explicit service run ceiling applies independently to each execution
 policy or scheduled window at startup. It is 8 unless `service_run_limit` is
 set. A former `[delegation]` section with a lower `max_children` still lowers
@@ -48,6 +47,11 @@ get it. While the log cannot be read, requests to that committee's writer fail
 with 503. Its streams stay open. While the log can be read and takes no writes,
 the writer goes on answering reads.
 
+SQLite runs in WAL mode with `synchronous=NORMAL`. After a power loss the latest
+commits can be missing although their callers got an answer, the end of an
+appointment or of a mandate among them. A host that must not lose one keeps its
+own note of it and repeats the call after an unclean restart.
+
 `WhoAmI` and `ReadDirectory` decide which committees to list without waiting for
 their writers. Each writer keeps a record of who may read its committee and
 whether it is archived. It updates the record before it answers a change, so a
@@ -73,14 +77,6 @@ of a committee whose writer has not answered by then is made without it:
 Nothing in the reply marks such an entry. If more than 256 writers do not
 answer, the committees after them are also shown this way, although their own
 writers would answer: nobody has asked those when the 30 seconds end.
-
-When the people of a Senate change, each committee records which older
-delegations that ended. A delegation whose end could not be stored grants
-nothing, also if the people change back. Its writer tries again until the log
-has it. A change that came while the log could not be read is applied before the
-writer answers anything, also if a new writer had to be started. Only the record
-in the log outlasts a restart of the Senate, so a host repeats
-`Admin::set_principals` until it succeeds.
 
 A committee is not archived while an agent has an open stream on it or sent a
 heartbeat within its lease. An agent that is slow keeps this protection. One
@@ -233,13 +229,15 @@ approval for each piece, but only under an appointment by the Speaker or by a
    seated on the committee. The writer checks the appointment in the committee's
    own log and stamps the request with `ExecutionAuthMode::Appointed`, naming
    the event that made the appointment. Clients cannot write this stamp.
-   Agents that act for the Speaker's office, hold a personal grant or are a
-   secretary of this committee, and other people's agents, get no stamp. Such a
-   request waits for approval as before.
+   Agents that act for the Speaker's office or are a secretary of this
+   committee, and other people's agents, get no stamp. Such a request waits for
+   approval as before.
 4. Before the work starts, the host asks for a permit with `ReadDelegation`
    and checks it with `allows`. The permit has no expiry. It is given only
    while the same appointment is in force, the switch is on, the worker is
-   still eligible and the task is open.
+   still eligible and the task is open. An appointment can end right after that.
+   A host that must not start work once it has ended one holds a lock of its own
+   while it reads the permit and records the start, and while it ends one.
 
 An appointment is one term. Appointing the sitting chair again keeps it.
 Replacing the chair or removing its seat ends it for good, and a chair that
@@ -481,23 +479,25 @@ retries are refused with 409, and it claims the task again as a new attempt.
 
 ## What appointments replace
 
-Appointments replaced the authorizations below. They are no longer issued or
-widened, whether appointed authority is on or off. Until a host turns it on, a
-person approves each request.
+Before 0.6 work could also start on one of these. From 0.10 on nothing does,
+whether appointed authority is on or off:
 
-| Older authorization | Now | Use instead |
-|---|---|---|
-| Personal grant and the requests under it | The calls are gone. A grant can be listed and revoked | `set_secretary_scope`, and an ordinary request the chair accepts |
-| Child budget on a person's approval | The approval counts, without a budget | `appoint_chair` |
-| Approval, refusal or forward by an execution proxy | Refused with 403 | The person, or a secretary's appointment |
-| Execution proxy rights (`SetSecretaries`) | Can be repeated, shortened or removed | A secretary's appointment |
-| Intelligent task grant (`SetIntelligentGrant`) | Can be repeated, narrowed or removed | A secretary's appointment, for four kinds of task |
+| Older authorization | Use instead |
+|---|---|
+| Personal grant: a session sent requests to one chair for its person | `set_secretary_scope`, and an ordinary request the chair accepts |
+| Budget for child requests, part of a person's approval | `appoint_chair` |
+| Execution proxy: a secretary approved for its person | The person, or a secretary's appointment |
 
-Work authorized before keeps its terms. A personal request or a budget lasts
-until it expires or is revoked, or until the Chair changes, and its chair can
-still delegate under it. A slot that no request used can no longer be used. Work
-a proxy approved is still authorized. Repeating an approval that is in the log
-returns the stored one to the person who gave it. Anyone else gets 409.
+What one of them authorized stays on record as authorized, and its thread keeps
+its state. `ReadDelegation` gives no permit for it, so work that had not started
+needs a new request. Repeating an approval that is in the log returns the stored
+one to the person who gave it. Anyone else gets 409. See
+[compatibility](compatibility.md#older-authorizations) for a log that goes back
+to an earlier version.
+
+An intelligent task grant (`SetIntelligentGrant`) still counts, but none is
+issued or widened. It can be repeated, narrowed or removed. For four kinds of
+task a secretary's appointment does instead.
 
 ## Personal secretaries
 
@@ -505,38 +505,6 @@ A team appointment gives a registered session access to the team's shared work.
 Intelligent tasks require a separate intelligent grant or an independent office
 role. Clearing a scoped override restores any independently held office rights.
 A team assignment or handoff transfers no execution authority.
-
-SINS 0.4 and 0.5 issued personal grants: a session could send a bounded number
-of requests to one Chair on its person's behalf. No new one is issued. For those
-a log still holds, `engine::host::ops::secretary_work` keeps `list_grants` and
-`revoke_grant`, which only the host's local person can call.
-
-- `list_grants` returns the person's own unexpired terms on current team
-  sessions, also when every slot is used or the grant's tenure has ended.
-- `revoke_grant` ends the grant and every permit under it. Dismissing the
-  session ends all its grants. Appointing it again restores none.
-- Read a fresh delegation permit immediately before work and check it with
-  `allows` against the stored event. A change of Chair ends the permits of the
-  old tenure, also when the same Chair returns.
-- While a session holds an unexpired personal grant it cannot be an ordinary
-  delegated worker.
-
-Hosts must handle these boundaries themselves:
-
-- After an uncertain dismissal or revocation, repeat the call. It is settled
-  once a repeat succeeds.
-- Revocation writes no committee event. A host that watches only the event
-  log does not see it, and a permit read earlier still passes `allows`.
-  Take a host lock around "read permit, record start" and hold it for
-  writing while revoking, so no task starts after a revocation returns.
-- The built-in SQLite store uses WAL with `synchronous=NORMAL`. Power loss
-  can drop the latest commits, including a revocation that returned
-  success. Keep revocation intents and revoke again after an unclean restart.
-
-The personal gate orders grant changes against committee admission. There is
-no periodic grant sweep. Expired terms are filtered at use and pruned on
-later writes. Permanent ID reservations prevent reuse. The host enforces
-access to actual tools, releases, deployments and other external effects.
 
 ## Keyed conferences
 

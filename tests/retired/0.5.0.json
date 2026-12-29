@@ -1,0 +1,380 @@
+{
+  "approval": 15,
+  "approved": 12,
+  "approved_child": 16,
+  "bound": {
+    "chair": "lead",
+    "committee": "ios",
+    "expires_at": "2100-01-01T00:00:00Z",
+    "id": "01MAEKWKH2GQGQZY8ZP3MVGXCG",
+    "max_children": 2,
+    "max_requests": 4,
+    "principal": "alice",
+    "secretary": "codex-assistant"
+  },
+  "child": 10,
+  "plain": {
+    "chair": "lead",
+    "committee": "ios",
+    "expires_at": "2100-01-01T00:00:00Z",
+    "id": "01MAEKWKH2X4RFG52FV2AEASV4",
+    "max_children": 2,
+    "max_requests": 4,
+    "principal": "alice",
+    "secretary": "codex-assistant"
+  },
+  "plain_root": 8,
+  "proxied": 18,
+  "proxy_approval": 21,
+  "revoked": {
+    "chair": "lead",
+    "committee": "ios",
+    "expires_at": "2100-01-01T00:00:00Z",
+    "id": "01MAEKWKH219MQMVWBBVHQ10AX",
+    "max_children": 2,
+    "max_requests": 4,
+    "principal": "alice",
+    "secretary": "codex-assistant"
+  },
+  "revoked_root": 9,
+  "root": 7,
+  "task_grant": {
+    "committees": [
+      "ios"
+    ],
+    "kinds": [
+      "route_selection",
+      "brief_top"
+    ]
+  },
+  "threads": [
+    {
+      "activity": {
+        "addressee": null,
+        "last_at": "2026-12-22T10:13:55.878690Z",
+        "last_author": "committee",
+        "message_count": 2,
+        "opener": null,
+        "other_committee": null
+      },
+      "agents": [
+        "lead"
+      ],
+      "answered": false,
+      "execution_auth": {
+        "authorized_by": "alice",
+        "mode": {
+          "grant_id": "01MAEKWKH2GQGQZY8ZP3MVGXCG",
+          "kind": "personal_secretary",
+          "secretary": "codex-assistant",
+          "slot": 0
+        }
+      },
+      "from": "senator::codex-assistant",
+      "kind": "request",
+      "root": 7,
+      "since": 7,
+      "since_ts": "2026-12-22T10:13:55.876182Z",
+      "state": "processing",
+      "title": "review",
+      "to": [
+        "senator::lead"
+      ],
+      "updated": 11
+    },
+    {
+      "activity": {
+        "addressee": null,
+        "last_at": "2026-12-22T10:13:55.876872Z",
+        "last_author": "senator::codex-assistant",
+        "message_count": 1,
+        "opener": null,
+        "other_committee": null
+      },
+      "agents": [
+        "lead"
+      ],
+      "answered": false,
+      "execution_auth": {
+        "authorized_by": "alice",
+        "mode": {
+          "grant_id": "01MAEKWKH2X4RFG52FV2AEASV4",
+          "kind": "personal_secretary",
+          "secretary": "codex-assistant",
+          "slot": 0
+        }
+      },
+      "from": "senator::codex-assistant",
+      "kind": "request",
+      "root": 8,
+      "since": 8,
+      "since_ts": "2026-12-22T10:13:55.876872Z",
+      "state": "processing",
+      "title": "review",
+      "to": [
+        "senator::lead"
+      ],
+      "updated": 8
+    },
+    {
+      "activity": {
+        "addressee": null,
+        "last_at": "2026-12-22T10:13:55.877473Z",
+        "last_author": "senator::codex-assistant",
+        "message_count": 1,
+        "opener": null,
+        "other_committee": null
+      },
+      "agents": [
+        "lead"
+      ],
+      "answered": false,
+      "execution_auth": {
+        "authorized_by": "alice",
+        "mode": {
+          "grant_id": "01MAEKWKH219MQMVWBBVHQ10AX",
+          "kind": "personal_secretary",
+          "secretary": "codex-assistant",
+          "slot": 0
+        }
+      },
+      "from": "senator::codex-assistant",
+      "kind": "request",
+      "root": 9,
+      "since": 9,
+      "since_ts": "2026-12-22T10:13:55.877473Z",
+      "state": "processing",
+      "title": "review",
+      "to": [
+        "senator::lead"
+      ],
+      "updated": 9
+    },
+    {
+      "activity": {
+        "addressee": null,
+        "last_at": "2026-12-22T10:13:55.878573Z",
+        "last_author": "senator::lead",
+        "message_count": 1,
+        "opener": null,
+        "other_committee": null
+      },
+      "agents": [
+        "worker"
+      ],
+      "answered": false,
+      "execution_auth": {
+        "authorized_by": "alice",
+        "mode": {
+          "command_id": "01MAEKWKH5WK8XGGEYF33J7513",
+          "grant_id": "01MAEKWKH2DKTCSAPRA6DSW1T7",
+          "kind": "delegated",
+          "parent": 7,
+          "slot": 0,
+          "worker": "worker"
+        }
+      },
+      "from": "senator::lead",
+      "kind": "request",
+      "root": 10,
+      "since": 10,
+      "since_ts": "2026-12-22T10:13:55.878573Z",
+      "state": "processing",
+      "title": "check",
+      "to": [
+        "senator::worker"
+      ],
+      "updated": 10
+    },
+    {
+      "activity": {
+        "addressee": null,
+        "last_at": "2026-12-22T10:13:55.881967Z",
+        "last_author": "committee",
+        "message_count": 4,
+        "opener": null,
+        "other_committee": null
+      },
+      "agents": [
+        "lead"
+      ],
+      "answered": false,
+      "directed": [
+        {
+          "from": "senator::alice",
+          "kind": "note",
+          "line": "Execution authorized for this request.",
+          "person": "lead",
+          "seq": 15,
+          "ts": "2026-12-22T10:13:55.881087Z"
+        }
+      ],
+      "escalated_to": "alice",
+      "execution_auth": {
+        "authorized_by": "alice",
+        "mode": {
+          "kind": "direct"
+        },
+        "target_event_id": "01MAEKWKH7FKWWWK31P2K08XT2"
+      },
+      "from": "senator::asker",
+      "kind": "request",
+      "reason": "A change request goes to the person first (rule request)",
+      "root": 12,
+      "since": 15,
+      "since_ts": "2026-12-22T10:13:55.881087Z",
+      "state": "processing",
+      "title": "build",
+      "to": [
+        "senator::lead"
+      ],
+      "triage": "needs_human",
+      "updated": 17
+    },
+    {
+      "activity": {
+        "addressee": null,
+        "last_at": "2026-12-22T10:13:55.881878Z",
+        "last_author": "senator::lead",
+        "message_count": 1,
+        "opener": null,
+        "other_committee": null
+      },
+      "agents": [
+        "worker"
+      ],
+      "answered": false,
+      "execution_auth": {
+        "authorized_by": "alice",
+        "mode": {
+          "command_id": "01MAEKWKH9TC83SJ84JY8QZ7NN",
+          "grant_id": "01MAEKWKH8NCKT429BH425FNPH",
+          "kind": "delegated",
+          "parent": 12,
+          "slot": 0,
+          "worker": "worker"
+        }
+      },
+      "from": "senator::lead",
+      "kind": "request",
+      "root": 16,
+      "since": 16,
+      "since_ts": "2026-12-22T10:13:55.881878Z",
+      "state": "processing",
+      "title": "check",
+      "to": [
+        "senator::worker"
+      ],
+      "updated": 16
+    },
+    {
+      "activity": {
+        "addressee": null,
+        "last_at": "2026-12-22T10:13:55.883257Z",
+        "last_author": "senator::desk",
+        "message_count": 3,
+        "opener": null,
+        "other_committee": null
+      },
+      "agents": [
+        "worker"
+      ],
+      "answered": false,
+      "directed": [
+        {
+          "escalated": true,
+          "from": "speaker",
+          "kind": "status",
+          "line": "A change request goes to the person first (rule request)",
+          "person": "alice",
+          "seq": 20,
+          "ts": "2026-12-22T10:13:55.882849Z"
+        },
+        {
+          "from": "senator::desk",
+          "kind": "note",
+          "line": "Execution authorized for this request.",
+          "person": "worker",
+          "seq": 21,
+          "ts": "2026-12-22T10:13:55.883257Z"
+        }
+      ],
+      "escalated_to": "alice",
+      "escalation": {
+        "by": "speaker",
+        "reason": "A change request goes to the person first (rule request)",
+        "seq": 20,
+        "to": "alice",
+        "ts": "2026-12-22T10:13:55.882849Z"
+      },
+      "execution_auth": {
+        "authorized_by": "alice",
+        "mode": {
+          "kind": "secretary_proxy",
+          "secretary": "desk"
+        },
+        "target_event_id": "01MAEKWKHA7NWNT9B454KC7RDF"
+      },
+      "from": "senator::asker",
+      "kind": "request",
+      "reason": "A change request goes to the person first (rule request)",
+      "root": 18,
+      "since": 20,
+      "since_ts": "2026-12-22T10:13:55.882849Z",
+      "state": "suspended",
+      "title": "test",
+      "to": [
+        "senator::worker"
+      ],
+      "triage": "needs_human",
+      "updated": 21
+    },
+    {
+      "activity": {
+        "addressee": null,
+        "last_at": "2026-12-22T10:13:55.883840Z",
+        "last_author": "speaker",
+        "message_count": 2,
+        "opener": null,
+        "other_committee": null
+      },
+      "agents": [
+        "worker"
+      ],
+      "answered": false,
+      "directed": [
+        {
+          "escalated": true,
+          "from": "speaker",
+          "kind": "status",
+          "line": "A change request goes to the person first (rule request)",
+          "person": "alice",
+          "seq": 24,
+          "ts": "2026-12-22T10:13:55.883840Z"
+        }
+      ],
+      "escalated_to": "alice",
+      "escalation": {
+        "by": "speaker",
+        "reason": "A change request goes to the person first (rule request)",
+        "seq": 24,
+        "to": "alice",
+        "ts": "2026-12-22T10:13:55.883840Z"
+      },
+      "from": "senator::asker",
+      "kind": "request",
+      "reason": "A change request goes to the person first (rule request)",
+      "root": 22,
+      "since": 24,
+      "since_ts": "2026-12-22T10:13:55.883840Z",
+      "state": "suspended",
+      "title": "ship",
+      "to": [
+        "senator::worker"
+      ],
+      "triage": "needs_human",
+      "updated": 24
+    }
+  ],
+  "waiting": 22
+}

@@ -12,8 +12,7 @@ python3 verification/appointment/run.py /path/to/new-directory
 
 This checkout writes one log, and each release from 0.6.0 on writes its own.
 Each release opens copies of the first, and of its own if it wrote one: to read
-it, to use it (retry the request, send more work, delegate from it) and to name
-another chair. This checkout then opens each copy again and accepts the other requests.
+it, to use it (retry the request, send more work) and to name another chair. This checkout then opens each copy again and accepts the other requests.
 
 - Every release keeps the events as written. 0.5.0 and earlier give no
   permit for the work or the accepted request.

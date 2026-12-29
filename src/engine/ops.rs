@@ -341,13 +341,9 @@ impl Context {
             }
             match &auth.mode {
                 crate::ExecutionAuthMode::PersonalSecretary { .. }
+                | crate::ExecutionAuthMode::Delegated { .. }
                 | crate::ExecutionAuthMode::SecretaryProxy { .. } => {
                     return Err(ApiFailure::forbidden(crate::engine::authority::RETIRED));
-                }
-                crate::ExecutionAuthMode::Delegated { .. } => {
-                    return Err(ApiFailure::forbidden(
-                        "delegated execution authorizations are issued by the server",
-                    ));
                 }
                 crate::ExecutionAuthMode::Appointed { .. }
                 | crate::ExecutionAuthMode::Unknown(_) => {
