@@ -14,7 +14,7 @@ use serde_json::json;
 use sins::{
     Address, Admin, Administration, CommitteeId, Event, EventId, Kind, Name, NewEvent, Principal,
     RosterConfig, SeatedAgent, SenatorName, Seq, StatusPayload, StatusState,
-    api::{AppointChair, Heartbeat, SetSecretaryScope, StreamQuery, ThreadsQuery},
+    api::{AppointChair, Heartbeat, PendingQuery, SetSecretaryScope, StreamQuery, ThreadsQuery},
     engine::{
         Frame, Server, ServerConfig, TokenConfig, assembly,
         host::{
@@ -27,8 +27,8 @@ use sins::{
             procedure::invoke,
         },
         procedure::{
-            AppendEvent, DocketRole, GetChair, Procedure, ReadDelegation, ReadDocket, ReadThreads,
-            SendHeartbeat, Subscribe,
+            AppendEvent, DocketRole, GetChair, Procedure, ReadDelegation, ReadDocket, ReadPending,
+            ReadThreads, SendHeartbeat, Subscribe,
         },
     },
     meta,
@@ -54,6 +54,7 @@ struct Options {
     streams: Vec<usize>,
     callers: Vec<usize>,
     roster: Vec<usize>,
+    chain: bool,
     store: Option<PathBuf>,
 }
 
@@ -67,6 +68,7 @@ impl Options {
             streams: vec![0, 1, 10, 50],
             callers: vec![1, 10, 50],
             roster: vec![10, 200, 1000],
+            chain: false,
             store: None,
         };
         let mut args = std::env::args().skip(1);
@@ -80,6 +82,7 @@ impl Options {
                 "--streams" => options.streams = list(&value)?,
                 "--callers" => options.callers = list(&value)?,
                 "--roster" => options.roster = list(&value)?,
+                "--chain" => options.chain = value.parse()?,
                 "--store" => options.store = Some(value.into()),
                 _ => return Err(format!("unknown option {flag}; see README.md").into()),
             }
@@ -195,6 +198,7 @@ async fn measure(path: &Path, options: &Options) -> Result {
         "startup",
         started.elapsed().as_secs_f64()
     );
+    senate.admin.set_command_chain(options.chain).await?;
     for committee in STAFFED {
         for agent in AGENTS {
             senate.beat(committee, agent).await?;
@@ -226,6 +230,8 @@ async fn measure(path: &Path, options: &Options) -> Result {
     time("task board", 20, board).await?;
     let docket = || senate.call(ReadDocket(at("ios"), DocketRole::Chair));
     time("docket", 20, docket).await?;
+    let waits = || senate.call(ReadPending(at("ios"), PendingQuery::default()));
+    time("what waits", 20, waits).await?;
     time("me", 20, || senate.me()).await?;
     time("directory", 20, || senate.directory(None)).await?;
     time("directory of a committee", 20, || {
@@ -254,6 +260,8 @@ async fn measure(path: &Path, options: &Options) -> Result {
 /// The same calls on an empty store, in a Senate with `agents` more agents.
 async fn measure_roster(path: &Path, agents: usize, options: &Options) -> Result {
     let senate = Arc::new(Senate::open(path, agents).await?);
+    senate.admin.set_appointed_authority(true).await?;
+    senate.admin.set_command_chain(options.chain).await?;
     for agent in AGENTS {
         senate.beat("ios", agent).await?;
     }

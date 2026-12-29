@@ -22,6 +22,7 @@ minute with a warm build. It needs `ps`, so it does not run on Windows.
 | `--streams A,B` | 0,1,10,50 | Open named streams of `ios`, each read as fast as it speaks. |
 | `--callers A,B` | 1,10,50 | Callers that append to `ios` at once. Each is measured with each number of streams. |
 | `--roster A,B` | 10,200,1000 | Agents in the roster beyond the five that work, each on its own empty store. |
+| `--chain true` | false | Turn the command chain on. |
 | `--store FILE` | | Seed this file if it is missing, else measure it again. It is never changed after that. |
 
 The first calls are made on `ios`, one at a time:
@@ -29,8 +30,8 @@ The first calls are made on `ios`, one at a time:
 - **note**, and a **request to another committee**, from the chair of `ios` to
   the chair of `web`;
 - **permit** (`ReadDelegation`), **chair** (`GetChair`), **task board**
-  (`ReadThreads` with no filter, which returns every task thread) and
-  **docket** (`ReadDocket` of the chair);
+  (`ReadThreads` with no filter, which returns every task thread),
+  **docket** (`ReadDocket` of the chair) and **what waits** (`ReadPending`);
 - **me** and **directory** over every committee, **directory of a committee**,
   and the **replay of web**, its whole log to one new stream.
 
