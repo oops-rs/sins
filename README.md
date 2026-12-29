@@ -95,7 +95,7 @@ Provide your own callback and retain the grant ID, deadline and terms for persis
 | `assembly` | Host plus service startup for trusted daemon components |
 | `fixture` | Administrative test controls. Keep this out of shipped binaries. |
 
-The SDK retains task execution, standing-order scheduling and subscription updates for conferences in which the authenticated agent participates. Enable `host` to serve secretary work and intelligent task discovery, receive webhooks and order intake, mutate conferences, or open a direct conference feed. The cryptographic libraries `ring` and `subtle` are dependencies of those host paths. The SDK still validates configured webhook secrets on startup. Choose features on the final consumer because Cargo unifies features. Enabling a feature grants no identity or execution rights.
+The SDK retains task execution, standing-order scheduling and subscription updates for conferences in which the authenticated agent participates. Enable `host` to serve secretary work and intelligent task discovery, receive order intake, mutate conferences, or open a direct conference feed. Of the cryptographic libraries, `host` depends on `subtle` and `federation` on `ring`. Choose features on the final consumer because Cargo unifies features. Enabling a feature grants no identity or execution rights.
 
 ### Task exchange
 
@@ -430,7 +430,7 @@ Each module starts in `src/<name>.rs`. Its submodules live in the matching direc
 | [task](src/task.rs) | Task board, status, triage, commissions and recipient obligations |
 | [desk](src/desk.rs) | Briefs, the docket and secretary workflows |
 | [memory](src/memory.rs) | Committee memory and digests |
-| [api](src/api.rs) | Wire types, error codes, triggers and worker contracts |
+| [api](src/api.rs) | Wire types, error codes and worker contracts |
 | [engine](src/engine.rs) | Embedded client, committee writers, replay, delivery streams and background schedules |
 | [storage](src/storage.rs) | Optional log backends, SQLite operations and migrations |
 

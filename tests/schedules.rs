@@ -1,6 +1,5 @@
 #![cfg(feature = "host")]
-//! Standing orders and scheduled triggers when the clock is wrong for a while,
-//! and calls that wait for an order while their caller loses the right to make
+//! Standing orders when the clock is wrong for a while, and calls that wait for an order while their caller loses the right to make
 //! them. Synthetic identities, an in-memory and a SQLite store.
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Timelike, Utc};
@@ -9,7 +8,7 @@ use serde_json::{Value, json};
 use sins::{
     Address, Appended, CommitteeId, Event, EventId, Kind, MirrorRef, Name, NewEvent, Principal,
     RosterConfig, SeatedAgent, SenatorName, Seq,
-    api::{Heartbeat, SetCommitteeSeatPolicy, SetCommitteeVisibility},
+    api::{Heartbeat, SetCommitteeSeatPolicy},
     engine::{
         ApiFailure, Authenticate, Server, ServerConfig, TokenConfig,
         host::{
@@ -17,14 +16,13 @@ use sins::{
             ops::{Person, orders},
             procedure::invoke,
         },
-        procedure::{AppendEvent, ResolveProposal, SetSeatPolicy, SetVisibility},
+        procedure::{AppendEvent, ResolveProposal, SetSeatPolicy},
     },
     meta,
     standing_order::{
         OrderRunCompletion, OrderRunOutcome, OrderRunPayload, RunTrigger, StandingOrderRecord,
     },
     storage::{CursorOwner, HeartbeatRecord, LogError, LogStore},
-    trigger::Admin,
 };
 use std::{
     panic::AssertUnwindSafe,
@@ -42,7 +40,6 @@ type Reply<T> = std::result::Result<T, ApiFailure>;
 type Stored<T> = std::result::Result<T, LogError>;
 
 const STATE: &str = "order-state:open:sweep";
-const TRIGGER: &str = "trigger:schedule:nightly";
 
 enum Write<'a> {
     Append(&'a NewEvent),
@@ -211,7 +208,6 @@ struct World {
     host: Option<Host>,
     gate: Arc<Gate>,
     bearers: Arc<Bearers>,
-    triggers: Value,
     _dir: tempfile::TempDir,
 }
 
@@ -226,7 +222,6 @@ impl World {
             host: None,
             gate: Gate::over(sins::storage::connect(&url).await?),
             bearers: Arc::default(),
-            triggers: json!({}),
             _dir: dir,
         };
         w.start().await?;
@@ -247,7 +242,6 @@ impl World {
         let token = TokenConfig::with_token(name("alice"), "alice-token");
         let mut config = ServerConfig::new(roster, vec![token]);
         config.owners = vec![name("alice")];
-        config.triggers = serde_json::from_value(self.triggers.clone())?;
         let host = host::launch(
             Server::builder(config, self.gate.clone()).auth(self.bearers.clone()),
             Some(name("alice")),
@@ -1093,47 +1087,6 @@ async fn a_pause_does_not_take_back_a_claim_that_is_being_stored() {
     .await;
 }
 
-// ---- who sees a schedule ----
-
-#[tokio::test]
-async fn an_outsider_sees_no_trigger_of_a_private_committee() {
-    on_both(async |w| {
-        w.stop().await?;
-        w.triggers = json!({"schedules": [{"name": "payday", "committee": "payroll",
-            "cron": "0 0 1 1 *", "prompt": "run"}, {"name": "nightly", "committee": "open",
-            "cron": "0 0 1 1 *", "prompt": "run"}]});
-        w.start().await?;
-        let seen = async |w: &World, who| -> Result<Vec<String>> {
-            let rows = w.ctx().manage_trigger(Admin::List, &w.who(who)).await;
-            let rows = rows?;
-            let rows = rows.as_array().unwrap().iter();
-            Ok(rows.map(|r| r["name"].as_str().unwrap().into()).collect())
-        };
-        assert_eq!(seen(w, "dana").await?, ["payday", "nightly"]);
-        assert_eq!(seen(w, "carl").await?, ["nightly"]);
-        let hide = SetCommitteeVisibility {
-            private: true,
-            members: Some(vec![name("bob")]),
-            id: EventId::new(),
-        };
-        let hide = SetVisibility(at("payroll"), hide);
-        Box::pin(invoke(&w.h().requests, &w.who("alice"), None, hide)).await?;
-        for restarted in [false, true] {
-            if restarted {
-                w.stop().await?;
-                w.start().await?;
-            }
-            // The first look can start the committee's writer.
-            for _ in 0..2 {
-                assert_eq!(seen(w, "bob").await?, ["payday", "nightly"]);
-                assert_eq!(seen(w, "dana").await?, ["nightly"]);
-            }
-        }
-        Ok(())
-    })
-    .await;
-}
-
 // ---- a wrong clock ----
 
 /// The start of the minute `now` is in.
@@ -1354,123 +1307,6 @@ async fn a_note_under_the_id_of_a_run_does_not_stop_it() {
 fn dana(body: &str, id: EventId) -> NewEvent {
     let from = Address::senior(&name("dana"));
     NewEvent::new(at("open"), Kind::Note, from, body).with_id(id)
-}
-
-/// The same for a trigger of the configuration: its stored state is what a
-/// look by a clock ten years ahead leaves.
-#[tokio::test]
-async fn a_trigger_recovers_from_a_clock_far_ahead() {
-    on_both(async |w| {
-        w.triggers = json!({"schedules": [{"name": "nightly", "committee": "open",
-            "cron": "* * * * *", "prompt": "look"}, {"name": "yearly", "committee": "open",
-            "cron": "0 0 1 1 *", "prompt": "look", "dedupe_window_secs": 60}]});
-        let ahead = Utc::now() + TimeDelta::days(3650);
-        let left = |cron| {
-            json!({"last": ahead, "success": ahead, "outcome": "posted", "next": ahead,
-                "calendar": format!("{cron} UTC open")})
-        };
-        for _ in 0..3 {
-            w.stop().await?;
-            w.put(TRIGGER, left("* * * * *")).await?;
-            w.put("trigger:schedule:yearly", left("0 0 1 1 *")).await?;
-            w.start().await?;
-            let state = w.gate.inner.registry_value(TRIGGER).await?.unwrap();
-            let next: DateTime<Utc> = serde_json::from_value(state["next"].clone())?;
-            assert!(next < Utc::now() + HOUR, "next due {next}");
-        }
-        let log = w.gate.inner.read(&at("open"), Seq::ZERO, 500).await?;
-        let mut posted: Vec<_> = log
-            .iter()
-            .filter_map(|e| Some(e.meta.get("trigger")?["delivery_id"].to_string()))
-            .collect();
-        let all = posted.len();
-        posted.dedup();
-        assert!(all > 0, "nothing was posted");
-        assert_eq!(posted.len(), all, "posted twice: {posted:?}");
-        // The last success is years ahead, which is no recent one.
-        let run = Admin::Run {
-            name: "yearly".into(),
-        };
-        let run = w.ctx().manage_trigger(run, &w.who("alice")).await;
-        assert_eq!(run?, "posted");
-        Ok(())
-    })
-    .await;
-}
-
-/// `state` with every time in it moved by `by`.
-fn moved(state: &Value, by: TimeDelta) -> Value {
-    let mut state = state.clone();
-    for value in state.as_object_mut().unwrap().values_mut() {
-        if let Ok(time) = serde_json::from_value::<DateTime<Utc>>(value.clone()) {
-            *value = json!(time + by);
-        }
-    }
-    state
-}
-
-/// A trigger looks at the real clock only, so its stored times are moved
-/// instead: three hours ahead they are what a clock three hours behind finds.
-#[tokio::test]
-async fn a_step_back_posts_no_missed_tick_of_a_trigger_again() {
-    on_both(async |w| {
-        let now = Utc::now();
-        let next = minute(now) + HOUR / 2;
-        w.triggers = json!({"schedules": [{"name": "nightly", "committee": "open",
-            "cron": format!("{} * * * *", next.minute()), "prompt": "look"}]});
-        let state = json!({"last": now, "success": now, "outcome": "posted", "next": next,
-            "calendar": format!("{} * * * * UTC open", next.minute())});
-        w.stop().await?;
-        w.put(TRIGGER, moved(&state, HOUR * 3)).await?;
-        w.start().await?;
-        w.stop().await?;
-        let behind = w.gate.inner.registry_value(TRIGGER).await?.unwrap();
-        assert_eq!(behind["next"], json!(next), "not computed again");
-        w.put(TRIGGER, moved(&behind, HOUR * -3)).await?;
-        w.start().await?;
-        let log = w.gate.inner.read(&at("open"), Seq::ZERO, 500).await?;
-        assert!(log.iter().all(|e| !e.meta.contains_key("trigger")));
-        let after = w.gate.inner.registry_value(TRIGGER).await?.unwrap();
-        assert_eq!(after["next"], state["next"]);
-        assert!(after.get("counted").is_none());
-        Ok(())
-    })
-    .await;
-}
-
-/// What a trigger had counted when its next time was computed again is kept
-/// until a tick posts something new, or the schedule changes.
-#[tokio::test]
-async fn a_trigger_forgets_what_it_counted_once_a_tick_posts() {
-    on_both(async |w| {
-        w.triggers = json!({"schedules": [{"name": "nightly", "committee": "open",
-            "cron": "0 0 1 1 *", "prompt": "look"}]});
-        let due = Utc::now() - HOUR;
-        let far = json!(Utc::now() + TimeDelta::days(3650));
-        let mut counted = Vec::new();
-        // The second look finds that the tick was posted already.
-        for calendar in ["0 0 1 1 * UTC open", "0 0 1 1 * UTC open", "before"] {
-            w.stop().await?;
-            let state = json!({"last": due, "success": due, "outcome": "posted", "next": due,
-                "counted": far, "calendar": calendar});
-            w.put(TRIGGER, state).await?;
-            w.start().await?;
-            let state = w.gate.inner.registry_value(TRIGGER).await?.unwrap();
-            counted.push(state.get("counted").cloned());
-        }
-        assert_eq!(counted, [None, Some(far.clone()), None]);
-        let mut state = w.gate.inner.registry_value(TRIGGER).await?.unwrap();
-        state["counted"] = far.clone();
-        w.put(TRIGGER, state).await?;
-        let run = Admin::Run {
-            name: "nightly".into(),
-        };
-        w.ctx().manage_trigger(run, &w.who("alice")).await?;
-        let state = w.gate.inner.registry_value(TRIGGER).await?.unwrap();
-        assert_eq!(state["counted"], far, "a manual run is no tick");
-        Ok(())
-    })
-    .await;
 }
 
 /// What an order had counted belongs to the schedule it had then.

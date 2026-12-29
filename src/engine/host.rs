@@ -46,7 +46,6 @@ impl LocalIdentity {
 /// All resources used by a request belong to the engine that issued its context.
 pub(super) struct Services {
     pub(super) orders: Arc<super::hub::orders::OrderEngine>,
-    pub(super) triggers: Arc<super::hub::triggers::Triggers>,
     pub(super) workers: Option<ops::worker::Book>,
 }
 
@@ -54,25 +53,6 @@ impl ops::Context {
     pub(super) fn resources(&self) -> Result<&Services, ApiFailure> {
         self.running()?;
         self.services.as_deref().ok_or_else(ApiFailure::stopped)
-    }
-    pub fn has_hooks(&self) -> bool {
-        self.resources().is_ok_and(|s| s.triggers.has_hooks())
-    }
-    pub async fn webhook(
-        &self,
-        name: &str,
-        fields: &[(&str, &[u8])],
-        body: &[u8],
-    ) -> Result<serde_json::Value, ApiFailure> {
-        self.resources()?.triggers.receive(name, fields, body).await
-    }
-    pub async fn manage_trigger(
-        &self,
-        command: crate::trigger::Admin,
-        person: &ops::Person,
-    ) -> Result<serde_json::Value, ApiFailure> {
-        person.check(self)?;
-        self.resources()?.triggers.manage(command, person).await
     }
     pub async fn intake(
         &self,
@@ -175,7 +155,6 @@ pub async fn launch<E, T>(
     requests.stopped = Some(receiver);
     requests.services = Some(Arc::new(Services {
         orders: runtime.core.orders.clone(),
-        triggers: runtime.triggers,
         workers: local
             .as_ref()
             .map(|_| ops::worker::Book::new(runtime.store)),

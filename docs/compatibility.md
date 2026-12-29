@@ -316,7 +316,9 @@ needed.
   unseat or this version starts again.
 - `counted` in the status of a configured schedule (`trigger:schedule:<name>`):
   the same as for a [standing order](#standing-order-runs). Releases up to 0.7.1
-  ignore it and remove it with their next write of the status.
+  ignore it and remove it with their next write of the status. From 0.10.0 on
+  there are no configured schedules or webhooks. Their entries (`trigger:`) stay
+  as they are, and an earlier release goes on from them.
 - `host:<name>:<key>`: checkpoints that a host keeps with
   `Admin::save_checkpoint`. Releases up to 0.7.1 leave them as they are, but
   refuse to read or write them.

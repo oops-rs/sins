@@ -101,31 +101,12 @@ impl Inner {
 
 impl CommitteeLog {
     fn existing(&self, event: &NewEvent) -> Result<Option<&Event>, LogError> {
-        if let Some(seq) = self.by_id.get(&event.id) {
-            let stored = self
-                .get(*seq)
-                .ok_or_else(|| LogError::Corrupt(format!("id index points at missing {seq}")))?;
-            return Ok(Some(stored));
-        }
-        if let Some(receipt) = crate::storage::store::WebhookReceipt::of(event)
-            && let Some(prior) = self.events.iter().rev().find(|prior| {
-                if prior.ts < receipt.since || prior.from != event.from {
-                    return false;
-                }
-                prior.meta.get("trigger").is_some_and(|v| {
-                    v.get("payload_sha256")
-                        .and_then(|h| h.as_str())
-                        .is_some_and(|digest| {
-                            digest == receipt.digest
-                                || v.get("delivery_id")
-                                    .is_some_and(|id| id == receipt.delivery)
-                        })
-                })
-            })
-        {
-            return Ok(Some(prior));
-        }
-        Ok(None)
+        let Some(seq) = self.by_id.get(&event.id) else {
+            return Ok(None);
+        };
+        self.get(*seq)
+            .map(Some)
+            .ok_or_else(|| LogError::Corrupt(format!("id index points at missing {seq}")))
     }
 
     fn push(&mut self, event: NewEvent) -> Appended {

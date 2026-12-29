@@ -111,7 +111,7 @@ pub mod task;
 
 // Preserve the original module paths for Senate and independent consumers.
 pub use access::{batch_plan, delegation, seat_grant};
-pub use api::{trigger, worker};
+pub use api::worker;
 pub use committee::{
     chair, committee_seat, continuity, duty, external_bot_seat, handoff, managed, roster, secretary,
 };

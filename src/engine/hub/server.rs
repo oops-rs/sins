@@ -271,6 +271,7 @@ impl ServerBuilder {
             identity,
         } = self;
         let mut mandates = mandates?;
+        config.check_former_triggers()?;
         config.validate_intervals()?;
         // Claim the actual store (which may differ from config.database_url)
         // before any registry reads, migrations or writer recovery.
@@ -466,24 +467,17 @@ impl ServerBuilder {
             hub.catch_up_relays().await;
             hub.resume_follow_ups().await?;
 
-            let bound = bind.await?;
-
-            let triggers = Arc::new(crate::engine::hub::triggers::Triggers::new(
-                &config.triggers,
-                hub.clone(),
-            )?);
-            Ok((bound, triggers))
+            bind.await
         }
         .await;
-        let (bound, triggers) = match ready {
-            Ok(ready) => ready,
+        let bound = match ready {
+            Ok(bound) => bound,
             Err(error) => {
                 drop(starting);
                 wait_for_supervisor(supervisor_task).await?;
                 return Err(error);
             }
         };
-        let scheduler = triggers.start().await;
         let orders = Arc::new(crate::engine::hub::orders::OrderEngine::new(hub.clone()));
         let order_scheduler = orders.start();
         #[cfg(feature = "host")]
@@ -500,7 +494,6 @@ impl ServerBuilder {
             core: Core {
                 #[cfg(feature = "log")]
                 lease,
-                scheduler,
                 order_scheduler: Some(order_scheduler),
                 closings,
                 follow_ups,
@@ -528,8 +521,6 @@ impl ServerBuilder {
             },
             #[cfg(feature = "host")]
             store,
-            #[cfg(feature = "host")]
-            triggers,
             epoch: checked_epoch,
             bound,
         })
@@ -543,8 +534,6 @@ pub(in crate::engine) struct Launched<E, T> {
     /// The store the engine lease names.
     #[cfg(feature = "host")]
     pub store: Arc<dyn LogStore>,
-    #[cfg(feature = "host")]
-    pub triggers: Arc<crate::engine::hub::triggers::Triggers>,
     /// What the epoch check returned.
     pub epoch: E,
     /// What `bind` returned.
@@ -557,7 +546,6 @@ pub(in crate::engine) struct Launched<E, T> {
 pub(in crate::engine) struct Core {
     #[cfg(feature = "log")]
     lease: Option<EngineLease>,
-    scheduler: Option<JoinHandle<()>>,
     /// The standing-order engine's scheduler ([`crate::engine::hub::orders`]).
     order_scheduler: Option<JoinHandle<()>>,
     /// The task that writes what stored ends owe
@@ -592,10 +580,9 @@ impl Core {
         self.hub.settle_closings().await;
     }
 
-    /// Stop the trigger, standing-order, closing and watchdog schedules.
+    /// Stop the standing-order, closing, follow-up and watchdog schedules.
     pub async fn stop_schedules(&mut self) {
         for task in [
-            self.scheduler.take(),
             self.order_scheduler.take(),
             self.closings.take(),
             self.follow_ups.take(),
@@ -642,7 +629,6 @@ impl Core {
 impl Drop for Core {
     fn drop(&mut self) {
         for task in [
-            self.scheduler.take(),
             self.order_scheduler.take(),
             self.closings.take(),
             self.follow_ups.take(),

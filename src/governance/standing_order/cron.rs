@@ -3,7 +3,7 @@ use chrono::{DateTime, Datelike, TimeZone, Utc};
 use chrono_tz::Tz;
 
 #[derive(Clone, Debug)]
-pub struct Cron {
+pub(super) struct Cron {
     fields: [u64; 5],
     either_day: bool,
 }
@@ -40,7 +40,7 @@ fn field(input: &str, low: u32, high: u32, names: &[&str], name_base: u32) -> Op
 }
 
 impl Cron {
-    pub fn parse(input: &str) -> Option<Self> {
+    pub(super) fn parse(input: &str) -> Option<Self> {
         let words: [&str; 5] = input
             .split_whitespace()
             .collect::<Vec<_>>()
@@ -63,7 +63,7 @@ impl Cron {
         })
     }
 
-    pub fn next(&self, after: DateTime<Utc>, zone: Tz) -> Option<DateTime<Utc>> {
+    pub(super) fn next(&self, after: DateTime<Utc>, zone: Tz) -> Option<DateTime<Utc>> {
         let mut date = after.with_timezone(&zone).date_naive();
         let [minutes, hours, dom, months, dow] = self.fields;
         // Eight years cover the longest gap between leap days, across a century.

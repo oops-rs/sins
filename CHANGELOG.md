@@ -2,6 +2,10 @@
 
 ## 0.10.0 (unreleased)
 
+### Removed
+
+- Configured triggers: the schedules and webhooks in `[triggers]`. A [standing order](docs/design/order-runs.md) does both. It runs on a cron schedule, on items that another system delivers, or on both, and a person approved it. The server does not start while `[triggers]` still names a schedule or a webhook, so none stops without a word. Messages that triggers wrote stay as they are, and a request of theirs that waits for the chair goes on waiting. This removes `sins::trigger`, `ServerConfig::triggers`, `OrderSchedule::parsed`, and `has_hooks`, `webhook` and `manage_trigger` of the host's `Context`. A store no longer compares webhook deliveries: a host that appends them itself gives a repeated delivery the same event ID.
+
 ### Fixed
 
 - A command repeated with the same ID gets its first receipt, whatever has changed since: what an alias or `@secretary` stands for, who chairs or covers the committee, who has a seat, the state of the thread, a joint mandate or an archived committee. It is not judged a second time. Many such repeats answered 400, 403 or 409, also when the first call had stored its message and only the answer was lost. A repeat stores nothing new, except what the first call could not deliver to another committee or record in a thread. That still goes to those it was meant for then. Two things are still refused. The caller has to be allowed to act as the sender and to see the committees concerned, as for any call. And a changed command under an ID that is taken answers 409. This also covers what earlier versions stored. Events that a host wrote by itself, without a command, are compared by their content as before.

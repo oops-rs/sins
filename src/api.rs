@@ -164,7 +164,6 @@
 //!
 //! Errors are a non-2xx status with an [`ApiError`] body.
 
-pub mod trigger;
 pub mod worker;
 
 mod discovery;

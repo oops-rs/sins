@@ -16,27 +16,6 @@ pub const MEMORY_URL: &str = "memory:";
 /// The `database_url` prefix that selects `SqliteStore`: `sqlite:<path>`.
 pub const SQLITE_PREFIX: &str = "sqlite:";
 
-/// Headers carrying provider delivery ids are outside the signed webhook body.
-/// Match the recorded id or the authenticated bytes within the replay window.
-pub(crate) struct WebhookReceipt<'a> {
-    pub delivery: &'a str,
-    pub digest: &'a str,
-    pub since: DateTime<Utc>,
-}
-impl<'a> WebhookReceipt<'a> {
-    pub fn of(event: &'a NewEvent) -> Option<Self> {
-        if !matches!(&event.from, crate::Address::Other(s) if s.starts_with("trigger::")) {
-            return None;
-        }
-        let stamp = event.meta.get("trigger")?;
-        Some(Self {
-            delivery: stamp.get("delivery_id")?.as_str()?,
-            digest: stamp.get("payload_sha256")?.as_str()?,
-            since: now() - chrono::TimeDelta::hours(24),
-        })
-    }
-}
-
 /// The latest heartbeat one agent's bridge sent for a committee. It is kept
 /// per agent ([`Heartbeat::agent`], the full path), so two agents of one
 /// person each have their own.

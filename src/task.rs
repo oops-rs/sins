@@ -186,13 +186,13 @@ impl TriagePayload {
 /// belongs to no direct chair discussion, was not handed to a chair by its
 /// secretary ([`crate::Handoff`]), and carries no verdict of its own.
 ///
-/// A `request` a trigger wrote (`from` = `trigger::<name>`, see
-/// [`is_trigger_address`]) to the committee's `chair` is held too: a
-/// trigger is never a person, so its request carries no human authority and
-/// must not reach the chair as an order without a verdict. A trigger's
-/// `question` or `note` to the chair is not held, and neither is a standing
-/// order's run ([`meta::ORDER_RUN`], written only by the server): a person
-/// approved the order it runs.
+/// Versions before 0.10 ran configured triggers. A `request` that one wrote
+/// (`from` = `trigger::<name>`, see [`is_trigger_address`]) to the committee's
+/// `chair` is held too: a trigger is never a person, so its request carries no
+/// human authority and must not reach the chair as an order without a verdict.
+/// A trigger's `question` or `note` to the chair is not held, and neither is a
+/// standing order's run ([`meta::ORDER_RUN`], written only by the server): a
+/// person approved the order it runs.
 pub fn needs_triage(event: &Event, people: &People) -> bool {
     matches!(event.kind, Kind::Question | Kind::Request)
         && event.thread.is_none()
@@ -212,9 +212,9 @@ pub fn needs_triage(event: &Event, people: &People) -> bool {
         && !event.meta.contains_key(meta::TRIAGE)
 }
 
-/// The sender form a scheduled or webhook trigger writes as:
-/// `trigger::<name>`, kept as [`Address::Other`]. A trigger is never a
-/// person and never an agent.
+/// The sender of a standing order's runs, and of what the triggers of versions
+/// before 0.10 wrote: `trigger::<name>`, kept as [`Address::Other`]. It is
+/// never a person and never an agent.
 pub fn is_trigger_address(address: &Address) -> bool {
     matches!(address, Address::Other(raw) if raw.strip_prefix(TRIGGER_ADDRESS_PREFIX).is_some_and(|name| !name.is_empty()))
 }

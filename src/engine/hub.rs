@@ -76,7 +76,6 @@ mod secretary_scope;
 #[cfg(feature = "host")]
 mod secretary_work;
 pub(super) mod server;
-pub mod triggers;
 
 #[cfg(feature = "fixture")]
 pub use actions::ActionSweep;

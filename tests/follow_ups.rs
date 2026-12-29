@@ -3,7 +3,7 @@
 //! a root is triaged, and an unseat closes the questions to the seat and frees
 //! its aliases. While the server runs, on a repeat and after a restart.
 //! And what must not wait while another committee is busy: a name, a message, a
-//! secretary's notice, the list of triggers, who somebody is and the directory,
+//! secretary's notice, who somebody is and the directory,
 //! and what other roots are owed.
 //! Synthetic identities, an in-memory and a SQLite store.
 use async_trait::async_trait;
@@ -28,7 +28,6 @@ use sins::{
         SecretaryWorkRequest,
     },
     storage::{CursorOwner, HeartbeatRecord, LogError, LogStore},
-    trigger::Admin,
 };
 use std::{
     sync::{Arc, Mutex},
@@ -314,11 +313,6 @@ impl World {
         let token = TokenConfig::with_token(name("alice"), "alice-token");
         let mut config = ServerConfig::new(roster, vec![token]);
         config.owners = vec![name("alice")];
-        config.triggers = serde_json::from_value(json!({"schedules": [{"name": "sweep",
-            "committee": "open", "to": "senator::codex-worker", "kind": "request",
-            "prompt": "look", "cron": "0 0 1 1 *", "timezone": "UTC"}, {"name": "tidy",
-            "committee": "web", "to": "senator::codex-worker", "kind": "request",
-            "prompt": "look", "cron": "0 0 1 1 *", "timezone": "UTC"}]}))?;
         let host = host::launch(
             Server::builder(config, self.gate.clone()),
             Some(name("alice")),
@@ -674,30 +668,6 @@ async fn a_root_for_an_offline_child_is_triaged_after_a_failure() {
     .await;
 }
 
-#[tokio::test]
-async fn a_trigger_run_whose_caller_left_is_triaged() {
-    on_both(async |w| {
-        let run = Admin::Run {
-            name: "sweep".into(),
-        };
-        let h = w.host.as_ref().unwrap();
-        let alice = h.local.as_ref().unwrap().identify(&h.requests)?;
-        let posted =
-            |w: &Write<'_>| matches!(w, Write::Append(e) if e.meta.contains_key("trigger"));
-        w.cut(
-            When::After,
-            posted,
-            h.requests.clone().manage_trigger(run, &alice),
-        )
-        .await;
-        let log = w.log().await;
-        let root = log.iter().find(|e| e.meta.contains_key("trigger")).unwrap();
-        soon("the triage", async || w.triages(&root.id).await == 1).await;
-        Ok(())
-    })
-    .await;
-}
-
 // ---- Unseats ----------------------------------------------------------------
 
 fn seat_change(w: &Write<'_>) -> bool {
@@ -1004,6 +974,49 @@ async fn a_name_does_not_wait_for_a_committee_without_events() {
     .await;
 }
 
+/// Alice's change was stored, but neither she nor the committee's writer could
+/// learn of it, also when that writer failed. Until the log has been read,
+/// nobody is told what the writer said before.
+#[tokio::test]
+async fn a_committee_whose_writer_missed_a_change_is_not_taken_for_public() {
+    for how in [Lost::Error, Lost::Panic] {
+        on_both(async |w| {
+            w.say(noted("open", "hello")).await?;
+            w.alias("codex-worker", "main").await?;
+            // Asked from another committee, so the writer of `open` is not.
+            let find = async || {
+                let query = json!({"name": "senator::main", "committee": "other"});
+                let query = ResolveName(serde_json::from_value(query).unwrap());
+                let found = w.call("bob", query).await?;
+                let found = serde_json::to_string(&found).unwrap();
+                Reply::Ok(found.contains("senator::codex-worker"))
+            };
+            assert!(find().await?);
+
+            w.gate.lose(
+                how,
+                |w| matches!(w, Write::Append(e) if e.meta.contains_key(meta::COMMITTEE_VISIBILITY)),
+            );
+            assert!(w.call("alice", hide("open", &[])).await.is_err());
+            // Nobody can say who may see it.
+            let unknown = find().await.unwrap_err();
+            assert_eq!(unknown.status(), 503, "{unknown:?}");
+            *w.gate.fail.lock().unwrap() = None;
+            assert!(!find().await?);
+            let page = json!({"after": 0});
+            let page = ReadEvents(at("open"), serde_json::from_value(page)?);
+            assert_eq!(w.call("bob", page).await.unwrap_err().status(), 404);
+
+            // The writer has said it again: nobody waits for it.
+            let mut say = noted("open", "slow");
+            say.from = senator("alice");
+            assert!(!w.during(slow("slow"), w.say(say), find()).await?);
+            Ok(())
+        })
+        .await;
+    }
+}
+
 // ---- The secretary ----------------------------------------------------------
 
 fn noted(committee: &str, body: &str) -> NewEvent {
@@ -1119,83 +1132,6 @@ async fn the_office_log_does_not_wait_for_where_the_secretary_was_called() {
         Ok(())
     })
     .await;
-}
-
-// ---- Triggers ---------------------------------------------------------------
-
-#[tokio::test]
-async fn the_list_of_triggers_waits_for_no_committee() {
-    on_both(async |w| {
-        let h = w.host.as_ref().unwrap();
-        let alice = h.local.as_ref().unwrap().identify(&h.requests)?;
-        let requests = h.requests.clone();
-        let list = requests.manage_trigger(Admin::List, &alice);
-        let rows = w.during(slow("slow"), w.say(noted("open", "slow")), list);
-        assert_eq!(rows.await?[0]["name"], "sweep");
-        Ok(())
-    })
-    .await;
-}
-
-/// Alice's change was stored, but neither she nor the committee's writer could
-/// learn of it, also when that writer failed. Until the log has been read,
-/// nobody is told what the writer said before.
-#[tokio::test]
-async fn a_committee_whose_writer_missed_a_change_is_not_taken_for_public() {
-    for how in [Lost::Error, Lost::Panic] {
-        on_both(async |w| {
-            w.say(noted("open", "hello")).await?;
-            let h = w.host.as_ref().unwrap();
-            let bob = h.managed[&name("bob")].identify(&h.requests)?;
-            let seen = async || {
-                let rows = h.requests.clone().manage_trigger(Admin::List, &bob).await?;
-                let rows = rows.as_array().unwrap().iter();
-                Reply::Ok(rows.map(|r| r["name"].clone()).collect::<Vec<_>>())
-            };
-            assert_eq!(seen().await?, ["sweep", "tidy"]);
-
-            w.gate.lose(
-                how,
-                |w| matches!(w, Write::Append(e) if e.meta.contains_key(meta::COMMITTEE_VISIBILITY)),
-            );
-            let hide = json!({"private": true, "members": [], "id": EventId::new()});
-            let hide = SetVisibility(at("open"), serde_json::from_value(hide)?);
-            assert!(w.call("alice", hide).await.is_err());
-            // Nobody can say who may see that one.
-            assert_eq!(seen().await?, ["tidy"]);
-            *w.gate.fail.lock().unwrap() = None;
-            assert_eq!(seen().await?, ["tidy"]);
-            let page = json!({"after": 0});
-            let page = ReadEvents(at("open"), serde_json::from_value(page)?);
-            assert_eq!(w.call("bob", page).await.unwrap_err().status(), 404);
-
-            // The writer has said it again: nobody waits for it.
-            let say = event(Kind::Note, "alice", "alice");
-            let say = w.say(NewEvent {
-                body: "slow".into(),
-                ..say
-            });
-            assert_eq!(w.during(slow("slow"), say, seen()).await?, ["tidy"]);
-
-            // With none left, an empty list would say that there are none.
-            w.gate.lose(
-                how,
-                |w| matches!(w, Write::Append(e) if e.committee == at("web")),
-            );
-            assert!(w.say(noted("web", "lost")).await.is_err());
-            let unknown = seen().await.unwrap_err();
-            assert!(unknown.message().contains("try again"), "{unknown:?}");
-            // Carol is limited to `other`, which has none.
-            let carol = h.managed[&name("carol")].identify(&h.requests)?;
-            let requests = h.requests.clone();
-            let none = requests.manage_trigger(Admin::List, &carol).await?;
-            assert_eq!(none, json!([]));
-            *w.gate.fail.lock().unwrap() = None;
-            assert_eq!(seen().await?, ["tidy"]);
-            Ok(())
-        })
-        .await;
-    }
 }
 
 // ---- Listings ---------------------------------------------------------------
