@@ -248,6 +248,37 @@ SINS authenticates people, not sessions. Any client holding a person's
 credential can write as any of that person's agents, the chair included. The
 host must bind each session to its own seat.
 
+## The command chain
+
+Work goes down and questions go up one level at a time: from an agent to the
+appointed chair of its committee, from the chair to the Speaker, and only from
+there to the Speaker's person.
+
+`Admin::set_command_chain` switches this on for the whole Senate. It rests on
+[appointed chairs](#appointed-chairs): it is refused while appointed authority is
+off, ends with it, and does not come back by itself. It is off by default, the
+choice is stored, and `Me::command_chain` says which it is.
+
+### A question to an office
+
+An agent that needs a decision for its task writes a `status` with `waiting_on`:
+the `chair` of the committee, the `speaker` or another agent. It is normally
+`suspended` and has a `reason`. This does not need the switch.
+
+The status is addressed to whoever it names. `ThreadSummary::waiting` and the
+docket of that office (`DocketItem::waiting`) show the question until the office
+says something in the thread. What it says is an answer to the question, not to
+the task: the thread goes back to `processing` and the agent goes on.
+
+- The question belongs to the office. If another senator chairs by then, it is
+  on that one's docket, and only the new chair or the Speaker's office ends it.
+- The chair can pass on what waits for it: the same `status` with
+  `waiting_on: speaker`, and nothing else but a `reason`. The question stays its
+  author's, who can withdraw it.
+- A person is asked with `escalated_to`, as before. One `status` cannot do both.
+- Assigning the thread to another agent, taking it over and archiving it end the
+  question.
+
 ## Appointed secretaries
 
 The Speaker can have an agent look after several committees. Such a secretary

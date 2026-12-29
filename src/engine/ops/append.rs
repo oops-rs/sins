@@ -5,6 +5,8 @@
 //! written as ([`Sender`]), the server-issued keys nobody else may write,
 //! and each payload's own rules, before it is routed and written.
 
+use serde::Deserialize as _;
+
 use crate::api::AppendResponse;
 use crate::{
     Address, Appended, CheckpointPayload, CommitteeId, DutyPayload, Kind, MemoryPayload, Name,
@@ -92,6 +94,7 @@ pub(in crate::engine) async fn append_inner(
     // as its registered Speaker. Not as the committee, a guest, or
     // somebody else.
     let mut event = event;
+    address_wait(&mut event);
     let service_dispatch = service_dispatch(state, person, &mut event)?;
     let sender = match &event.from {
         Address::Senator(from) => {
@@ -827,6 +830,7 @@ async fn check_status(
             })
         })?;
     payload.check().map_err(ApiFailure::bad_request)?;
+    check_waiting_on(roster, event, &payload)?;
     let root = state.hub.get(&event.committee, thread).await?;
     if let Some(root) = root
         .as_ref()
@@ -895,12 +899,12 @@ async fn check_status(
             // The asker closes its own thread once the answer settles it:
             // `archived` and nothing else, exactly as the addressee could.
             // So does the committee's current chair, which inherits what a
-            // former chair left open; it reports nothing else on it.
+            // former chair left open.
             if asked_it(root, &event.from) {
                 return asker_archive(&payload, event);
             }
             if written_by_chair(state, event).await? {
-                return chair_archive(&payload, event);
+                return chair_status(state, &payload, event, thread).await;
             }
             return Err(ApiFailure::forbidden(format!(
                 "{} may only report on threads addressed to it, or archive a thread it asked",
@@ -912,6 +916,44 @@ async fn check_status(
         }
     }
     Ok(())
+}
+
+/// Whoever a status waits for has to learn of it: a status is not shown to
+/// anybody it does not name.
+fn address_wait(event: &mut NewEvent) {
+    if event.kind == Kind::Status
+        && let Some(status) = event.meta.get(meta::STATUS)
+        && let Ok(status) = StatusPayload::deserialize(status)
+        && let Some(on) = status.waiting_on
+        && !event.to.contains(&on)
+    {
+        event.to.push(on);
+    }
+}
+
+/// Whom a status may put a decision to. The committee's writer still moves it
+/// to the author's own superior while the command chain is on.
+fn check_waiting_on(
+    roster: &Roster,
+    event: &NewEvent,
+    payload: &StatusPayload,
+) -> Result<(), ApiFailure> {
+    let may = match &payload.waiting_on {
+        None | Some(Address::Chair | Address::Speaker) => true,
+        Some(Address::Senator(agent)) => {
+            roster.is_agent(agent)
+                && event.from != Address::senator(agent)
+                && event.from.as_child().is_none()
+        }
+        Some(_) => false,
+    };
+    if may {
+        return Ok(());
+    }
+    Err(ApiFailure::bad_request(format!(
+        "meta.{}: waiting_on names `chair`, `speaker` or another agent of this Senate; a person is named in escalated_to",
+        meta::STATUS
+    )))
 }
 
 /// A child Senate's office reports on a thread put to it, as an agent
@@ -981,7 +1023,8 @@ async fn check_child_status(
 /// What an office of a child Senate may report on a task that was put to
 /// somebody else first, and to this very office by a later event:
 ///
-/// - that it waits on a person: `suspended`, `escalated_to` and a `reason`;
+/// - that it waits on a person or on an office here: `suspended`,
+///   `escalated_to` or `waiting_on`, and a `reason`;
 /// - that it no longer does: `withdraw`, and the state the thread goes back
 ///   to. That is never `archived`: the thread is not this office's to close.
 ///
@@ -1005,7 +1048,8 @@ async fn check_late_child_status(
     let asked = thread
         .iter()
         .any(|e| e.to.contains(&event.from) && !own(&e.from));
-    let hands_on = payload.state == StatusState::Suspended && payload.escalated_to.is_some();
+    let hands_on = payload.state == StatusState::Suspended
+        && (payload.escalated_to.is_some() || payload.waiting_on.is_some());
     if !asked {
         return Err(ApiFailure::forbidden(format!(
             "{} may only report on threads addressed to it",
@@ -1015,18 +1059,22 @@ async fn check_late_child_status(
     let takes_back = payload.withdraw && payload.state != StatusState::Archived;
     let mut plain = StatusPayload::new(payload.state);
     plain.escalated_to.clone_from(&payload.escalated_to);
+    plain.waiting_on.clone_from(&payload.waiting_on);
     plain.reason.clone_from(&payload.reason);
     plain.withdraw = payload.withdraw;
     let keys = [meta::STATUS, meta::ANSWERED_BY, meta::ACTED_BY];
     if (hands_on || takes_back)
         && payload == &plain
-        && event.to.is_empty()
+        && event
+            .to
+            .iter()
+            .all(|to| payload.waiting_on.as_ref() == Some(to))
         && event.meta.keys().all(|key| keys.contains(&key.as_str()))
     {
         return Ok(());
     }
     Err(ApiFailure::forbidden(format!(
-        "{} was asked later in this thread: it may hand it to a person or take that back, and report nothing else on it",
+        "{} was asked later in this thread: it may hand it on for a decision or take that back, and report nothing else on it",
         event.from
     )))
 }
@@ -1107,6 +1155,7 @@ fn is_bare_archive(payload: &StatusPayload) -> bool {
         awaiting_acceptance,
         session: _,
         escalated_to,
+        waiting_on,
         takeover,
         reason: _,
         withdraw,
@@ -1120,6 +1169,7 @@ fn is_bare_archive(payload: &StatusPayload) -> bool {
         && next_owner.is_none()
         && !awaiting_acceptance
         && escalated_to.is_none()
+        && waiting_on.is_none()
         && takeover.is_none()
         && !withdraw
 }
@@ -1153,16 +1203,41 @@ fn asker_archive(payload: &StatusPayload, event: &NewEvent) -> Result<(), ApiFai
 }
 
 /// What the committee's chair may say of a thread neither addressed to it
-/// nor asked by it: that it is archived, and nothing else.
-fn chair_archive(payload: &StatusPayload, event: &NewEvent) -> Result<(), ApiFailure> {
-    if is_bare_archive(payload) && is_plain_archive_envelope(event) {
-        Ok(())
+/// nor asked by it: that it is archived, or that the Speaker has to decide
+/// what the thread waits for the chair to decide. Nothing else.
+async fn chair_status(
+    state: &Context,
+    payload: &StatusPayload,
+    event: &NewEvent,
+    thread: Seq,
+) -> Result<(), ApiFailure> {
+    let mut passes_on = StatusPayload::new(StatusState::Suspended);
+    passes_on.waiting_on = Some(Address::Speaker);
+    passes_on.reason.clone_from(&payload.reason);
+    let may = if *payload == passes_on {
+        let plain = NewEvent {
+            to: Vec::new(),
+            ..event.clone()
+        };
+        event.to == [Address::Speaker]
+            && is_plain_archive_envelope(&plain)
+            && state
+                .hub
+                .with_tasks(&event.committee, |board| {
+                    let waiting = board.get(thread).and_then(|t| t.waiting.as_ref());
+                    waiting.is_some_and(|waiting| waiting.on == Address::Chair)
+                })
+                .await?
     } else {
-        Err(ApiFailure::forbidden(format!(
-            "{} chairs {}: it may archive this thread, and report nothing else on it",
-            event.from, event.committee
-        )))
+        is_bare_archive(payload) && is_plain_archive_envelope(event)
+    };
+    if may {
+        return Ok(());
     }
+    Err(ApiFailure::forbidden(format!(
+        "{} chairs {}: it may archive this thread, or pass on to the Speaker what waits for it here, and report nothing else on it",
+        event.from, event.committee
+    )))
 }
 
 /// Whether `event` is written by the committee's current chair itself: a

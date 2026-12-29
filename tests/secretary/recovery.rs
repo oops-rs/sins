@@ -7,7 +7,10 @@ use futures::{Stream, StreamExt};
 use host::ops::{committee_seat, common, orders, roles, secretary_work};
 use sins::{
     api::{ProposalAction, ResolveProposalRequest},
-    engine::{host::ops::Frame, procedure::Subscribe},
+    engine::{
+        host::ops::Frame,
+        procedure::{Subscribe, WhoAmI},
+    },
     procedure::ResolveProposal,
     secretary_work::{SecretaryWorkOp, SecretaryWorkRequest, SetSecretarySession},
 };
@@ -313,6 +316,28 @@ async fn a_switch_given_up_midway_does_not_undo_a_later_one() -> Result {
         s.beat("ios", "clerk", "alice").await?;
         s.beat("ios", "ios-lead", "alice").await?;
         assert!(!handed(&s).await?, "after a restart");
+        s.stop().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_command_chain_given_up_midway_does_not_undo_a_later_choice() -> Result {
+    let dir = tempfile::tempdir()?;
+    for inner in stores(&dir).await? {
+        let store = Faulty::over(inner.clone());
+        let s = Senate::staffed(store.clone()).await?;
+        let chain = async |s: &Senate| -> Result<bool> {
+            let alice = s.remote("alice");
+            let me = invoke(&s.0.requests, &alice, None, WhoAmI);
+            Ok(Box::pin(me).await?.command_chain)
+        };
+        let set = async |on| Ok(s.1.set_command_chain(on).await?);
+        overtaken(&store, "command-chain", set(true), set(false)).await?;
+        assert!(!chain(&s).await?);
+        s.stop().await?;
+        let s = Senate::open(inner, "alice").await?;
+        assert!(!chain(&s).await?, "after a restart");
         s.stop().await?;
     }
     Ok(())

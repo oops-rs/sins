@@ -1103,6 +1103,14 @@ impl ServerHub {
         })
     }
 
+    /// Who chaired `committee` when.
+    pub(crate) async fn chairs(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<crate::ChairFold, HubError> {
+        Ok(self.folded(&self.chairs, committee).await?.fold().clone())
+    }
+
     pub fn appointed_authority(&self) -> bool {
         self.seats.appointed_authority()
     }
@@ -1589,13 +1597,15 @@ impl ServerHub {
                     },
                     intended: crate::locator::intended(event),
                     event: event.clone(),
+                    waiting: None,
                 }),
         );
         // Covering for an absent agent is the desk's duty toward other
         // agents: what is addressed to the seat's holder is that agent's
         // own question, delivered when its session opens.
         let holder = self.desk_seat().and_then(|seat| seat.senator().cloned());
-        self.docket_page(committee, items, holder).await
+        self.docket_page(committee, items, &Address::Speaker, holder)
+            .await
     }
 
     /// What awaits the committee's chair: the roots addressed to `chair`
@@ -1605,17 +1615,19 @@ impl ServerHub {
     pub async fn chair_docket(&self, committee: &CommitteeId) -> Result<DocketPage, HubError> {
         let items = self.folded(&self.chair_dockets, committee).await?.items();
         let chair = self.chair(committee).await?.chair;
-        self.docket_page(committee, items, chair).await
+        self.docket_page(committee, items, &Address::Chair, chair)
+            .await
     }
 
     async fn docket_page(
         &self,
         committee: &CommitteeId,
         mut items: Vec<DocketItem>,
+        office: &Address,
         holder: Option<SenatorName>,
     ) -> Result<DocketPage, HubError> {
         let head = self.head(committee).await?;
-        let (open_threads, unanswered) = self
+        let (open_threads, unanswered, undecided) = self
             .with_tasks(committee, |board| {
                 let mut open = HashMap::<SenatorName, usize>::new();
                 for thread in board.threads_where(|t| t.waits().is_some()) {
@@ -1629,11 +1641,17 @@ impl ServerHub {
                         t.state == StatusState::Processing
                             && t.kind == Kind::Question
                             && !t.answered
+                            && t.waiting.is_none()
                     })
                     .into_iter()
                     .map(|t| (t.root, t.agents.clone()))
                     .collect();
-                (open, unanswered)
+                let undecided: Vec<(Seq, crate::Waiting)> = board
+                    .threads_where(|t| t.waiting.as_ref().is_some_and(|w| &w.on == office))
+                    .into_iter()
+                    .filter_map(|t| Some((t.root, t.waiting.clone()?)))
+                    .collect();
+                (open, unanswered, undecided)
             })
             .await?;
         let roster = self.seats.snapshot();
@@ -1720,7 +1738,20 @@ impl ServerHub {
                 event,
                 awaiting: Awaiting::Away { agents },
                 intended: None,
+                waiting: None,
             });
+        }
+        for (root, waiting) in undecided {
+            if let Some(item) = items.iter_mut().find(|item| item.event.seq == root) {
+                item.waiting = Some(waiting);
+            } else if let Some(event) = self.get(committee, root).await? {
+                items.push(DocketItem {
+                    intended: crate::locator::intended(&event),
+                    event,
+                    awaiting: Awaiting::Addressed,
+                    waiting: Some(waiting),
+                });
+            }
         }
         items.sort_by_key(|item| item.event.seq);
         Ok(DocketPage {
@@ -2846,6 +2877,7 @@ impl ServerHub {
                         !thread.answered
                             && !thread.is_authorized()
                             && thread.escalation.is_none()
+                            && thread.waiting.is_none()
                             && thread.takeover.is_none()
                             && match (&thread.kind, thread.triage) {
                                 (Kind::Request | Kind::Question, None) => {

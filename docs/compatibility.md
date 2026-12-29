@@ -220,6 +220,13 @@ treats it as no authorization. `verification/appointment` runs each published
 release against a log written by this version, and this version against a log
 written by each release since 0.6.0.
 
+### The command chain
+
+`waiting_on` in a `status` is new in 0.10.0, and so is the registry key
+`command-chain`. Earlier releases ignore both. To them a thread that waits for an
+office is suspended without saying on whom, so they count it as waiting on a
+person. No migration is needed.
+
 ### Standing-order runs
 
 Since 0.7.0, an order's entry in the registry (`order-state:<committee>:<name>`)

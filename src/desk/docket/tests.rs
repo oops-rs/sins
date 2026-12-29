@@ -231,6 +231,7 @@ fn a_docket_page_reads_back() {
         speaker: Some(SpeakerSeat::Senator("claude".parse().unwrap())),
         office: None,
         items: vec![DocketItem {
+            waiting: None,
             event: pick(1),
             awaiting: Awaiting::Away {
                 agents: vec!["codex".parse().unwrap()],

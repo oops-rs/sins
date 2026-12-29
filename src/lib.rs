@@ -217,7 +217,7 @@ pub use task::{
     CommissionSignalKind, Directed, Escalation, ForwardedRequestState, Link, LinkedTaskSummary,
     MAX_ARTIFACT_LABEL_CHARS, MAX_ARTIFACT_VALUE_CHARS, MAX_ARTIFACTS, MAX_PHASE_CHARS,
     OutputLevel, PersonWait, StatusPayload, Step, TaskBoard, TaskOwner, ThreadSummary,
-    TriagePayload, TriageVerdict, WaitsOn, attention, commission_signal, needs_triage,
+    TriagePayload, TriageVerdict, Waiting, WaitsOn, attention, commission_signal, needs_triage,
     seen_by_author,
 };
 pub use triage::{

@@ -924,7 +924,7 @@ async fn a_private_committee_writes_to_no_child() {
 }
 
 const NOT_ITS_THREAD: &str = "may only report on threads addressed to it";
-const NOTHING_ELSE: &str = "it may hand it to a person or take that back";
+const NOTHING_ELSE: &str = "it may hand it on for a decision or take that back";
 
 /// A status needs a task put to that very office. One that was asked later in
 /// the thread reports no progress on it and does not close it.
@@ -1057,6 +1057,48 @@ async fn an_office_that_was_asked_later_takes_only_its_own_question_back() {
         w.say("bob", waits_on(&plans, root, "alice")).await?;
         w.say("bob", waits_on(&ledger, root, "alice")).await?;
         assert_eq!(w.task(root).await.escalation.unwrap().by, ledger);
+        Ok(())
+    })
+    .await;
+}
+
+/// It may put its question to the chair here as well, by the same rules.
+#[tokio::test]
+async fn an_office_that_was_asked_later_puts_a_question_to_the_chair() {
+    on_both(async |w| {
+        let (ledger, plans) = (office("north", "ledger"), office("north", "plans"));
+        let root = w.opened(Kind::Question, person("scout")).await?;
+        for asked in [&ledger, &plans] {
+            w.put_to(root, asked).await?;
+        }
+        let mut asks = StatusPayload::new(StatusState::Suspended);
+        asks.waiting_on = Some(Address::Chair);
+        let asked = w.say("bob", status(&plans, root, &asks)).await?;
+        assert_eq!(asked.to, [Address::Chair]);
+        let task = w.task(root).await;
+        let waiting = task.waiting.as_ref().map(|w| (&w.on, &w.by));
+        assert_eq!(waiting, Some((&Address::Chair, &plans)));
+
+        let held = "already waits on chair for north::plans::speaker";
+        for another in [
+            waits_on(&ledger, root, "alice"),
+            status(&ledger, root, &asks),
+        ] {
+            w.turned_down("bob", another, 409, held).await;
+        }
+        let nothing = "waits on nobody for north::ledger::speaker";
+        w.turned_down("bob", takes_back(&ledger, root), 409, nothing)
+            .await;
+        w.say("bob", takes_back(&plans, root)).await?;
+        let task = w.task(root).await;
+        assert_eq!((task.waiting, task.state), (None, StatusState::Processing));
+
+        // Once the chair has decided, the thread is free again.
+        w.say("bob", status(&plans, root, &asks)).await?;
+        let word = event(Kind::Note, person("scout"), "ten").in_thread(root);
+        w.say("alice", word).await?;
+        assert_eq!(w.task(root).await.waiting, None, "scout chairs");
+        w.say("bob", waits_on(&ledger, root, "alice")).await?;
         Ok(())
     })
     .await;
@@ -1220,6 +1262,7 @@ async fn an_office_that_was_asked_later_reports_nothing_else() {
             json!({"session": "PLANTED"}),
         ];
         let asks = json!({"state": "suspended", "escalated_to": "alice"});
+        let asks_chair = json!({"state": "suspended", "waiting_on": "chair"});
         let over = json!({"state": "processing", "withdraw": true});
         let mut refused = vec![
             json!({"state": "processing"}),
@@ -1229,8 +1272,9 @@ async fn an_office_that_was_asked_later_reports_nothing_else() {
             json!({"state": "archived", "withdraw": true}),
             json!({"state": "archived", "escalated_to": "alice"}),
             json!({"state": "processing", "escalated_to": "alice"}),
+            json!({"state": "processing", "waiting_on": "chair"}),
         ];
-        for allowed in [asks.clone(), over] {
+        for allowed in [asks.clone(), asks_chair, over] {
             for extra in &extras {
                 let mut both = allowed.clone();
                 let extra = extra.as_object().unwrap().clone();
@@ -1244,10 +1288,12 @@ async fn an_office_that_was_asked_later_reports_nothing_else() {
                 .with_meta(meta::STATUS, payload.clone())
         };
         for payload in &refused {
-            // A withdrawal with a takeover is no status at all.
-            let both = payload["withdraw"] == true && payload.get("takeover").is_some();
-            let (status, words) = if both {
+            // Neither of these with a takeover is a status at all.
+            let takeover = payload.get("takeover").is_some();
+            let (status, words) = if takeover && payload["withdraw"] == true {
                 (400, "a withdrawal")
+            } else if takeover && payload.get("waiting_on").is_some() {
+                (400, "waiting_on says who decides next")
             } else {
                 (403, NOTHING_ELSE)
             };

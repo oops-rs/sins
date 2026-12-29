@@ -28,6 +28,9 @@
 //!   the child when it reconnects either way. Not an item once such a line
 //!   is in the thread, the child has replied there, or the child is back.
 //!
+//! The page also lists every task thread that waits for the office to decide
+//! something ([`DocketItem::waiting`]), until it says something there.
+//!
 //! An item leaves the docket when the Speaker writes in its thread, relays
 //! it, or the thread is archived; and an item that came from the Senate
 //! above, when an answer from there lands under it ([`answered_above`]):
@@ -51,7 +54,7 @@ use crate::locale::Locale;
 use crate::locator::Locator;
 use crate::roster::SpeakerSeat;
 use crate::senator::SenatorName;
-use crate::task::StatusPayload;
+use crate::task::{StatusPayload, Waiting};
 
 /// `meta["pick"]` on a message the server addressed to the Speaker because
 /// its sender wrote `senator::<owner>/*` and `owner` has several agents.
@@ -156,6 +159,11 @@ pub struct DocketItem {
     /// ([`meta::INTENDED`]), when it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intended: Option<Locator>,
+    /// What a task thread waits for this office to decide
+    /// ([`ThreadSummary::waiting`](crate::ThreadSummary::waiting)); `event` is
+    /// then the root of that thread, whoever it was addressed to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<Waiting>,
 }
 
 /// The facts a Speaker picks and covers by, for one agent seated here.
@@ -327,6 +335,7 @@ impl SpeakerDocket {
                 },
                 intended: crate::locator::intended(event),
                 event: event.clone(),
+                waiting: None,
             })
             .collect()
     }

@@ -1823,7 +1823,8 @@ impl CommitteeState {
             return Ok(());
         }
         let thread = store.thread(committee, root).await?;
-        let mut board = crate::TaskBoard::new(self.args.seats.snapshot().people());
+        let people = self.args.seats.snapshot().people();
+        let mut board = crate::TaskBoard::new(people).chaired_by(self.views.chair.fold().clone());
         for e in &thread {
             board.observe(e);
         }
@@ -1841,15 +1842,25 @@ impl CommitteeState {
         if !withdraws && self.views.visibility.is_private() {
             return refused("is on a private committee".into());
         }
-        match &task.escalation {
-            Some(held) if held.by == event.from => Ok(()),
-            _ if withdraws => refused(format!("waits on nobody for {}", event.from)),
-            Some(held) => refused(format!("already waits on {} for {}", held.to, held.by)),
-            None if matches!(task.state, StatusState::Suspended | StatusState::Archived) => {
-                refused(format!("is {}", task.state))
-            }
-            None => Ok(()),
+        let person = |e: &crate::Escalation| (e.to.to_string(), e.by.clone());
+        let office = |w: &crate::Waiting| (w.on.to_string(), w.by.clone());
+        let held = [
+            task.escalation.as_ref().map(person),
+            task.waiting.as_ref().map(office),
+        ];
+        if held.iter().flatten().any(|(_, by)| *by == event.from) {
+            return Ok(());
         }
+        if withdraws {
+            return refused(format!("waits on nobody for {}", event.from));
+        }
+        if let Some((on, by)) = held.iter().flatten().next() {
+            return refused(format!("already waits on {on} for {by}"));
+        }
+        if matches!(task.state, StatusState::Suspended | StatusState::Archived) {
+            return refused(format!("is {}", task.state));
+        }
+        Ok(())
     }
 
     /// What an archived committee says to what it refuses.

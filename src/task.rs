@@ -69,6 +69,17 @@
 //! Meanwhile the agent's own progress updates still change the title, steps
 //! and links, but not the state, and do not replace the reason.
 //!
+//! # Waiting on somebody who is no person
+//!
+//! A `status` with [`StatusPayload::waiting_on`] hands a decision to the
+//! committee's chair, to the Speaker or to another agent ([`Waiting`]). It
+//! lasts by the same rules as an escalation: until that one says anything in
+//! the thread, its author withdraws it, or the thread is archived or taken
+//! over. A wait on `chair` or `speaker` belongs to the office. Whoever chairs
+//! by then ends it, and so does the Speaker's office. Its answer is one to the
+//! wait and not to the thread, which goes back to `processing`: the agent that
+//! asked goes on. A thread that is assigned to another agent waits no longer.
+//!
 //! # Triage gating
 //!
 //! A root for which [`needs_triage`] is true is not pushed to the target
@@ -301,6 +312,10 @@ pub struct ThreadSummary {
     /// withdrawn and the person has not acted on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escalation: Option<Escalation>,
+    /// The decision the thread waits for from somebody who is no person.
+    /// Absent from a server older than the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<Waiting>,
     /// For each person, the latest event in the thread addressed to them
     /// (their `to`) and the latest escalation to them, that they have not
     /// answered by speaking in the thread themselves.
@@ -397,6 +412,21 @@ pub struct Escalation {
     pub reason: Option<String>,
 }
 
+/// A decision that the chair, the Speaker or an agent still owes a thread. The
+/// counterpart of an [`Escalation`] to a person.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Waiting {
+    /// Whom it waits on. An office stays one: whoever holds it decides.
+    pub on: Address,
+    /// Who asked. It stays the same when the chair passes the question on.
+    pub by: Address,
+    /// The status that says so: the latest one, when it was passed on.
+    pub seq: Seq,
+    pub ts: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// An event in a task thread addressed to a person.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Directed {
@@ -432,6 +462,9 @@ pub enum WaitsOn {
     Agents,
     /// A person: it was escalated or parked on them, or they took it over.
     Person,
+    /// The chair, the Speaker or an agent, who has something to decide first
+    /// ([`ThreadSummary::waiting`]).
+    Decision { owner: Address },
     /// Delivered and explicitly marked `awaiting_acceptance`; awaits verification or archive.
     Acceptance { owner: Address },
 }
@@ -486,6 +519,9 @@ impl ThreadSummary {
         match self.state {
             StatusState::Archived => None,
             _ if self.escalation.is_some() => Some(WaitsOn::Person),
+            _ if let Some(waiting) = &self.waiting => Some(WaitsOn::Decision {
+                owner: waiting.on.clone(),
+            }),
             StatusState::Suspended => Some(WaitsOn::Person),
             _ if self.awaiting_acceptance => Some(WaitsOn::Acceptance {
                 owner: self.acceptance_owner(),
@@ -603,7 +639,10 @@ impl ThreadSummary {
     /// Sort bucket for "My Commissions" / 「委派追踪」 given how far `person`
     /// has seen this thread.
     pub fn commission_bucket(&self, seen: Seq) -> CommissionBucket {
-        if self.state == StatusState::Suspended || self.escalation.is_some() {
+        if self.state == StatusState::Suspended
+            || self.escalation.is_some()
+            || self.waiting.is_some()
+        {
             CommissionBucket::Blocked
         } else if self.awaiting_acceptance && self.state != StatusState::Archived {
             CommissionBucket::PendingAcceptance
@@ -662,6 +701,8 @@ pub struct TaskBoard {
     obligations: BTreeMap<Seq, ThreadObligations>,
     /// The latest explicit seat change of each agent on the committee.
     seat_changes: BTreeMap<SenatorName, (Seq, DateTime<Utc>, crate::CommitteeSeatAction)>,
+    /// Whose word ends a wait on `chair`.
+    chair: crate::ChairFold,
 }
 
 /// Something an event says to a person: what `senate inbox --follow` prints and the

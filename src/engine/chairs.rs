@@ -64,6 +64,10 @@ impl ChairView {
         }
     }
 
+    pub(crate) fn fold(&self) -> &ChairFold {
+        &self.fold
+    }
+
     /// The appointment in force, if the chair may authorize work.
     pub(crate) fn appointment(&self) -> Option<&Appointment> {
         self.fold.appointment()
@@ -158,6 +162,7 @@ impl ChairDocket {
                 },
                 intended: crate::locator::intended(event),
                 event: event.clone(),
+                waiting: None,
             })
             .collect()
     }

@@ -186,6 +186,7 @@ impl ServerHub {
                             && t.triage.is_none()
                             && t.takeover.is_none()
                             && t.escalation.is_none()
+                            && t.waiting.is_none()
                     })
                     .into_iter()
                     .map(|t| t.root)
@@ -287,6 +288,7 @@ impl ServerHub {
                 || StatusPayload::of(e).is_some_and(|s| {
                     s.takeover.is_some()
                         || s.escalated_to.is_some()
+                        || s.waiting_on.is_some()
                         || matches!(s.state, StatusState::Archived | StatusState::Suspended)
                 })
         }) {

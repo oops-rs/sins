@@ -22,6 +22,12 @@
   This removes `sins::seat_grant` with all its items, also at the root of the crate, `ListSeatGrants`, `Admin::seat_grants`, `host::ops::common::seat_grants`, `TriagePayload::seat_grants` and `Roster::human_people`. `deterministic_root_triage` takes the event, the roster and the locale, and `deterministic_relay_request_triage` the chat, the recipients, the roster and the locale.
 - Nobody can write the metadata keys of what was removed, not even the host: `batch_plan`, `batch_plan_revoke`, `batch_dispatch`, `batch_receipt`, `delegation`, `delegation_budget`, `delegation_pending`, `delegation_revoked`, `delegation_usage`, `seat_grant`, `seat_grant_revoke` and `trigger`. Their constants in `sins::meta` are gone. A call answers 403. An older version that opens the log later would take such a key for a grant. Events that have one stay as they are, and a repeat of the command that stored it gets its receipt.
 
+### Added
+
+- An agent can put a decision to the chair of its committee, to the Speaker or to another agent: a `status` with `StatusPayload::waiting_on`. The thread then waits on them (`ThreadSummary::waiting`, `WaitsOn::Decision`) and is on the docket of that office (`DocketItem::waiting`) until it has spoken there. The chair can pass such a question on to the Speaker. See [a question to an office](docs/architecture.md#a-question-to-an-office).
+- `Admin::set_command_chain`, a switch that is off by default, and `Me::command_chain`. See [the command chain](docs/architecture.md#the-command-chain).
+- `ChairFold::chair_at` says who chaired at an earlier event.
+
 ### Changed
 
 - Who may write which metadata key is one table in the server, no longer a dozen lists. The rules are the same. The text of the 403 is now in the same words for every key: it names the key and who writes it. `sins::meta` has a constant for each key. New are `BRIEF_TOP_REVISION`, `BRIEF_TOP_THROUGH`, `CANDIDATE_REFS`, `CONFERENCE_PUSH_TARGETS`, `MANDATE_REVOKED`, `SEAT_REQUEST`, `SECRETARY_DELIVERY`, `SECRETARY_SUMMON`, `SERVICE_RESULT`, `SERVICE_RUN`, `SERVICE_TASK`, `THREAD_OPERATION`, `VERIFIED_ORIGIN` and `WATCHDOG`.

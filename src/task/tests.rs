@@ -1,6 +1,7 @@
 mod commissions;
 mod escalation;
 mod obligations;
+mod waiting;
 
 use super::*;
 use crate::event::NewEvent;

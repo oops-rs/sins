@@ -157,6 +157,7 @@ fn watched(board: &TaskBoard) -> impl Iterator<Item = (&ThreadSummary, &ThreadOb
         .threads_where(|thread| {
             !matches!(thread.state, StatusState::Archived | StatusState::Suspended)
                 && thread.escalation.is_none()
+                && thread.waiting.is_none()
                 && thread.takeover.is_none()
         })
         .into_iter()
