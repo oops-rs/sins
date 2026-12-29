@@ -25,8 +25,8 @@ use sins::{
             procedure::invoke,
         },
         procedure::{
-            AppendEvent, AssignAlias, DocketRole, ReadDocket, ReplaceSecretaries, SendHeartbeat,
-            SetArchive, SetVisibility,
+            AppendEvent, AssignAlias, DeleteAlias, DocketRole, ReadDocket, ReplaceSecretaries,
+            SendHeartbeat, SetArchive, SetVisibility,
         },
     },
     meta,
@@ -114,6 +114,7 @@ impl World {
             ("next", "alice"),
             ("codex-office", "alice"),
             ("codex-local", "alice"),
+            ("codex-third", "alice"),
             ("bob-agent", "bob"),
             ("carol-agent", "carol"),
         ];
@@ -226,7 +227,7 @@ impl World {
 
     async fn all(&self) -> Vec<Vec<Event>> {
         let mut all = Vec::new();
-        for committee in ["ios", "web", "lab"] {
+        for committee in ["ios", "web", "lab", "office"] {
             all.push(self.events(committee).await);
         }
         all
@@ -364,11 +365,31 @@ impl World {
     /// `codex-office` is the office's secretary, whom `@secretary` calls from
     /// every committee. It has no open session.
     async fn call_office(&self) -> Result {
-        let set = serde_json::from_value(json!({"secretaries": ["codex-office"]}))?;
+        self.make_secretary("codex-office").await
+    }
+
+    /// `agent` is the office's secretary now, and nobody else.
+    async fn make_secretary(&self, agent: &str) -> Result {
+        for primary in ["codex-office", "codex-local", "codex-third"] {
+            let drop = DeleteAlias {
+                primary: seat(primary),
+                alias: seat("secretary"),
+                params: serde_json::from_value(json!({"committee": "office"}))?,
+            };
+            // Most often it does not have the alias.
+            let _ = Box::pin(invoke(
+                &self.host.requests,
+                &self.person("alice"),
+                None,
+                drop,
+            ))
+            .await;
+        }
+        let set = serde_json::from_value(json!({"secretaries": [agent]}))?;
         let set = ReplaceSecretaries(seat("alice"), set);
         let alice = self.person("alice");
         Box::pin(invoke(&self.host.requests, &alice, None, set)).await?;
-        self.call_secretary("codex-office", "office").await
+        self.call_secretary(agent, "office").await
     }
 
     /// `agent` is who `@secretary` calls on `committee`, or from everywhere
@@ -659,6 +680,189 @@ async fn a_message_that_calls_the_secretary_is_delivered_too() {
     .await;
 }
 
+/// A participant can be the office's secretary too. Once its thread calls the
+/// secretary, its notes and answers there are signed as the office. A repeat
+/// gets its first receipt, whichever way that one was signed.
+#[tokio::test]
+async fn a_participant_who_is_the_secretary_can_repeat_a_reply() {
+    on_both(async |w: World| {
+        w.send(say("ios", "codex-office", "ready")).await?;
+        w.send(say("lab", "codex-local", "ready")).await?;
+        w.admin.set_chair(&at("lab"), seat("codex-local")).await?;
+        for root in [Kind::Question, Kind::Note] {
+            // The one who asks, then the chair who is asked.
+            for (at_side, who) in ["codex-office", "codex-local"].into_iter().enumerate() {
+                w.make_secretary(who).await?;
+                let mut ask = say("ios", "codex-office", "shall we?")
+                    .with_meta(meta::INTENDED, "lab::chair".into());
+                ask.kind = root.clone();
+                let asked = w.send(ask).await?;
+                let copy = w.copy("lab", &asked).await.expect("delivered");
+                let sides = [(asked, "codex-office"), (copy, "codex-local")]
+                    .map(|(root, who)| Side { root, who });
+                let (side, other) = (&sides[at_side], &sides[1 - at_side]);
+                let lost = async |kind| -> Result<(NewEvent, Event)> {
+                    let reply = side.reply(kind, "lost");
+                    let peer = Locator::at(
+                        w.admin.senate_path().unwrap(),
+                        other.root.committee.clone(),
+                        senator(other.who),
+                    );
+                    let marked = reply
+                        .clone()
+                        .with_meta(meta::INTENDED, peer.to_string().into())
+                        .with_meta(meta::CHAIR_DISCUSSION, true.into());
+                    Ok((reply, w.admin.append(marked).await?.event))
+                };
+                let early = lost(Kind::Answer).await?;
+                let mut sent = Vec::new();
+                for called in [false, true] {
+                    if called {
+                        let aside = side.reply(Kind::Note, "@secretary, a word");
+                        let aside = NewEvent {
+                            from: senator("worker"),
+                            ..aside
+                        };
+                        assert_eq!(w.send(aside).await?.to, [senator(who)]);
+                    }
+                    if called {
+                        let (reply, stored) = &early;
+                        assert_eq!(stored.from, senator(who));
+                        assert_eq!(&w.delivered(reply.clone(), other).await, stored);
+                    }
+                    for kind in REPLIES {
+                        for body in ["done", "done, says @secretary"] {
+                            let reply = side.reply(kind.clone(), body);
+                            let receipt = w.delivered(reply.clone(), other).await;
+                            let signed = called && kind != Kind::Question;
+                            let by = receipt.meta.get(meta::ACTED_BY);
+                            assert_eq!(receipt.from == Address::Speaker, signed, "{receipt:?}");
+                            assert_eq!(by == Some(&json!(who)), signed, "{receipt:?}");
+                            sent.push((reply, receipt));
+                        }
+                        // Its copy was lost: the same ID completes it.
+                        let (reply, stored) = lost(kind.clone()).await?;
+                        assert_eq!(w.delivered(reply, other).await, stored);
+                    }
+                    let before = w.all().await;
+                    for (reply, receipt) in &sent {
+                        let again = w.send_as("alice", reply.clone()).await?;
+                        assert_eq!(again, (receipt.clone(), true));
+                        // The ID is still good for this message only.
+                        let mut changed = reply.clone();
+                        changed.body.push('!');
+                        assert_eq!(w.refused(changed).await.0, 409);
+                    }
+                    assert_eq!(w.all().await, before);
+                }
+                // Nor does it matter who is the secretary by now. Only a text that
+                // calls the secretary now calls another one.
+                w.make_secretary("codex-third").await?;
+                let before = w.all().await;
+                sent.retain(|(_, receipt)| receipt.to.is_empty());
+                for (reply, receipt) in sent {
+                    let again = w.send_as("alice", reply).await?;
+                    assert_eq!(again, (receipt, true));
+                }
+                assert_eq!(w.all().await, before);
+            }
+        }
+        Ok(())
+    })
+    .await;
+}
+
+/// The same in a thread of one committee.
+#[tokio::test]
+async fn the_secretary_can_repeat_a_reply_in_any_thread() {
+    on_both(async |w: World| {
+        w.make_secretary("codex-local").await?;
+        let root = w.send(say("ios", "worker", "who has time?")).await?;
+        let side = Side {
+            root,
+            who: "codex-local",
+        };
+        let mut sent = Vec::new();
+        for called in [false, true] {
+            if called {
+                let aside = side.reply(Kind::Note, "@secretary, a word");
+                let from = senator("worker");
+                w.send(NewEvent { from, ..aside }).await?;
+            }
+            for kind in REPLIES {
+                let reply = side.reply(kind.clone(), "me");
+                let stored = w.send(reply.clone()).await?;
+                let signed = called && kind != Kind::Question;
+                assert_eq!(stored.from == Address::Speaker, signed, "{stored:?}");
+                sent.push((reply, stored));
+            }
+        }
+        for secretary in ["codex-local", "codex-third"] {
+            w.make_secretary(secretary).await?;
+            let before = w.all().await;
+            for (reply, stored) in &sent {
+                let again = w.send_as("alice", reply.clone()).await?;
+                assert_eq!(again, (stored.clone(), true));
+                // Somebody else's message is another one, and so is the
+                // secretary's own in the name of the office.
+                let from = senator("worker");
+                let other = NewEvent {
+                    from,
+                    ..reply.clone()
+                };
+                assert_eq!(w.refused(other).await.0, 409);
+                if secretary == "codex-local" {
+                    let office = NewEvent {
+                        from: Address::Speaker,
+                        ..reply.clone()
+                    };
+                    let office = office.with_meta(meta::ACTED_BY, json!("codex-local"));
+                    assert_eq!(w.refused(office).await.0, 409);
+                }
+            }
+            assert_eq!(w.all().await, before);
+        }
+        Ok(())
+    })
+    .await;
+}
+
+/// The office signs the receipt of a forward too, which is a note.
+#[tokio::test]
+async fn the_secretary_can_forward_a_thread_that_calls_it() {
+    on_both(async |w: World| {
+        w.make_secretary("codex-local").await?;
+        let root = w.send(say("ios", "worker", "who has time?")).await?;
+        let mut sent = Vec::new();
+        for called in [false, true] {
+            if called {
+                let aside = say("ios", "worker", "@secretary, a word").in_thread(root.seq);
+                w.send(aside).await?;
+            }
+            let forward = ThreadOperation::Forward {
+                to: "web::senator::worker".parse()?,
+                authorize: false,
+                note: None,
+            };
+            let from = senator("codex-local");
+            let forward = forward.append_command(at("ios"), from.clone(), root.seq, EventId::new());
+            let delivered = w.send(forward.clone()).await?;
+            assert_eq!((&delivered.committee, &delivered.from), (&at("web"), &from));
+            let receipt = w.events("ios").await.pop().unwrap();
+            assert!(receipt.meta.contains_key(meta::FORWARDED_TO));
+            assert_eq!(receipt.from == Address::Speaker, called, "{receipt:?}");
+            sent.push((forward, delivered));
+        }
+        let before = w.all().await;
+        for (forward, delivered) in sent {
+            assert_eq!(w.send_as("alice", forward).await?, (delivered, true));
+        }
+        assert_eq!(w.all().await, before);
+        Ok(())
+    })
+    .await;
+}
+
 /// Versions up to 0.8.1 stored such a message on one side only. Its thread went
 /// on as a local one, and what is said there now is not for the other side.
 #[tokio::test]
@@ -792,7 +996,7 @@ async fn what_others_say_and_a_status_stay_where_they_are() {
                 for more in [more, keyed.with_meta("x", 1.into())] {
                     let before = w.all().await;
                     assert!(!w.send(more).await?.is_chair_discussion());
-                    for (before, now) in before.iter().zip(w.all().await) {
+                    for (before, now) in before.iter().zip(w.all().await).take(3) {
                         let here = now[0].committee == side.root.committee;
                         assert_eq!(now.len(), before.len() + usize::from(here));
                     }

@@ -336,6 +336,47 @@ impl ServerHub {
     }
 }
 
+/// Who wrote a message that [`ServerHub::sign_secretary_reply`] may have
+/// signed as the office: the agent itself, or the one the office names.
+fn agent_behind<'a>(
+    from: &'a Address,
+    meta: &'a serde_json::Map<String, serde_json::Value>,
+) -> Option<&'a str> {
+    let acted_by = meta.get(meta::ACTED_BY);
+    match from {
+        Address::Senator(agent) if acted_by.is_none() => Some(agent.as_str()),
+        Address::Speaker => acted_by?.as_str(),
+        _ => None,
+    }
+}
+
+/// Whether `author` wrote `stored`, as itself or signed as the office.
+pub(crate) fn wrote(author: &Address, stored: &Event) -> bool {
+    &stored.from == author
+        || author
+            .as_senator()
+            .is_some_and(|agent| agent_behind(&stored.from, &stored.meta) == Some(agent.as_str()))
+}
+
+/// How a reply is signed depends on when it is written: the thread may call
+/// the secretary later, and the office may get another one. A repeat keeps the
+/// signature of the first write. The receipt still tells an agent that wrote
+/// for the office from one that wrote for itself, if the first write left one.
+pub(super) fn keep_signature(event: &mut NewEvent, stored: &Event) {
+    let reply = event.thread.is_some()
+        && matches!(event.kind, Kind::Answer | Kind::Note)
+        && event.on_behalf_of.is_none();
+    let by = agent_behind(&event.from, &event.meta);
+    if !reply || by.is_none() || by != agent_behind(&stored.from, &stored.meta) {
+        return;
+    }
+    event.from.clone_from(&stored.from);
+    match stored.meta.get(meta::ACTED_BY) {
+        Some(by) => event.meta.insert(meta::ACTED_BY.into(), by.clone()),
+        None => event.meta.remove(meta::ACTED_BY),
+    };
+}
+
 fn summoned_worker(event: &Event) -> Option<SenatorName> {
     event.meta.get(SUMMON)?.as_str()?.parse().ok()
 }

@@ -3383,6 +3383,12 @@ impl AppendReceipt {
         expected.into_event(stored.seq, stored.ts) == *stored
     }
 
+    /// [`Self::matches`], for what a caller sends again.
+    fn repeats(mut event: NewEvent, stored: &Event) -> bool {
+        secretary::keep_signature(&mut event, stored);
+        Self::matches(event, stored)
+    }
+
     pub(crate) async fn append(
         &self,
         store: &dyn LogStore,
@@ -3422,7 +3428,7 @@ impl AppendReceipt {
         }
         let prior = store.get_by_id(&event.committee, &event.id).await?;
         if let Some(stored) = &prior
-            && !Self::matches(event.clone(), stored)
+            && !Self::repeats(event.clone(), stored)
         {
             return Err(Self::conflict());
         }
@@ -3467,7 +3473,7 @@ impl AppendReceipt {
             });
         }
         let result = store.append(event.clone()).await?;
-        if result.duplicate && !Self::matches(event, &result.event) {
+        if result.duplicate && !Self::repeats(event, &result.event) {
             return Err(Self::conflict());
         }
         Ok(result)
