@@ -377,6 +377,19 @@ pub(super) fn keep_signature(event: &mut NewEvent, stored: &Event) {
     };
 }
 
+/// A repeat goes to whom the first write went to, and calls the secretary it
+/// called. Only for a command known to be the same one.
+pub(super) fn keep_recipients(event: &mut NewEvent, stored: &Event) {
+    event.to.clone_from(&stored.to);
+    // The server writes the seat a name stands for into `intended`.
+    for key in [SUMMON, DELIVERY, meta::INTENDED] {
+        match stored.meta.get(key) {
+            Some(value) => event.meta.insert(key.into(), value.clone()),
+            None => event.meta.remove(key),
+        };
+    }
+}
+
 fn summoned_worker(event: &Event) -> Option<SenatorName> {
     event.meta.get(SUMMON)?.as_str()?.parse().ok()
 }

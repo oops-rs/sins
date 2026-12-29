@@ -3318,6 +3318,18 @@ impl AppendReceipt {
         Ok(())
     }
 
+    /// Whether this very command is the one that took the ID. Unlike
+    /// [`Self::check_binding`], an ID without a binding is not.
+    async fn is_bound(&self, store: &dyn LogStore, target: &CommitteeId) -> Result<bool, LogError> {
+        let expected = self.value(target);
+        for key in self.keys(target) {
+            if store.registry_value(&key).await?.as_ref() != Some(&expected) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     // A direct send consumes the ID at both ends. Its resolved destination
     // event must not double as the receipt of a local command there.
     fn keys(&self, target: &CommitteeId) -> impl Iterator<Item = String> {
@@ -3430,7 +3442,16 @@ impl AppendReceipt {
         if let Some(stored) = &prior
             && !Self::repeats(event.clone(), stored)
         {
-            return Err(Self::conflict());
+            // Whom a name or `@secretary` stands for may have changed since.
+            // The same command still means whom it reached.
+            let mut again = event.clone();
+            secretary::keep_recipients(&mut again, stored);
+            if event.id != self.id
+                || !Self::repeats(again, stored)
+                || !self.is_bound(store, &event.committee).await?
+            {
+                return Err(Self::conflict());
+            }
         }
         // A close writes its optional decision first. Authorization uses a
         // single stored decision across issuers. Other derived deliveries are

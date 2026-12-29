@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A repeat with the same ID no longer answers 409 because `@secretary`, or an alias that the message was sent to, stands for another agent since the first write, or because its recipient has become the office's secretary. A first message between two committees that had not reached the other side could then not be completed. The repeat returns the first receipt, and nobody else is called: send a new message to reach the new secretary. This needs the server's record of the first command, which very old logs do not have. A repeat can still be refused if `senator::*` now means more agents, if an alias is no longer unique or stands for the sender, for some requests and assignments, or for a note under a joint mandate.
+- Forwarding a thread whose text calls `@secretary` no longer answers 409 after the forward was delivered. The receipt in the thread was missing too. Repeat the call with the same ID to complete such a forward. If the forward also authorizes execution, it is now refused with 400 before anything is stored: an approval is for one seat.
+
 ## 0.9.1 (2026-12-29)
 
 Fixes for the secretary of the Speaker's office. No event format changes since 0.9.0, and no migration is needed. No public item changes.

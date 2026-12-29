@@ -1,4 +1,4 @@
-//! A store for tests that hold a writer, or count what is read.
+//! A store for tests that hold a writer, make it fail, or count what is read.
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -8,7 +8,7 @@ use sins::{
     storage::{CursorOwner, HeartbeatRecord, LogError, LogStore},
 };
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
 };
 use tokio::sync::Notify;
@@ -23,6 +23,8 @@ pub struct Gate {
     pub hold_stored: AtomicBool,
     pub held: Notify,
     pub go_on: Notify,
+    /// The next append on this committee fails and stores nothing.
+    pub fail: Mutex<Option<CommitteeId>>,
     /// How often the head of a log was read.
     pub heads: AtomicUsize,
     /// How often the store was asked which log it holds.
@@ -37,6 +39,7 @@ impl Gate {
             hold_stored: false.into(),
             held: Notify::new(),
             go_on: Notify::new(),
+            fail: Mutex::default(),
             heads: 0.into(),
             epochs: 0.into(),
         })
@@ -46,6 +49,10 @@ impl Gate {
 #[async_trait]
 impl LogStore for Gate {
     async fn append(&self, event: NewEvent) -> Stored<Appended> {
+        let failed = (self.fail.lock().unwrap()).take_if(|c| *c == event.committee);
+        if failed.is_some() {
+            return Err(LogError::Task("injected".into()));
+        }
         if self.hold.swap(false, SeqCst) {
             self.held.notify_one();
             self.go_on.notified().await;
