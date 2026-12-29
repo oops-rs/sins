@@ -1108,6 +1108,8 @@ async fn an_office_that_was_asked_later_puts_a_question_to_the_chair() {
         w.say("bob", status(&plans, root, &asks)).await?;
         w.say("alice", word("scout")).await?;
         assert!(w.task(root).await.waiting.is_some(), "scout does not chair");
+        w.turned_down("bob", waits_on(&ledger, root, "alice"), 409, held)
+            .await;
         w.say("alice", word("pilot")).await?;
         assert_eq!(w.task(root).await.waiting, None);
         w.say("bob", waits_on(&ledger, root, "alice")).await?;
