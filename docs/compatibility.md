@@ -363,9 +363,10 @@ An earlier version goes on from what it finds:
   return: a personal grant with `revoke_grant`, a budget with
   `ThreadOperation::RevokeDelegation`, and a proxy with an empty
   `execution_proxies` list.
-- What ends here stays ended there. Another chair ends what the former one held.
-  Dismissing a session removes its personal grants, and a change of somebody's
-  secretaries removes the proxies among them.
+- What ends here stays ended there. Another chair ends the budgets of the former
+  one and the personal grants that were bound to its term. Dismissing a session
+  removes its personal grants, and a change of somebody's secretaries removes the
+  proxies among them.
 - One thing is not recorded here: a budget also ended when its person was removed
   from the Senate. If that person is added again before the log goes back, the
   budget works there again until it runs out.
