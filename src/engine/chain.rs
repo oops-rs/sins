@@ -421,6 +421,10 @@ impl<'a> Chain<'a> {
         // The watchdog reports whoever did not act, so that is whose superior
         // has to know. A person and the Speaker have none.
         let stalled = stalled(event);
+        if stalled.is_some() && event.thread.is_none() {
+            // That the Speaker is away. Only the person who runs it can help.
+            return Ok(None);
+        }
         let over = stalled.as_ref().and_then(|stalled| self.above(stalled));
         let told = over.clone().or(stalled);
         let Some(above) = over.or_else(|| self.above(by)) else {

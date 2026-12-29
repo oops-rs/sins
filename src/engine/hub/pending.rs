@@ -196,6 +196,64 @@ impl ServerHub {
         })
     }
 
+    /// What waits for the chair or the Speaker and was put to them since the command
+    /// chain is on. Nothing while it is off.
+    pub(crate) async fn put_to_offices(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<Vec<Pending>, HubError> {
+        let Some(since) = self.seats.command_chain_since() else {
+            return Ok(Vec::new());
+        };
+        let wanted = Wanted {
+            inside: Some(since),
+            ..Default::default()
+        };
+        let rows = self.rows(committee, wanted).await?.into_iter();
+        let mut items: Vec<_> = rows.map(|row| row.pending).collect();
+        items.retain(|p| {
+            let is_office = matches!(p.on, Address::Chair | Address::Speaker);
+            is_office && p.reason.waits() && p.since >= since
+        });
+        items.sort_by_key(|p| p.seq);
+        self.entitle(committee, &mut items).await?;
+        Ok(items)
+    }
+
+    /// Who chairs `committee`, with the event since which they do.
+    pub(crate) async fn chair_since(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<Option<(SenatorName, (Seq, DateTime<Utc>))>, HubError> {
+        let found = {
+            let view = self.folded(&self.chairs, committee).await?;
+            let chair = view.chair().map(|(chair, _)| chair.clone());
+            chair.zip(view.fold().chair_since())
+        };
+        let Some((chair, since)) = found else {
+            return Ok(None);
+        };
+        let event = self.get(committee, since).await?;
+        Ok(event.map(|event| (chair, (since, event.ts))))
+    }
+
+    /// The last note on `committee` that a Speaker is away: which one, and when.
+    pub(crate) async fn told_of_absence(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<Option<(Address, DateTime<Utc>)>, HubError> {
+        Ok(self
+            .folded(&self.asks, committee)
+            .await?
+            .told_away()
+            .cloned())
+    }
+
+    /// Whether `agent` is connected on any committee.
+    pub(crate) fn is_connected_anywhere(&self, agent: &SenatorName) -> bool {
+        self.presence.any_connected(agent)
+    }
+
     /// Fill in the titles of the threads that something was asked in.
     async fn entitle(
         &self,

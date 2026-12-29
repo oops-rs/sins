@@ -3730,6 +3730,17 @@ impl ServerHub {
         self.presence_page(committee, answer).await
     }
 
+    /// The state of each agent on `committee`, and since when.
+    pub(crate) async fn presence_map(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<BTreeMap<SenatorName, (PresenceState, chrono::DateTime<chrono::Utc>)>, HubError>
+    {
+        let (_, agents) = self.ask_writer(committee, CommitteeMsg::Presence).await?;
+        let states = agents.into_iter().map(|p| (p.agent, (p.state, p.since)));
+        Ok(states.collect())
+    }
+
     /// Who is where on each of `committees`, for [`Self::presence_page`]. The
     /// writers are asked at the same time. One that does not answer is not in
     /// the map, and all of those cost one timeout together.

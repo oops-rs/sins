@@ -17,6 +17,9 @@
 //!   `started` and, for `action_started_secs`, no verified `completed` or
 //!   `failed` ([`crate::action`]).
 //!
+//! While the command chain is on it also looks at what waits for the chair or the
+//! Speaker ([`offices`]).
+//!
 //! A report is one `note` from `committee` in the thread, carrying
 //! `meta["watchdog"]` ([`WatchdogPayload`]), to the chair and the person
 //! accountable. While the command chain is on, the committee's writer puts it
@@ -47,6 +50,8 @@ use tokio::task::JoinHandle;
 
 use crate::engine::config::WatchdogConfig;
 use crate::engine::hub::ServerHub;
+
+mod offices;
 
 /// One note the watchdog wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,16 +180,11 @@ async fn check(
     report: &mut WatchdogReport,
 ) -> Result<bool, HubError> {
     let watching = |board: &TaskBoard| watched(board).next().is_some();
-    if !hub.with_tasks(committee, watching).await? {
+    let waiting = hub.put_to_offices(committee).await?;
+    if waiting.is_empty() && !hub.with_tasks(committee, watching).await? {
         return Ok(false);
     }
-    let presence: BTreeMap<SenatorName, (PresenceState, DateTime<Utc>)> = hub
-        .presence(committee)
-        .await?
-        .agents
-        .into_iter()
-        .map(|p| (p.agent, (p.state, p.since)))
-        .collect();
+    let presence = hub.presence_map(committee).await?;
     let roster = hub.roster_now();
     let inputs = ObligationInputs {
         presence: &presence,
@@ -207,24 +207,31 @@ async fn check(
         }
         stalled
     });
+    let mut notes = Vec::new();
     for (thread, found) in stalled.await? {
-        for stall in found {
-            let appended = hub
-                .append(note(hub.locale(), committee, &thread, &stall))
-                .await?;
-            if !appended.duplicate {
-                report.emitted.push(Emitted {
-                    committee: committee.clone(),
-                    root: thread.root,
-                    seq: appended.event.seq,
-                    phase: stall.phase,
-                    recipient: stall.recipient,
-                    age_secs: stall.age_secs,
-                });
-            }
+        let found = found.iter();
+        notes.extend(found.map(|stall| note(hub.locale(), committee, &thread, stall)));
+    }
+    notes.extend(offices::due(hub, config, committee, &waiting, &presence, now).await?);
+    for note in notes {
+        let appended = hub.append(note).await?;
+        let payload = WatchdogPayload::of(&appended.event);
+        if let Some(payload) = payload.filter(|_| !appended.duplicate) {
+            report.emitted.push(Emitted {
+                committee: appended.event.committee,
+                root: payload.root,
+                seq: appended.event.seq,
+                phase: payload.phase,
+                recipient: payload.recipient,
+                age_secs: payload.age_secs,
+            });
         }
     }
     Ok(true)
+}
+
+fn elapsed(now: DateTime<Utc>, since: DateTime<Utc>) -> u64 {
+    u64::try_from((now - since).num_seconds()).unwrap_or(0)
 }
 
 /// An action dispatch whose seat reported `started` and nothing verified
@@ -272,7 +279,7 @@ fn action_stall(
     config: &WatchdogConfig,
     now: DateTime<Utc>,
 ) -> Option<Stall> {
-    let age_secs = u64::try_from((now - action.at).num_seconds()).unwrap_or(0);
+    let age_secs = elapsed(now, action.at);
     let phase = WatchdogPhase::ActionStartedSilent;
     (age_secs >= config.action_started_secs
         && !obligations.reported(phase, &action.seat, action.receipt))
@@ -327,7 +334,7 @@ fn stalls(
     if thread.awaiting_acceptance
         && let Some((seq, since)) = obligations.acceptance_since
     {
-        let age_secs = u64::try_from((inputs.now - since).num_seconds()).unwrap_or(0);
+        let age_secs = elapsed(inputs.now, since);
         let owner = thread.acceptance_owner();
         let recipient = owner.to_string();
         if age_secs >= config.stale_acceptance_secs
@@ -462,8 +469,12 @@ mod tests {
     }
 
     async fn start(store: Arc<dyn LogStore>) -> Running {
+        start_under(None, store).await
+    }
+
+    async fn start_under(speaker: Option<&str>, store: Arc<dyn LogStore>) -> Running {
         let roster = RosterConfig {
-            speaker: None,
+            speaker: speaker.map(|speaker| speaker.parse().unwrap()),
             secretaries: Default::default(),
             principals: ["alice", "bob"]
                 .into_iter()
@@ -737,6 +748,37 @@ mod tests {
             let report = watchdog.scan_due(later).await;
             assert!(report.emitted.is_empty() && report.errors.is_empty());
             assert!(work.take().is_empty());
+        }
+        running.shutdown().await.unwrap();
+    }
+
+    /// Time alone makes stale what only an office has to do, too.
+    #[tokio::test]
+    async fn a_committee_stays_scheduled_while_something_waits_for_an_office() {
+        let running = start_under(Some("senator::claude"), Arc::new(MemoryStore::new())).await;
+        let hub = running.test_hub();
+        let watchdog = Watchdog::new(hub.clone(), WatchdogConfig::default());
+        let work = hub.watchdog_work();
+        let ask = || {
+            let ask = NewEvent::new(committee(), Kind::Question, agent("codex"), "A or B?");
+            ask.to(Address::Speaker)
+        };
+        for is_chain in [false, true] {
+            hub.set_appointed_authority(true).await.unwrap();
+            hub.set_command_chain(is_chain).await.unwrap();
+            let root = post(&hub, ask()).await;
+            let mut stays = Vec::new();
+            for answer in [None, Some(Kind::Answer)] {
+                if let Some(kind) = answer {
+                    let answer = NewEvent::new(committee(), kind, Address::Speaker, "B");
+                    post(&hub, answer.in_thread(root)).await;
+                }
+                work.mark(&committee());
+                let report = watchdog.scan_due(Utc::now()).await;
+                assert!(report.errors.is_empty(), "{report:?}");
+                stays.push(work.take().contains(&committee()));
+            }
+            assert_eq!(stays, [is_chain, false]);
         }
         running.shutdown().await.unwrap();
     }

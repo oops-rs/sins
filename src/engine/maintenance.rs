@@ -86,6 +86,8 @@ impl Maintenance {
             && (event.thread.is_some()
                 || matches!(event.kind, Kind::Request | Kind::Question)
                 || crate::work::is_work_root(event)
+                // It waits for the chair or the Speaker while the chain is on.
+                || event.meta.contains_key(meta::PROPOSAL)
                 || event.meta.contains_key(meta::COMMITTEE_ARCHIVE))
         {
             self.watchdog.mark(&event.committee);
@@ -111,6 +113,8 @@ mod tests {
         assert!(m.orders.take().is_empty() && m.watchdog.take().is_empty());
         commit(note().with_meta(meta::STANDING_ORDER, true.into()));
         assert!(m.orders.take().contains(&id) && m.watchdog.take().is_empty());
+        commit(note().with_meta(meta::PROPOSAL, true.into()));
+        assert!(m.orders.take().contains(&id) && m.watchdog.take().contains(&id));
         commit(note().in_thread(Seq(1)));
         assert!(m.orders.take().is_empty() && m.watchdog.take().contains(&id));
         m.reconcile(&id);

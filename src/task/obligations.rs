@@ -290,14 +290,7 @@ pub fn classify_recipient(
         };
     let away = agent
         .and_then(|a| inputs.presence.get(a))
-        .filter(|(state, _)| {
-            matches!(
-                state,
-                crate::PresenceState::Absent
-                    | crate::PresenceState::TakenOver
-                    | crate::PresenceState::Reassigned
-            )
-        });
+        .filter(|(state, _)| state.has_left());
     let (obligation, since) = if let Some((_, at)) = facts.answered {
         match obligations.acceptance_since {
             Some((_, accepting)) if thread.awaiting_acceptance => {

@@ -342,8 +342,9 @@ What follows from the rule:
   right above gets it. If there is none on the committee, the call is refused.
 - What an agent writes to the chair of another committee goes to the one right
   above it on its own committee if a person holds that chair.
-- When somebody does not act on a request, the watchdog tells the one right above
-  them. It tells a person only about a thread they take part in.
+- When somebody does not act, the watchdog tells the one right above them. It
+  tells a person only about a thread they take part in, and that the Speaker is
+  away. See [when an office does not act](#when-an-office-does-not-act).
 
 These stay as they are:
 
@@ -463,6 +464,22 @@ that is for their office to decide or to answer, with the events and what is kno
 of each seat. The switch makes two differences there. A docket also has what the
 office was asked inside a thread since the switch is on. And only one office covers
 for an agent that is away: the chair if it is connected, or else the Speaker.
+
+### When an office does not act
+
+While the switch is on, the watchdog also looks at what was put to the chair and to
+the Speaker since then:
+
+- The chair is away for two minutes, or leaves something for 30. A note in that
+  thread tells the Speaker. It comes once for each thing and each chair, and leaves
+  the matter with the chair.
+- Nobody is at the Speaker's desk for two minutes while something waits there. Work
+  that was given goes on, and what is new stays where it is. One note on the
+  committee `office` tells the person who runs the Speaker. The next one comes when
+  the Speaker was back and is away again.
+
+Nothing passes to a person by itself. The times are those of any stalled request
+(`WatchdogConfig`).
 
 ## Appointed secretaries
 

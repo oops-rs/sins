@@ -253,6 +253,10 @@ An older client of this server cannot read them either: 0.9 gets an error for th
 whole of `ReadHandoffs` once one request has the new basis. Update every client
 before you switch the chain on.
 
+The watchdog writes two more notes with the switch on. One is about `chair` in the
+thread that waits, the other opens a thread on `office` and names no root (`0`).
+Earlier releases show them like its other notes.
+
 Before you go back to an earlier release, switch the chain off, and let what waits
 be finished or closed.
 

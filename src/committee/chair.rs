@@ -254,6 +254,13 @@ impl ChairFold {
         self.chairs[..known].last()?.1.as_ref()
     }
 
+    /// The event since which the chair of now chairs.
+    #[cfg(feature = "memory")]
+    pub(crate) fn chair_since(&self) -> Option<Seq> {
+        let (since, chair) = self.chairs.last()?;
+        chair.as_ref().map(|_| *since)
+    }
+
     fn end_appointment(&mut self, at: Seq) {
         if let Some(last) = self.appointments.last_mut() {
             last.ended.get_or_insert(at);

@@ -1,15 +1,20 @@
 //! Who learns that somebody did not act: the one right above them.
+use chrono::{DateTime, Duration, Utc};
 use sins::{
-    engine::WatchdogConfig,
+    PendingReason, attention,
+    engine::{WatchdogConfig, procedure::ReplaceSecretaries},
     task::{WatchdogPayload, WatchdogPhase},
 };
 
-use super::{ask::*, *};
+use super::{ask::*, pending::Row, *};
 
 impl World {
     /// What the watchdog reports `after` this long from now, and to whom.
-    async fn watch(&self, after: chrono::Duration) -> Result<Vec<Event>> {
-        let now = chrono::Utc::now() + after;
+    async fn watch(&self, after: Duration) -> Result<Vec<Event>> {
+        self.watch_at(Utc::now() + after).await
+    }
+
+    async fn watch_at(&self, now: DateTime<Utc>) -> Result<Vec<Event>> {
         let config = WatchdogConfig::default();
         let report = self.admin.run_watchdog(&config, now).await?;
         assert!(report.errors.is_empty(), "{report:?}");
@@ -20,6 +25,28 @@ impl World {
         }
         Ok(notes)
     }
+
+    /// `agent` stops for now, wherever it has a seat.
+    async fn leaves(&self, agent: &str) -> Result {
+        let (_, person, committees) = AGENTS.iter().find(|(a, ..)| *a == agent).unwrap();
+        for committee in *committees {
+            let beat = json!({"agent": agent, "sessions": 0, "cursor": 0, "left": true,
+                "paused": true});
+            let beat = SendHeartbeat(at(committee), serde_json::from_value(beat)?);
+            self.call(person, beat).await?;
+        }
+        Ok(())
+    }
+}
+
+/// The thread, who did not act and how, and who is told.
+fn reported(notes: &[Event]) -> Vec<(Option<Seq>, String, WatchdogPhase, Vec<Address>)> {
+    let reported = |note: &Event| {
+        let report = WatchdogPayload::of(note).unwrap();
+        assert_eq!(report.root, note.thread.unwrap_or(Seq::ZERO));
+        (note.thread, report.recipient, report.phase, note.to.clone())
+    };
+    notes.iter().map(reported).collect()
 }
 
 /// Whoever is right above the one that did not act is told, and a person only
@@ -51,8 +78,13 @@ async fn a_stall_is_reported_to_the_one_right_above() {
         ] {
             let root = w.send(ask(from, to)).await?;
             expected.push((root.seq, SilentRequest, stalled, told(tells)));
+            if !tells.contains(&"speaker") {
+                // By the second look the chair did nothing about that either.
+                let tells = told(&["chair", "speaker"]);
+                expected.push((root.seq, SilentRequest, "chair", tells));
+            }
         }
-        let minutes = w.watch(chrono::Duration::minutes(31)).await?;
+        let minutes = w.watch(Duration::minutes(31)).await?;
 
         // Delivered work waits to be accepted.
         let mut deliver = async |root: NewEvent, owner, tells: &[&str]| -> Result {
@@ -76,7 +108,7 @@ async fn a_stall_is_reported_to_the_one_right_above() {
             &["chair", "speaker"],
         )
         .await?;
-        let days = w.watch(chrono::Duration::days(2)).await?;
+        let days = w.watch(Duration::days(2)).await?;
 
         let mut reported = Vec::new();
         for note in minutes.iter().chain(&days) {
@@ -87,7 +119,233 @@ async fn a_stall_is_reported_to_the_one_right_above() {
         let expected = expected.into_iter();
         let expected = expected.map(|(root, phase, who, to)| (root, phase, who.to_owned(), to));
         assert_eq!(reported, expected.collect::<Vec<_>>());
-        assert_eq!(w.watch(chrono::Duration::days(2)).await?.len(), 0);
+        assert_eq!(w.watch(Duration::days(2)).await?.len(), 0);
+        Ok(())
+    })
+    .await;
+}
+
+/// What waits for a chair that does nothing about it is reported to the Speaker,
+/// once, and stays with the chair until one of them deals with it.
+#[tokio::test]
+async fn what_a_chair_leaves_is_reported_to_the_speaker() {
+    use WatchdogPhase::{OrphanedRecipient, SilentRequest};
+    on_both(async |log| {
+        let w = World::staffed(log, "claude").await?;
+        let _worker = w.there("ios", "worker").await?;
+        let chair = w.there("ios", "lead").await?;
+        let worker = "senator::worker";
+        let asked = w.put(worker, Kind::Question, "chair").await?;
+        let given = w.put("senator::alice", Kind::Question, worker).await?;
+        let wait = status("ios", "worker", given.seq, &waits_for("chair"));
+        w.send(wait).await?;
+        let proposal = json!({"v": 1, "title": "Two spaces", "resolution": "r",
+            "effect": {"kind": "decision"}});
+        let proposal = event("ios", Kind::Note, "worker", "please").with_meta("proposal", proposal);
+        let proposal = w.send(proposal).await?;
+        assert_eq!(w.watch(Duration::minutes(29)).await?, []);
+
+        let told = |root: &Event, phase| {
+            let to = vec![Address::Chair, Address::Speaker];
+            (Some(root.seq), "chair".to_owned(), phase, to)
+        };
+        let notes = w.watch(Duration::minutes(31)).await?;
+        let all = [&asked, &given, &proposal];
+        let expected = all.map(|root| told(root, SilentRequest));
+        assert_eq!(reported(&notes), expected);
+        assert!(notes[2].body.contains("Two spaces"), "{}", notes[2].body);
+        assert!(notes[2].body.contains("senator::lead"), "{}", notes[2].body);
+        let waits = |root: &Event, on: &str| {
+            use PendingReason::{Answer, Decision};
+            let is_question = root.seq == asked.seq && on == "chair";
+            let reason = if is_question { Answer } else { Decision };
+            (root.seq, on.to_owned(), reason, vec![])
+        };
+        let on = |on: &'static str| all.map(|root| waits(root, on));
+        assert_eq!(w.waiting(Some("lead")).await?, on("chair"));
+        assert_eq!(w.waiting(Some("claude")).await?, on("speaker"));
+        assert_eq!(w.watch(Duration::days(2)).await?, []);
+
+        // The chair acts after all, or the Speaker does for it.
+        let answer = |from: &str, root: &Event| by(from, Kind::Answer).in_thread(root.seq);
+        w.send(answer("senator::lead", &asked).to(address(worker)))
+            .await?;
+        w.send(office("ios", Kind::Answer, "B").in_thread(given.seq))
+            .await?;
+        let rows = w.waiting(None).await?;
+        let rows: Vec<_> = rows.into_iter().filter(|row| row.1 != worker).collect();
+        assert_eq!(rows, [on("chair")[2].clone(), on("speaker")[2].clone()]);
+
+        // It is there for two minutes less than it takes.
+        let asked = w.put(worker, Kind::Question, "chair").await?;
+        drop(chair);
+        w.leaves("lead").await?;
+        assert_eq!(w.watch(Duration::seconds(110)).await?, []);
+        let notes = w.watch(Duration::seconds(130)).await?;
+        assert_eq!(reported(&notes), [told(&asked, OrphanedRecipient)]);
+        assert_eq!(w.watch(Duration::days(2)).await?, []);
+
+        // The next chair has as long as the first.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        w.appoint("ios", "next").await?;
+        let term = w.log.head(&at("ios")).await?;
+        let since = w.log.get(&at("ios"), term).await?.unwrap().ts;
+        let silent = Duration::minutes(30);
+        let early = since + silent - Duration::milliseconds(1);
+        assert_eq!(w.watch_at(early).await?, []);
+        let notes = w.watch_at(since + silent).await?;
+        let expected = [&proposal, &asked].map(|root| told(root, SilentRequest));
+        assert_eq!(reported(&notes), expected);
+        Ok(())
+    })
+    .await;
+}
+
+/// Nothing is reported of a chair that has the Speaker for a chair or is a person,
+/// nor of what it does for somebody else, nor without the chain.
+#[tokio::test]
+async fn only_what_was_put_to_an_agent_in_the_chair_is_reported() {
+    on_both(async |log| {
+        let w = World::commanded(log, "claude", Some("lead")).await?;
+        let _lead = w.there("ios", "lead").await?;
+        let worker = "senator::worker";
+        let away = w.put("senator::alice", Kind::Question, worker).await?;
+        let covers = (away.seq, "chair".to_owned());
+        let on = |rows: Vec<Row>| {
+            rows.into_iter()
+                .map(|row| (row.0, row.1))
+                .collect::<Vec<_>>()
+        };
+        assert!(on(w.waiting(Some("lead")).await?).contains(&covers));
+        let days = Duration::days(2);
+        assert_eq!(w.watch(days).await?, []);
+        w.send(by(worker, Kind::Answer).in_thread(away.seq)).await?;
+
+        w.unseat("ios", "lead").await?;
+        for chair in ["claude", "bob"] {
+            w.chaired("ios", chair).await?;
+            let asked = w.put("senator::alice", Kind::Question, "chair").await?;
+            assert!(on(w.waiting(None).await?).contains(&(asked.seq, "chair".to_owned())));
+            assert_eq!(w.watch(days).await?, [], "{chair} chairs");
+        }
+        w.chaired("ios", "next").await?;
+        w.admin.set_command_chain(false).await?;
+        assert_eq!(w.watch(days).await?, []);
+        // What was put to it before is not taken up when the chain is on again.
+        w.admin.set_command_chain(true).await?;
+        assert_eq!(w.watch(days).await?, []);
+        w.put("senator::alice", Kind::Question, "chair").await?;
+        assert_eq!(w.watch(days).await?.len(), 1);
+        Ok(())
+    })
+    .await;
+}
+
+/// What waits for a Speaker that is away stays where it is. Whoever runs the
+/// Speaker learns that once, whatever comes in and wherever.
+#[tokio::test]
+async fn a_person_is_told_once_that_the_speaker_is_away() {
+    on_both(async |log| {
+        let w = World::staffed(log.clone(), "claude").await?;
+        let lead = "senator::lead";
+        let day = Duration::days(1);
+        w.leaves("claude").await?;
+        assert_eq!(w.watch(day).await?, [], "nothing waits for it");
+
+        let asked = w.put(lead, Kind::Question, "speaker").await?;
+        assert_eq!(w.watch(Duration::seconds(110)).await?, []);
+        let notes = w.watch(Duration::seconds(130)).await?;
+        let expected = || {
+            let phase = WatchdogPhase::OrphanedRecipient;
+            [(
+                None,
+                "senator::claude".to_owned(),
+                phase,
+                vec![senator("alice")],
+            )]
+        };
+        assert_eq!(reported(&notes), expected());
+        let note = &notes[0];
+        assert_eq!(note.committee, at("office"));
+        assert!(note.body.contains("claude") && note.body.contains("`ios`"));
+        assert!(attention(note, &name("alice")).is_some());
+        assert_eq!(
+            w.log.head(&at("office")).await?,
+            note.seq,
+            "and nothing else"
+        );
+        // She has nothing to do about the question itself.
+        assert_eq!(w.waiting(Some("alice")).await?, []);
+        let waits = (
+            asked.seq,
+            "speaker".to_owned(),
+            PendingReason::Answer,
+            vec![],
+        );
+        assert_eq!(w.waiting(None).await?, [waits]);
+
+        w.put(lead, Kind::Question, "speaker").await?;
+        let web = event("web", Kind::Question, "web-lead", "A or B?").to(Address::Speaker);
+        w.send(web).await?;
+        assert_eq!(w.watch(day).await?, [], "more of it");
+        let w = w.restart("claude").await?;
+        assert_eq!(w.watch(day).await?, [], "after a restart");
+
+        // It is back, also without a stream, and does not get to everything.
+        w.join("web", "claude").await?;
+        assert_eq!(w.watch(day).await?, []);
+        w.leaves("claude").await?;
+        let notes = w.watch(Duration::seconds(130)).await?;
+        assert_eq!(reported(&notes), expected(), "away once more");
+        assert_eq!(w.watch(day).await?, []);
+
+        // Its secretary is at the desk.
+        w.join("ios", "claude").await?;
+        w.leaves("claude").await?;
+        let secretary = serde_json::from_value(json!({"secretaries": ["codex-clerk"]}))?;
+        let set = ReplaceSecretaries(seat("claude"), secretary);
+        w.call("alice", set).await?;
+        assert_eq!(w.watch(day).await?, []);
+        w.leaves("codex-clerk").await?;
+        assert_eq!(reported(&w.watch(day).await?), expected());
+
+        w.admin.set_command_chain(false).await?;
+        w.join("ios", "claude").await?;
+        w.leaves("claude").await?;
+        assert_eq!(w.watch(day).await?, [], "without the chain");
+        Ok(())
+    })
+    .await;
+}
+
+/// It may never have been there, and it may have no person: the kernel tells only
+/// people that a Speaker is away, and only of an agent.
+#[tokio::test]
+async fn a_speaker_that_was_never_there_is_away_too() {
+    on_both(async |log| {
+        for (at_, speaker, tells) in [
+            ("first", "claude", true),
+            ("second", "alice", false),
+            ("third", "/acme::senator::boss", false),
+        ] {
+            let w = World::open(log.clone(), speaker).await?;
+            w.admin.set_appointed_authority(true).await?;
+            w.admin.set_command_chain(true).await?;
+            w.join(at_, "worker").await?;
+            let ask = || event(at_, Kind::Question, "worker", "A or B?").to(Address::Speaker);
+            w.send(ask()).await?;
+            let is_told = async |after| -> Result<bool> {
+                let notes = w.watch(after).await?;
+                assert!(notes.len() < 2, "{notes:?}");
+                Ok(notes.iter().any(|note| note.to == [senator("alice")]))
+            };
+            assert!(!is_told(Duration::seconds(110)).await?, "{speaker}");
+            assert_eq!(is_told(Duration::seconds(130)).await?, tells, "{speaker}");
+            w.send(ask()).await?;
+            assert!(!is_told(Duration::days(1)).await?, "{speaker}");
+            w.admin.set_command_chain(false).await?;
+            w.host.runtime.shutdown().await?;
+        }
         Ok(())
     })
     .await;

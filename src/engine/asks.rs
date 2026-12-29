@@ -50,6 +50,8 @@ pub(crate) struct Asks {
     open: BTreeMap<Seq, Vec<Ask>>,
     /// Root questions to a child Senate that nothing in their thread settles yet.
     of_children: BTreeMap<Seq, (Event, Name)>,
+    /// Which Speaker a person was last told is away, and when.
+    told_away: Option<(Address, DateTime<Utc>)>,
 }
 
 impl Asks {
@@ -59,6 +61,7 @@ impl Asks {
             chair: ChairView::new(people),
             open: BTreeMap::new(),
             of_children: BTreeMap::new(),
+            told_away: None,
         }
     }
 
@@ -70,11 +73,23 @@ impl Asks {
         self.chair.chair().map(|(chair, _)| chair)
     }
 
+    /// The last note that a Speaker is away: which one, and when it was written.
+    /// It opens a thread of its own, unlike a report on something that waits.
+    pub(crate) fn told_away(&self) -> Option<&(Address, DateTime<Utc>)> {
+        self.told_away.as_ref()
+    }
+
     pub(crate) fn observe(&mut self, event: &Event) {
         if event.seq <= self.head {
             return;
         }
         self.head = event.seq;
+        if event.thread.is_none()
+            && let Some(report) = task::WatchdogPayload::of(event)
+        {
+            let who = report.recipient.parse().ok();
+            self.told_away = who.map(|who| (who, event.ts));
+        }
         self.chair.observe(event);
         let by_chair = self.chair().is_some() && self.chair() == event.from.as_senator();
         self.follow_child(event);
