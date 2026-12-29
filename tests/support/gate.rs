@@ -25,6 +25,8 @@ pub struct Gate {
     pub go_on: Notify,
     /// The next append on this committee fails and stores nothing.
     pub fail: Mutex<Option<CommitteeId>>,
+    /// The next lookup by ID on this committee waits.
+    pub hold_lookup: Mutex<Option<CommitteeId>>,
     /// How often the head of a log was read.
     pub heads: AtomicUsize,
     /// How often the store was asked which log it holds.
@@ -40,6 +42,7 @@ impl Gate {
             held: Notify::new(),
             go_on: Notify::new(),
             fail: Mutex::default(),
+            hold_lookup: Mutex::default(),
             heads: 0.into(),
             epochs: 0.into(),
         })
@@ -94,6 +97,11 @@ impl LogStore for Gate {
         self.inner.get(c, seq).await
     }
     async fn get_by_id(&self, c: &CommitteeId, id: &EventId) -> Stored<Option<Event>> {
+        let held = (self.hold_lookup.lock().unwrap()).take_if(|held| held == c);
+        if held.is_some() {
+            self.held.notify_one();
+            self.go_on.notified().await;
+        }
         self.inner.get_by_id(c, id).await
     }
     async fn committees(&self) -> Stored<Vec<CommitteeId>> {

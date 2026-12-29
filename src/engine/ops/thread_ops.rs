@@ -492,15 +492,6 @@ async fn forward(
     if let Some(auth) = &auth {
         event = event.with_meta(meta::EXECUTION_AUTH, auth.value());
     }
-    // An approval names one seat, but the text may call the secretary too.
-    if event.meta.contains_key(meta::EXECUTION_AUTH)
-        && state.hub.stored_recipients(event.clone()).await?.len() != 1
-        && (state.hub.get_by_id(&event.committee, &event.id).await?).is_none()
-    {
-        return Err(ApiFailure::bad_request(
-            "the forwarded text calls the secretary, and execution is authorized for one named senator: nothing was stored",
-        ));
-    }
     let receipt_id = derived_id(root, "thread-forward-receipt", &event.id);
     // Older forwards used the command ID only at the destination. If the
     // source already has a receipt, a retry must not create a second root
