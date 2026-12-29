@@ -143,6 +143,14 @@ pub(crate) struct Appoint {
     pub unverified: bool,
 }
 
+/// The last event a decision rests on, the end of its lease, and the lock it
+/// holds until it is stored.
+pub(crate) type Expected = (
+    Seq,
+    chrono::DateTime<chrono::Utc>,
+    crate::engine::hub::DecisionGuard,
+);
+
 #[derive(Clone)]
 pub(crate) enum SecretaryChange {
     Appoint {
@@ -171,11 +179,7 @@ pub(crate) enum CommitteeMsg {
     ),
     Append(
         Box<NewEvent>,
-        Option<(
-            Seq,
-            chrono::DateTime<chrono::Utc>,
-            crate::engine::hub::DecisionGuard,
-        )>,
+        Option<Expected>,
         Option<Arc<crate::engine::auth::Proof>>,
         Option<Arc<crate::engine::hub::AppendReceipt>>,
         RpcReplyPort<Result<Appended, LogError>>,
@@ -1680,6 +1684,210 @@ impl CommitteeState {
         }
     }
 
+    /// Check and store one event from outside this writer. Nothing else is
+    /// written on the committee between the two.
+    async fn append(
+        &mut self,
+        mut event: NewEvent,
+        expected: Option<Expected>,
+        proof: Option<Arc<crate::engine::auth::Proof>>,
+        receipt: Option<Arc<AppendReceipt>>,
+    ) -> Result<Appended, LogError> {
+        use crate::{ExecutionAuthMode, ExecutionAuthPayload, engine::auth, meta};
+        let (proof, receipt) = (proof.as_deref(), receipt.as_deref());
+        let refused = |why: &str| Err(LogError::Invalid(why.into()));
+        const LATE: &str = "task lease expired while waiting for the writer";
+        let late =
+            || (expected.as_ref()).is_some_and(|(_, until, _)| crate::storage::now() >= *until);
+        // A lost store reply can leave the fan-out watermark behind the
+        // durable head.
+        if let Some((expected, ..)) = &expected {
+            let head = self.args.store.head(&self.args.committee).await?;
+            if late() {
+                return refused(LATE);
+            }
+            if head != *expected {
+                return refused("committee changed during decision validation");
+            }
+            if self.views.archive.archived().is_some() {
+                return refused(&self.archived_refusal());
+            }
+        }
+        // The checks below are for new events: what has changed since the
+        // first write of this one does not matter.
+        if let Some(first) = self.answer_repeat(&mut event, proof, receipt).await? {
+            return Ok(first);
+        }
+        if let Some(senator) = event.from.as_senator()
+            && self.views.seats.is_unseated(senator)
+        {
+            return refused(&format!(
+                "{senator} must explicitly join {} before writing",
+                self.args.committee
+            ));
+        }
+        // An archived committee takes no new threads; its open ones may still
+        // be answered and closed. The server's own events (presence, the
+        // unarchive) pass.
+        if self.views.archive.archived().is_some()
+            && event.thread.is_none()
+            && (event.from != Address::Committee
+                // Relayed in from another Senate: not the server's own.
+                || event.meta.contains_key(meta::ORIGIN))
+            && event.kind != Kind::Presence
+        {
+            return refused(&self.archived_refusal());
+        }
+        if event.from == Address::Committee
+            && let Some(chair) = (event.meta.get(meta::CHAIR))
+                .and_then(|value| serde_json::from_value::<ChairPayload>(value.clone()).ok())
+        {
+            if self.views.seats.is_unseated(&chair.senator) {
+                return refused(&format!(
+                    "{} must explicitly join {} before chairing",
+                    chair.senator, self.args.committee
+                ));
+            }
+            if chair.basis.is_some() {
+                return refused("an appointment is recorded only when the chair is set");
+            }
+            self.check_successor(&chair.senator, false)?;
+        }
+        if event.meta.contains_key(meta::SECRETARY_APPOINTMENT)
+            || event.meta.contains_key(meta::HANDOFF_ACCEPTED)
+        {
+            return refused("the server records this only when it checks the appointment");
+        }
+        // A bot-sourced answer is only ever the Speaker's record of a reply to
+        // a call it made to that bot.
+        if event.kind == Kind::Answer
+            && event.source.as_ref().is_some_and(|s| s.sender_is_bot)
+            && !self.is_solicited_bot_answer(&event).await?
+        {
+            return refused("unsolicited external bot answers are refused");
+        }
+        self.check_proposal_thread(&event).await?;
+        if let Some(receipt) = receipt {
+            // The host's own writes carry no receipt and are its own to judge.
+            self.check_late_child(&event).await?;
+            // Check the durable task under this writer's serialization, before
+            // the final asynchronous credential check. Never ask our own
+            // mailbox for the thread.
+            self.check_service_task(receipt, &event).await?;
+        }
+        if let Some(proof) = proof {
+            let checked = proof.check(|| self.args.seats.snapshot()).await;
+            checked.map_err(|why| LogError::Invalid(why.into()))?;
+        }
+        // Never wait on a host verifier while holding the personal grant lock.
+        // Serialize dismissal and revocation through durable admission.
+        let _personal = if event.meta.contains_key(meta::DELEGATION_PENDING)
+            || crate::engine::authority::issues_retired(&event)
+            || event.meta.contains_key(meta::EXPECTED_APPOINTMENT)
+            || self.may_be_assignment(&event)
+            || self.may_be_handoff(&event)
+            || delivered_under(&event).is_some()
+        {
+            Some(self.args.seats.personal_gate.clone().read_owned().await)
+        } else {
+            None
+        };
+        if crate::engine::authority::issues_retired(&event) {
+            return refused(crate::engine::authority::RETIRED);
+        }
+        let usage = self.allocate_delegation(&mut event).await?;
+        if usage.is_none() {
+            // A delegated envelope must originate in this writer's allocation,
+            // never a copied or directly submitted root.
+            if let Some(auth) = ExecutionAuthPayload::of_new(&event)
+                && matches!(
+                    auth.mode,
+                    ExecutionAuthMode::Delegated { .. } | ExecutionAuthMode::Appointed { .. }
+                )
+            {
+                return refused(crate::engine::delegation::LAPSED);
+            }
+            if event.meta.contains_key(meta::DELEGATION_BUDGET)
+                || crate::access::authority::is_stamped(&event.meta)
+            {
+                self.check_delegation(&event).await?;
+            }
+        }
+        // After every check of what the caller supplied: only this writer
+        // stamps an assignment.
+        self.stamp_assignment(&mut event).await?;
+        self.check_mandate(&event).await?;
+        self.stamp_handoff(&mut event).await?;
+        if proof.is_some_and(|p| !p.grants_current(&self.args.seats.snapshot(), &event)) {
+            return refused(auth::GRANT_LAPSED);
+        }
+        // The writer owns chair, visibility and seat transitions. Check after
+        // the last verifier await, before even reserving the receipt ID.
+        if let Some(receipt) = receipt {
+            self.check_service_route(receipt, &event)?;
+        }
+        // An asynchronous verifier can consume the remainder of a lease.
+        if late() {
+            return refused(LATE);
+        }
+        // An event written as an agent is its seat too: the first one needs no
+        // `presence` beside it.
+        let people = self.args.seats.snapshot().people();
+        let by_agent = !self.seat_logged && people.as_agent(&event.from).is_some();
+        let appended = self.commit_scoped(event, receipt).await?;
+        if let Some((parent, usage)) = usage {
+            self.record_usage(parent, usage, &appended).await?;
+        }
+        self.seat_logged |= by_agent;
+        Ok(appended)
+    }
+
+    /// What a service sends goes to the chair its policy names, or to the
+    /// worker of its task, as both stand now.
+    fn check_service_route(
+        &self,
+        binding: &AppendReceipt,
+        event: &NewEvent,
+    ) -> Result<(), LogError> {
+        if binding.service_dispatch.is_none()
+            && binding.service_expiry.is_none()
+            && binding.service_task.is_none()
+            && binding.delegation.is_none()
+            && binding.revocation.is_none()
+        {
+            return Ok(());
+        }
+        let roster = self.args.seats.snapshot();
+        let seated = |agent: &SenatorName| {
+            self.joined.contains(agent) && !self.views.seats.is_unseated(agent)
+        };
+        let current = (binding.service_dispatch.as_ref()).is_some_and(|(service, target)| {
+            binding.matches_event(event)
+                && (binding.window.as_ref()).is_none_or(|w| w.contains(chrono::Utc::now()))
+                && binding.delegation.as_ref().is_none_or(|link| {
+                    &link.chair == target
+                        && &link.worker != target
+                        && seated(&link.worker)
+                        && roster.kind_of(&link.worker) == crate::SenatorKind::Agent
+                        && roster.owner_of(&link.worker) == Some(service)
+                        && !crate::engine::authority::privileged(&roster, service, &link.worker)
+                })
+                && seated(target)
+                && service_route_current(
+                    &roster,
+                    &self.views.visibility,
+                    self.views.chair.chair().map(|(chair, _)| chair),
+                    service,
+                    target,
+                    event,
+                    binding.service_expiry,
+                )
+        });
+        current
+            .then_some(())
+            .ok_or_else(|| self.service_missing(binding))
+    }
+
     /// Commit one event and fan it out (see the module docs on `fanned`).
     async fn commit(&mut self, event: NewEvent) -> Result<Appended, LogError> {
         self.commit_scoped(event, None).await
@@ -2888,296 +3096,9 @@ impl Actor for CommitteeActor {
         };
         match message {
             CommitteeMsg::Guarded(..) => unreachable!("only ask_writer wraps a command"),
-            CommitteeMsg::Append(mut event, expected, proof, receipt, reply) => {
-                // Serialized with all committee appends. A lost store reply can
-                // leave the fan-out watermark behind the durable head.
-                if let Some((expected, lease_until, _)) = &expected {
-                    let check = match state.args.store.head(&state.args.committee).await {
-                        Ok(_) if crate::storage::now() >= *lease_until => Err(LogError::Invalid(
-                            "task lease expired while waiting for the writer".into(),
-                        )),
-                        Ok(head) if head != *expected => Err(LogError::Invalid(
-                            "committee changed during decision validation".into(),
-                        )),
-                        Ok(_) if state.views.archive.archived().is_some() => {
-                            Err(LogError::Invalid(state.archived_refusal()))
-                        }
-                        Ok(_) => Ok(()),
-                        Err(error) => Err(error),
-                    };
-                    if let Err(error) = check {
-                        reply_or_log(reply, Err(error));
-                        return Ok(());
-                    }
-                }
-                // The checks below are for new events: what has changed since
-                // the first write of this one does not matter. Boxed: every
-                // message would carry its size otherwise.
-                let repeat = state.answer_repeat(&mut event, proof.as_deref(), receipt.as_deref());
-                if let Some(answer) = Box::pin(repeat).await.transpose() {
-                    reply_or_log(reply, answer);
-                    return Ok(());
-                }
-                if let Some(senator) = event.from.as_senator()
-                    && state.views.seats.is_unseated(senator)
-                {
-                    reply_or_log(
-                        reply,
-                        Err(LogError::Invalid(format!(
-                            "{senator} must explicitly join {} before writing",
-                            state.args.committee
-                        ))),
-                    );
-                    return Ok(());
-                }
-                // An archived committee takes no new threads; its open ones
-                // may still be answered and closed. The server's own events
-                // (presence, the unarchive) pass.
-                if state.views.archive.archived().is_some()
-                    && event.thread.is_none()
-                    && (event.from != crate::Address::Committee
-                        // Relayed in from another Senate: not the server's own.
-                        || event.meta.contains_key(crate::meta::ORIGIN))
-                    && event.kind != Kind::Presence
-                {
-                    reply_or_log(reply, Err(LogError::Invalid(state.archived_refusal())));
-                    return Ok(());
-                }
-                if event.from == crate::Address::Committee
-                    && let Some(chair) = event.meta.get(crate::meta::CHAIR).and_then(|value| {
-                        serde_json::from_value::<ChairPayload>(value.clone()).ok()
-                    })
-                {
-                    let refused = if state.views.seats.is_unseated(&chair.senator) {
-                        Err(LogError::Invalid(format!(
-                            "{} must explicitly join {} before chairing",
-                            chair.senator, state.args.committee
-                        )))
-                    } else if chair.basis.is_some() {
-                        Err(LogError::Invalid(
-                            "an appointment is recorded only when the chair is set".into(),
-                        ))
-                    } else {
-                        state.check_successor(&chair.senator, false)
-                    };
-                    if let Err(error) = refused {
-                        reply_or_log(reply, Err(error));
-                        return Ok(());
-                    }
-                }
-                if event.meta.contains_key(crate::meta::SECRETARY_APPOINTMENT)
-                    || event.meta.contains_key(crate::meta::HANDOFF_ACCEPTED)
-                {
-                    let why = "the server records this only when it checks the appointment";
-                    reply_or_log(reply, Err(LogError::Invalid(why.into())));
-                    return Ok(());
-                }
-                // A bot-sourced answer is only ever the Speaker's record of
-                // a reply to a call it made to that bot.
-                if event.kind == Kind::Answer
-                    && event.source.as_ref().is_some_and(|s| s.sender_is_bot)
-                {
-                    match state.is_solicited_bot_answer(&event).await {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            reply_or_log(
-                                reply,
-                                Err(LogError::Invalid(
-                                    "unsolicited external bot answers are refused".into(),
-                                )),
-                            );
-                            return Ok(());
-                        }
-                        Err(error) => {
-                            reply_or_log(reply, Err(error));
-                            return Ok(());
-                        }
-                    }
-                }
-                // A proposal's revision or vote is checked against the
-                // thread as stored, here where no other write can come
-                // between the check and the commit.
-                if let Err(error) = state.check_proposal_thread(&event).await {
-                    reply_or_log(reply, Err(error));
-                    return Ok(());
-                }
-                // The host's own writes carry no receipt and are its own to judge.
-                if receipt.is_some()
-                    && let Err(error) = state.check_late_child(&event).await
-                {
-                    reply_or_log(reply, Err(error));
-                    return Ok(());
-                }
-                // Check the durable task under this writer's serialization,
-                // before the final asynchronous credential check. Never ask
-                // our own mailbox for the thread.
-                if let Some(binding) = &receipt
-                    && let Err(error) = state.check_service_task(binding, &event).await
-                {
-                    reply_or_log(reply, Err(error));
-                    return Ok(());
-                }
-                if let Some(proof) = &proof
-                    && let Err(reason) = proof.check(|| state.args.seats.snapshot()).await
-                {
-                    reply_or_log(reply, Err(LogError::Invalid(reason.into())));
-                    return Ok(());
-                }
-                // Never wait on a host verifier while holding the personal grant lock.
-                // Serialize dismissal and revocation through durable admission.
-                let _personal = if event.meta.contains_key(crate::meta::DELEGATION_PENDING)
-                    || crate::engine::authority::issues_retired(&event)
-                    || event.meta.contains_key(crate::meta::EXPECTED_APPOINTMENT)
-                    || state.may_be_assignment(&event)
-                    || state.may_be_handoff(&event)
-                    || delivered_under(&event).is_some()
-                {
-                    Some(state.args.seats.personal_gate.clone().read_owned().await)
-                } else {
-                    None
-                };
-                if crate::engine::authority::issues_retired(&event) {
-                    let retired = crate::engine::authority::RETIRED;
-                    reply_or_log(reply, Err(LogError::Invalid(retired.into())));
-                    return Ok(());
-                }
-                let usage = match state.allocate_delegation(&mut event).await {
-                    Ok(usage) => usage,
-                    Err(error) => {
-                        reply_or_log(reply, Err(error));
-                        return Ok(());
-                    }
-                };
-                // A delegated envelope must originate in this writer's
-                // allocation, never a copied or directly submitted root.
-                if usage.is_none()
-                    && matches!(
-                        crate::ExecutionAuthPayload::of_new(&event).map(|a| a.mode),
-                        Some(
-                            crate::ExecutionAuthMode::Delegated { .. }
-                                | crate::ExecutionAuthMode::Appointed { .. }
-                        )
-                    )
-                {
-                    reply_or_log(
-                        reply,
-                        Err(LogError::Invalid(crate::engine::delegation::LAPSED.into())),
-                    );
-                    return Ok(());
-                }
-                // Already stored direct decisions remain valid independently
-                // of their lapsed budget. No duplicate issues a new grant.
-                let budget = event.meta.contains_key(crate::meta::DELEGATION_BUDGET);
-                if usage.is_none()
-                    && (budget || crate::access::authority::is_stamped(&event.meta))
-                    && let Err(error) = state.check_delegation(&event).await
-                {
-                    reply_or_log(reply, Err(error));
-                    return Ok(());
-                }
-                // After every check of what the caller supplied: only this
-                // writer stamps an assignment.
-                if let Err(error) = state.stamp_assignment(&mut event).await {
-                    reply_or_log(reply, Err(error));
-                    return Ok(());
-                }
-                if let Err(error) = state.check_mandate(&event).await {
-                    reply_or_log(reply, Err(error));
-                    return Ok(());
-                }
-                if let Err(error) = state.stamp_handoff(&mut event).await {
-                    reply_or_log(reply, Err(error));
-                    return Ok(());
-                }
-                if proof
-                    .as_ref()
-                    .is_some_and(|p| !p.grants_current(&state.args.seats.snapshot(), &event))
-                {
-                    reply_or_log(
-                        reply,
-                        Err(LogError::Invalid(crate::engine::auth::GRANT_LAPSED.into())),
-                    );
-                    return Ok(());
-                }
-                // The writer owns chair, visibility and seat transitions. Check after
-                // the last verifier await, before even reserving the receipt ID.
-                if let Some(binding) = &receipt
-                    && (binding.service_dispatch.is_some()
-                        || binding.service_expiry.is_some()
-                        || binding.service_task.is_some()
-                        || binding.delegation.is_some()
-                        || binding.revocation.is_some())
-                    && !binding
-                        .service_dispatch
-                        .as_ref()
-                        .is_some_and(|(service, target)| {
-                            let roster = state.args.seats.snapshot();
-                            binding.matches_event(&event)
-                                && binding
-                                    .window
-                                    .as_ref()
-                                    .is_none_or(|w| w.contains(chrono::Utc::now()))
-                                && binding.delegation.as_ref().is_none_or(|link| {
-                                    &link.chair == target
-                                        && &link.worker != target
-                                        && state.joined.contains(&link.worker)
-                                        && !state.views.seats.is_unseated(&link.worker)
-                                        && roster.kind_of(&link.worker) == crate::SenatorKind::Agent
-                                        && roster.owner_of(&link.worker) == Some(service)
-                                        && !crate::engine::authority::privileged(
-                                            &roster,
-                                            service,
-                                            &link.worker,
-                                        )
-                                })
-                                && state.joined.contains(target)
-                                && !state.views.seats.is_unseated(target)
-                                && service_route_current(
-                                    &roster,
-                                    &state.views.visibility,
-                                    state.views.chair.chair().map(|(chair, _)| chair),
-                                    service,
-                                    target,
-                                    &event,
-                                    binding.service_expiry,
-                                )
-                        })
-                {
-                    reply_or_log(reply, Err(state.service_missing(binding)));
-                    return Ok(());
-                }
-                // An asynchronous verifier can consume the remainder of a lease.
-                if let Some((_, lease_until, _)) = &expected
-                    && crate::storage::now() >= *lease_until
-                {
-                    reply_or_log(
-                        reply,
-                        Err(LogError::Invalid(
-                            "task lease expired while waiting for the writer".into(),
-                        )),
-                    );
-                    return Ok(());
-                }
-                // An event written as an agent is its seat too: the first
-                // one needs no `presence` beside it.
-                let by_agent = !state.seat_logged
-                    && state
-                        .args
-                        .seats
-                        .snapshot()
-                        .people()
-                        .as_agent(&event.from)
-                        .is_some();
-                let result = state.commit_scoped(*event, receipt.as_deref()).await;
-                if let (Some((parent, usage)), Ok(child)) = (usage, &result)
-                    && let Err(error) = state.record_usage(parent, usage, child).await
-                {
-                    reply_or_log(reply, Err(error));
-                    return Ok(());
-                }
-                if by_agent && result.is_ok() {
-                    state.seat_logged = true;
-                }
+            CommitteeMsg::Append(event, expected, proof, receipt, reply) => {
+                // Boxed: every message would carry its size otherwise.
+                let result = Box::pin(state.append(*event, expected, proof, receipt)).await;
                 reply_or_log(reply, result);
             }
             CommitteeMsg::SetChair {
