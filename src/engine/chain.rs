@@ -2,7 +2,9 @@
 //! the chair to the Speaker, and only the Speaker to a person.
 //!
 //! [`Chain`] is the one place that says who is above whom. A committee's writer
-//! asks it what becomes of a new request:
+//! asks it who is to deal with a new event.
+//!
+//! What becomes of a new request ([`Chain::route`]):
 //!
 //! - what somebody gives to those right below it starts at once. A chair's work
 //!   for its agents is stamped before this is asked
@@ -14,12 +16,22 @@
 //!
 //! What a person writes to its own agents or to an office stays as written. So
 //! does what already carries an authority of its own.
+//!
+//! Whom any other event may name ([`Chain::lift`]): whoever is right above its
+//! sender, and anybody beside or below. Somebody further above is replaced by
+//! the one right above, unless they spoke in the thread themselves. A person may
+//! name anybody, and so may the Speaker.
+
+use std::collections::BTreeSet;
+
+use serde::Deserialize as _;
 
 use super::{authority, chairs::ChairView, handoffs};
 use crate::{
-    Address, Appointment, EventId, ExecutionAuthMode, ExecutionAuthPayload, Handoff, HandoffBasis,
-    Kind, Locale, Locator, Name, NewEvent, Office, Redirected, Roster, SenatorKind, SenatorName,
-    Seq, TriagePayload, TriageVerdict, meta, triage,
+    Address, Appointment, Event, EventId, ExecutionAuthMode, ExecutionAuthPayload, Handoff,
+    HandoffBasis, Kind, Locale, Locator, Name, NewEvent, Office, Redirected, Roster, SenatorKind,
+    SenatorName, Seq, StatusPayload, StatusState, TaskBoard, TriagePayload, TriageVerdict, meta,
+    task, triage,
 };
 
 /// Who is above whom on one committee, as its writer reads it now.
@@ -30,7 +42,7 @@ pub(crate) struct Chain<'a> {
     /// An appointed chair that can take work on. A person who chairs is asked
     /// by the Speaker, like any other person.
     chair: Option<&'a Appointment>,
-    /// Whether the Speaker may read the committee.
+    /// Whether the Speaker may read the committee, so that its desk can decide.
     desk: bool,
     takes_work: &'a dyn Fn(&SenatorName) -> bool,
 }
@@ -85,35 +97,78 @@ fn is_settled(event: &NewEvent) -> bool {
     ExecutionAuthPayload::of_new(event).is_some() || event.meta.contains_key(meta::ORDER_RUN)
 }
 
-/// Send `event` to `to` instead, and keep what its sender wrote.
-fn redirect(event: &mut NewEvent, to: Address) {
-    if event.to != [to.clone()] {
-        let was = Redirected {
-            to: std::mem::replace(&mut event.to, vec![to]),
-        };
-        event.meta.insert(Redirected::META_KEY.into(), was.value());
+/// Let `event` name `names` instead, and keep what its sender wrote. An office
+/// is told whom a new thread was meant for.
+pub(crate) fn redirect(event: &mut NewEvent, names: Redirected) {
+    let was = Redirected::named_by(event);
+    if was == names {
+        return;
     }
+    if event.thread.is_none()
+        && matches!(names.to.as_slice(), [Address::Chair | Address::Speaker])
+        && let [to @ Address::Senator(_)] = asked(event).as_slice()
+        && !event.meta.contains_key(meta::INTENDED)
+    {
+        let meant = Locator::on(event.committee.clone(), to.clone()).to_string();
+        event.meta.insert(meta::INTENDED.into(), meant.into());
+    }
+    if let Some(assignee) = event.meta.get_mut(meta::THREAD_ASSIGNEE) {
+        *assignee = serde_json::json!(names.next_owner);
+    }
+    names.put_in(event);
+    event.meta.insert(Redirected::META_KEY.into(), was.value());
+}
+
+fn send(event: &mut NewEvent, to: Address) {
+    let to = Redirected::named(&[to], None);
+    redirect(event, to);
+}
+
+/// Who asks by `event`. The Speaker's office sends the invitations to a
+/// conference for whoever convenes it.
+pub(crate) fn sender(event: &NewEvent) -> Address {
+    let invite = (event.meta.get(meta::CONFERENCE_INVITE))
+        .filter(|_| event.from == Address::Speaker)
+        .and_then(|invite| crate::ConferenceInvitePayload::deserialize(invite).ok());
+    invite.map_or_else(|| event.from.clone(), |invite| invite.convener)
+}
+
+/// Who spoke in a thread themselves. Nobody goes through a superior to answer
+/// them there.
+#[derive(Default)]
+struct Present {
+    office: bool,
+    people: BTreeSet<Name>,
 }
 
 impl<'a> Chain<'a> {
     /// `takes_work`: whether an agent can be given work on this committee.
-    /// `reads`: whether a principal may read it. `None` without a Speaker.
+    /// `reads`: whether a principal may read it, or for `None` somebody who is
+    /// not known here. `None` without a Speaker.
     pub(crate) fn new(
         view: &'a ChairView,
         roster: &'a Roster,
         takes_work: &'a dyn Fn(&SenatorName) -> bool,
-        reads: impl Fn(&Name) -> bool,
+        reads: impl Fn(Option<&Name>) -> bool,
     ) -> Option<Self> {
         let office = roster.office()?;
-        let runner = office.desk_owner().and_then(|owner| runs(roster, owner));
+        // The agent of another Senate has its desk brought to it.
+        let desk = match office.desk_owner() {
+            Some(owner) => runs(roster, owner).is_some_and(|runner| reads(Some(runner))),
+            None => reads(None),
+        };
         Some(Self {
             view,
             roster,
             chair: view.appointment().filter(|term| takes_work(&term.chair)),
-            desk: runner.is_some_and(reads),
+            desk,
             office,
             takes_work,
         })
+    }
+
+    fn is_speaker(&self, senator: &SenatorName) -> bool {
+        self.office.desk_owner() == Some(senator)
     }
 
     /// The chair `senator` answers to. `None`: it answers to the Speaker, whose
@@ -122,7 +177,7 @@ impl<'a> Chain<'a> {
     fn chair_over(&self, senator: &SenatorName) -> Option<&'a Appointment> {
         self.chair.filter(|term| {
             &term.chair != senator
-                && self.office.desk_owner() != Some(senator)
+                && !self.is_speaker(senator)
                 && !self.office.works_desk(senator)
                 && self.view.secretaries().current(senator).is_none()
         })
@@ -158,8 +213,7 @@ impl<'a> Chain<'a> {
         // Not what it passes on for somebody, nor what a person chose to send
         // from its desk without an authorization.
         let own_word = event.on_behalf_of.is_none() && !event.meta.contains_key(meta::DESK_PERSON);
-        let speaker =
-            (author.as_ref()).filter(|by| own_word && self.office.desk_owner() == Some(*by));
+        let speaker = (author.as_ref()).filter(|by| own_word && self.is_speaker(by));
         if let Some(speaker) = speaker
             && let [to] = asked.as_slice()
             && let Some((worker, appointment)) = self.starts(speaker, to)
@@ -173,7 +227,7 @@ impl<'a> Chain<'a> {
             event
                 .meta
                 .insert(meta::EXECUTION_AUTH.into(), stamp.value());
-            return redirect(event, Address::senator(&worker));
+            return send(event, Address::senator(&worker));
         }
         // A request inside a thread is a message there and starts nothing.
         if event.thread.is_some() || !self.is_undecided(event, author.as_ref(), &asked) {
@@ -201,16 +255,9 @@ impl<'a> Chain<'a> {
             // The verdict on a relayed message named the person.
             event.meta.remove(meta::TRIAGE);
             event.meta.insert(meta::HANDOFF.into(), handoff.value());
-            redirect(event, Address::senator(&term.chair));
+            send(event, Address::senator(&term.chair));
         } else if self.desk && !signed && speaker.is_none() && !self.asks_speaker(&asked) {
-            if let [to @ Address::Senator(_)] = asked.as_slice()
-                && !event.meta.contains_key(meta::INTENDED)
-            {
-                let meant = Locator::on(event.committee.clone(), to.clone());
-                let meant = meant.to_string().into();
-                event.meta.insert(meta::INTENDED.into(), meant);
-            }
-            redirect(event, Address::Speaker);
+            send(event, Address::Speaker);
         }
     }
 
@@ -229,7 +276,7 @@ impl<'a> Chain<'a> {
         if let Some(verdict) = verdict {
             return verdict.verdict == TriageVerdict::NeedsHuman;
         }
-        if triage::is_by_person(&root, self.roster) {
+        if triage::written_by_person(&root, self.roster).is_some() {
             return false;
         }
         asked.iter().any(|to| match to {
@@ -262,5 +309,160 @@ impl<'a> Chain<'a> {
                     .is_some_and(|to| runs(self.roster, to) == Some(speaker.name()))
             })
         })
+    }
+
+    /// The office right above `author`. `None`: it may ask anybody, or there is
+    /// nobody above it who can read this.
+    fn above(&self, author: &Address) -> Option<Address> {
+        let chair = match author.as_senator() {
+            _ if *author == Address::Speaker => return None,
+            Some(senator) if self.is_speaker(senator) || self.is_person(senator) => return None,
+            Some(senator) => self.chair_over(senator),
+            // Such as a child Senate, a bot, or what comes from the Senate above.
+            None => None,
+        };
+        let desk = self.desk.then_some(Address::Speaker);
+        chair.map(|_| Address::Chair).or(desk)
+    }
+
+    fn is_person(&self, senator: &SenatorName) -> bool {
+        self.roster.kind_of(senator).is_human_person()
+    }
+
+    /// The senator that `address` stands for.
+    fn holder<'b>(&'b self, address: &'b Address) -> Option<&'b SenatorName> {
+        match address {
+            Address::Chair => self.chair.map(|term| &term.chair),
+            Address::Speaker => self.office.desk_owner(),
+            address => address.as_senator(),
+        }
+    }
+
+    fn present(&self, thread: &[Event]) -> Present {
+        let mut present = Present::default();
+        for event in thread.iter().filter(|event| !crate::is_provisional(event)) {
+            let by = event.uplink_chat_sender().unwrap_or(&event.from);
+            let by = by.as_senator();
+            // What the office only records there is said to nobody.
+            present.office |= by.is_some_and(|by| self.is_speaker(by))
+                || event.from == Address::Speaker
+                    && TriagePayload::of(event).is_none()
+                    && !event.meta.contains_key(meta::DESK_OUTCOME);
+            // A person also takes part by a chat that the Speaker relays, by what
+            // it sends from the desk and by the work it approves.
+            let approved = ExecutionAuthPayload::of(event)
+                .filter(|auth| auth.mode == ExecutionAuthMode::Direct)
+                .map(|auth| auth.authorized_by);
+            let by = by.filter(|by| self.is_person(by)).map(SenatorName::name);
+            let by = by.or_else(|| triage::written_by_person(event, self.roster));
+            present.people.extend(by.cloned());
+            present.people.extend(task::desk_person(event));
+            present.people.extend(approved);
+        }
+        present
+    }
+
+    /// Whether `to` is further above than `above`, and not `present`.
+    fn is_beyond(&self, above: &Address, to: &Address, present: &Present) -> bool {
+        let who = to.as_senator();
+        if *to == Address::Speaker || who.is_some_and(|who| self.is_speaker(who)) {
+            return *above == Address::Chair && !present.office;
+        }
+        who.is_some_and(|who| self.is_person(who) && !present.people.contains(who.name()))
+    }
+
+    /// Whom the new `event` of `by` is to name instead of whom it does; `None` if
+    /// that may stay. `thread` is what the log holds of its thread. While it is
+    /// not known, the answer is only what may have to change. An error says why
+    /// it cannot be stored.
+    pub(crate) fn lift(
+        &self,
+        event: &NewEvent,
+        by: &Address,
+        thread: Option<&[Event]>,
+    ) -> Result<Option<Redirected>, String> {
+        let Some(above) = self.above(by) else {
+            return Ok(None);
+        };
+        let said = thread.unwrap_or_default();
+        let present = self.present(said);
+        let beyond = |to: &Address| self.is_beyond(&above, to, &present);
+        // What is for a person in whose name somebody asked goes to that one.
+        let instead = |to: &Address| {
+            let asked = said.iter().filter(|e| e.on_behalf_of.as_ref() == Some(to));
+            let mut asked = asked.map(|e| &e.from).filter(|from| *from != by);
+            let asked = asked.find(|from| match from.as_senator() {
+                Some(agent) => (self.takes_work)(agent),
+                None => **from == Address::Speaker && self.desk,
+            });
+            asked.unwrap_or(&above).clone()
+        };
+        let was = Redirected::named_by(event);
+        let mut now = was.clone();
+        now.to.retain(|to| !beyond(to));
+        for to in was.to.iter().filter(|to| beyond(to)).map(instead) {
+            let holder = self.holder(&to);
+            let mut known = now.to.iter();
+            if !known.any(|known| *known == to || holder.is_some() && self.holder(known) == holder)
+            {
+                now.to.push(to);
+            }
+        }
+        let status = StatusPayload::of_new(event);
+        if let Some(status) = status.filter(|status| status.state != StatusState::Archived) {
+            let parks = status.state == StatusState::Suspended;
+            let parks = parks && (&was.escalated_to, &was.waiting_on) == (&None, &None);
+            let awaits = status.awaiting_acceptance && was.next_owner.is_none();
+            if thread.is_none() && (parks || awaits) {
+                return Ok(Some(now));
+            }
+            let task = (parks || awaits).then(|| self.task(event, said)).flatten();
+            let waits_already =
+                || (task.as_ref()).is_some_and(|t| t.escalation.is_some() || t.waiting.is_some());
+            let misplaced = match (&was.escalated_to, &was.waiting_on) {
+                (Some(person), _) => {
+                    let person = Address::senior(person);
+                    beyond(&person) || !person.as_senator().is_some_and(|who| self.is_person(who))
+                }
+                // Nobody chairs, or it would wait for itself.
+                (_, Some(Address::Chair)) => {
+                    (self.chair).is_none_or(|term| Some(&term.chair) == by.as_senator())
+                }
+                (_, Some(on)) => beyond(on),
+                // It would wait for a person whom nobody tells.
+                (None, None) => parks && present.people.is_empty() && !waits_already(),
+            };
+            if misplaced {
+                if !now.to.contains(&above) {
+                    now.to.push(above.clone());
+                }
+                now.escalated_to = None;
+                now.waiting_on = Some(above.clone());
+            }
+            let owner = was.next_owner.clone();
+            let owner = owner.or_else(|| Some(task.filter(|_| awaits)?.acceptance_owner()));
+            if let Some(owner) = owner.filter(beyond) {
+                now.next_owner = Some(instead(&owner));
+            }
+        }
+        if event.meta.contains_key(meta::THREAD_ASSIGNEE) && now.next_owner != was.next_owner {
+            // A mailbox is an agent's, not an office's.
+            let agent = (now.next_owner.as_ref()).and_then(|to| self.holder(to));
+            let agent = agent.filter(|agent| (self.takes_work)(agent));
+            let agent = agent.map(Address::senator).ok_or_else(|| {
+                format!("{by} may not assign a thread to a person; `{above}` decides who has it")
+            })?;
+            now.to = vec![agent.clone()];
+            now.next_owner = Some(agent);
+        }
+        Ok((now != was).then_some(now))
+    }
+
+    /// The task as `thread` leaves it, before `event`.
+    fn task(&self, event: &NewEvent, thread: &[Event]) -> Option<crate::ThreadSummary> {
+        let chairs = self.view.fold().clone();
+        let mut board = TaskBoard::new(self.roster.people()).chaired_by(chairs);
+        thread.iter().for_each(|event| board.observe(event));
+        board.get(event.thread?).cloned()
     }
 }

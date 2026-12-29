@@ -227,13 +227,17 @@ written by each release since 0.6.0.
 office is suspended without saying on whom, so they count it as waiting on a
 person. No migration is needed.
 
+With the switch on, an event can have `redirected`: whom its sender named before
+the server put it to somebody else. Earlier releases ignore that too, and show the
+event as it is stored.
+
 With the switch on, a log can also hold these. Earlier releases start no work on
 either:
 
 - `{"speaker": {…}}` as the mode of an `execution_auth`: work that the Speaker
   gave an agent.
-- `{"kind": "chain"}` as the basis of a `handoff`, and `redirected` beside it: a
-  request for the chair to take on.
+- `{"kind": "chain"}` as the basis of a `handoff`: a request for the chair to take
+  on.
 
 They cannot read these values, so to them both are requests like any other. When
 their server starts, it asks the person who runs the addressed agent about each

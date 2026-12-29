@@ -168,11 +168,14 @@ pub(crate) async fn route(
     else {
         return fallback();
     };
+    let chair = match hub.is_chaired_from_above(target).await? {
+        true => None,
+        false => hub.chair(target).await?.chair,
+    };
     let recipient = match address {
-        Address::Chair => hub.chair(target).await?.chair.map(Address::Senator),
+        Address::Chair => chair.map(Address::Senator),
         Address::Senator(s)
-            if hub.chair(target).await?.chair.as_ref() == Some(s)
-                || hub.committee_agents(target).await?.contains(s) =>
+            if chair.as_ref() == Some(s) || hub.committee_agents(target).await?.contains(s) =>
         {
             Some(address.clone())
         }

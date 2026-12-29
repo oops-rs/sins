@@ -203,11 +203,11 @@ fn human_request_caller<'a>(
     .map(SenatorName::name)
 }
 
-/// Whether a person makes the request `event` as themselves.
+/// The person who wrote `event` as themselves.
 #[cfg(feature = "memory")]
-pub(crate) fn is_by_person(event: &Event, roster: &Roster) -> bool {
+pub(crate) fn written_by_person<'a>(event: &'a Event, roster: &Roster) -> Option<&'a Name> {
     let (behalf, source) = (event.on_behalf_of.as_ref(), event.source.as_ref());
-    human_request_caller(&event.from, behalf, source, roster).is_some()
+    human_request_caller(&event.from, behalf, source, roster)
 }
 
 fn own_agent_triage(

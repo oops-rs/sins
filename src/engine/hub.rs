@@ -1141,6 +1141,19 @@ impl ServerHub {
         self.seats.command_chain()
     }
 
+    /// Whether an agent may write to whoever chairs `committee` only by way of
+    /// the Speaker: the command chain is on, and that is a person.
+    pub(crate) async fn is_chaired_from_above(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<bool, HubError> {
+        if !self.command_chain() {
+            return Ok(false);
+        }
+        let (chair, roster) = (self.chair(committee).await?.chair, self.roster_now());
+        Ok(chair.is_some_and(|chair| roster.kind_of(&chair).is_human_person()))
+    }
+
     /// Switch the command chain on or off, in the same order.
     pub async fn set_command_chain(&self, on: bool) -> Result<(), HubError> {
         let gate = self.seats.authority_gate.clone().write_owned().await;
@@ -3399,8 +3412,10 @@ impl AppendReceipt {
                 .insert(meta::EXECUTION_AUTH.into(), stamp.value());
         }
         event.meta.remove(meta::REDIRECTED);
-        if let Some(was) = crate::Redirected::of(stored).filter(|was| was.to == event.to) {
-            event.to.clone_from(&stored.to);
+        let named = crate::Redirected::named_by(&event);
+        if let Some(was) = crate::Redirected::of(stored).filter(|was| *was == named) {
+            let status = crate::StatusPayload::of(stored);
+            crate::Redirected::named(&stored.to, status.as_ref()).put_in(&mut event);
             event
                 .meta
                 .insert(crate::Redirected::META_KEY.into(), was.value());

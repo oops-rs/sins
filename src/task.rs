@@ -672,7 +672,8 @@ fn is_root_sponsored_by(
         || execution_auth.and_then(crate::access::authority::approver) == Some(person)
 }
 
-fn root_desk_person(event: &Event) -> Option<Name> {
+/// The person who chose to send `event` from the Speaker's desk.
+pub(crate) fn desk_person(event: &Event) -> Option<Name> {
     event
         .meta
         .get(meta::DESK_PERSON)

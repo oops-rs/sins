@@ -56,3 +56,44 @@ impl DelegationPermit {
             && (as_written || of_office())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CommitteeId, NewEvent, Seq};
+
+    /// A machine compares the server's answer with the request it holds.
+    #[test]
+    fn a_permit_is_for_one_request_as_it_was_given() {
+        let seat = |name: &str| name.parse::<SenatorName>().unwrap();
+        let (worker, alice) = (seat("worker"), Name::new("alice").unwrap());
+        let term = EventId::new();
+        let stamp = ExecutionAuthPayload {
+            authorized_by: alice.clone(),
+            mode: ExecutionAuthMode::Appointed {
+                chair: seat("lead"),
+                appointment: term.clone(),
+            },
+            note: None,
+            target_event_id: None,
+        };
+        let ios = CommitteeId::new("ios").unwrap();
+        let lead = Address::senator(&seat("lead"));
+        let work = NewEvent::new(ios, Kind::Request, lead, "build it")
+            .to(Address::senator(&worker))
+            .with_meta(crate::meta::EXECUTION_AUTH, stamp.value());
+        let mut work = work.into_event(Seq(1), chrono::Utc::now());
+        let mut permit = DelegationPermit {
+            event_id: work.id.clone(),
+            grant_id: term.clone(),
+            owner: alice.clone(),
+            seat: worker.clone(),
+        };
+        assert!(permit.allows(&work, &worker, &alice));
+        permit.grant_id = EventId::new();
+        assert!(!permit.allows(&work, &worker, &alice), "another term");
+        permit.grant_id = term;
+        work.to.push(Address::senator(&seat("other")));
+        assert!(!permit.allows(&work, &worker, &alice), "for two");
+    }
+}

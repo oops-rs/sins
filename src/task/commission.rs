@@ -48,7 +48,7 @@ impl CommissionRoot {
     pub fn from_event(root: &Event) -> Self {
         Self {
             from: root.from.clone(),
-            desk_person: root_desk_person(root),
+            desk_person: desk_person(root),
             execution_auth: crate::ExecutionAuthPayload::of(root),
             origin: crate::Origin::of(root),
             answered: false,

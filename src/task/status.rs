@@ -199,6 +199,15 @@ impl StatusPayload {
         serde_json::from_value(event.meta.get(meta::STATUS)?.clone()).ok()
     }
 
+    /// The payload of a `status` that is not stored yet.
+    #[cfg(feature = "memory")]
+    pub(crate) fn of_new(event: &crate::NewEvent) -> Option<Self> {
+        if event.kind != Kind::Status {
+            return None;
+        }
+        Self::deserialize(event.meta.get(meta::STATUS)?).ok()
+    }
+
     /// The payload as a `meta` value.
     pub fn value(&self) -> Value {
         serde_json::to_value(self).unwrap_or(Value::Null)

@@ -180,6 +180,10 @@ or the Speaker's office can still replace the question.
 The root must be a `question` or a `request` to an agent or to a child's office.
 In any other thread a `status` answers 400, whoever was asked later.
 
+With the [command chain](#whom-a-message-can-name) on, such a question goes to the
+Speaker's office here, which decides whether to ask the person. The child takes it
+back the same way.
+
 ## Compatibility
 
 Before opening an older store, read the migration notes for [0.2.0 consumers](../CHANGELOG.md#migrating-from-020) and, if applicable, [0.1.0 consumers](../CHANGELOG.md#migrating-from-010). Pin a compatible version in the final application and test old records, interrupted operations and a restore before changing versions. A missing capability must never expand a grant. The crate does not promise independent version interoperability across transports.
@@ -301,6 +305,46 @@ Some requests stay as they are:
 - every request while there is no Speaker, or while the Speaker may not read the
   committee and no chair is appointed.
 
+### Whom a message can name
+
+While the switch is on, the writer also looks at whom every other event names: in
+`to`, and in a `status` with `escalated_to`, `waiting_on` or `next_owner`. Its
+sender can name whoever is right above it, and anybody beside or below it.
+Whoever is further up is replaced by the one right above:
+
+- the Speaker, for the chair itself, a secretary, the office of a child Senate, a
+  bot and what the server writes, and for everybody while no chair is appointed;
+- the appointed chair, for any other agent, service or team.
+
+An agent that asks a person therefore asks its chair, and only the Speaker makes
+a thread wait for a person. `Redirected` in the stored event, which the call
+returns, says whom the sender named. The docket says for whom a new message was
+meant (`intended`).
+
+What follows from the rule:
+
+- What is for a person in whose name somebody asked in that thread goes to the
+  one who asked, such as the Speaker's office. It tells the person.
+- A `suspended` status that names nobody used to wait for a person whom nobody
+  told. It waits for the one right above, unless a person has spoken in the
+  thread or somebody is waited for already.
+- A wait for the `chair` is one for the Speaker while no chair is appointed, and
+  if the chair itself writes it.
+- An agent cannot assign a thread to a person. The agent that holds the office
+  right above gets it. If there is none on the committee, the call is refused.
+- What an agent writes to the chair of another committee goes to the one right
+  above it on its own committee if a person holds that chair.
+
+These stay as they are:
+
+- whatever a person writes, or the Speaker's office;
+- a message to somebody who has spoken in that thread themselves. For a person
+  that can also be a chat that the Speaker relays, a message from the Speaker's
+  desk, or the approval of work there. It is not enough that somebody wrote in
+  the person's name;
+- everything on a committee without an appointed chair that the Speaker may not
+  read: nobody above could answer.
+
 ### A question to an office
 
 An agent that needs a decision for its task writes a `status` with `waiting_on`:
@@ -318,6 +362,8 @@ the task: the thread goes back to `processing` and the agent goes on.
   `waiting_on: speaker`, and nothing else but a `reason`. The question stays its
   author's, who can withdraw it.
 - A person is asked with `escalated_to`, as before. One `status` cannot do both.
+  With the command chain on, only the Speaker's office can
+  [ask a person who takes no part](#whom-a-message-can-name).
 - Assigning the thread to another agent, taking it over and archiving it end the
   question.
 

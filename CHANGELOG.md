@@ -29,7 +29,9 @@
   - An agent or a service that is Speaker starts its own chair, or an agent while no chair is appointed, by a plain request (`ExecutionAuthMode::Speaker`). `ReadDelegation` gives a permit for it.
   - A request that nobody above its sender gave goes to the appointed chair (`HandoffBasis::Chain`) or to the Speaker's desk, never to a person. `Redirected` keeps whom the sender wrote to. If the chair changes before one accepted it, the next one can. While there is none it is on the desk (`HandoffLapse::NoChair`).
 
-  See [who starts work](docs/architecture.md#who-starts-work).
+  - Only the Speaker's office can make a thread wait for a person who has not spoken in it. Whatever else an agent writes to somebody further up goes to the one right above it: a question, a note, an answer, or whom a `status` names in `escalated_to`, `waiting_on` and `next_owner`. A `suspended` status that names nobody waits there too. An agent cannot assign a thread to a person.
+
+  See [who starts work](docs/architecture.md#who-starts-work) and [whom a message can name](docs/architecture.md#whom-a-message-can-name).
 - `ChairFold::chair_at` and `appointment_at` say who chaired at an earlier event.
 
 ### Changed

@@ -58,6 +58,7 @@ use tokio::task::JoinHandle;
 use super::lease::{LeaseTiming, Leases};
 use super::presence::{ConnId, Listing, Presence};
 use super::proxy::{AgentProxy, ProxyArgs, ProxyMsg};
+use crate::engine::chain::{self, Chain};
 use crate::engine::hub::AppendReceipt;
 use crate::engine::seats::Seats;
 use crate::procedure::{DelegationLink, TaskRef};
@@ -721,24 +722,57 @@ impl CommitteeState {
         self.accepts_work(worker) && self.owner_admitted(roster, worker)
     }
 
-    /// With the command chain on, see who decides on a new request that nobody
-    /// above its sender gave. A room has no chair, and what a service sends to a
-    /// chair or its worker goes by its policy.
-    fn route(&self, event: &mut NewEvent, receipt: Option<&AppendReceipt>) {
-        if event.kind != Kind::Request
-            || !self.args.seats.command_chain()
-            || crate::is_conference_stream(&event.committee)
-            || receipt.is_some_and(|r| r.is_atomic() || r.service_dispatch.is_some())
-        {
-            return;
+    /// Ask the command chain, if it is on and somebody is Speaker.
+    fn with_chain<T>(&self, ask: impl FnOnce(&Chain<'_>) -> T) -> Option<T> {
+        if !self.args.seats.command_chain() {
+            return None;
         }
         let roster = self.args.seats.snapshot();
         let takes_work = |worker: &SenatorName| self.takes_work(&roster, worker);
-        let reads = |person: &Name| self.views.visibility.allows_person(person);
-        let view = &self.views.chair;
-        if let Some(chain) = crate::engine::chain::Chain::new(view, &roster, &takes_work, reads) {
-            chain.route(event);
+        let visibility = &self.views.visibility;
+        let reads = |who: Option<&Name>| {
+            who.map_or(!visibility.is_private(), |who| {
+                visibility.allows_person(who)
+            })
+        };
+        let chain = Chain::new(&self.views.chair, &roster, &takes_work, reads)?;
+        Some(ask(&chain))
+    }
+
+    /// With the command chain on, see that a new event is for nobody further
+    /// above its sender than the one right above it. A room has no chair, a
+    /// notice on a seat is the server's, the two sides of a direct discussion
+    /// were settled when it began, and what a service sends to a chair or its
+    /// worker goes by its policy.
+    async fn follow_chain(
+        &self,
+        event: &mut NewEvent,
+        receipt: Option<&AppendReceipt>,
+    ) -> Result<(), LogError> {
+        if event.kind == Kind::Presence
+            || event.meta.contains_key(crate::meta::CHAIR_DISCUSSION)
+            || crate::is_conference_stream(&event.committee)
+            || receipt.is_some_and(|r| r.is_atomic() || r.service_dispatch.is_some())
+        {
+            return Ok(());
         }
+        let by = chain::sender(event);
+        let mut names = self.with_chain(|chain| {
+            chain.route(event);
+            let new: Option<&[Event]> = event.thread.is_none().then_some(&[]);
+            chain.lift(event, &by, new)
+        });
+        // Who took part in its thread can make a difference.
+        if let Some(root) = event.thread
+            && !matches!(names, None | Some(Ok(None)))
+        {
+            let thread = self.args.store.thread(&self.args.committee, root).await?;
+            names = self.with_chain(|chain| chain.lift(event, &by, Some(&thread)));
+        }
+        if let Some(names) = names.transpose().map_err(LogError::Invalid)?.flatten() {
+            chain::redirect(event, names);
+        }
+        Ok(())
     }
 
     fn owner_admitted(&self, roster: &crate::Roster, senator: &SenatorName) -> bool {
@@ -1574,7 +1608,7 @@ impl CommitteeState {
         // Never wait on a host verifier while holding the gate: what this event
         // rests on must not end before it is stored.
         let _gate = if event.meta.contains_key(meta::EXPECTED_APPOINTMENT)
-            || event.kind == Kind::Request && self.args.seats.command_chain()
+            || self.args.seats.command_chain()
             || self.may_be_assignment(&event)
             || self.may_be_handoff(&event)
             || delivered_under(&event).is_some()
@@ -1593,7 +1627,8 @@ impl CommitteeState {
         self.stamp_handoff(&mut event).await?;
         // Not when the switch came on after the look above.
         if _gate.is_some() {
-            self.route(&mut event, receipt);
+            // Boxed: every append would carry its size otherwise.
+            Box::pin(self.follow_chain(&mut event, receipt)).await?;
         }
         if proof.is_some_and(|p| !p.grants_current(&self.args.seats.snapshot(), &event)) {
             return refused(auth::GRANT_LAPSED);
@@ -1665,7 +1700,12 @@ impl CommitteeState {
         }
         let (verdict, missing) =
             crate::triage::rule_on_root(root, thread, &roster, self.args.locale);
-        for event in missing {
+        for mut event in missing {
+            // A root from before the command chain waits for whoever decides now.
+            let names = self.with_chain(|chain| chain.lift(&event, &root.from, Some(thread)));
+            if let Some(Ok(Some(names))) = names {
+                chain::redirect(&mut event, names);
+            }
             // Boxed: every append would carry its size otherwise.
             Box::pin(self.commit(event)).await?;
         }

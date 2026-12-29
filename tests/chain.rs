@@ -10,8 +10,8 @@ use futures::FutureExt as _;
 use serde_json::json;
 use sins::{
     Address, Admin, Administration, CommitteeId, CommitteeSeatAction, DocketItem, Event, EventId,
-    Kind, Name, NewEvent, Principal, RosterConfig, SeatedAgent, SenatorName, Seq, StatusPayload,
-    StatusState, ThreadSummary, WaitsOn,
+    Kind, Name, NewEvent, Principal, PrincipalKind, RosterConfig, SeatedAgent, SenatorName, Seq,
+    StatusPayload, StatusState, ThreadSummary, WaitsOn,
     api::{AppointChair, Heartbeat, Me, SetCommitteeSeat, ThreadsQuery},
     engine::{
         ApiFailure, Server, ServerConfig, TokenConfig, assembly,
@@ -74,9 +74,14 @@ fn office(committee: &str, kind: Kind, body: &str) -> NewEvent {
     event.with_meta(meta::ACTED_BY, json!("claude"))
 }
 
-/// Whose machine writes as `from`.
+/// Whose machine writes as `from`. A child Senate here is Bob's.
 fn runs(from: &Address) -> String {
-    let from = from.as_senator().map_or("alice", SenatorName::as_str);
+    let other = if from.as_child().is_some() {
+        "bob"
+    } else {
+        "alice"
+    };
+    let from = from.as_senator().map_or(other, SenatorName::as_str);
     let owner = AGENTS.iter().find(|(agent, ..)| *agent == from);
     owner.map_or(from, |(_, owner, _)| owner).to_owned()
 }
@@ -88,15 +93,27 @@ struct World {
 }
 
 impl World {
-    /// Alice and Bob, with `speaker`: Alice herself or an agent of hers.
+    /// Alice and Bob, a team and a service, with `speaker`: Alice herself or an
+    /// agent of hers.
     async fn open(log: Arc<dyn LogStore>, speaker: &str) -> Result<Self> {
-        let people = ["alice", "bob"].map(name);
+        use PrincipalKind::{Person, Service, Team};
+        let kinds = [
+            ("alice", Person),
+            ("bob", Person),
+            ("ops", Team),
+            ("ci", Service),
+        ];
+        let people = kinds.map(|(who, _)| name(who));
+        let principals = kinds.map(|(who, kind)| Principal::of_kind(name(who), kind));
         let roster = RosterConfig {
-            principals: people.iter().cloned().map(Principal::new).collect(),
+            principals: principals.into(),
             agents: AGENTS
                 .map(|(agent, owner, _)| SeatedAgent::new(seat(agent), name(owner)))
                 .into(),
-            speaker: Some(format!("senator::{speaker}").parse()?),
+            speaker: Some(match speaker.strip_prefix('/') {
+                Some(_) => speaker.parse()?,
+                None => format!("senator::{speaker}").parse()?,
+            }),
             ..Default::default()
         };
         let tokens = people
@@ -104,6 +121,9 @@ impl World {
             .map(|p| TokenConfig::with_token(p.clone(), format!("{p}-token")));
         let mut config = ServerConfig::new(roster, tokens.collect());
         config.owners = vec![name("alice")];
+        if speaker.starts_with('/') {
+            config.parent = Some("/acme".parse()?);
+        }
         let (host, admin) = assembly::launch(
             Server::builder(config, log.clone()),
             Administration::ServicesAndGovernance,
@@ -259,6 +279,8 @@ impl World {
     }
 }
 
+#[path = "chain/ask.rs"]
+mod ask;
 #[path = "chain/work.rs"]
 mod work;
 

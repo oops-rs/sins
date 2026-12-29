@@ -239,7 +239,10 @@ pub(crate) async fn append_intended(
                     {
                         return Ok(receipt);
                     }
-                    if address == Address::Chair && chair_discussion::can_start(roster, &event) {
+                    if address == Address::Chair
+                        && chair_discussion::can_start(roster, &event)
+                        && !state.hub.is_chaired_from_above(&committee).await?
+                    {
                         return chair_discussion::start(&state.hub, event, committee).await;
                     }
                     to_desk(event, &locator)

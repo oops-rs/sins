@@ -19,7 +19,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use crate::address::Address;
-use crate::ids::{CommitteeId, EventId, Seq};
+use crate::ids::{CommitteeId, EventId, Name, Seq};
 use crate::locale::Locale;
 use crate::mention::Mention;
 
@@ -518,15 +518,24 @@ pub enum ExecutionAuthMode {
     Unknown(Value),
 }
 
-/// `meta["redirected"]` on an event that the command chain sent to somebody else
+/// `meta["redirected"]` on an event that the command chain put to somebody else
 /// than its sender named: what the sender wrote. Whoever is named only here was
-/// not told.
+/// not told. With nothing in it the sender named nobody.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Redirected {
     /// [`Event::to`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub to: Vec<Address>,
+    /// [`StatusPayload::escalated_to`](crate::StatusPayload::escalated_to).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalated_to: Option<Name>,
+    /// [`StatusPayload::waiting_on`](crate::StatusPayload::waiting_on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_on: Option<Address>,
+    /// [`StatusPayload::next_owner`](crate::StatusPayload::next_owner).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_owner: Option<Address>,
 }
 
 impl Redirected {
@@ -538,6 +547,48 @@ impl Redirected {
 
     pub fn value(&self) -> Value {
         serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+
+    /// Whom an event with these `to` and `status` names.
+    #[cfg(feature = "memory")]
+    pub(crate) fn named(to: &[Address], status: Option<&crate::StatusPayload>) -> Self {
+        Self {
+            to: to.to_vec(),
+            escalated_to: status.and_then(|status| status.escalated_to.clone()),
+            waiting_on: status.and_then(|status| status.waiting_on.clone()),
+            next_owner: status.and_then(|status| status.next_owner.clone()),
+        }
+    }
+
+    /// Whom `event` names now.
+    #[cfg(feature = "memory")]
+    pub(crate) fn named_by(event: &NewEvent) -> Self {
+        Self::named(&event.to, crate::StatusPayload::of_new(event).as_ref())
+    }
+
+    /// Let `event` name these instead.
+    #[cfg(feature = "memory")]
+    pub(crate) fn put_in(self, event: &mut NewEvent) {
+        event.to = self.to;
+        let status = match event.kind {
+            Kind::Status => event.meta.get_mut(meta::STATUS),
+            _ => None,
+        };
+        let Some(status) = status.and_then(Value::as_object_mut) else {
+            return;
+        };
+        // Whatever else a later version may say in it stays.
+        let named = [
+            ("escalated_to", self.escalated_to.map(|to| to.to_string())),
+            ("waiting_on", self.waiting_on.map(|on| on.to_string())),
+            ("next_owner", self.next_owner.map(|to| to.to_string())),
+        ];
+        for (field, name) in named {
+            match name {
+                Some(name) => status.insert(field.into(), name.into()),
+                None => status.remove(field),
+            };
+        }
     }
 }
 
