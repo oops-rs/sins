@@ -6,7 +6,7 @@ SINS coordinates principals, their agents and their work inside an application. 
 
 1. A host builds a [Charter](../src/engine/sdk.rs) and convenes a Senate. A service principal can hold the Speaker office. The office, a seat in a committee and an execution grant each answer a different question.
 2. A [Client](../src/engine/embedded.rs) invokes a [Procedure](../src/engine/procedure.rs) with credentials. Authentication binds a principal to that request. A host adapter can translate protocol inputs using the same operation rules.
-3. The committee writer serializes the change and checks live authority before committing. A stable event ID allows the caller to reconcile a retry with the stored receipt. Readers can replay the log by sequence. A sequence has meaning within a particular committee and log epoch.
+3. The committee writer serializes the change and checks live authority before committing. A stable event ID allows the caller to reconcile a retry with the stored receipt. If the retry is accepted after an alias or `@secretary` came to stand for another agent, the message keeps the recipients of its first write. Readers can replay the log by sequence. A sequence has meaning within a particular committee and log epoch.
 4. A task can be visible without permission to execute it. A mandate limits the callback, target, time and budget. A delegated child remains subject to its parent. Callers must reconcile an interrupted external action against their own system before retrying it.
 5. The owner controls lifetime. Dropping the owner initiates shutdown. Await `adjourn()` to wait for cleanup and observe errors. A retained client cannot keep an organization alive.
 

@@ -492,6 +492,15 @@ async fn forward(
     if let Some(auth) = &auth {
         event = event.with_meta(meta::EXECUTION_AUTH, auth.value());
     }
+    // An approval names one seat, but the text may call the secretary too.
+    if event.meta.contains_key(meta::EXECUTION_AUTH)
+        && state.hub.stored_recipients(event.clone()).await?.len() != 1
+        && (state.hub.get_by_id(&event.committee, &event.id).await?).is_none()
+    {
+        return Err(ApiFailure::bad_request(
+            "the forwarded text calls the secretary, and execution is authorized for one named senator: nothing was stored",
+        ));
+    }
     let receipt_id = derived_id(root, "thread-forward-receipt", &event.id);
     // Older forwards used the command ID only at the destination. If the
     // source already has a receipt, a retry must not create a second root
@@ -512,11 +521,12 @@ async fn forward(
         ));
     }
     let expected = event.clone();
+    // It compares the recipients. They can differ from the ones asked for: the
+    // text may call the secretary, and a repeat keeps those of the first write.
     let delivered = state.hub.append(event).await?;
     let stored = &delivered.event;
     if stored.thread.is_some()
         || stored.from != expected.from
-        || stored.to != expected.to
         || stored.kind != expected.kind
         || stored.body != expected.body
         || Origin::of(stored).as_ref() != Some(&origin)
@@ -528,6 +538,7 @@ async fn forward(
         ));
     }
 
+    let to = stored.to.first().cloned().unwrap_or(to);
     let destination = Locator::at(path, stored.committee.clone(), to);
     let mut receipt = NewEvent::new(
         root.committee.clone(),

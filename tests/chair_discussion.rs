@@ -33,6 +33,10 @@ use sins::{
     storage::{self, LogStore},
 };
 
+#[path = "support/gate.rs"]
+mod gate;
+use gate::Gate;
+
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Reply<T> = std::result::Result<T, ApiFailure>;
 
@@ -89,7 +93,7 @@ impl Side {
 struct World {
     host: host::Hosted<(), ()>,
     admin: Arc<Admin>,
-    log: Arc<dyn LogStore>,
+    log: Arc<Gate>,
     _dir: tempfile::TempDir,
 }
 
@@ -104,7 +108,7 @@ impl World {
         } else {
             "memory:".into()
         };
-        let log = storage::connect(&url).await?;
+        let log = Gate::on(storage::connect(&url).await?);
         let people = ["alice", "bob", "carol"].map(name);
         let agents = [
             ("clerk", "alice"),
@@ -755,11 +759,9 @@ async fn a_participant_who_is_the_secretary_can_repeat_a_reply() {
                     }
                     assert_eq!(w.all().await, before);
                 }
-                // Nor does it matter who is the secretary by now. Only a text that
-                // calls the secretary now calls another one.
+                // Nor does it matter who is the secretary by now.
                 w.make_secretary("codex-third").await?;
                 let before = w.all().await;
-                sent.retain(|(_, receipt)| receipt.to.is_empty());
                 for (reply, receipt) in sent {
                     let again = w.send_as("alice", reply).await?;
                     assert_eq!(again, (receipt, true));
@@ -822,6 +824,180 @@ async fn the_secretary_can_repeat_a_reply_in_any_thread() {
             }
             assert_eq!(w.all().await, before);
         }
+        Ok(())
+    })
+    .await;
+}
+
+/// Whom `@secretary`, an alias or a direct message calls can change after a
+/// message is stored. Its repeat still means whom it reached.
+#[tokio::test]
+async fn a_repeat_keeps_the_recipients_of_the_first_write() {
+    on_both(async |w: World| {
+        let help = async |agent: &str| -> Result {
+            for primary in ["codex-local", "codex-third"] {
+                let drop = DeleteAlias {
+                    primary: seat(primary),
+                    alias: seat("helper"),
+                    params: serde_json::from_value(json!({"committee": "ios"}))?,
+                };
+                let alice = w.person("alice");
+                let _ = Box::pin(invoke(&w.host.requests, &alice, None, drop)).await;
+            }
+            let alias = SetAlias {
+                alias: seat("helper"),
+                initial: false,
+                committee: Some(at("ios")),
+                acted_by: None,
+            };
+            let set = AssignAlias(seat(agent), alias);
+            Box::pin(invoke(&w.host.requests, &w.person("alice"), None, set)).await?;
+            Ok(())
+        };
+        w.make_secretary("codex-local").await?;
+        help("codex-local").await?;
+        let root = w.send(say("ios", "worker", "a thread")).await?;
+        let to = |event: NewEvent, who: &str| event.to(senator(who));
+        let hello = || say("ios", "worker", "hello");
+        // What is sent, and whom it reaches at first.
+        let messages = [
+            (say("ios", "worker", "@secretary, please"), "codex-local"),
+            (
+                say("ios", "worker", "@office::secretary, please"),
+                "codex-local",
+            ),
+            (
+                say("ios", "worker", "@secretary?").in_thread(root.seq),
+                "codex-local",
+            ),
+            // It becomes the secretary, or no longer is.
+            (to(hello(), "codex-third"), "codex-third"),
+            (to(hello(), "codex-local"), "codex-local"),
+            (to(hello(), "helper"), "codex-local"),
+            // Named in the metadata, as agents do.
+            (
+                hello().with_meta(meta::INTENDED, "senator::secretary".into()),
+                "codex-local",
+            ),
+            (
+                hello().with_meta(meta::INTENDED, "senator::helper".into()),
+                "codex-local",
+            ),
+        ];
+        let mut sent = Vec::new();
+        for (message, reached) in messages {
+            let stored = w.send(message.clone()).await?;
+            assert_eq!(stored.to, [senator(reached)], "{stored:?}");
+            sent.push((message, stored));
+        }
+        // The first message of a discussion that the other side did not take.
+        let mut ask = say("ios", "ios-lead", "@secretary, a question for the web")
+            .with_meta(meta::INTENDED, "web::chair".into());
+        ask.kind = Kind::Question;
+        *w.log.fail.lock().unwrap() = Some(at("web"));
+        assert!(w.send(ask.clone()).await.is_err());
+        let asked = w.events("ios").await.pop().unwrap();
+        assert_eq!(
+            (&asked.id, asked.to.as_slice()),
+            (&ask.id, &[senator("codex-local")][..])
+        );
+        assert_eq!(w.copy("web", &asked).await, None);
+        // A forward to an alias, of a text that calls the secretary.
+        let calls = w.send(say("web", "worker", "@secretary, look")).await?;
+        let forward = ThreadOperation::Forward {
+            to: "ios::senator::helper".parse()?,
+            authorize: false,
+            note: None,
+        };
+        let from = senator("web-lead");
+        let forward = forward.append_command(at("web"), from, calls.seq, EventId::new());
+        let forwarded = w.send(forward.clone()).await?;
+        assert_eq!(forwarded.to, [senator("codex-local")]);
+        let to_lead = ThreadOperation::Forward {
+            to: "ios::senator::ios-lead".parse()?,
+            authorize: false,
+            note: None,
+        };
+        let from = senator("web-lead");
+        let to_lead = to_lead.append_command(at("web"), from, calls.seq, EventId::new());
+        // Its receipt in the thread was lost, as in versions up to 0.9.1.
+        *w.log.fail.lock().unwrap() = Some(at("web"));
+        assert!(w.send(to_lead.clone()).await.is_err());
+        let led = w.send(to_lead.clone()).await?;
+        let receipt = w.events("web").await.pop().unwrap();
+        assert!(receipt.meta.contains_key(meta::FORWARDED_TO));
+        assert_eq!(led.to, [senator("ios-lead"), senator("codex-local")]);
+        // One without a record of the command that wrote it.
+        let bare = to(hello(), "codex-third");
+        w.admin.append(bare.clone()).await?;
+
+        w.make_secretary("codex-third").await?;
+        help("codex-third").await?;
+        assert_eq!(w.send(ask.clone()).await?, asked);
+        assert!(w.copy("web", &asked).await.is_some());
+        sent.push((ask, asked));
+        let before = w.all().await;
+        for (message, stored) in sent {
+            let again = w.send_as("alice", message.clone()).await?;
+            assert_eq!(again, (stored.clone(), true));
+            // Anything else under the ID is another message, also one that
+            // names the first recipient itself.
+            let mut body = message.clone();
+            body.body.push('!');
+            let mut named = message.clone();
+            named.to = vec![senator("clerk")];
+            let mut from = message.clone();
+            from.from = senator("next");
+            let mut other = vec![body, named, from];
+            if message.to != stored.to {
+                let mut named = message;
+                named.to = stored.to;
+                other.push(named);
+            }
+            for other in other {
+                assert_eq!(w.refused(other).await.0, 409);
+            }
+        }
+        for (forward, stored) in [(forward, forwarded), (to_lead, led)] {
+            assert_eq!(w.send_as("alice", forward).await?, (stored, true));
+        }
+        assert_eq!(w.refused(bare).await.0, 409);
+        assert_eq!(w.all().await, before);
+        // A new message calls the new secretary.
+        let new = w.send(say("ios", "worker", "@secretary, please")).await?;
+        assert_eq!(new.to, [senator("codex-third")]);
+        Ok(())
+    })
+    .await;
+}
+
+/// An approval is for one seat. A text that calls the secretary would show the
+/// work as approved for both.
+#[tokio::test]
+async fn an_authorized_forward_does_not_call_the_secretary() {
+    on_both(async |w: World| {
+        let calls = w.send(say("ios", "worker", "@secretary, look")).await?;
+        let forward = |who: &str| -> Result<NewEvent> {
+            let to = format!("web::senator::{who}").parse()?;
+            let forward = ThreadOperation::Forward {
+                to,
+                authorize: true,
+                note: None,
+            };
+            Ok(forward.append_command(at("ios"), senator("alice"), calls.seq, EventId::new()))
+        };
+        // Nobody is called yet. That one can be repeated later.
+        let early = forward("worker")?;
+        let stored = w.send(early.clone()).await?;
+        assert_eq!(stored.to, [senator("worker")]);
+        w.make_secretary("codex-local").await?;
+        assert_eq!(w.send_as("alice", early).await?, (stored, true));
+        let (status, why) = w.refused(forward("worker")?).await;
+        assert_eq!(status, 400, "{why}");
+        // The secretary may be the one it is for.
+        let own = w.send(forward("codex-local")?).await?;
+        assert_eq!(own.to, [senator("codex-local")]);
+        assert!(own.meta.contains_key(meta::EXECUTION_AUTH));
         Ok(())
     })
     .await;
