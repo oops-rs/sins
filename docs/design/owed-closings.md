@@ -14,7 +14,7 @@ Now:
 1. The record of the end holds what it still owes. For a mandate that adds the outcome and the member committees still owed.
 2. One step, run as the server, appends what a record owes. The closing call runs it after its first save. One background task runs it at start, when a record is marked, and every 15 s while a result is unknown. With nothing owed the task sleeps and reads and writes nothing. No other call writes an end's records.
 3. A record is marked for the task before the save that makes it owe something, and that save keeps the gate until it is stored. So a lost reply or a caller that goes away needs no restart.
-4. A refused record is looked up by ID. If the log holds it, it is written. If not, it is set aside in the record with the reason, shown in answers, and not tried again by the server. The person who repeats `adjourn` or `dissolve` has it tried once more.
+4. A record that its committee refuses is set aside in the record with the reason, shown in answers, and not tried again by the server. The person who repeats `adjourn` or `dissolve` has it tried once more.
 5. Two optional fields in answers, `owed` and `unrecorded`, say what is missing and where.
 
 No new event, no change to the log format, no new store method.
@@ -132,12 +132,12 @@ One function per kind, `settle_room` and `settle_mandate`, with the same steps. 
 2. Under the gate, load the record and copy what it owes. Release the gate. A room in session that every seat approved is closed first, in the convener's name and for the seats it has now. This is the only place that closes such a room: the last approval stores the position and its note and then settles, like the task. So do an `rsvp` and a `start` that leave every remaining seat approved.
 3. Append each owed record with no gate held, as the server (`auth::consequence`). The committees are written to at the same time, each committee's records in their order.
    - Stored, or already stored: done. A decision record is followed by its memory point, and counts as written only with it. The point has an ID derived from the room, so a second attempt stores nothing new. A point that is refused sets the decision record aside as refused.
-   - `HubError::Rejected`: the writer applies its rules before it looks for the ID, so this says nothing about an earlier attempt. Look the event up with `LogStore::get_by_id`. Found, and the server's own: done. Found, and another event (a client chose that ID, see limit 7): refused. Not found: refused. The lookup fails: unknown. "The server's own" means the same sender, kind and conference.
+   - `HubError::Rejected`: refused. The writer looks for the ID before it applies its rules, so an event that the log holds is never refused. If it is another event (a client chose that ID, see limit 7), the record is refused too. "The server's own" means the same sender, kind and conference. Until 0.9.2 the writer applied its rules first, and the server looked the event up with `LogStore::get_by_id` after a refusal.
    - Any other error: unknown. The rest for that committee waits for the next pass, so a room's opening stays before its report. Other committees go on.
 4. Under the gate, load the record again, drop what is done, move what was refused, and save if anything changed.
 5. If anything is unknown, keep the record marked for the task.
 
-**The lookup is exact** because only the holder of `closings` appends these IDs, and the refused append was a round trip through that committee's writer. The writer handles its queue in order, so an attempt an earlier caller left there has been handled. This relies on what limit 8 of [order-runs.md](order-runs.md) relies on.
+**A refusal is exact** because only the holder of `closings` appends these IDs, and the writer handles its queue in order, so an attempt an earlier caller left there has been handled. This relies on what limit 8 of [order-runs.md](order-runs.md) relies on.
 
 **A closed store** answers an append with `Rejected` too (`"SQLite engine stopped"`). The lookup then fails, so the record stays owed.
 
@@ -325,7 +325,7 @@ Guards, which pass on both:
 | A mandate is marked after its save | `a_dissolution_whose_answer_was_lost_…`, `a_caller_that_leaves_…_dissolution_…` |
 | A room's save lets go of the gate | `a_save_whose_caller_left_…`, `a_caller_that_leaves_…_adjournment_unfinished` |
 | A mandate's save lets go of the gate | `a_caller_that_leaves_…_dissolution_…` |
-| No lookup by ID after a refusal | `a_record_stored_before_its_committee_was_archived_…` |
+| The writer applies its rules before it looks for the ID | `a_record_stored_before_its_committee_was_archived_…` |
 | The records are appended with the caller's credentials | `a_bearer_withdrawn_after_the_end_is_stored_…` |
 | The gate is held during the appends | `writers_that_do_not_answer_are_asked_together_…` |
 | No `closings` lock | `a_call_and_the_task_write_each_record_once`, both `a_caller_that_leaves_…`, `a_record_left_with_a_writer_…`, `a_record_stored_before_its_committee_was_archived_…` |

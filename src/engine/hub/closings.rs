@@ -25,7 +25,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use super::{ServerHub, log_error};
+use super::ServerHub;
 use crate::engine::{auth::consequence, maintenance::WorkSet};
 use crate::{CommitteeId, Event, HubError, NewEvent, conference::ConferenceId, meta};
 
@@ -85,19 +85,10 @@ impl ServerHub {
     /// admitted and stored before, whoever is calling now.
     pub(super) async fn settle_owed(&self, owed: &NewEvent) -> Outcome {
         consequence(async {
-            let refusal = match self.commit(owed.clone()).await {
-                Ok(appended) => return own(owed, appended.event),
-                // The writer refuses before it looks for the id, so this
-                // says nothing of an earlier attempt. Only the holder of the
-                // lock appends this id, and the writer has by now handled
-                // whatever an earlier holder left in its queue.
-                Err(HubError::Rejected(reason)) => reason,
-                Err(unknown) => return Outcome::Unknown(unknown),
-            };
-            match self.store.get_by_id(&owed.committee, &owed.id).await {
-                Ok(Some(stored)) => own(owed, stored),
-                Ok(None) => Outcome::Refused(refusal),
-                Err(error) => Outcome::Unknown(log_error(error)),
+            match self.commit(owed.clone()).await {
+                Ok(appended) => own(owed, appended.event),
+                Err(HubError::Rejected(reason)) => Outcome::Refused(reason),
+                Err(unknown) => Outcome::Unknown(unknown),
             }
         })
         .await

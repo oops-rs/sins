@@ -3,7 +3,7 @@
 use crate::api::{AppendResponse, Resolved, ThreadOperation};
 use crate::{
     Address, Appended, CommitteeId, Event, EventId, ExecutionAuthMode, ExecutionAuthPayload, Kind,
-    Locator, NewEvent, Origin, Roster, StatusPayload, StatusState, meta,
+    Locator, NewEvent, Origin, Roster, Seq, StatusPayload, StatusState, meta,
 };
 
 use super::append::{asked_it, is_current_chair};
@@ -26,18 +26,6 @@ pub(crate) async fn execute(
         ThreadOperation::META_KEY.into(),
         serde_json::json!(operation),
     );
-    AppendReceipt::new(&person.0, &command)?
-        .scope(apply(state, person, caller, command, operation))
-        .await
-}
-
-async fn apply(
-    state: &Context,
-    person: &Person,
-    caller: Option<&CommitteeId>,
-    command: NewEvent,
-    operation: ThreadOperation,
-) -> Result<AppendResponse, ApiFailure> {
     let actor = command
         .from
         .as_senator()
@@ -61,6 +49,72 @@ async fn apply(
         .require_committee_access(person, &command.committee, caller)
         .await?;
     state.act_as(person, actor).await?;
+    let receipt = AppendReceipt::new(&person.0, &command)?;
+    let done = if let Some(stored) = receipt.first(&state.hub).await? {
+        // Boxed: every operation would carry its size otherwise.
+        let again = Box::pin(repeat(state, person, &command, &operation, seq, stored));
+        receipt.scope(again).await?
+    } else {
+        let first = apply(state, person, caller, command, operation, seq);
+        receipt.scope(first).await?
+    };
+    Ok(AppendResponse {
+        event: done.event,
+        duplicate: done.duplicate,
+    })
+}
+
+/// The first receipt of `command`, which stored `stored`.
+async fn repeat(
+    state: &Context,
+    person: &Person,
+    command: &NewEvent,
+    operation: &ThreadOperation,
+    seq: Seq,
+    stored: Event,
+) -> Result<Appended, ApiFailure> {
+    let first = super::append::finish(state, person, command, stored).await?;
+    if matches!(operation, ThreadOperation::Forward { .. }) {
+        let root = thread_root(state, &command.committee, seq).await?;
+        record_forward(state, &root, &command.id, &command.from, &first.event).await?;
+    }
+    Ok(first)
+}
+
+/// The root of the thread that the event at `seq` is in.
+async fn thread_root(
+    state: &Context,
+    committee: &CommitteeId,
+    seq: Seq,
+) -> Result<Event, ApiFailure> {
+    let event = state
+        .hub
+        .get(committee, seq)
+        .await?
+        .ok_or_else(|| ApiFailure::bad_request(format!("no thread at #{seq}")))?;
+    let Some(root) = event.thread else {
+        return Ok(event);
+    };
+    state
+        .hub
+        .get(committee, root)
+        .await?
+        .filter(|event| event.thread.is_none())
+        .ok_or_else(|| ApiFailure::bad_request("thread root does not exist"))
+}
+
+async fn apply(
+    state: &Context,
+    person: &Person,
+    caller: Option<&CommitteeId>,
+    command: NewEvent,
+    operation: ThreadOperation,
+    seq: Seq,
+) -> Result<Appended, ApiFailure> {
+    let actor = command
+        .from
+        .as_senator()
+        .ok_or_else(|| ApiFailure::forbidden("thread operations require a senator"))?;
     let roster = state.hub.roster().await?;
     let human = actor.name() == &person.0
         && roster
@@ -70,20 +124,7 @@ async fn apply(
         .requires_execution_authority()
         .then(|| execution_authority(person, human))
         .transpose();
-    let root = state
-        .hub
-        .get(&command.committee, seq)
-        .await?
-        .ok_or_else(|| ApiFailure::bad_request(format!("no thread at #{}", seq)))?;
-    let root = match root.thread {
-        Some(seq) => state
-            .hub
-            .get(&root.committee, seq)
-            .await?
-            .filter(|event| event.thread.is_none())
-            .ok_or_else(|| ApiFailure::bad_request("thread root does not exist"))?,
-        None => root,
-    };
+    let root = thread_root(state, &command.committee, seq).await?;
     if auth.is_err()
         && matches!(operation, ThreadOperation::Authorize { .. })
         && decision(&state.hub.thread(&root.committee, root.seq).await?).is_some()
@@ -102,7 +143,7 @@ async fn apply(
     }
     check_mandate_decision(state, &roster, person, caller, &root, &operation, human).await?;
     let from = command.from;
-    let result = match operation {
+    Ok(match operation {
         ThreadOperation::Forward { to, note, .. } => {
             // The answer on a committee outside their scope names nobody
             // there. A private one is resolved as an absent one.
@@ -269,10 +310,6 @@ async fn apply(
             }
             state.hub.append(status).await?
         }
-    };
-    Ok(AppendResponse {
-        event: result.event,
-        duplicate: result.duplicate,
     })
 }
 
@@ -440,6 +477,10 @@ fn derived_id(root: &Event, purpose: &str, key: &EventId) -> EventId {
     )
 }
 
+fn forward_receipt_id(root: &Event, command: &EventId) -> EventId {
+    derived_id(root, "thread-forward-receipt", command)
+}
+
 async fn forward(
     state: &Context,
     root: &Event,
@@ -492,7 +533,7 @@ async fn forward(
     if let Some(auth) = &auth {
         event = event.with_meta(meta::EXECUTION_AUTH, auth.value());
     }
-    let receipt_id = derived_id(root, "thread-forward-receipt", &event.id);
+    let receipt_id = forward_receipt_id(root, &event.id);
     // Older forwards used the command ID only at the destination. If the
     // source already has a receipt, a retry must not create a second root
     // elsewhere before discovering that the receipt belongs to another send.
@@ -529,21 +570,34 @@ async fn forward(
         ));
     }
 
-    let to = stored.to.first().cloned().unwrap_or(to);
-    let destination = Locator::at(path, stored.committee.clone(), to);
+    record_forward(state, root, &expected.id, &from, stored).await?;
+    Ok(delivered)
+}
+
+/// Say in the thread at `root` where the command `id` of `from` sent it on:
+/// as `stored`.
+async fn record_forward(
+    state: &Context,
+    root: &Event,
+    id: &EventId,
+    from: &Address,
+    stored: &Event,
+) -> Result<(), ApiFailure> {
+    let to = stored.to.first().cloned().unwrap_or(Address::Speaker);
+    let destination = Locator::at(state.hub.senate_path(), stored.committee.clone(), to);
     let mut receipt = NewEvent::new(
         root.committee.clone(),
         Kind::Note,
         from.clone(),
         format!("Forwarded to {} #{}.", destination.in_text(), stored.seq),
     )
-    .with_id(receipt_id)
+    .with_id(forward_receipt_id(root, id))
     .in_thread(root.seq)
     .with_meta(
         meta::FORWARDED_TO,
         serde_json::json!(destination.to_string()),
     );
-    if root.from.as_senator().is_some() && root.from != from {
+    if root.from.as_senator().is_some() && &root.from != from {
         receipt.to.push(root.from.clone());
     }
     let audit = state.hub.append(receipt.clone()).await.map_err(|error| {
@@ -563,7 +617,7 @@ async fn forward(
             stored.seq
         )));
     }
-    Ok(delivered)
+    Ok(())
 }
 
 async fn decide_execution(

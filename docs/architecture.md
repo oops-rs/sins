@@ -6,7 +6,7 @@ SINS coordinates principals, their agents and their work inside an application. 
 
 1. A host builds a [Charter](../src/engine/sdk.rs) and convenes a Senate. A service principal can hold the Speaker office. The office, a seat in a committee and an execution grant each answer a different question.
 2. A [Client](../src/engine/embedded.rs) invokes a [Procedure](../src/engine/procedure.rs) with credentials. Authentication binds a principal to that request. A host adapter can translate protocol inputs using the same operation rules.
-3. The committee writer serializes the change and checks live authority before committing. A stable event ID allows the caller to reconcile a retry with the stored receipt. If the retry is accepted after an alias or `@secretary` came to stand for another agent, the message keeps the recipients of its first write. Readers can replay the log by sequence. A sequence has meaning within a particular committee and log epoch.
+3. The committee writer serializes the change and checks live authority before committing. A stable event ID allows the caller to repeat a call and get the [first receipt](#repeats). Readers can replay the log by sequence. A sequence has meaning within a particular committee and log epoch.
 4. A task can be visible without permission to execute it. A mandate limits the callback, target, time and budget. A delegated child remains subject to its parent. Callers must reconcile an interrupted external action against their own system before retrying it.
 5. The owner controls lifetime. Dropping the owner initiates shutdown. Await `adjourn()` to wait for cleanup and observe errors. A retained client cannot keep an organization alive.
 
@@ -95,6 +95,25 @@ derived from its event, so it is stored once. After a restart the logs show
 which roots have no triage and which questions went to a gone seat. An unseat
 that releases aliases is recorded in the registry until it has. See
 [follow-ups](../src/engine/hub/follow_ups.rs).
+
+### Repeats
+
+A command is judged once. With each command the server records its ID, a digest
+of what was sent and who sent it. A call with the same ID, content and sender is
+a repeat and gets the first receipt, whatever has changed since: what a name
+stands for, who holds an office or a seat, the state of the thread or an archived
+committee. If the first call stored its message and could not deliver it to
+another committee, or could not record a forward in its thread, the repeat does
+that, for those it was meant for then. It stores nothing else.
+
+Who calls is checked first, as for any call: the caller has to be allowed to act
+as the sender and to see the committees concerned. Then the record is looked up,
+before any other check. The committee's writer looks for the ID again as its own
+first step, so of two equal calls at the same time one is the repeat of the
+other. Another command under an ID that is taken is a conflict.
+
+A host's own writes through `Admin` have no such record. They are compared with
+the stored event by their content.
 
 ## Trust boundary
 

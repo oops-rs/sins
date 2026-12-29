@@ -7,12 +7,12 @@
 
 use crate::api::AppendResponse;
 use crate::{
-    Address, CheckpointPayload, CommitteeId, DutyPayload, Kind, MemoryPayload, Name, NewEvent,
-    Roster, Seq, StatusPayload, StatusState, meta,
+    Address, Appended, CheckpointPayload, CommitteeId, DutyPayload, Kind, MemoryPayload, Name,
+    NewEvent, Roster, Seq, StatusPayload, StatusState, meta,
 };
 
-use super::{ApiFailure, Context, Person, routing, seat_duty, thread_ops};
-use crate::engine::rules::SPEAKER_KEYS;
+use super::{ApiFailure, Context, Person, chair_discussion, routing, seat_duty, thread_ops};
+use crate::engine::{hub::AppendReceipt, rules::SPEAKER_KEYS};
 
 /// `POST .../events`: `person` appends `event` to `committee`, from the
 /// committee the caller acts from. Only an engine-issued machine identity
@@ -96,7 +96,7 @@ pub(in crate::engine) async fn append_inner(
     // somebody else.
     reject_issued_keys(&event)?;
     let mut event = event;
-    let service_dispatch = service_dispatch(state, person, caller, &mut event)?;
+    let service_dispatch = service_dispatch(state, person, &mut event)?;
     let sender = match &event.from {
         Address::Senator(from) => {
             state.act_as(person, from).await?;
@@ -122,6 +122,26 @@ pub(in crate::engine) async fn append_inner(
             )));
         }
     };
+    let inherited = match sender {
+        Sender::Speaker => Some(inherit_uplink_source(state, event.clone()).await?),
+        Sender::Senator | Sender::Child => None,
+    };
+    // Who sends it is settled. A command that was stored before is not judged
+    // again: everything below depends on what can have changed since.
+    let recorded = inherited.as_ref().unwrap_or(&event);
+    let mut receipt = AppendReceipt::new(&person.0, recorded)?;
+    if let Some(stored) = receipt.first(&state.hub).await?
+        && !super::joint::is_pending(&state.hub, &stored).await?
+    {
+        // Boxed: every append would carry its size otherwise.
+        let again = Box::pin(finish(state, person, &event, stored));
+        return Ok(answered(receipt.scope(again).await?));
+    }
+    if let Some((service, chair)) = &service_dispatch
+        && !state.permits_dispatch(service, caller, &committee, chair)
+    {
+        return Err(outside_policy(person));
+    }
     routing::check_children_addressed(state, &event).await?;
     // A secretary answers on its principal's behalf: `from` itself (which
     // the caller may act as), `on_behalf_of` a senator it is registered as
@@ -149,7 +169,6 @@ pub(in crate::engine) async fn append_inner(
         Sender::Speaker => {
             check_speaker_write(&event)?;
             check_execution_auth_grant(state, &event).await?;
-            inherit_uplink_source(state, &mut event).await?;
         }
         Sender::Child => {
             routing::check_child_write(&event)?;
@@ -171,10 +190,9 @@ pub(in crate::engine) async fn append_inner(
     check_status(state, &roster, &event).await?;
     check_proposal(state, person, &event).await?;
     state.running()?;
-    // Ordinary Speaker requests are exempt from triage. Record the actual
-    // service as the sender so all existing readers apply normal request
-    // triage. preside has checked and stamped the acting office identity.
-    let mut receipt = crate::engine::hub::AppendReceipt::new(&person.0, &event)?;
+    if let Some(inherited) = inherited {
+        event = inherited;
+    }
     #[cfg(feature = "rpc")]
     if let Some((key, value)) = exchange {
         if service_dispatch.is_none() {
@@ -188,6 +206,9 @@ pub(in crate::engine) async fn append_inner(
             receipt.treaty = treaty;
         }
     }
+    // Ordinary Speaker requests are exempt from triage. Record the actual
+    // service as the sender so all existing readers apply normal request
+    // triage. preside has checked and stamped the acting office identity.
     if let Some((service, chair)) = service_dispatch {
         event.from = Address::senior(&service);
         receipt.service_dispatch = Some((service, chair));
@@ -208,10 +229,37 @@ pub(in crate::engine) async fn append_inner(
             tracing::warn!(committee = %appended.event.committee, %error, "action outcome not remembered yet");
         }
     }
-    Ok(AppendResponse {
+    Ok(answered(appended))
+}
+
+fn answered(appended: Appended) -> AppendResponse {
+    AppendResponse {
         event: appended.event,
         duplicate: appended.duplicate,
-    })
+    }
+}
+
+/// The first receipt of `command`, which stored `stored`. What its first call
+/// did not get to is done now, for whom it was meant then.
+pub(super) async fn finish(
+    state: &Context,
+    person: &Person,
+    command: &NewEvent,
+    stored: crate::Event,
+) -> Result<Appended, ApiFailure> {
+    let here = &command.committee;
+    if &stored.committee != here {
+        state
+            .check_cross_committee_privacy(here, &stored.committee)
+            .await?;
+        state.require_read_committee(person, &stored.committee)?;
+    }
+    let first = state.hub.follow_again(stored).await?;
+    if let Some(there) = chair_discussion::other_side(&first.event) {
+        state.check_cross_committee_privacy(here, &there).await?;
+        chair_discussion::finish(&state.hub, command, &first.event).await?;
+    }
+    Ok(first)
 }
 
 /// What a post to a conference room may not claim. A room takes posts from
@@ -256,7 +304,11 @@ pub(crate) fn check_room_post(
     crate::engine::rules::check_bridge_origin(&event, person.machine_local())
         .map_err(ApiFailure::forbidden)?;
     reject_issued_keys(&event)?;
-    service_dispatch(state, person, None, &mut event)?;
+    if let Some((service, chair)) = service_dispatch(state, person, &mut event)?
+        && !state.permits_dispatch(&service, None, &event.committee, &chair)
+    {
+        return Err(outside_policy(person));
+    }
     reject_server_provenance(&event, false)?;
     routing::reject_office_keys(&event, Sender::Senator)?;
     reject_brief_top_and_agent_decisions(&roster, &event)?;
@@ -314,12 +366,19 @@ fn reject_issued_keys(event: &NewEvent) -> Result<(), ApiFailure> {
     Ok(())
 }
 
+fn outside_policy(person: &Person) -> ApiFailure {
+    ApiFailure::forbidden(format!(
+        "{} is a service: it may not write requests outside its Speaker policy",
+        person.0
+    ))
+}
+
 /// Only a direct, local request addressed to a policy-pinned agent is
-/// eligible. The committee writer checks the live chair and participation.
+/// eligible. The caller checks the policy itself, the committee's writer the
+/// live chair and participation.
 fn service_dispatch(
     state: &Context,
     person: &Person,
-    caller: Option<&CommitteeId>,
     event: &mut NewEvent,
 ) -> Result<Option<(Name, crate::SenatorName)>, ApiFailure> {
     if event.kind != Kind::Request {
@@ -332,14 +391,8 @@ fn service_dispatch(
     else {
         return Ok(None);
     };
-    let refused = || {
-        ApiFailure::forbidden(format!(
-            "{} is a service: it may not write requests outside its Speaker policy",
-            person.0
-        ))
-    };
     let [Address::Senator(chair)] = event.to.as_slice() else {
-        return Err(refused());
+        return Err(outside_policy(person));
     };
     let actor = service.path();
     if event.from != Address::Speaker
@@ -351,9 +404,8 @@ fn service_dispatch(
         || !event.meta.is_empty()
         || event.body.trim().is_empty()
         || roster.named_speaker() != Some(&actor)
-        || !state.permits_dispatch(&person.0, caller, &event.committee, chair)
     {
-        return Err(refused());
+        return Err(outside_policy(person));
     }
     event
         .meta
@@ -498,16 +550,19 @@ async fn check_execution_auth_grant(state: &Context, event: &NewEvent) -> Result
 /// When a presiding senator routes or forwards an incoming item, attest only
 /// the unchanged message found in the local log. HTTP callers cannot submit
 /// platform provenance themselves.
-async fn inherit_uplink_source(state: &Context, event: &mut NewEvent) -> Result<(), ApiFailure> {
+async fn inherit_uplink_source(
+    state: &Context,
+    mut event: NewEvent,
+) -> Result<NewEvent, ApiFailure> {
     if event.thread.is_some() {
-        return Ok(());
+        return Ok(event);
     }
     let routed = event
         .meta
         .get(meta::RELAYED_FROM)
         .and_then(|v| v.as_u64())
         .map(|seq| (event.committee.clone(), Seq(seq)));
-    let forwarded = crate::Origin::of_new(event)
+    let forwarded = crate::Origin::of_new(&event)
         .filter(|o| o.locator.senate() == Some(&state.hub.senate_path()))
         .and_then(|o| Some((o.locator.committee()?.clone(), o.thread)));
     if let Some((committee, seq)) = routed.or(forwarded)
@@ -527,7 +582,7 @@ async fn inherit_uplink_source(state: &Context, event: &mut NewEvent) -> Result<
         };
         event.meta.insert(meta::ORIGIN.into(), origin.value());
     }
-    Ok(())
+    Ok(event)
 }
 
 /// Who an append is written as.

@@ -1172,9 +1172,9 @@ async fn a_refused_record_is_tried_again_only_when_a_person_repeats_the_adjournm
     .await;
 }
 
-/// The writer of an archived committee refuses before it looks for the
-/// event's ID, so a record that is already stored is refused too. That is
-/// not a reason to keep the room unfinished, as it is on 0.6.2.
+/// The writer of an archived committee takes no new record, but answers for
+/// one that it holds. On 0.6.2 it refused that too, and the room stayed
+/// unfinished.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_record_stored_before_its_committee_was_archived_counts_as_written() {
     on_both(async |backing| {
@@ -1191,7 +1191,9 @@ async fn a_record_stored_before_its_committee_was_archived_counts_as_written() {
         let again = adjourn(&w, &id).await;
         let record = w.stored(&room_key(&id)).await?;
         let left = record["publications"].as_array().map_or(0, Vec::len);
-        assert!(again.is_ok() && left == 0, "{again:?}, {left} still owed");
+        // The server's own task may finish the room first.
+        let done = (again.as_ref()).map_or_else(|error| error.status() == 409, |_| true);
+        assert!(done && left == 0, "{again:?}, {left} still owed");
         assert!(record["refused"].is_null(), "{}", record["refused"]);
         assert_eq!(records(&w, &id).await?, finished());
         w.stop().await

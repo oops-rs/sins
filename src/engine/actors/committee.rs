@@ -682,8 +682,7 @@ impl CommitteeState {
 
     /// Stamp a chair's assignment with the appointment it is made under. A
     /// request that does not qualify is left as it is, to be judged like any
-    /// other. A retry takes the stamp of the stored request, or none: it can
-    /// neither gain authority nor lose what it had.
+    /// other.
     async fn stamp_assignment(&self, event: &mut NewEvent) -> Result<(), LogError> {
         use crate::engine::authority::{assigns, plain_request};
         let expected = event.meta.get(crate::meta::EXPECTED_APPOINTMENT).cloned();
@@ -700,12 +699,7 @@ impl CommitteeState {
             return expected.map_or(Ok(()), |_| Err(lapsed()));
         };
         let store = self.args.store.as_ref();
-        let stored = store.get_by_id(&event.committee, &event.id).await?;
-        let first = stored.is_none();
-        let stamp = if let Some(stored) = stored {
-            crate::ExecutionAuthPayload::of(&stored)
-                .filter(|auth| matches!(auth.mode, crate::ExecutionAuthMode::Appointed { .. }))
-        } else if !self.args.seats.appointed_authority()
+        let stamp = if !self.args.seats.appointed_authority()
             || !self.accepts_work(worker)
             || personal::privileged(store, worker).await?
         {
@@ -724,7 +718,7 @@ impl CommitteeState {
                     },
                 })
         };
-        if first && let Some(expected) = expected {
+        if let Some(expected) = expected {
             let named = stamp.as_ref().and_then(|stamp| match &stamp.mode {
                 crate::ExecutionAuthMode::Appointed { appointment, .. } => {
                     Some(serde_json::json!(appointment))
@@ -927,22 +921,12 @@ impl CommitteeState {
     }
 
     /// Mark a request a chair may accept, or check the mark of one between
-    /// committees. A retry takes the mark of the stored request, or none. A
-    /// secretary's request that does not qualify is left as it is, to be
+    /// committees. A secretary's request that does not qualify is left as it is, to be
     /// judged like any other; one between committees is refused.
     async fn stamp_handoff(&self, event: &mut NewEvent) -> Result<(), LogError> {
         use crate::engine::authority::plain_request;
         use crate::engine::handoffs::Held;
         if !self.may_be_handoff(event) {
-            return Ok(());
-        }
-        let store = self.args.store.as_ref();
-        let key = crate::meta::HANDOFF;
-        if let Some(stored) = store.get_by_id(&event.committee, &event.id).await? {
-            event.meta.remove(key);
-            if let Some(mark) = stored.meta.get(key) {
-                event.meta.insert(key.into(), mark.clone());
-            }
             return Ok(());
         }
         let refused = |why: &str| Err(LogError::Invalid(why.into()));
@@ -991,7 +975,8 @@ impl CommitteeState {
         let (from, chair) = (from.clone(), chair.clone());
         let held = Held::new(handoff, from, chair, &event.id, &event.body);
         if self.handoff_lapse(&held).await?.is_none() {
-            event.meta.insert(key.into(), held.handoff.value());
+            let mark = held.handoff.value();
+            event.meta.insert(crate::meta::HANDOFF.into(), mark);
         }
         Ok(())
     }
@@ -1542,23 +1527,54 @@ impl CommitteeState {
         result
     }
 
+    /// What is stored under the ID of `event` answers a repeat and refuses
+    /// anything else. `None` for a new event.
+    async fn answer_repeat(
+        &mut self,
+        event: &mut NewEvent,
+        proof: Option<&crate::engine::auth::Proof>,
+        receipt: Option<&AppendReceipt>,
+    ) -> Result<Option<Appended>, LogError> {
+        let store = self.args.store.clone();
+        let stored = match self.recorded_decision(event).await? {
+            Some(decision) => Some(decision),
+            None => store.get_by_id(&event.committee, &event.id).await?,
+        };
+        // The store itself answers a repeat of what it binds in one write.
+        let Some(stored) = stored.filter(|_| receipt.is_none_or(|r| !r.is_atomic())) else {
+            return Ok(None);
+        };
+        if let Some(proof) = proof {
+            let checked = proof.check(|| self.args.seats.snapshot()).await;
+            checked.map_err(|reason| LogError::Invalid(reason.into()))?;
+        }
+        let answer = match receipt {
+            Some(receipt) => receipt.answer(store.as_ref(), event, stored).await,
+            None => Ok(Appended {
+                event: stored,
+                duplicate: true,
+            }),
+        };
+        self.settle(answer).await.map(Some)
+    }
+
     /// Select a single decision inside the writer. Fresh events have
     /// random IDs. Retries adopt the stored ID and immutable stamp only
     /// after matching the full effect, including the issuer.
-    async fn bind_decision(&self, event: &mut NewEvent) -> Result<(), LogError> {
+    async fn recorded_decision(&self, event: &mut NewEvent) -> Result<Option<Event>, LogError> {
         use crate::{ExecutionAuthPayload, meta};
         let Some(parent) = event.thread else {
-            return Ok(());
+            return Ok(None);
         };
         let revoking = event.meta.contains_key(meta::DELEGATION_REVOKED);
         if !revoking
             && !event.meta.contains_key(meta::EXECUTION_REFUSED)
             && !crate::access::authority::is_stamped(&event.meta)
         {
-            return Ok(());
+            return Ok(None);
         }
         let history = self.args.store.thread(&event.committee, parent).await?;
-        let prior = history.iter().find(|e| {
+        let prior = history.into_iter().find(|e| {
             if revoking {
                 e.meta.get(meta::DELEGATION_REVOKED) == event.meta.get(meta::DELEGATION_REVOKED)
             } else {
@@ -1566,7 +1582,7 @@ impl CommitteeState {
                     || ExecutionAuthPayload::grant_of(e).is_some()
             }
         });
-        if let Some(stored) = prior {
+        if let Some(stored) = &prior {
             event.id = stored.id.clone();
             if revoking {
                 // The grantor can repeat a revocation already recorded by
@@ -1582,24 +1598,7 @@ impl CommitteeState {
                 return Err(LogError::Invalid(APPEND_CONFLICT.into()));
             }
         }
-        Ok(())
-    }
-
-    /// Refuse a new authorization of a kind that appointments replaced. A
-    /// retry of a stored one is no new one.
-    async fn refuse_retired(&self, event: &NewEvent) -> Result<(), LogError> {
-        use crate::engine::authority::{RETIRED, issues_retired};
-        if issues_retired(event)
-            && self
-                .args
-                .store
-                .get_by_id(&event.committee, &event.id)
-                .await?
-                .is_none()
-        {
-            return Err(LogError::Invalid(RETIRED.into()));
-        }
-        Ok(())
+        Ok(prior)
     }
 
     async fn check_delegation(&self, event: &NewEvent) -> Result<(), LogError> {
@@ -1689,7 +1688,7 @@ impl CommitteeState {
     async fn commit_scoped(
         &mut self,
         event: NewEvent,
-        receipt: Option<&crate::engine::hub::AppendReceipt>,
+        receipt: Option<&AppendReceipt>,
     ) -> Result<Appended, LogError> {
         if event.committee != self.args.committee {
             return Err(LogError::Invalid(format!(
@@ -1702,6 +1701,11 @@ impl CommitteeState {
             Some(receipt) => receipt.append(self.args.store.as_ref(), event).await,
             None => self.args.store.append(event).await,
         };
+        self.settle(result).await
+    }
+
+    /// Take in what the store answered.
+    async fn settle(&mut self, result: Result<Appended, LogError>) -> Result<Appended, LogError> {
         match &result {
             Ok(appended) if appended.event.seq <= self.fanned => {}
             Ok(Appended { event, .. }) => {
@@ -1805,9 +1809,7 @@ impl CommitteeState {
 
     /// A v1 proposal's revision, or a vote on it, is refused unless the
     /// proposal is still open; a vote also unless it names the current
-    /// revision. Refusals start with [`PROPOSAL_CONFLICT`]. A retry of an
-    /// event already in the thread passes (the store answers it as a
-    /// duplicate).
+    /// revision. Refusals start with [`PROPOSAL_CONFLICT`].
     async fn check_proposal_thread(&self, event: &NewEvent) -> Result<(), LogError> {
         let Some(root) = event.thread else {
             return Ok(());
@@ -1819,9 +1821,6 @@ impl CommitteeState {
             return Ok(());
         }
         let thread = self.args.store.thread(&self.args.committee, root).await?;
-        if thread.iter().any(|e| e.id == event.id) {
-            return Ok(());
-        }
         let mut fold = crate::ProposalFold::new();
         for e in &thread {
             fold.observe(e);
@@ -1859,8 +1858,7 @@ impl CommitteeState {
     /// and its end would leave the state that the office names. So a thread
     /// that is closed, or parked without an escalation, is not free either,
     /// and on a private committee none is.
-    /// Refusals start with [`ESCALATION_CONFLICT`]. A retry passes, as for
-    /// [`Self::check_proposal_thread`].
+    /// Refusals start with [`ESCALATION_CONFLICT`].
     async fn check_late_child(&self, event: &NewEvent) -> Result<(), LogError> {
         let (Some(_), Some(root), Kind::Status) =
             (event.from.as_child(), event.thread, &event.kind)
@@ -1873,9 +1871,6 @@ impl CommitteeState {
             return Ok(());
         }
         let thread = store.thread(committee, root).await?;
-        if thread.iter().any(|e| e.id == event.id) {
-            return Ok(());
-        }
         let mut board = crate::TaskBoard::new(self.args.seats.snapshot().people());
         for e in &thread {
             board.observe(e);
@@ -2915,6 +2910,14 @@ impl Actor for CommitteeActor {
                         return Ok(());
                     }
                 }
+                // The checks below are for new events: what has changed since
+                // the first write of this one does not matter. Boxed: every
+                // message would carry its size otherwise.
+                let repeat = state.answer_repeat(&mut event, proof.as_deref(), receipt.as_deref());
+                if let Some(answer) = Box::pin(repeat).await.transpose() {
+                    reply_or_log(reply, answer);
+                    return Ok(());
+                }
                 if let Some(senator) = event.from.as_senator()
                     && state.views.seats.is_unseated(senator)
                 {
@@ -3005,10 +3008,6 @@ impl Actor for CommitteeActor {
                     reply_or_log(reply, Err(error));
                     return Ok(());
                 }
-                if let Err(error) = state.bind_decision(&mut event).await {
-                    reply_or_log(reply, Err(error));
-                    return Ok(());
-                }
                 // Check the durable task under this writer's serialization,
                 // before the final asynchronous credential check. Never ask
                 // our own mailbox for the thread.
@@ -3037,8 +3036,9 @@ impl Actor for CommitteeActor {
                 } else {
                     None
                 };
-                if let Err(error) = state.refuse_retired(&event).await {
-                    reply_or_log(reply, Err(error));
+                if crate::engine::authority::issues_retired(&event) {
+                    let retired = crate::engine::authority::RETIRED;
+                    reply_or_log(reply, Err(LogError::Invalid(retired.into())));
                     return Ok(());
                 }
                 let usage = match state.allocate_delegation(&mut event).await {

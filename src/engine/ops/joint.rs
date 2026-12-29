@@ -27,6 +27,33 @@ fn conflict(hub: &ServerHub) -> ApiFailure {
     ))
 }
 
+/// Whether `root` was sent under a mandate and has not arrived. The mandate
+/// decides again on what is left of such a delivery.
+pub(crate) async fn is_pending(hub: &ServerHub, root: &Event) -> Result<bool, ApiFailure> {
+    if !root.meta.contains_key(meta::JOINT_RECIPIENT) {
+        return Ok(false);
+    }
+    let intended = crate::locator::intended(root);
+    let Some(target) = intended.as_ref().and_then(Locator::committee) else {
+        return Ok(false);
+    };
+    let copy = hub.joint_event(target, &copy_id(root)).await?;
+    Ok(!copy.is_some_and(|copy| delivers(&copy, root)))
+}
+
+/// Whether `copy` is what the server delivered of `root`.
+fn delivers(copy: &Event, root: &Event) -> bool {
+    copy.from == Address::Speaker
+        && copy.meta.get(meta::JOINT) == root.meta.get(meta::JOINT)
+        && copy.to.len() == 1
+        && Some(&json!(copy.to[0])) == root.meta.get(meta::JOINT_RECIPIENT)
+        && Origin::of(copy).is_some_and(|origin| {
+            origin.thread == root.seq
+                && origin.locator.committee() == Some(&root.committee)
+                && origin.locator.address() == &root.from
+        })
+}
+
 /// Look up a previous receipt before selecting a mandate. A retry cannot
 /// acquire a new mandate, change the recipient, or deliver a revoked request.
 async fn existing_receipt(
@@ -53,17 +80,7 @@ async fn existing_receipt(
         return Err(conflict(hub));
     }
     let copy = hub.joint_event(target, &copy_id(&root)).await?;
-    if let Some(delivery) = &copy
-        && (delivery.from != Address::Speaker
-            || delivery.meta.get(meta::JOINT) != root.meta.get(meta::JOINT)
-            || delivery.to.len() != 1
-            || Some(&json!(delivery.to[0])) != root.meta.get(meta::JOINT_RECIPIENT)
-            || !Origin::of(delivery).is_some_and(|origin| {
-                origin.thread == root.seq
-                    && origin.locator.committee() == Some(&root.committee)
-                    && origin.locator.address() == &root.from
-            }))
-    {
+    if copy.as_ref().is_some_and(|copy| !delivers(copy, &root)) {
         return Err(conflict(hub));
     }
     Ok(Some((root, copy.is_some())))

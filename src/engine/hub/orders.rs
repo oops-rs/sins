@@ -525,25 +525,26 @@ impl OrderEngine {
         let is_run =
             |held: &Event| held.meta.get(meta::ORDER_RUN) == event.meta.get(meta::ORDER_RUN);
         auth::consequence(async {
-            let refusal = if let Some(trigger) = trigger
+            if let Some(trigger) = trigger
                 && !self.may_start(committee, name, trigger).await?
             {
                 // Not appended again. Once the writer has answered this, it
                 // has handled every earlier attempt.
                 self.hub.is_archived(committee).await?;
-                HubError::Rejected(format!("standing order {name} may no longer start a run"))
-            } else {
-                match self.hub.commit_server(event.clone()).await {
-                    Ok(appended) if is_run(&appended.event) => return Ok(Ok(appended.event)),
-                    Ok(_) => HubError::Rejected(format!("event id {} is taken", event.id)),
-                    // The writer refuses before it looks for the id, so this
-                    // says nothing of an earlier attempt.
-                    Err(refusal @ HubError::Rejected(_)) => refusal,
-                    Err(unknown) => return Err(unknown.into()),
-                }
-            };
-            let held = self.hub.store.get_by_id(committee, &event.id).await?;
-            Ok(held.filter(is_run).ok_or(refusal))
+                let held = self.hub.store.get_by_id(committee, &event.id).await?;
+                return Ok(held.filter(is_run).ok_or_else(|| {
+                    HubError::Rejected(format!("standing order {name} may no longer start a run"))
+                }));
+            }
+            match self.hub.commit_server(event.clone()).await {
+                Ok(appended) if is_run(&appended.event) => Ok(Ok(appended.event)),
+                Ok(_) => Ok(Err(HubError::Rejected(format!(
+                    "event id {} is taken",
+                    event.id
+                )))),
+                Err(refusal @ HubError::Rejected(_)) => Ok(Err(refusal)),
+                Err(unknown) => Err(unknown.into()),
+            }
         })
         .await
     }

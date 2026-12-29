@@ -3372,6 +3372,24 @@ impl AppendReceipt {
         Ok(())
     }
 
+    /// What this very command stored, if it did. A command is judged once:
+    /// whom its names stand for now, who holds an office and what became of
+    /// its thread do not matter. The caller has checked who sends it.
+    pub(crate) async fn first(&self, hub: &ServerHub) -> Result<Option<Event>, HubError> {
+        let key = self.key(&self.committee);
+        let bound = hub.store.registry_value(&key).await.map_err(log_error)?;
+        let target = bound
+            .as_ref()
+            .and_then(|bound| CommitteeId::new(bound["target"].as_str()?).ok());
+        match target {
+            Some(target) if bound == Some(self.value(&target)) => {
+                hub.get_by_id(&target, &self.id).await
+            }
+            // Nobody, or another command, took the ID. The writer decides.
+            _ => Ok(None),
+        }
+    }
+
     // Older logs have only the resolved event. Compare every field other
     // than the store's stamp. A discussion keeps the originally pinned chair
     // when the same intended chair is resolved again after a succession.
@@ -3395,12 +3413,95 @@ impl AppendReceipt {
         expected.into_event(stored.seq, stored.ts) == *stored
     }
 
-    /// [`Self::matches`], for what a caller sends again.
-    fn repeats(mut event: NewEvent, stored: &Event) -> bool {
+    /// [`Self::matches`], but for what the server added to `stored` and would
+    /// add differently, or not at all, today.
+    fn repeats(&self, mut event: NewEvent, stored: &Event) -> bool {
         secretary::keep_signature(&mut event, stored);
+        // The receipt of a forward goes to the author of the thread, who can
+        // have become the secretary, or no longer be it.
+        if self.command && event.meta.contains_key(meta::FORWARDED_TO) {
+            secretary::keep_recipients(&mut event, stored);
+        }
+        event.meta.remove(meta::HANDOFF);
+        if let Some(mark) = stored.meta.get(meta::HANDOFF) {
+            event.meta.insert(meta::HANDOFF.into(), mark.clone());
+        }
+        let appointed = crate::ExecutionAuthPayload::of(stored)
+            .filter(|auth| matches!(auth.mode, crate::ExecutionAuthMode::Appointed { .. }));
+        if let Some(stamp) = appointed {
+            event
+                .meta
+                .insert(meta::EXECUTION_AUTH.into(), stamp.value());
+        }
         Self::matches(event, stored)
     }
 
+    /// Whether the event and its bindings are one write, which the store
+    /// itself answers when it is repeated.
+    pub(crate) fn is_atomic(&self) -> bool {
+        self.atomic || self.slot_key.is_some()
+    }
+
+    /// Answer a repeat of `event` from what the log holds under its ID.
+    pub(crate) async fn answer(
+        &self,
+        store: &dyn LogStore,
+        event: &NewEvent,
+        stored: Event,
+    ) -> Result<Appended, LogError> {
+        // This very command may have stored it: whatever its names stand for
+        // now, it is the same one. Otherwise the content decides.
+        let own = event.id == self.id && self.is_bound(store, &event.committee).await?;
+        if !own {
+            if !self.repeats(event.clone(), &stored) {
+                return Err(Self::conflict());
+            }
+            let (closes, grants) = (self.closes(event), self.grants(event));
+            if event.id == self.id || closes || grants {
+                if !closes && self.is_taken(store, event).await? {
+                    return Err(Self::conflict());
+                }
+                // An event without a binding predates scoped receipts. A bad
+                // retry must not claim its key.
+                if grants {
+                    self.reserve(store, &event.committee).await?;
+                } else {
+                    self.check_binding(store, &event.committee).await?;
+                }
+            }
+        }
+        Ok(Appended {
+            event: stored,
+            duplicate: true,
+        })
+    }
+
+    /// A close writes its optional decision first.
+    fn closes(&self, event: &NewEvent) -> bool {
+        self.command && event.kind == Kind::Decision
+    }
+
+    /// Authorization uses a single stored decision across issuers.
+    fn grants(&self, event: &NewEvent) -> bool {
+        use crate::{ExecutionAuthMode, ExecutionAuthPayload};
+        let mode = || ExecutionAuthPayload::of_new(event).map(|auth| auth.mode);
+        self.command
+            && (event.meta.contains_key(meta::EXECUTION_REFUSED)
+                || event.meta.contains_key(meta::DELEGATION_REVOKED)
+                || (event.thread.is_some()
+                    && crate::access::authority::is_stamped(&event.meta)
+                    && !matches!(mode(), Some(ExecutionAuthMode::Appointed { .. })))
+                || matches!(mode(), Some(ExecutionAuthMode::Delegated { .. })))
+    }
+
+    /// Whether another command has stored an event under the ID of this one,
+    /// which stores `event` elsewhere or under another ID.
+    async fn is_taken(&self, store: &dyn LogStore, event: &NewEvent) -> Result<bool, LogError> {
+        let redirected = event.committee != self.committee || event.id != self.id;
+        Ok(redirected && store.get_by_id(&self.committee, &self.id).await?.is_some())
+    }
+
+    /// Store a new event.
     pub(crate) async fn append(
         &self,
         store: &dyn LogStore,
@@ -3415,7 +3516,7 @@ impl AppendReceipt {
         // Service roots, worker slots, claims, outcomes and revocations
         // have a single, unmodified destination. Commit the event and every
         // binding as one operation, including on cancellation or a lost reply.
-        if self.atomic || self.slot_key.is_some() {
+        if self.is_atomic() {
             if !self.matches_event(&event) {
                 return Err(Self::conflict());
             }
@@ -3438,72 +3539,18 @@ impl AppendReceipt {
                 .await?
                 .ok_or_else(Self::conflict);
         }
-        let prior = store.get_by_id(&event.committee, &event.id).await?;
-        if let Some(stored) = &prior
-            && !Self::repeats(event.clone(), stored)
-        {
-            // Whom a name or `@secretary` stands for may have changed since.
-            // The same command still means whom it reached.
-            let repeats = {
-                let mut again = event.clone();
-                secretary::keep_recipients(&mut again, stored);
-                Self::repeats(again, stored)
-            };
-            // Every message to the writer pays for what this future holds:
-            // keep no copy of the event in it, and box the rare lookup.
-            let same = if event.id == self.id {
-                repeats && Box::pin(self.is_bound(store, &event.committee)).await?
-            } else {
-                // The receipt of a forward. Its ID comes from the command,
-                // which was checked when the forward itself was written.
-                repeats && self.command && event.meta.contains_key(meta::FORWARDED_TO)
-            };
-            if !same {
+        // Other derived deliveries are checked against their own stored
+        // event, never bound as new inputs.
+        if event.id == self.id || self.closes(&event) || self.grants(&event) {
+            if self.is_taken(store, &event).await? {
                 return Err(Self::conflict());
             }
-        }
-        // A close writes its optional decision first. Authorization uses a
-        // single stored decision across issuers. Other derived deliveries are
-        // checked against their own stored event, never bound as new inputs.
-        let decision = self.command && event.kind == Kind::Decision;
-        let grant = self.command
-            && (event.meta.contains_key(meta::EXECUTION_REFUSED)
-                || event.meta.contains_key(meta::DELEGATION_REVOKED)
-                || (event.thread.is_some()
-                    && crate::access::authority::is_stamped(&event.meta)
-                    && !matches!(
-                        crate::ExecutionAuthPayload::of_new(&event).map(|a| a.mode),
-                        Some(crate::ExecutionAuthMode::Appointed { .. })
-                    ))
-                || matches!(
-                    crate::ExecutionAuthPayload::of_new(&event).map(|a| a.mode),
-                    Some(crate::ExecutionAuthMode::Delegated { .. })
-                ));
-        if event.id == self.id || decision || grant {
-            let redirected = event.committee != self.committee || event.id != self.id;
-            if redirected
-                && (!decision || prior.is_none())
-                && store.get_by_id(&self.committee, &self.id).await?.is_some()
-            {
-                return Err(Self::conflict());
-            }
-            // A prior event without a binding predates scoped receipts. A
-            // bad retry must not claim its key. Reserve a new command before
-            // the first effect, even if the client drops its reply channel.
-            if prior.is_some() && !grant {
-                self.check_binding(store, &event.committee).await?;
-            } else {
-                self.reserve(store, &event.committee).await?;
-            }
-        }
-        if let Some(event) = prior {
-            return Ok(Appended {
-                event,
-                duplicate: true,
-            });
+            // Reserve a new command before the first effect, even if the
+            // client drops its reply channel.
+            self.reserve(store, &event.committee).await?;
         }
         let result = store.append(event.clone()).await?;
-        if result.duplicate && !Self::repeats(event, &result.event) {
+        if result.duplicate && !self.repeats(event, &result.event) {
             return Err(Self::conflict());
         }
         Ok(result)
@@ -3604,7 +3651,6 @@ impl ServerHub {
         if event.meta.contains_key(meta::THREAD_FORWARD)
             && event.meta.contains_key(meta::EXECUTION_AUTH)
             && event.to.len() != 1
-            && (self.get_by_id(&event.committee, &event.id).await?).is_none()
         {
             return Err(HubError::Rejected(
                 "the forward calls the secretary, but execution is authorized for one named senator: this call stored nothing; send a new request instead".into(),
@@ -3621,9 +3667,29 @@ impl ServerHub {
                 return Err(error);
             }
         };
-        // Everything below is the server's own follow-up to a durable,
-        // admitted event. It runs without the caller's bearer: revoking it
-        // now must not strand them.
+        self.follow(&appended, owed).await?;
+        Ok(appended)
+    }
+
+    /// Answer a repeat of the command that stored `event`. It does what the
+    /// first call could not.
+    pub(super) async fn follow_again(&self, event: Event) -> Result<Appended, HubError> {
+        let owed = (event.thread.is_none()).then(|| self.owed(&event.committee, &event.id));
+        let repeat = Appended {
+            event,
+            duplicate: true,
+        };
+        self.follow(&repeat, owed).await?;
+        Ok(repeat)
+    }
+
+    /// The server's own follow-up to a durable, admitted event. It runs
+    /// without the caller's bearer: revoking it now must not strand them.
+    async fn follow(
+        &self,
+        appended: &Appended,
+        owed: Option<follow_ups::Owed<'_>>,
+    ) -> Result<(), HubError> {
         crate::engine::auth::consequence(async {
             if !appended.duplicate
                 && let Some(agent) = appended.event.from.as_senator()
@@ -3655,10 +3721,9 @@ impl ServerHub {
                     "relaying the answer back to where it was asked: {e}"
                 );
             }
-            Ok::<_, HubError>(())
+            Ok(())
         })
-        .await?;
-        Ok(appended)
+        .await
     }
 
     pub(super) async fn read(
