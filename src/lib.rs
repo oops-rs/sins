@@ -109,7 +109,7 @@ pub mod storage;
 pub mod task;
 
 // Preserve the original module paths for Senate and independent consumers.
-pub use access::{delegation, seat_grant};
+pub use access::delegation;
 pub use api::worker;
 pub use committee::{
     chair, committee_seat, continuity, duty, external_bot_seat, handoff, managed, roster, secretary,
@@ -201,13 +201,6 @@ pub use roster::{
     Account, AgentOf, DEFAULT_SENATE_NAME, DelegationPresence, Office, People, PersonNames,
     Principal, PrincipalKind, ResolveError, Roster, RosterConfig, RosterError, SeatedAgent,
     SenatorKind, SpeakerName, SpeakerSeat,
-};
-pub use seat_grant::{
-    DEFAULT_GRANT_DAYS, MAX_GRANT_DAYS, MatchedSeatGrant, RULE_SEAT_GRANT, SeatGrant,
-    SeatGrantFold, SeatGrantRecord, SeatGrantRevocation, SeatGrantRevokedInfo, SeatGrantStatus,
-    SeatGrantsPage, VerifiedSeatGrantRevocation, authorize_event as authorize_seat_grant_event,
-    authorize_request as authorize_seat_grant_request, default_grant_ttl, human_request_caller,
-    max_grant_ttl, seat_grant_reason, seat_grant_triage,
 };
 pub use secretary::{SecretaryAction, SecretaryAppointment, SecretaryFold, SecretaryPayload};
 pub use secretary_dispatch::{SecretaryAvailability, select_away_cover_secretary};

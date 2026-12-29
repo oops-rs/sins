@@ -244,31 +244,6 @@ pub async fn delegation(
         .delegation(&committee, params?.seq, &person.0)
         .await?)
 }
-#[cfg(feature = "host")]
-pub async fn seat_grants(
-    state: Context,
-    person: Person,
-    caller: Option<crate::CommitteeId>,
-    path: Result<String, ApiFailure>,
-) -> Result<crate::SeatGrantsPage, ApiFailure> {
-    read_seat_grants(&state, &person, caller.as_ref(), Path::Raw(path)).await
-}
-
-pub(in crate::engine) async fn read_seat_grants(
-    state: &Context,
-    person: &Person,
-    caller: Option<&CommitteeId>,
-    path: Path,
-) -> Result<crate::SeatGrantsPage, ApiFailure> {
-    let committee = path.access(state, person, caller).await?;
-    let roster = state.hub.roster().await?;
-    let fold = state.hub.seat_grants(&committee).await?;
-    Ok(crate::SeatGrantsPage {
-        committee,
-        head: fold.head(),
-        grants: fold.records_with_roster(&roster),
-    })
-}
 pub async fn get_cursor(
     state: Context,
     person: Person,

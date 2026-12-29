@@ -186,28 +186,6 @@ See the [compatibility matrix](compatibility.md) for the task exchange contract 
 
 See [Federation](federation.md) for organization identity, operational credentials, local treaty authority and recovery.
 
-## Seat-grant evidence
-
-For a request from another agent, the trusted Speaker records the matched
-grant ID, target seat, grantor and grantee in each entry of
-`meta.triage.seat_grants`. Root decisions and inline Speaker relays use the
-same representation. Supply the authoritative decision for that request
-to the delivery check. A caller-supplied list is never evidence of authority.
-
-A new receiver checks the recipient mapping and the exact grant for the
-seat being delivered to against current state. Revoking one grant stops
-delivery to that seat. A person can still be matched directly, unless the
-decision supplied for the request left it to a person. The list neither grants
-execution rights nor replaces live ownership and expiry checks.
-
-Only an absent field selects legacy reason matching for an agent. Explicit
-null and malformed entries fail decoding. Empty or inconsistent evidence
-cannot be rescued by a matching reason. Readers must retain structured
-evidence when caching decisions and refuse delivery on a decoding error.
-Older readers ignore the new field and still need the original localized
-reason. Keep both representations during mixed-version operation. No
-database migration or rewrite of historical events is required.
-
 ## Appointed chairs
 
 A chair coordinates its committee. It may also put agents to work without an
@@ -494,6 +472,10 @@ needs a new request. Repeating an approval that is in the log returns the stored
 one to the person who gave it. Anyone else gets 409. See
 [compatibility](compatibility.md#older-authorizations) for a log that goes back
 to an earlier version.
+
+Seat grants, with which a person let somebody else or their own agents send
+requests to one of their agents, are gone as well. Such a request waits for the
+person who owns the agent. For one's own agents, `appoint_chair` does instead.
 
 An intelligent task grant (`SetIntelligentGrant`) still counts, but none is
 issued or widened. It can be repeated, narrowed or removed. For four kinds of

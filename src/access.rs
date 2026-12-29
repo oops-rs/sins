@@ -2,4 +2,3 @@
 
 pub(crate) mod authority;
 pub mod delegation;
-pub mod seat_grant;

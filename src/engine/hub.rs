@@ -39,9 +39,9 @@ use crate::{
     Address, AgentPresence, Appended, Awaiting, Brief, BriefBuilder, CheckpointFacts,
     CheckpointRecord, Checkpoints, CommitteeId, CommitteeSeatChange, DocketItem, DocketPage,
     DutyFold, Event, EventId, HubError, Kind, Locale, Locator, MemoryHit, MirrorRef, Name,
-    NewEvent, Office, Origin, PresenceState, Principal, Roster, RosterError, SeatFacts,
-    SeatGrantFold, SenatePath, SenatorName, Seq, SpeakerDocket, SpeakerSeat, StatusState,
-    TaskBoard, TriagePayload, TriageVerdict, meta,
+    NewEvent, Office, Origin, PresenceState, Principal, Roster, RosterError, SeatFacts, SenatePath,
+    SenatorName, Seq, SpeakerDocket, SpeakerSeat, StatusState, TaskBoard, TriagePayload,
+    TriageVerdict, meta,
 };
 use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 use ractor::rpc::CallResult;
@@ -192,7 +192,6 @@ pub struct ServerHub {
     chairs: Caches<ChairView>,
     chair_dockets: Caches<ChairDocket>,
     duties: Caches<DutyFold>,
-    seat_grants: Caches<SeatGrantFold>,
     governance: Caches<crate::GovernanceFold>,
     /// Serializes the governance endpoints (resolutions, agendas, order
     /// state changes), so a standing order's next revision is computed and
@@ -324,23 +323,6 @@ impl Fold for crate::GovernanceFold {
     }
     fn observe(&mut self, event: &Event) {
         crate::GovernanceFold::observe(self, event);
-    }
-}
-
-impl Fold for SeatGrantFold {
-    fn fresh(_: &CommitteeId, roster: &Roster) -> Self {
-        SeatGrantFold::with_human_people(roster.people(), roster.human_people())
-    }
-    fn head(&self) -> Seq {
-        SeatGrantFold::head(self)
-    }
-    fn observe(&mut self, event: &Event) {
-        SeatGrantFold::observe(self, event);
-    }
-    /// It leaves out a grant to or from somebody who is not listed.
-    fn holds(&self, seats: &Seats) -> bool {
-        let roster = seats.snapshot();
-        self.is_for(&roster.people(), &roster.human_people())
     }
 }
 
@@ -2788,8 +2770,8 @@ impl ServerHub {
     }
 
     /// Evaluate and commit deterministic root triage (`RULE_OWN_AGENT`,
-    /// `RULE_SEAT_GRANT`, `RULE_REQUEST`) in-server without requiring a model
-    /// or the built-in session. Returns `Ok(None)` when `event` is not a
+    /// `RULE_REQUEST`) in-server without requiring a model or the built-in
+    /// session. Returns `Ok(None)` when `event` is not a
     /// triage candidate or needs semantic model triage (a cross-principal
     /// `Kind::Question`).
     pub async fn triage_deterministic_root(
@@ -2822,22 +2804,7 @@ impl ServerHub {
             }
             return Ok(Some(existing));
         }
-        let (seat_grants, seated) = if event.kind == Kind::Request {
-            (
-                self.seat_grants(&event.committee).await?,
-                self.committee_agents(&event.committee).await?,
-            )
-        } else {
-            (Default::default(), Vec::new())
-        };
-        let Some(triage) = crate::deterministic_root_triage(
-            event,
-            &roster,
-            &seat_grants,
-            &seated,
-            self.locale,
-            chrono::Utc::now(),
-        ) else {
+        let Some(triage) = crate::deterministic_root_triage(event, &roster, self.locale) else {
             return Ok(None);
         };
         let note =
@@ -3859,13 +3826,6 @@ impl ServerHub {
     /// `Admin::tasks`. The server itself uses [`ServerHub::with_tasks`].
     pub(super) async fn tasks(&self, committee: &CommitteeId) -> Result<TaskBoard, HubError> {
         self.with_tasks(committee, TaskBoard::clone).await
-    }
-
-    pub(super) async fn seat_grants(
-        &self,
-        committee: &CommitteeId,
-    ) -> Result<SeatGrantFold, HubError> {
-        Ok(self.folded(&self.seat_grants, committee).await?.clone())
     }
 
     pub(super) async fn latest_checkpoint(

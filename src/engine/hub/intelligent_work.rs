@@ -1309,8 +1309,7 @@ impl ServerHub {
                     ));
                 };
                 // Enforce deterministic authorization rules first: an intelligent
-                // worker may never override RULE_REQUEST, RULE_SEAT_GRANT, or
-                // RULE_OWN_AGENT.
+                // worker may never override RULE_REQUEST or RULE_OWN_AGENT.
                 if self.triage_deterministic_root(&root).await?.is_some() {
                     return Err(SecretaryWorkError::Conflict(
                         "thread is governed by deterministic triage rules".into(),
@@ -1327,7 +1326,6 @@ impl ServerHub {
                     ));
                 }
                 let triage = TriagePayload {
-                    seat_grants: None,
                     verdict,
                     p_needs_human: f32::from(u8::from(verdict == crate::TriageVerdict::NeedsHuman)),
                     p_agent: f32::from(u8::from(verdict == crate::TriageVerdict::Agent)),

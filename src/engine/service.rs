@@ -2,7 +2,12 @@
 
 use super::config::ConfigError;
 use crate::{CommitteeId, Name, Roster, SenatorKind, SenatorName};
+use chrono::Duration;
 use std::collections::BTreeSet;
+
+/// The longest that a service may act on one policy, all its budget windows
+/// included.
+pub(super) const MAX_POLICY_DAYS: i64 = 90;
 
 /// Permits one named service to dispatch to one specific chair per committee.
 /// The runtime owner opts in on each startup. This grants no execution
@@ -304,10 +309,10 @@ impl ServiceExecutor {
         }
         // The registry judges a deadline in the past: a store may already
         // hold the policy.
-        if self.end() - crate::storage::now() > crate::max_grant_ttl() {
+        if self.end() - crate::storage::now() > Duration::days(MAX_POLICY_DAYS) {
             return Err(ConfigError::Invalid(format!(
                 "service execution must expire within {} days",
-                crate::MAX_GRANT_DAYS
+                MAX_POLICY_DAYS
             )));
         }
         Ok(())

@@ -54,7 +54,7 @@ const OLDER: Log = Log {
 };
 
 /// The keys that nobody writes any more.
-const KEYS: [&str; 10] = [
+const KEYS: [&str; 12] = [
     "batch_dispatch",
     "batch_plan",
     "batch_plan_revoke",
@@ -64,6 +64,8 @@ const KEYS: [&str; 10] = [
     "delegation_pending",
     "delegation_revoked",
     "delegation_usage",
+    "seat_grant",
+    "seat_grant_revoke",
     "trigger",
 ];
 
@@ -218,16 +220,16 @@ async fn a_log_that_used_them_keeps_its_thread_states() -> Result {
         let (new, old): (Vec<_>, Vec<_>) =
             (board.iter().cloned()).partition(|thread| undecided.contains(&thread["root"]));
         assert_eq!(old, RECENT.list("threads"));
-        // 0.9.1 stopped before it judged these two. The plan that one of them
-        // names grants nothing now, so it waits for the owner of its agent.
-        let [plan, grant] = new.as_slice() else {
-            panic!("{new:?}");
-        };
-        assert_eq!(
-            (&plan["triage"], &plan["escalated_to"], &plan["state"]),
-            (&json!("needs_human"), &json!("alice"), &json!("suspended"))
-        );
-        assert_eq!(grant["triage"], json!("agent"));
+        // 0.9.1 stopped before it judged these two. The plan and the seat grant
+        // that cover them count for nothing now, so both wait for the owner of
+        // their agent.
+        assert_eq!(new.len(), 2);
+        for thread in &new {
+            assert_eq!(
+                (&thread["triage"], &thread["escalated_to"], &thread["state"]),
+                (&json!("needs_human"), &json!("alice"), &json!("suspended"))
+            );
+        }
         let state = (board, senate.log().await?);
         assert_eq!(*before.get_or_insert_with(|| state.clone()), state);
         senate.close().await?;
@@ -295,7 +297,7 @@ async fn a_command_that_used_them_keeps_its_receipt() -> Result {
     keys.sort();
     keys.dedup();
     // The server wrote the others itself, so no command carries them.
-    assert_eq!(keys, KEYS[..4]);
+    assert_eq!([&keys[..4], &keys[4..]], [&KEYS[..4], &KEYS[9..11]]);
     assert_eq!(senate.log().await?, log);
     senate.close().await
 }

@@ -1375,6 +1375,39 @@ async fn a_notice_that_names_a_seat_goes_where_any_message_does() {
     .await;
 }
 
+/// What a note may set as a duty is judged on the note's own committee, and a
+/// request to oneself by where it goes.
+#[tokio::test]
+async fn an_intended_seat_passes_no_rule_by() {
+    on_both(async |w: World| {
+        let duty = |seat: &str| {
+            say("ios", "bob", "duty")
+                .with_meta(
+                    meta::DUTY,
+                    json!({"senator": "bob-agent", "duty": "reviews"}),
+                )
+                .with_meta(meta::INTENDED, seat.into())
+        };
+        w.send(say("ios", "bob-agent", "ready")).await?;
+        let (status, why) = w.refused(duty("web::chair")).await;
+        assert_eq!(status, 400, "{why}");
+        assert!(why.contains("meta.duty belongs on ios"), "{why}");
+        w.send(duty("ios::senator::worker")).await?;
+
+        // Only the chair may ask itself.
+        let mut own = say("ios", "bob-agent", "mine");
+        own.kind = Kind::Request;
+        let elsewhere = own.clone();
+        let there = elsewhere.with_meta(meta::INTENDED, "ios::senator::bob-agent".into());
+        for own in [own.to(senator("bob-agent")), there] {
+            let (status, why) = w.refused(own).await;
+            assert_eq!(status, 403, "{why}");
+        }
+        Ok(())
+    })
+    .await;
+}
+
 /// It needs this very thread: a seat takes over the thread it is named in.
 #[tokio::test]
 async fn a_participant_can_still_hand_the_thread_on() {

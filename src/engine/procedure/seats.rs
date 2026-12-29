@@ -51,8 +51,3 @@ pub struct SetVisibility(pub CommitteeId, pub api::SetCommitteeVisibility);
 procedure!(SetVisibility => api::CommitteeVisibilityInfo, |input, ctx, p, caller|
     seat::change_visibility(ctx, p, caller, Id(input.0), Ok(input.1))
 );
-
-pub struct ListSeatGrants(pub CommitteeId);
-procedure!(ListSeatGrants => crate::SeatGrantsPage, |input, ctx, p, caller|
-    ops::common::read_seat_grants(ctx, p, caller, Id(input.0))
-);

@@ -1193,19 +1193,27 @@ async fn an_agent_grants_nothing_in_a_room() {
             "batch_dispatch",
             "batch_receipt",
             "trigger",
+            "thread_operation",
+            "action_receipt",
         ] {
             let mut plain = note("open", "scout", "hello");
             plain.meta.insert(key.into(), json!({}));
+            // On a committee the last two mean something: these are malformed.
+            let status = match key {
+                "thread_operation" | "action_receipt" => 400,
+                _ => 403,
+            };
             assert_eq!(
                 w.say("bob", plain).await.unwrap_err().status(),
-                403,
+                status,
                 "{key}"
             );
             let post = json!({"from": "senator::scout", "body": "hello", "meta": {key: {}}});
             let done =
                 conference::post_event(w.ctx(), w.who("bob"), Ok(id.to_string()), body(post));
-            if Box::pin(done).await.is_ok() {
-                taken.push(key);
+            match Box::pin(done).await {
+                Err(refused) if refused.status() == 403 => {}
+                other => taken.push((key, other.map(drop).map_err(|e| e.status()))),
             }
         }
         assert!(taken.is_empty(), "{taken:?}");

@@ -1,5 +1,5 @@
 //! Finite, owner-defined budget windows. Computing a schedule does not issue authority.
-use super::{ConfigError, ServiceExecutionPolicy};
+use super::{ConfigError, ServiceExecutionPolicy, service::MAX_POLICY_DAYS};
 use crate::EventId;
 use chrono::{DateTime, Duration, Utc};
 use sha2::{Digest, Sha256};
@@ -38,10 +38,10 @@ impl BudgetSchedule {
     ) -> Result<Vec<BudgetWindow>, ConfigError> {
         let count = i64::from(self.periods);
         let span = policy.expires_at.signed_duration_since(self.starts_at);
-        if count == 0 || span < Duration::seconds(count) || span > crate::max_grant_ttl() {
+        if count == 0 || span < Duration::seconds(count) || span > Duration::days(MAX_POLICY_DAYS) {
             return Err(ConfigError::Invalid(format!(
                 "budget requires at least one period, at least one second per period and at most {} days in total",
-                crate::MAX_GRANT_DAYS
+                MAX_POLICY_DAYS
             )));
         }
         let overflow = || ConfigError::Invalid("budget boundary outside supported range".into());
@@ -159,7 +159,7 @@ mod tests {
             starts_at: start,
             periods: u8::MAX,
         };
-        let mut policy = policy(start + crate::max_grant_ttl());
+        let mut policy = policy(start + Duration::days(MAX_POLICY_DAYS));
         let first = schedule.windows(&policy).unwrap();
         assert_eq!(first, schedule.windows(&policy).unwrap());
         let ids: BTreeSet<_> = first.iter().map(|w| &w.policy_id).collect();
@@ -185,7 +185,7 @@ mod tests {
             Duration::seconds(-1),
             Duration::zero(),
             Duration::microseconds(1_999_999),
-            crate::max_grant_ttl() + Duration::nanoseconds(1),
+            Duration::days(MAX_POLICY_DAYS) + Duration::nanoseconds(1),
         ] {
             assert!(schedule.windows(&policy(start + span)).is_err());
         }

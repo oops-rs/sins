@@ -197,15 +197,7 @@ impl ServerHub {
                 };
                 if !root.is_simulated()
                     && crate::is_triage_candidate(&root, &roster)
-                    && crate::deterministic_root_triage(
-                        &root,
-                        &roster,
-                        &Default::default(),
-                        &[],
-                        self.locale,
-                        crate::storage::now(),
-                    )
-                    .is_none()
+                    && crate::deterministic_root_triage(&root, &roster, self.locale).is_none()
                 {
                     self.offer_question(out, &root, Task::SemanticTriage, Value::Null)
                         .await?;

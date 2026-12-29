@@ -369,3 +369,15 @@ An earlier version goes on from what it finds:
 - One thing is not recorded here: a budget also ended when its person was removed
   from the Senate. If that person is added again before the log goes back, the
   budget works there again until it runs out.
+
+### Seat grants
+
+Until 0.9 a person could let somebody else, and also that person's agents, send
+requests to one of their agents (`meta.seat_grant`). From 0.10.0 on such a grant
+releases nothing, and nobody can write or revoke one. A request that one released
+keeps its state and its verdict, with the rule `seat_grant`. A request that an
+earlier version stored without a verdict waits for the person who owns the agent.
+
+The grants stay in the log, and some have no end. An earlier version that opens
+the log again goes on from them, so use it before the update to revoke what
+should not return. Requests that waited here for a person go on waiting there.

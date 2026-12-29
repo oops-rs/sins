@@ -270,15 +270,12 @@ pub(crate) async fn append_intended(
                     .await?;
                 if direct {
                     state.require_read_committee(person, &committee)?;
-                    // They are about their own committee. On another one a
-                    // grant gives nothing and a revocation ends nothing, and
-                    // a duty would pass that committee's own rules by.
-                    if let Some(key) = [meta::SEAT_GRANT, meta::SEAT_GRANT_REVOKE, meta::DUTY]
-                        .iter()
-                        .find(|key| event.meta.contains_key(**key))
-                    {
+                    // It is about its own committee, and would pass the rules
+                    // of the other one by.
+                    if event.meta.contains_key(meta::DUTY) {
                         return Err(ApiFailure::bad_request(format!(
-                            "meta.{key} belongs on {}, not on {committee}",
+                            "meta.{} belongs on {}, not on {committee}",
+                            meta::DUTY,
                             event.committee
                         )));
                     }

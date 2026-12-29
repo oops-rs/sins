@@ -18,7 +18,6 @@ fn per_recipient_obligations_on_a_multi_recipient_request() {
             .with_meta(
                 meta::TRIAGE,
                 TriagePayload {
-                    seat_grants: None,
                     verdict: TriageVerdict::Agent,
                     p_needs_human: 0.0,
                     p_agent: 0.0,
@@ -130,7 +129,6 @@ fn recipient_progress_cover_reassign_follow_up_and_acceptance() {
             .with_meta(
                 meta::TRIAGE,
                 TriagePayload {
-                    seat_grants: None,
                     verdict: TriageVerdict::Agent,
                     p_needs_human: 0.0,
                     p_agent: 0.0,

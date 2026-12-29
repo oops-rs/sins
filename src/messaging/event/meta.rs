@@ -174,16 +174,6 @@ pub const JOINT: &str = "joint";
 pub const JOINT_RECIPIENT: &str = "joint_recipient";
 pub const JOINT_AUTHORIZER: &str = "joint_authorizer";
 pub const EXECUTION_AUTH: &str = "execution_auth";
-/// On a person's root `note`: a [`SeatGrant`](crate::seat_grant::SeatGrant),
-/// the seat owner's collaborator grant allowing `grantee` (and optionally
-/// their agents) to send `Kind::Request` directly to one primary agent seat.
-/// Only an authenticated person writes it, as themselves; the server
-/// refuses anyone else.
-pub const SEAT_GRANT: &str = "seat_grant";
-/// On a person's root `note`: a
-/// [`SeatGrantRevocation`](crate::seat_grant::SeatGrantRevocation). Only
-/// the seat owner (grantor or current owner) or the grantee writes it.
-pub const SEAT_GRANT_REVOKE: &str = "seat_grant_revoke";
 /// On a person's in-person desk act ([`DESK_PERSON`], with a direct
 /// [`EXECUTION_AUTH`] when it carries one) and its receipt: the desk
 /// secretary that asked for the person's one-shot confirmation, as a

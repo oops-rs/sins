@@ -492,7 +492,6 @@ mod tests {
 
     async fn triage(hub: &ServerHub, root: Seq) {
         let verdict = TriagePayload {
-            seat_grants: None,
             verdict: TriageVerdict::Agent,
             p_needs_human: 0.0,
             p_agent: 0.0,

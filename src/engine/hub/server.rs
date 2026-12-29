@@ -430,7 +430,6 @@ impl ServerBuilder {
             chairs: Mutex::default(),
             chair_dockets: Mutex::default(),
             duties: Mutex::default(),
-            seat_grants: Mutex::default(),
             governance: Mutex::default(),
             governance_gate: tokio::sync::Mutex::new(()),
             seat_gates: Default::default(),

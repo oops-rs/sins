@@ -572,13 +572,6 @@ impl Admin {
     ) -> impl std::future::Future<Output = Result<TaskBoard, HubError>> + Send {
         dispatch!(self, check, tasks(committee))
     }
-    pub fn seat_grants(
-        &self,
-        committee: &CommitteeId,
-    ) -> impl std::future::Future<Output = Result<crate::seat_grant::SeatGrantFold, HubError>> + Send
-    {
-        dispatch!(self, check, seat_grants(committee))
-    }
     pub fn presence(
         &self,
         committee: &CommitteeId,

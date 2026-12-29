@@ -11,17 +11,6 @@ impl Roster {
         People::new(self.principals.iter().map(|s| s.handle.clone()))
     }
 
-    /// Strictly human people (`PrincipalKind::Person`), excluding `Team` and
-    /// `Service` principals, for human-only authorization folds.
-    pub fn human_people(&self) -> People {
-        People::new(
-            self.principals
-                .iter()
-                .filter(|p| p.kind.is_person())
-                .map(|p| p.handle.clone()),
-        )
-    }
-
     /// What the principals are called, where that is not their handle
     /// ([`Principal::display_name`]).
     pub fn person_names(&self) -> PersonNames {
