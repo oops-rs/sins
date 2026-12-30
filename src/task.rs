@@ -758,12 +758,26 @@ pub fn attention(event: &Event, person: &Name) -> Option<Attention> {
 }
 
 /// Whether its author says something by `event`, so that a question put to them
-/// before is dealt with: no chat, no guess, and no record of the office's.
-pub(crate) fn speaks(event: &Event) -> bool {
+/// before is dealt with: no chat, no guess, no record of the office's, and not how
+/// far an agent is with the work.
+pub(crate) fn speaks(event: &Event, people: &People) -> bool {
+    let reports = |status: StatusPayload| {
+        status.state != StatusState::Archived
+            && status.escalated_to.is_none()
+            && status.waiting_on.is_none()
+    };
     event.kind != Kind::Chat
+        && !(people.is_agent_address(&event.from) && StatusPayload::of(event).is_some_and(reports))
         && !is_provisional(event)
         && TriagePayload::of(event).is_none()
         && !event.meta.contains_key(meta::DESK_OUTCOME)
+}
+
+/// Whether it is the word of the Speaker's office: written as the office or, as the
+/// server noted, by its holder ([`meta::FOR_OFFICE`]).
+pub(crate) fn by_speaker(event: &Event) -> bool {
+    let noted = event.meta.get(meta::FOR_OFFICE);
+    event.from == Address::Speaker || noted.is_some_and(|office| office == "speaker")
 }
 
 /// The handle an address names, when it names a senator: compared with a

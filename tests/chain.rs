@@ -306,6 +306,8 @@ impl World {
 mod ask;
 #[path = "chain/decide.rs"]
 mod decide;
+#[path = "chain/pass.rs"]
+mod pass;
 #[path = "chain/pending.rs"]
 mod pending;
 // Its clock is a test control.

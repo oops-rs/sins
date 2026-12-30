@@ -71,6 +71,7 @@ pub(crate) fn key(key: &str) -> Option<(MayWrite, bool)> {
         | meta::COMMITTEE_VISIBILITY
         | meta::DESK_WORKER_INTAKE
         | meta::EXECUTION_REFUSED
+        | meta::FOR_OFFICE
         | meta::IN_PERSON
         | meta::JOINT
         | meta::JOINT_AUTHORIZER

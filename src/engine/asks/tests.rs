@@ -24,6 +24,11 @@ fn status(from: &str, state: StatusState) -> NewEvent {
     event(Kind::Status, from, &[]).with_meta(meta::STATUS, StatusPayload::new(state).value())
 }
 
+/// What the Speaker says in a thread under its own name.
+fn own(kind: Kind, to: &[&str]) -> NewEvent {
+    event(kind, "claude", to).with_meta(meta::FOR_OFFICE, json!("speaker"))
+}
+
 /// From this thread of the Senate above.
 fn brought_down(kind: Kind, thread: u64, to: &[&str]) -> NewEvent {
     let origin = Origin {
@@ -241,7 +246,11 @@ fn a_question_inside_a_thread_waits_until_it_is_dealt_with() {
     let early = |from: &str| note(from).with_meta(meta::SEEN, json!(2));
     for (to, then, ends) in [
         ("chair", note("lead"), true),
+        ("chair", status("lead", StatusState::Processing), false),
         ("chair", note("speaker"), true),
+        ("chair", own(Kind::Note, &[]), true),
+        ("speaker", own(Kind::Note, &[]), true),
+        ("speaker", note("claude"), false),
         ("chair", note("other"), false),
         ("chair", note("alice"), false),
         ("chair", early("lead"), false),
@@ -283,6 +292,29 @@ fn a_question_inside_a_thread_waits_until_it_is_dealt_with() {
     let speakers = event(Kind::Question, "speaker", &["chair"]);
     assert!(!Log::ends(&speakers, note("speaker")));
     assert!(Log::ends(&speakers, note("lead")));
+    let speakers = own(Kind::Question, &["chair"]);
+    assert!(!Log::ends(&speakers, own(Kind::Note, &[])));
+    assert!(Log::ends(&speakers, note("lead")));
+}
+
+/// What the Speaker says under its own name is its office's word on what opens a
+/// thread too, except on what it asks the chair.
+#[test]
+fn the_speaker_deals_with_an_item_under_its_own_name() {
+    for to in ["speaker", "chair"] {
+        let mut log = Log::new();
+        let asked = log.add(event(Kind::Question, "worker", &[to]));
+        log.within(asked, event(Kind::Note, "claude", &[]));
+        assert_eq!(log.open(), [(asked, who(to))], "not the Speaker by then");
+        log.within(asked, own(Kind::Note, &[]));
+        assert_eq!(log.open(), []);
+    }
+    let mut log = Log::new();
+    let asked = log.add(event(Kind::Question, "claude", &["chair"]));
+    log.within(asked, own(Kind::Note, &[]));
+    assert_eq!(log.open(), [(asked, Address::Chair)]);
+    log.within(asked, event(Kind::Note, "lead", &[]));
+    assert_eq!(log.open(), []);
 }
 
 #[test]
@@ -295,6 +327,7 @@ fn what_is_only_news_inside_a_thread_waits_for_nobody() {
     // Nor does what somebody asks of themselves, or of an agent, which has a task.
     log.within(root, event(Kind::Question, "lead", &["chair"]));
     log.within(root, event(Kind::Question, "speaker", &["speaker"]));
+    log.within(root, own(Kind::Question, &["speaker"]));
     log.within(root, event(Kind::Question, "alice", &["alice", "other"]));
     assert_eq!(log.open(), []);
 }

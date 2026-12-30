@@ -423,9 +423,18 @@ the task: the thread goes back to `processing` and the agent goes on.
 
 - The question belongs to the office. If another senator chairs by then, it is
   on that one's docket, and only the new chair or the Speaker's office ends it.
-- The chair can pass on what waits for it: the same `status` with
-  `waiting_on: speaker`, and nothing else but a `reason`. The question stays its
-  author's, who can withdraw it.
+- Any word of theirs in the thread ends it, but not how far they are with work of
+  their own there, nor what the Speaker adds to its own question.
+- The Speaker can also answer under its own name, and so can the person who runs
+  it. The log does not say who was the Speaker by then, so the server marks that
+  event with `for_office`. With the command chain on it marks whatever the Speaker
+  writes in a thread, and every answer of that person there. That takes any other
+  message to the office off the docket too.
+- Whoever a question waits for can pass it on, also in a thread that they asked
+  themselves: with `waiting_on`, to the office above them, or with `escalated_to`,
+  to a person. They write nothing else there but a `reason`. Without one the
+  question keeps its own. With `waiting_on` it stays its author's, who can withdraw
+  it. Whoever names a person asks that person themselves, and withdraws it.
 - A person is asked with `escalated_to`, as before. One `status` cannot do both.
   With the command chain on, only the Speaker's office can
   [ask a person who takes no part](#whom-a-message-can-name).

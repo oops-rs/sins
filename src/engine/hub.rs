@@ -3147,6 +3147,8 @@ impl AppendReceipt {
         {
             expected.meta.insert(meta::ORIGIN.into(), form.clone());
         }
+        // Only the server writes it, by who was the Speaker then.
+        expected.keep(stored, &[meta::FOR_OFFICE]);
         expected.into_event(stored.seq, stored.ts) == *stored
     }
 

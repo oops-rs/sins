@@ -225,8 +225,8 @@ written by each release since 0.6.0.
 `waiting_on` in a `status` is new in 0.10.0, and so are the registry keys
 `command-chain` and `in-person-actions`. Earlier releases ignore them. To them a
 thread that waits for an office is suspended without saying on whom, so they count
-it as waiting on a person, and a token is enough to approve any action. No
-migration is needed.
+it as waiting on a person. They take the answer to such a question for the answer
+to the task. A token is enough there to approve any action. No migration is needed.
 
 `in_person` in an event's metadata says that the host knew the person themselves
 to decide it. Earlier releases ignore it and do not write it. What they let through
@@ -235,6 +235,13 @@ has no such word here: approve an action on the list again if it did not start y
 With the switch on, an event can have `redirected`: whom its sender named before
 the server put it to somebody else. Earlier releases ignore that too, and show the
 event as it is stored.
+
+`for_office` says that an event in a thread is the word of the Speaker's office,
+although the Speaker or the person who runs it wrote it under their own name. The
+server writes it with the switch on, and without it on what ends a question to an
+office. It does not judge older events by who is the Speaker now. Earlier releases
+ignore it, so a message to the Speaker stays on their docket until the office
+writes there as `speaker`.
 
 With the switch on, a log can also hold these. Earlier releases start no work on
 either:

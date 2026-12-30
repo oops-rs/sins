@@ -126,6 +126,7 @@ impl Asks {
             };
             let word = Word {
                 event,
+                people: self.chair.people(),
                 by_chair,
                 inside: event.thread == Some(at),
             };
@@ -149,7 +150,7 @@ impl Asks {
         let opens = event.thread.is_none() && (asks || event.kind == Kind::Note);
         let is_for = |to: &Address| match to {
             _ if is_prompt => true,
-            Address::Speaker => event.from != Address::Speaker && (asks || opens),
+            Address::Speaker => !task::by_speaker(event) && (asks || opens),
             Address::Chair => asks || opens,
             to => asks && people.is_person_address(to) && event.from != *to,
         };
@@ -228,6 +229,7 @@ fn archives(event: &Event) -> bool {
 /// A later event in the thread that somebody was asked in, or one that relays it.
 struct Word<'a> {
     event: &'a Event,
+    people: &'a People,
     by_chair: bool,
     inside: bool,
 }
@@ -244,7 +246,7 @@ impl Word<'_> {
         }
         if asked.thread.is_none() && is_office(to) {
             let guess = worker::is_question(asked) && is_provisional(event);
-            return self.is_by(to) && !guess
+            return self.is_by(asked, to) && !guess
                 || *to == Address::Speaker && docket::answered_above(asked, event);
         }
         // They can have written it before they saw the question.
@@ -260,21 +262,27 @@ impl Word<'_> {
                 })
     }
 
-    /// Whether whoever holds the office `to`, or is that person, wrote it.
-    fn is_by(&self, to: &Address) -> bool {
+    /// Whether whoever holds the office `to`, or is that person, wrote it. What the
+    /// Speaker asked the chair under its own name waits for the chair.
+    fn is_by(&self, asked: &Event, to: &Address) -> bool {
+        let event = self.event;
         match to {
-            Address::Speaker => self.event.from == Address::Speaker,
-            Address::Chair => self.by_chair || self.event.from == Address::Speaker,
-            to => self.event.uplink_chat_sender().unwrap_or(&self.event.from) == to,
+            Address::Speaker => task::by_speaker(event),
+            Address::Chair => {
+                self.by_chair
+                    || event.from == Address::Speaker
+                    || task::by_speaker(event) && event.from != asked.from
+            }
+            to => event.uplink_chat_sender().unwrap_or(&event.from) == to,
         }
     }
 
     /// Whether `to` says something by it. A person's chat is their word, but an
     /// office reads it first. Who asked goes on to do so.
     fn is_said_by(&self, ask: &Ask, to: &Address) -> bool {
-        self.is_by(to)
+        self.is_by(&ask.event, to)
             && self.event.from != ask.event.from
-            && (!is_office(to) || task::speaks(self.event))
+            && (!is_office(to) || task::speaks(self.event, self.people))
     }
 
     /// Whether `asker` has an answer, or gives it.

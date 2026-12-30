@@ -409,26 +409,30 @@ impl TaskBoard {
             }
         }
         // The same for whoever else it waits on. An office is held by whoever
-        // held it then, and the Speaker's may decide for each.
+        // held it then, and the Speaker's may decide for each, but not what it
+        // asked itself.
         let chairs = || {
             let chair = self.chair.chair_at(event.seq);
             chair.is_some() && chair == event.from.as_senator()
         };
         let decided = thread.waiting.take_if(|waiting| {
-            speaks(event)
+            speaks(event, &self.people)
                 && seen.is_none_or(|seen| seen >= waiting.seq)
                 && (event.from == waiting.on
-                    || event.from == Address::Speaker
-                    || waiting.on == Address::Chair && chairs())
+                    || waiting.on == Address::Chair && chairs()
+                    || by_speaker(event)
+                        && (waiting.on == Address::Speaker || event.from != waiting.by))
         });
-        let works_on_it = (event.from.as_senator()).is_some_and(|s| thread.agents.contains(s));
+        let works = |who: &Address| who.as_senator().is_some_and(|s| thread.agents.contains(s));
+        let works_on_it = works(&event.from);
+        let in_its_name = event.on_behalf_of.as_ref().is_some_and(works);
         match event.kind {
             // A provisional answer only says where the question stands: the
             // thread stays open for the agent or a person.
             Kind::Answer if is_provisional(event) => {}
             // It answers what the thread waited on. The thread's own answer is
             // still to come, unless this one was given in the agent's name.
-            Kind::Answer if decided.is_some() && !works_on_it && event.on_behalf_of.is_none() => {}
+            Kind::Answer if decided.is_some() && !works_on_it && !in_its_name => {}
             Kind::Answer => {
                 thread.answered = true;
                 thread.answered_by = Some(event.from.clone());
@@ -482,9 +486,8 @@ impl TaskBoard {
                     }
                 }
                 // Whoever only passes on what was put to it leaves the
-                // question its author's.
-                let passed_on =
-                    (decided.as_ref()).filter(|_| status.waiting_on.is_some() && !works_on_it);
+                // question its author's. A person is asked by whoever does so.
+                let passed_on = (decided.as_ref()).filter(|_| hands_on && !works_on_it);
                 let reason = (status.reason.clone())
                     .or_else(|| passed_on.and_then(|waiting| waiting.reason.clone()));
                 if let Some(to) = &status.escalated_to
@@ -496,7 +499,7 @@ impl TaskBoard {
                         by: event.from.clone(),
                         seq: event.seq,
                         ts: event.ts,
-                        reason: status.reason.clone(),
+                        reason: reason.clone(),
                     });
                 }
                 if let Some(on) = &status.waiting_on
@@ -520,7 +523,7 @@ impl TaskBoard {
                     || thread.waiting.as_ref().is_some_and(|w| w.seq != event.seq);
                 if !parked {
                     enter(thread, status.state);
-                    thread.reason = reason;
+                    thread.reason.clone_from(&reason);
                 }
                 if let Some(title) = status.title {
                     thread.title = title;
@@ -555,8 +558,11 @@ impl TaskBoard {
                 let asker_only = !thread.to.contains(&event.from)
                     && (thread.from == event.from
                         || thread.on_behalf_of.as_ref() == Some(&event.from));
+                // Nor does whoever only deals with a question in it.
+                let deals = !works_on_it && (decided.is_some() || by_speaker(event));
                 if thread.owner.is_none()
                     && !asker_only
+                    && !deals
                     && let Some(session) = status.session
                     && let Some(agent) = self.people.as_agent(&event.from)
                 {
@@ -572,13 +578,7 @@ impl TaskBoard {
                     thread.takeover = status.takeover;
                 }
                 if let Some(to) = status.escalated_to.filter(|_| !archives && !takes) {
-                    note_directed(
-                        thread,
-                        event,
-                        &to,
-                        true,
-                        status.reason.as_deref().unwrap_or(""),
-                    );
+                    note_directed(thread, event, &to, true, reason.as_deref().unwrap_or(""));
                 }
                 return;
             }

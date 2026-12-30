@@ -4,6 +4,8 @@
 //! each event as it is committed, so a restarted writer cannot disagree with
 //! the one it replaces about which events count.
 
+use std::collections::BTreeSet;
+
 use crate::engine::actors::presence::Listing;
 use crate::engine::chairs::ChairView;
 use crate::engine::handoffs::Handoffs;
@@ -11,7 +13,7 @@ use crate::engine::hub::relay::Relays;
 use crate::roster::People;
 use crate::{
     ArchiveFold, CommitteeId, CommitteeSeatChange, CommitteeSeats, Event, ExternalBotSeatFold,
-    SeatPolicyFold, VisibilityFold,
+    SeatPolicyFold, Seq, VisibilityFold, meta,
 };
 
 pub(crate) struct CommitteeViews {
@@ -29,6 +31,9 @@ pub(crate) struct CommitteeViews {
     pub seat_policy: SeatPolicyFold,
     /// External bot seats ([`crate::ExternalBotSeatChange`]).
     pub bot_seats: ExternalBotSeatFold,
+    /// The threads in which a status asked an office or an agent to decide
+    /// ([`crate::StatusPayload::waiting_on`]). Not all of them still wait.
+    pub asked: BTreeSet<Seq>,
 }
 
 impl CommitteeViews {
@@ -42,6 +47,7 @@ impl CommitteeViews {
             visibility: VisibilityFold::default(),
             seat_policy: SeatPolicyFold::default(),
             bot_seats: ExternalBotSeatFold::default(),
+            asked: BTreeSet::new(),
         }
     }
 
@@ -57,6 +63,10 @@ impl CommitteeViews {
         self.visibility.observe(event);
         self.seat_policy.observe(event);
         self.bot_seats.observe(event);
+        let status = event.meta.get(meta::STATUS);
+        if status.is_some_and(|status| status.get("waiting_on").is_some()) {
+            self.asked.extend(event.thread);
+        }
         seat
     }
 

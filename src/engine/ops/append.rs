@@ -937,16 +937,25 @@ async fn check_status(
             // `archived` and nothing else, exactly as the addressee could.
             // So does the committee's current chair, which inherits what a
             // former chair left open.
-            if asked_it(root, &event.from) {
-                return asker_archive(&payload, event);
+            let asked = asked_it(root, &event.from);
+            let chairs = !asked && written_by_chair(state, event).await?;
+            let closes = is_bare_archive(&payload) && is_plain_envelope(event);
+            if (asked || chairs) && closes
+                || passes_on(state, roster, &payload, event, thread).await?
+            {
+                return Ok(());
             }
-            if written_by_chair(state, event).await? {
-                return chair_status(state, &payload, event, thread).await;
-            }
-            return Err(ApiFailure::forbidden(format!(
-                "{} may only report on threads addressed to it, or archive a thread it asked",
-                event.from
-            )));
+            let who = &event.from;
+            let may = "it may archive it, or pass on what waits for it here, and report nothing else on it";
+            return Err(ApiFailure::forbidden(if asked {
+                format!("{who} asked this thread: {may}")
+            } else if chairs {
+                format!("{who} chairs {}: {may}", event.committee)
+            } else {
+                format!(
+                    "{who} may only report on threads addressed to it, or archive a thread it asked"
+                )
+            }));
         }
         if payload.takeover.is_some() {
             return Err(ApiFailure::forbidden("only people take a thread over"));
@@ -1211,11 +1220,11 @@ fn is_bare_archive(payload: &StatusPayload) -> bool {
         && !withdraw
 }
 
-/// The envelope of an archive written by someone the thread is not
-/// addressed to: the senator itself (no proxy, no source), to nobody, with
-/// the status and optional bridge provenance. `append` has already
-/// restricted the bridge keys to the private router.
-fn is_plain_archive_envelope(event: &NewEvent) -> bool {
+/// The envelope of a status written by someone the thread is not addressed to:
+/// the senator itself (no proxy, no source), to nobody, with the status and
+/// optional bridge provenance. `append` has already restricted the bridge keys
+/// to the private router.
+fn is_plain_envelope(event: &NewEvent) -> bool {
     event.on_behalf_of.is_none()
         && event.source.is_none()
         && event.mirror.is_none()
@@ -1226,55 +1235,65 @@ fn is_plain_archive_envelope(event: &NewEvent) -> bool {
             .all(|key| key == meta::STATUS || key == meta::VERIFIED_ORIGIN)
 }
 
-/// What an asker may say of its own thread: that it is archived, and
-/// nothing else ([`is_bare_archive`], [`is_plain_archive_envelope`]).
-fn asker_archive(payload: &StatusPayload, event: &NewEvent) -> Result<(), ApiFailure> {
-    if is_bare_archive(payload) && is_plain_archive_envelope(event) {
-        Ok(())
-    } else {
-        Err(ApiFailure::forbidden(format!(
-            "{} asked this thread: it may archive it, and report nothing else on it",
-            event.from
-        )))
-    }
-}
-
-/// What the committee's chair may say of a thread neither addressed to it
-/// nor asked by it: that it is archived, or that the Speaker has to decide
-/// what the thread waits for the chair to decide. Nothing else.
-async fn chair_status(
+/// Whether `event.from` only deals with a question that the thread waits for: it
+/// hands on what it was to decide, to the office above it or to a person, or takes
+/// back what it asked of a person. It may say why, and the bridge's `session` may
+/// come along. The writer sees that a question goes up one level at a time.
+async fn passes_on(
     state: &Context,
+    roster: &Roster,
     payload: &StatusPayload,
     event: &NewEvent,
     thread: Seq,
-) -> Result<(), ApiFailure> {
-    let mut passes_on = StatusPayload::new(StatusState::Suspended);
-    passes_on.waiting_on = Some(Address::Speaker);
-    passes_on.reason.clone_from(&payload.reason);
-    let may = if *payload == passes_on {
-        let plain = NewEvent {
-            to: Vec::new(),
-            ..event.clone()
-        };
-        event.to == [Address::Speaker]
-            && is_plain_archive_envelope(&plain)
-            && state
-                .hub
-                .with_tasks(&event.committee, |board| {
-                    let waiting = board.get(thread).and_then(|t| t.waiting.as_ref());
-                    waiting.is_some_and(|waiting| waiting.on == Address::Chair)
-                })
-                .await?
-    } else {
-        is_bare_archive(payload) && is_plain_archive_envelope(event)
+) -> Result<bool, ApiFailure> {
+    let mut plain = StatusPayload::new(payload.state);
+    plain.waiting_on.clone_from(&payload.waiting_on);
+    plain.escalated_to.clone_from(&payload.escalated_to);
+    plain.withdraw = payload.withdraw;
+    plain.reason.clone_from(&payload.reason);
+    plain.session.clone_from(&payload.session);
+    let told: Vec<_> = payload.waiting_on.iter().cloned().collect();
+    let envelope = NewEvent {
+        to: Vec::new(),
+        ..event.clone()
     };
-    if may {
-        return Ok(());
+    if *payload != plain || event.to != told || !is_plain_envelope(&envelope) {
+        return Ok(false);
     }
-    Err(ApiFailure::forbidden(format!(
-        "{} chairs {}: it may archive this thread, or pass on to the Speaker what waits for it here, and report nothing else on it",
-        event.from, event.committee
-    )))
+    let asked = |task: &crate::ThreadSummary| {
+        let of_a_person = task.escalation.as_ref().map(|asked| asked.by.clone());
+        (
+            task.waiting.as_ref().map(|asked| asked.on.clone()),
+            of_a_person,
+        )
+    };
+    let read = |board: &crate::TaskBoard| board.get(thread).map(asked).unwrap_or_default();
+    let (waits_for, asked_a_person) = state.hub.with_tasks(&event.committee, read).await?;
+    let up = match (&waits_for, &payload.waiting_on, &payload.escalated_to) {
+        (_, None, None) => {
+            let goes_on = matches!(payload.state, StatusState::Active | StatusState::Processing);
+            return Ok(payload.withdraw && goes_on && asked_a_person.as_ref() == Some(&event.from));
+        }
+        (_, None, Some(_)) => true,
+        (Some(Address::Chair), Some(on), _) => *on == Address::Speaker,
+        (Some(Address::Senator(_)), Some(on), _) => {
+            matches!(on, Address::Chair | Address::Speaker)
+        }
+        _ => false,
+    };
+    if !up || payload.withdraw || payload.state != StatusState::Suspended {
+        return Ok(false);
+    }
+    Ok(match waits_for {
+        Some(Address::Chair) => is_current_chair(state, &event.committee, &event.from).await?,
+        Some(Address::Speaker) => {
+            let office = roster.office();
+            let speaker = office.as_ref().and_then(|office| office.desk_owner());
+            speaker.is_some_and(|speaker| event.from.as_senator() == Some(speaker))
+        }
+        Some(agent) => agent == event.from,
+        None => false,
+    })
 }
 
 /// Whether `event` is written by the committee's current chair itself: a
@@ -1355,7 +1374,7 @@ async fn check_discussion_archive(
     if event.from.as_senator().is_none() {
         return Err(refused());
     }
-    if !is_plain_archive_envelope(event) {
+    if !is_plain_envelope(event) {
         return Err(refused());
     }
     if asked_it(root, &event.from) {

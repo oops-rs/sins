@@ -170,6 +170,10 @@ pub const REDIRECTED: &str = "redirected";
 /// On an event `from: speaker`: the senator who acted for the Speaker's
 /// office (the Speaker itself, or which secretary), as a name.
 pub const ACTED_BY: &str = "acted_by";
+/// `speaker` on what the Speaker, or the person who runs it, wrote in a thread
+/// under their own name: it counts as the word of the Speaker's office there. The
+/// log does not say otherwise who they were. Written by the server only.
+pub const FOR_OFFICE: &str = "for_office";
 /// The authenticated person who chose a desk action in person.
 pub const DESK_PERSON: &str = "desk_person";
 /// On what is written in a person's name: the host knew that they decided it

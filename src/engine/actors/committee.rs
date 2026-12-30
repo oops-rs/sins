@@ -403,6 +403,18 @@ pub(crate) struct CommitteeState {
 
 pub(crate) struct CommitteeActor;
 
+/// Whether the command chain has no say in `event`: a room has no chair, a notice on
+/// a seat is the server's, the two sides of a direct discussion were settled when it
+/// began, and the task of a service goes by its policy.
+fn is_outside_chain(event: &NewEvent, receipt: Option<&AppendReceipt>) -> bool {
+    let by_policy =
+        |r: &AppendReceipt| r.is_atomic() || r.service_dispatch.is_some() && !r.service_request;
+    event.kind == Kind::Presence
+        || event.meta.contains_key(crate::meta::CHAIR_DISCUSSION)
+        || crate::is_conference_stream(&event.committee)
+        || receipt.is_some_and(by_policy)
+}
+
 /// The mandate under which the server delivers `event` from another
 /// committee. The sender's own copy names it too, and authorizes nothing.
 fn delivered_under(event: &NewEvent) -> Option<&serde_json::Value> {
@@ -740,25 +752,10 @@ impl CommitteeState {
     }
 
     /// With the command chain on, see that a new event is for nobody further
-    /// above its sender than the one right above it. A room has no chair, a
-    /// notice on a seat is the server's, the two sides of a direct discussion
-    /// were settled when it began, and the task of a service goes by its policy.
+    /// above its sender than the one right above it.
     ///
     /// Returns whether a request needs no approval any more.
-    async fn follow_chain(
-        &self,
-        event: &mut NewEvent,
-        receipt: Option<&AppendReceipt>,
-    ) -> Result<bool, LogError> {
-        let by_policy =
-            |r: &AppendReceipt| r.is_atomic() || r.service_dispatch.is_some() && !r.service_request;
-        if event.kind == Kind::Presence
-            || event.meta.contains_key(crate::meta::CHAIR_DISCUSSION)
-            || crate::is_conference_stream(&event.committee)
-            || receipt.is_some_and(by_policy)
-        {
-            return Ok(false);
-        }
+    async fn follow_chain(&self, event: &mut NewEvent) -> Result<bool, LogError> {
         let by = chain::sender(event);
         let mut decided = false;
         let mut names = self.with_chain(|chain| {
@@ -777,6 +774,27 @@ impl CommitteeState {
             chain::redirect(event, names);
         }
         Ok(decided)
+    }
+
+    /// Note on an event in the thread at `root` that it is the word of the Speaker's
+    /// office ([`chain::speaks_for_office`]): the log does not say who that was.
+    /// Without the command chain an office speaks as the office, as before it, and
+    /// only what ends a wait there is noted.
+    async fn note_office(&self, event: &mut NewEvent, root: Seq) -> Result<(), LogError> {
+        if !self.args.seats.command_chain() {
+            if !self.views.asked.contains(&root) {
+                return Ok(());
+            }
+            let thread = self.args.store.thread(&self.args.committee, root).await?;
+            let roster = self.args.seats.snapshot();
+            let task = chain::task_of(&self.views.chair, &roster, root, &thread);
+            if task.is_none_or(|task| task.waiting.is_none()) {
+                return Ok(());
+            }
+        }
+        let office = serde_json::json!(Address::Speaker);
+        event.meta.insert(crate::meta::FOR_OFFICE.into(), office);
+        Ok(())
     }
 
     fn owner_admitted(&self, roster: &crate::Roster, senator: &SenatorName) -> bool {
@@ -1631,12 +1649,19 @@ impl CommitteeState {
         self.check_mandate(&event).await?;
         self.stamp_handoff(&mut event).await?;
         // Not when the switch came on after the look above.
-        let decided = if _gate.is_some() {
+        let chained = !is_outside_chain(&event, receipt);
+        let decided = if chained && _gate.is_some() {
             // Boxed: every append would carry its size otherwise.
-            Box::pin(self.follow_chain(&mut event, receipt)).await?
+            Box::pin(self.follow_chain(&mut event)).await?
         } else {
             false
         };
+        if let Some(root) = event.thread
+            && chained
+            && chain::speaks_for_office(&self.args.seats.snapshot(), &event)
+        {
+            Box::pin(self.note_office(&mut event, root)).await?;
+        }
         if proof.is_some_and(|p| !p.grants_current(&self.args.seats.snapshot(), &event)) {
             return refused(auth::GRANT_LAPSED);
         }

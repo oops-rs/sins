@@ -69,6 +69,22 @@ pub(crate) fn commands(roster: &Roster, speaker: &Name, worker: &SenatorName) ->
     })
 }
 
+/// Whether `event` is the word of the Speaker's office although its sender wrote it
+/// under their own name: whatever the Speaker says, and an answer of the person who
+/// runs it and may step in.
+pub(crate) fn speaks_for_office(roster: &Roster, event: &NewEvent) -> bool {
+    let office = roster.office();
+    let speaker = office.as_ref().and_then(Office::desk_owner);
+    speaker
+        .zip(event.from.as_senator().filter(|_| event.kind != Kind::Chat))
+        .is_some_and(|(speaker, by)| {
+            speaker == by
+                || event.kind == Kind::Answer
+                    && roster.kind_of(by).is_human_person()
+                    && runs(roster, speaker) == Some(by.name())
+        })
+}
+
 /// Who wrote an event: its sender or, for the Speaker's office, who acted for it.
 fn author(from: &Address, meta: &Map<String, Value>) -> Option<SenatorName> {
     match from {
@@ -517,9 +533,18 @@ impl<'a> Chain<'a> {
 
     /// The task as `thread` leaves it, before `event`.
     fn task(&self, event: &NewEvent, thread: &[Event]) -> Option<crate::ThreadSummary> {
-        let chairs = self.view.fold().clone();
-        let mut board = TaskBoard::new(self.roster.people()).chaired_by(chairs);
-        thread.iter().for_each(|event| board.observe(event));
-        board.get(event.thread?).cloned()
+        task_of(self.view, self.roster, event.thread?, thread)
     }
+}
+
+/// The task at `root` as `thread`, all of its events, leaves it.
+pub(crate) fn task_of(
+    view: &ChairView,
+    roster: &Roster,
+    root: Seq,
+    thread: &[Event],
+) -> Option<crate::ThreadSummary> {
+    let mut board = TaskBoard::new(roster.people()).chaired_by(view.fold().clone());
+    thread.iter().for_each(|event| board.observe(event));
+    board.get(root).cloned()
 }
