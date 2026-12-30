@@ -102,6 +102,12 @@ pub(in crate::engine) async fn append_inner(
     let by_service = service_request(state, person, &mut event);
     let sender = match &event.from {
         Address::Senator(from) => {
+            // A name belongs to whoever writes with it first. What is refused
+            // whatever it says takes none.
+            let is_new = || !state.hub.roster_now().knows(from);
+            if by_service.is_some() && !state.hub.command_chain() && is_new() {
+                return Err(outside_policy(person));
+            }
             state.act_as(person, from).await?;
             Sender::Senator
         }
@@ -1342,10 +1348,11 @@ async fn passes_on(
         return Ok(false);
     }
     let asked = |task: &crate::ThreadSummary| {
-        let of_a_person = task.escalation.as_ref().map(|asked| asked.by.clone());
+        // What somebody asked for itself is no question that it only deals with.
+        let passed_on = (task.escalation.as_ref()).filter(|asked| asked.passed_on.is_some());
         (
             task.waiting.as_ref().map(|asked| asked.on.clone()),
-            of_a_person,
+            passed_on.map(|asked| asked.by.clone()),
         )
     };
     let read = |board: &crate::TaskBoard| board.get(thread).map(asked).unwrap_or_default();

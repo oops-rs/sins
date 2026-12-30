@@ -293,6 +293,26 @@ async fn a_service_asks_only_what_somebody_can_decide() -> Result {
     Ok(())
 }
 
+/// A name belongs to whoever first writes with it. What is refused outright takes
+/// none.
+#[tokio::test]
+async fn a_refused_request_of_a_service_takes_no_name() -> Result {
+    let w = World::open(Keys::new()?, |charter| charter).await?;
+    let as_newbot = |kind| {
+        let from = Address::senator(&seat("newbot"));
+        NewEvent::new(at("ios"), kind, from, "hello").to("senator::dev".parse().unwrap())
+    };
+    let refused = w.call("ci", AppendEvent(as_newbot(Kind::Request))).await;
+    let refused = refused.expect_err("a refusal");
+    assert_eq!(refused.status(), 403);
+    assert!(
+        refused.message().contains("outside its Speaker policy"),
+        "{refused}"
+    );
+    w.call("ada", AppendEvent(as_newbot(Kind::Note))).await?;
+    Ok(())
+}
+
 /// An agent of a person who leads would ask her directly for want of a chair.
 #[tokio::test]
 async fn a_service_makes_no_person_approve_its_requests() -> Result {

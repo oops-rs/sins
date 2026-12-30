@@ -263,6 +263,40 @@ async fn whoever_passed_a_question_on_takes_it_back() {
     .await;
 }
 
+/// Whoever no longer has a thread says nothing more in it, not even that what it
+/// asked for itself is over.
+#[tokio::test]
+async fn whoever_lost_a_thread_takes_nothing_back() {
+    on_both(async |log| {
+        let w = World::seated(log, "claude").await?;
+        let ask = event("ios", Kind::Question, "alice", "how far?");
+        let root = w.send(ask.to(senator("other"))).await?;
+        let assign = |to: &str| {
+            let to = senator(to).to_string().parse().unwrap();
+            let assign = ThreadOperation::Assign { to };
+            assign.append_command(at("ios"), senator("alice"), root.seq, EventId::new())
+        };
+        w.send(assign("worker")).await?;
+        w.send(status("ios", "worker", root.seq, &names("alice")))
+            .await?;
+        w.send(assign("next")).await?;
+        let mut done = StatusPayload::new(StatusState::Active);
+        done.awaiting_acceptance = true;
+        w.send(status("ios", "next", root.seq, &done)).await?;
+        let before = w.task(&root).await?;
+        assert!(before.escalation.is_some() && before.awaiting_acceptance);
+        for state in [StatusState::Processing, StatusState::Active] {
+            let mut back = StatusPayload::new(state);
+            back.withdraw = true;
+            let refused = w.send(status("ios", "worker", root.seq, &back)).await;
+            assert_eq!(refused.unwrap_err().status(), 403);
+        }
+        assert_eq!(w.task(&root).await?, before);
+        Ok(())
+    })
+    .await;
+}
+
 /// The Speaker answers as itself. So does the person who runs it, who may step in
 /// at any time. That is no answer to the work, and it stays theirs when another
 /// presides later.
