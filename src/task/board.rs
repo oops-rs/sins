@@ -293,6 +293,7 @@ impl TaskBoard {
                 desk_person: desk_person(event),
                 execution_auth: crate::ExecutionAuthPayload::decode(&event.meta),
                 origin: crate::Origin::of(event),
+                handoff: event.meta.contains_key(meta::HANDOFF),
                 answer_seq: None,
                 answer_line: None,
                 phase: None,

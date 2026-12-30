@@ -335,6 +335,10 @@ pub struct ThreadSummary {
     /// Cross-committee origin carried on a forwarded root (`meta::ORIGIN`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<crate::Origin>,
+    /// The root was put to a chair ([`Handoff`](crate::Handoff)), who can take it
+    /// on without a person's authorization.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub handoff: bool,
     /// Seq of the latest non-provisional `Answer` in the thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_seq: Option<Seq>,
@@ -609,6 +613,7 @@ impl ThreadSummary {
 
     /// Authorization is separate from reported progress. Completion uses the
     /// usual settled-thread check, including pending acceptance and reopen.
+    /// Until then `None` for what a chair decides on: it waits for no person.
     pub fn forwarded_request_state(&self) -> Option<ForwardedRequestState> {
         let authorized_forward =
             self.is_authorized() && matches!(self.kind, Kind::Request | Kind::Question);
@@ -624,11 +629,10 @@ impl ThreadSummary {
         if self.state == StatusState::Archived {
             return None;
         }
-        Some(if self.is_authorized() {
-            ForwardedRequestState::Authorized
-        } else {
-            ForwardedRequestState::AwaitingAuthorization
-        })
+        if self.is_authorized() {
+            return Some(ForwardedRequestState::Authorized);
+        }
+        (!self.handoff).then_some(ForwardedRequestState::AwaitingAuthorization)
     }
 
     /// Whether `person` sponsored this task: initiated directly as themselves,
