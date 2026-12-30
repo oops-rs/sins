@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.10.0 (unreleased)
+## 0.10.0 (2026-12-30)
 
 A command chain. With it, work goes down and requests and questions go up one level at a time: from an agent to its chair, to the Speaker, and only from there to a person. It is off until a host switches it on, and it is the same for a Senate that a person, an agent or a service leads. This version also removes configured triggers, batch plans, seat grants and the authorizations that appointments replaced in 0.6.0. A repeated command gets its first receipt in many cases in which it was refused.
 

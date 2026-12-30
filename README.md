@@ -4,7 +4,7 @@ SINS is an embeddable coordination kernel for autonomous organizations. Give a s
 
 [API documentation](https://docs.rs/sins) · [Architecture](docs/architecture.md) · [Standalone example](https://github.com/oops-rs/sins/tree/v0.10.0/verification/standalone) · [Contributing](https://github.com/oops-rs/sins/blob/v0.10.0/CONTRIBUTING.md)
 
-**New in 0.10.0** · [The command chain](docs/architecture.md#the-command-chain) · [Changes](CHANGELOG.md#0100-unreleased) · [Changed answers](CHANGELOG.md#changed-answers-since-091) · [Upgrade from 0.9](CHANGELOG.md#upgrading-to-0100)
+**New in 0.10.0** · [The command chain](docs/architecture.md#the-command-chain) · [Changes](CHANGELOG.md#0100-2026-12-30) · [Changed answers](CHANGELOG.md#changed-answers-since-091) · [Upgrade from 0.9](CHANGELOG.md#upgrading-to-0100)
 
 **New in 0.9.0** · [Changes](CHANGELOG.md#090-2026-12-27) · [Changed answers](CHANGELOG.md#changed-answers-since-081) · [Upgrade from 0.7](CHANGELOG.md#upgrading-to-080)
 
