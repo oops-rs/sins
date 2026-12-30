@@ -352,6 +352,17 @@ async fn nobody_writes_what_they_were_made_of() -> Result {
                     if why.contains(&format!("meta.{key} "))));
             }
         }
+        // Nor by an operation of the mailbox.
+        for operation in [
+            json!({"action": "revoke_delegation"}),
+            json!({"action": "delegate", "worker": "runner", "body": "hello"}),
+        ] {
+            let command = NewEvent::new(ios(), Kind::Status, addr("senator::alice"), "");
+            let command = command.in_thread(root.event.seq);
+            let command = command.with_meta(ThreadOperation::META_KEY, operation);
+            let refused = senate.send(command).await.unwrap_err();
+            assert_eq!(refused.status(), 400, "{refused}");
+        }
 
         // The stamps of the older authorizations, and the one that only the
         // server writes: on a request the Speaker forwards, and in a thread.

@@ -107,8 +107,25 @@ that, for those it was meant for then. It stores nothing else.
 Who calls is checked first, as for any call: the caller has to be allowed to act
 as the sender and to see the committees concerned. Then the record is looked up,
 before any other check. The committee's writer looks for the ID again as its own
-first step, so of two equal calls at the same time one is the repeat of the
-other. Another command under an ID that is taken is a conflict.
+first step, and a call that is refused looks once more. So of two equal calls at
+the same time one is the repeat of the other. Another command under an ID that is
+taken is a conflict.
+
+These depend on more than the record:
+
+- A message to another committee is not repeated once one of the two committees is
+  private. What is left of one under a standing mandate is delivered only while
+  that mandate allows it and its recipient has a seat there. Otherwise the repeat
+  answers 409.
+- A request has one decision. Whoever repeats an approval after somebody else has
+  decided gets 409, not the receipt of the other.
+- What is written as the Speaker's office should name who acts, in
+  `meta.acted_by`. Otherwise the server names the only agent of the caller that
+  works at the desk. If that is another one by the time of the repeat, so is the
+  command.
+- `SubmitBoundTask` and `DelegateTask` are judged each time, because they start
+  work. Find what the first call stored with
+  [`ResolveTask`](../README.md#read-only-recovery).
 
 A host's own writes through `Admin` have no such record. They are compared with
 the stored event by their content.
@@ -303,6 +320,8 @@ Some requests stay as they are:
 - what the Speaker asks of a person, or of an agent of another person that the
   chair cannot give work either. That person decides;
 - requests inside a thread. They start nothing;
+- what somebody asks of the office of a child Senate. That office decides on it, as
+  the chair of another committee does;
 - what a service does under a mandate or receives from another organization. That
   goes by its policy and its route;
 - every request while there is no Speaker, or while the Speaker may not read the
@@ -397,8 +416,10 @@ whoever leads the Senate.
 agent opens is put to its chair, and one of the chair to the Speaker. Whoever has
 it passes it on by a revision of its own, as it stands or changed, or closes it by
 archiving the thread. For that the Speaker can revise any open proposal here. Only
-one that the Speaker put forward waits for a person. A person can still decide on
-any that is open. The opener and whoever wrote the last revision are told.
+one that the Speaker put forward waits for a person. If somebody else is Speaker
+before that person decided, it waits for the new Speaker, who may put it forward
+again. A person can still decide on any that is open. The opener and whoever wrote
+the last revision are told.
 
 What this does not cover:
 
@@ -475,16 +496,19 @@ this list, whoever holds it.
 - `instead_of` says in whose place somebody is asked. When every agent that a
   question asks is away, that is for whoever covers for them. When no chair can
   decide what was put to the chair while the switch is on, it is for the Speaker,
-  unless the Speaker may not read the committee.
+  unless the Speaker may not read the committee. So is what an agent was to decide
+  that has lost its seat there.
+- An agent that is only away keeps what it was to decide. Whoever asked can take the
+  question back or ask somebody else, and the Speaker can end it.
 - A proposal waits for the office that has yet to put it forward, and at last for a
   person. Without the switch that is a person from the start.
 
 The dockets of the chair and the Speaker (`ReadDocket`) show the part of the list
 that is for their office to decide or to answer, with the events and what is known
-of each seat. The switch makes two differences there. A docket also has what the
-office was asked inside a thread since the switch is on. And only one office covers
-for an agent that is away: the appointed chair if it is connected, or else the
-Speaker.
+of each seat. The switch makes two differences there. A docket also has what came to
+the office inside a thread since the switch is on: what it was asked, and a task that
+was parked or passed on to it. And only one office covers for an agent that is away:
+the appointed chair if it is connected, or else the Speaker.
 
 ### When an office does not act
 
@@ -496,8 +520,9 @@ the Speaker since then:
   the matter with the chair.
 - Nobody is at the Speaker's desk for two minutes while something waits there. Work
   that was given goes on, and what is new stays where it is. One note on the
-  committee `office` tells the person who runs the Speaker. The next one comes when
-  the Speaker was back and is away again.
+  committee `office` tells the person who runs the Speaker. Everybody can read it, so
+  it does not name a private committee. The next one comes when the Speaker is away
+  again after it was back on `office` or on the committee where something waits.
 
 Nothing passes to a person by itself. The times are those of any stalled request
 (`WatchdogConfig`).

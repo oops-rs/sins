@@ -419,6 +419,17 @@ An earlier version goes on from what it finds:
   from the Senate. If that person is added again before the log goes back, the
   budget works there again until it runs out.
 
+### Batch plans
+
+A batch plan (`meta.batch_plan`) was a person's approval of a list of runs in
+advance. From 0.10.0 on it releases nothing, and nobody can write or revoke one,
+or report on a run with `meta.batch_receipt`. A run that one released keeps its
+state and its verdict, with the rule `batch_plan`.
+
+The plans stay in the log, each with an end. An earlier version that opens the log
+again goes on from one that is not over, so use it before the update to revoke what
+should not return.
+
 ### Seat grants
 
 Until 0.9 a person could let somebody else, and also that person's agents, send
