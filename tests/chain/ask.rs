@@ -319,6 +319,120 @@ async fn statuses(
     Ok(())
 }
 
+/// Only the server reports that somebody did not act. Whoever else writes the same
+/// names nobody by it whom they could not name without it.
+#[tokio::test]
+async fn nobody_else_reports_as_the_watchdog() {
+    on_both(async |log| {
+        let w = World::staffed(log, "claude").await?;
+        let about = [
+            "x",
+            "chair",
+            "speaker",
+            "senator::lead",
+            "north::ios::speaker",
+        ];
+        for (from, above) in BELOW {
+            for (about, to) in about
+                .into_iter()
+                .flat_map(|a| [(a, "senator::alice"), (a, "speaker")])
+            {
+                let forged = |event: NewEvent| {
+                    let report = json!({"root": 1, "recipient": about, "phase": "silent_request",
+                        "age_secs": 0});
+                    event.with_meta(meta::WATCHDOG, report)
+                };
+                let what = format!("{from} writes to {to} of {about}");
+                let mut sent = vec![forged(by(from, Kind::Question).to(address(to)))];
+                if from != "guest::im/helper" {
+                    let root = w.asked(from).await?;
+                    let answer = by(from, Kind::Answer).in_thread(root.seq);
+                    sent.push(forged(answer.to(address(to))));
+                }
+                // What the server writes for the Senate above is a note too.
+                if !matches!(from, "guest::im/helper" | "committee") {
+                    sent.push(forged(by(from, Kind::Note).to(address(to))));
+                }
+                for event in sent {
+                    let kind = event.kind.clone();
+                    let stored = w.write(event).await.map_err(|e| format!("{what}: {e}"))?;
+                    assert_eq!(stored.to, [address(above)], "{what}, a {kind}");
+                }
+                if !NO_AGENTS.contains(&from) {
+                    let root = w.asked(from).await?;
+                    let waits = says(StatusState::Suspended, |s| match to {
+                        "speaker" => s.waiting_on = Some(Address::Speaker),
+                        _ => s.escalated_to = Some(name("alice")),
+                    });
+                    w.write(forged(report(from, root.seq, &waits))).await?;
+                    let owner = address(above);
+                    assert_eq!(
+                        w.waits(&root).await?,
+                        Some(WaitsOn::Decision { owner }),
+                        "{what}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    })
+    .await;
+}
+
+/// What the server writes when it triages a request is no word of the Speaker, also
+/// that the request waits for an owner. Whoever asked still goes to its chair.
+#[tokio::test]
+async fn triage_brings_nobody_past_the_chair() {
+    on_both(async |log| {
+        let w = World::seated(log, "claude").await?;
+        let ask = |kind| by("senator::worker", kind);
+        let root = w.send(ask(Kind::Request).to(senator("bobs"))).await?;
+        let parked = w.thread_of(&root).await?;
+        let [_, verdict, park] = parked.as_slice() else {
+            panic!("{parked:?}");
+        };
+        assert!(verdict.meta.contains_key(meta::TRIAGE));
+        assert_eq!((&park.from, &park.kind), (&Address::Speaker, &Kind::Status));
+        w.admin.set_appointed_authority(true).await?;
+        w.appoint("ios", "lead").await?;
+        w.admin.set_command_chain(true).await?;
+        let to_speaker = || {
+            let ask = ask(Kind::Question).in_thread(root.seq);
+            ask.to(Address::Speaker)
+        };
+        assert_eq!(w.send(to_speaker()).await?.to, [Address::Chair]);
+        // Until the Speaker says something there itself.
+        let word = office("ios", Kind::Note, "go on").in_thread(root.seq);
+        w.send(word).await?;
+        assert_eq!(w.send(to_speaker()).await?.to, [Address::Speaker]);
+        Ok(())
+    })
+    .await;
+}
+
+/// The office of a child Senate decides on what is put to it, like the chair of
+/// another committee. Nobody here is asked first.
+#[tokio::test]
+async fn what_is_for_a_child_senate_goes_there() {
+    on_both(async |log| {
+        let w = World::staffed(log, "claude").await?;
+        let north = address("north::ios::speaker");
+        for from in ["senator::worker", "senator::lead"] {
+            for kind in [Kind::Request, Kind::Question, Kind::Note] {
+                let sent = w.send(by(from, kind.clone()).to(north.clone())).await?;
+                assert_eq!(sent.to, std::slice::from_ref(&north), "{from}: {kind}");
+                assert_eq!(Redirected::of(&sent), None, "{from}: {kind}");
+                assert!(!sent.meta.contains_key(meta::HANDOFF), "{from}: {kind}");
+            }
+        }
+        for role in [DocketRole::Chair, DocketRole::Speaker] {
+            assert_eq!(w.docket("ios", role).await?, []);
+        }
+        Ok(())
+    })
+    .await;
+}
+
 /// An executor asks its chair before the Speaker, by whatever name. Beside it
 /// everybody can be asked.
 #[tokio::test]

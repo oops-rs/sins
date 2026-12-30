@@ -152,7 +152,9 @@ async fn speaker_is_away(
     if age_secs < config.orphan_grace_secs {
         return Ok(None);
     }
-    let body = speaker_body(hub.locale(), speaker, committee);
+    // Everybody may read this note.
+    let at = (!hub.is_committee_private(committee).await?).then_some(committee);
+    let body = speaker_body(hub.locale(), speaker, at);
     let payload = WatchdogPayload {
         // It is about no thread.
         root: Seq::ZERO,
@@ -198,14 +200,20 @@ fn chair_body(
     }
 }
 
-fn speaker_body(l: Locale, speaker: &SenatorName, committee: &CommitteeId) -> String {
+fn speaker_body(l: Locale, speaker: &SenatorName, at: Option<&CommitteeId>) -> String {
     let who = Address::senator(speaker);
     match l {
-        Locale::Zh => format!(
-            "看门狗：议长 [{who}] 不在线，`{committee}` 上有事项在等它。已派出的工作照常进行，新事项留在原处等它回来。在它回来之前不再提醒。"
-        ),
-        Locale::En => format!(
-            "Watchdog: the Speaker [{who}] is away, and something waits for it on `{committee}`. Work that was given goes on. What is new stays where it is until the Speaker is back. There is no other reminder before that."
-        ),
+        Locale::Zh => {
+            let at = at.map_or_else(String::new, |at| format!("`{at}` 上"));
+            format!(
+                "看门狗：议长 [{who}] 不在线，{at}有事项在等它。已派出的工作照常进行，新事项留在原处等它回来。在它回来之前不再提醒。"
+            )
+        }
+        Locale::En => {
+            let at = at.map_or_else(String::new, |at| format!(" on `{at}`"));
+            format!(
+                "Watchdog: the Speaker [{who}] is away, and something waits for it{at}. Work that was given goes on. What is new stays where it is until the Speaker is back. There is no other reminder before that."
+            )
+        }
     }
 }

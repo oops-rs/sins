@@ -156,8 +156,7 @@ pub(crate) fn sender(event: &NewEvent) -> Address {
 
 /// Who did not act, if `event` is the watchdog's report of that.
 fn stalled(event: &NewEvent) -> Option<Address> {
-    let report = event.meta.get(meta::WATCHDOG)?;
-    let report = task::WatchdogPayload::deserialize(report).ok()?;
+    let report = task::WatchdogPayload::of_new(event)?;
     report.recipient.parse().ok()
 }
 
@@ -408,7 +407,7 @@ impl<'a> Chain<'a> {
             // What the office only records there is said to nobody.
             present.office |= by.is_some_and(|by| self.is_speaker(by))
                 || event.from == Address::Speaker
-                    && TriagePayload::of(event).is_none()
+                    && !triage::is_triage(event)
                     && !event.meta.contains_key(meta::DESK_OUTCOME);
             // A person also takes part by a chat that the Speaker relays, by what
             // it sends from the desk and by the work it approves.

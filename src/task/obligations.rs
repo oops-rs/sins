@@ -127,10 +127,20 @@ pub struct WatchdogPayload {
 impl WatchdogPayload {
     /// The payload of a watchdog note: only the committee's own.
     pub fn of(event: &Event) -> Option<Self> {
-        if event.kind != Kind::Note || event.from != Address::Committee {
+        Self::in_note(&event.kind, &event.from, &event.meta)
+    }
+
+    /// The same of a note that is not stored yet.
+    #[cfg(feature = "memory")]
+    pub(crate) fn of_new(event: &crate::NewEvent) -> Option<Self> {
+        Self::in_note(&event.kind, &event.from, &event.meta)
+    }
+
+    fn in_note(kind: &Kind, from: &Address, meta: &Map<String, Value>) -> Option<Self> {
+        if *kind != Kind::Note || *from != Address::Committee {
             return None;
         }
-        serde_json::from_value(event.meta.get(WATCHDOG_META)?.clone()).ok()
+        Self::deserialize(meta.get(WATCHDOG_META)?).ok()
     }
 
     pub fn value(&self) -> Value {

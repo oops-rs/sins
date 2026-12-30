@@ -416,6 +416,36 @@ async fn what_waits_on_a_private_committee_is_told_to_nobody_else() {
     .await;
 }
 
+/// Everybody may read the note that the Speaker is away. It names no private
+/// committee, whoever may read that.
+#[tokio::test]
+async fn the_note_on_the_office_names_no_private_committee() {
+    on_both(async |log| {
+        let w = World::commanded(log.clone(), "claude", None).await?;
+        let hide = SetCommitteeVisibility {
+            private: true,
+            members: None,
+            id: EventId::new(),
+        };
+        w.call("alice", SetVisibility(at("vault"), hide)).await?;
+        w.join("vault", "worker").await?;
+        let ask = event("vault", Kind::Question, "worker", "A or B?").to(Address::Speaker);
+        w.send(ask).await?;
+        w.leaves("claude").await?;
+        let notes = w.watch(Duration::days(1)).await?;
+        assert_eq!(
+            (notes.len(), &notes[0].to[..]),
+            (1, &[senator("alice")][..])
+        );
+        let read = sins::engine::procedure::ReadEvents(at("office"), Default::default());
+        let seen = w.call("bob", read).await?.events;
+        let seen = seen.iter().find(|e| e.seq == notes[0].seq).expect("a note");
+        assert!(!serde_json::to_string(seen)?.contains("vault"), "{seen:?}");
+        Ok(())
+    })
+    .await;
+}
+
 /// It may never have been there, and it may have no person: the kernel tells only
 /// people that a Speaker is away, and only of an agent. Each new Speaker counts for
 /// itself.

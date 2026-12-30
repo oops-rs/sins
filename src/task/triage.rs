@@ -414,13 +414,18 @@ pub(crate) fn rule_on_root(
     (Some(verdict), missing)
 }
 
+/// Whether `event` is what the server wrote to triage its thread: the verdict, or
+/// the wait for an owner that follows it.
+#[cfg(feature = "memory")]
+pub(crate) fn is_triage(event: &Event) -> bool {
+    let is_park = |root| event.id == owner_park_id(&event.committee, root);
+    TriagePayload::of(event).is_some() || event.thread.is_some_and(is_park)
+}
+
 /// Whether the thread of `root` holds nothing but the root and its triage.
 #[cfg(feature = "memory")]
 pub(crate) fn is_untouched(root: &Event, thread: &[Event]) -> bool {
-    let park = owner_park_id(&root.committee, root.seq);
-    thread
-        .iter()
-        .all(|e| e.seq == root.seq || TriagePayload::of(e).is_some() || e.id == park)
+    (thread.iter()).all(|event| event.seq == root.seq || is_triage(event))
 }
 
 #[cfg(test)]
