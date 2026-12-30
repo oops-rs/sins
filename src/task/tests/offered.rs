@@ -111,6 +111,69 @@ fn until_a_chair_takes_it_on_it_is_for_whoever_is_appointed() {
     assert_eq!(owe(&log, root), chair_owes("lead", 6));
 }
 
+/// What the desk passes on from another committee waits for a person's
+/// authorization, unless a chair decides on it.
+#[test]
+fn what_a_chair_decides_on_waits_for_no_person() {
+    use ForwardedRequestState::{Authorized, AwaitingAuthorization, Completed};
+    let passed_on = |handed: bool| {
+        let mut log = Log(Vec::new());
+        let term = chaired_by(&mut log, "lead", true);
+        let origin = crate::Origin {
+            locator: "/senate::office::senator::worker".parse().unwrap(),
+            thread: Seq(228),
+        };
+        let mut on = NewEvent::new(c(), Kind::Request, Address::Speaker, "do it")
+            .to(addr("senator::lead"))
+            .with_meta(meta::ORIGIN, origin.value());
+        if handed {
+            let mark = crate::Handoff::new(HandoffBasis::Chain, term);
+            on = on.with_meta(meta::HANDOFF, mark.value());
+        }
+        let root = log.push(on);
+        (log, root)
+    };
+    let state = |log: &Log, root| {
+        let board = log.board();
+        let thread = board.get(root).expect("a task");
+        // The asker's task, in its own committee, says the same.
+        let linked = LinkedTaskSummary::from_thread(c(), thread).forwarded_request_state;
+        assert_eq!(linked, thread.forwarded_request_state());
+        linked
+    };
+    let authorized = |log: &Log, root: Seq| {
+        let target = &log.0[root.0 as usize - 1];
+        let auth = crate::ExecutionAuthPayload {
+            authorized_by: name("wendell"),
+            mode: crate::ExecutionAuthMode::Direct,
+            note: None,
+            target_event_id: Some(target.id.clone()),
+        };
+        NewEvent::new(c(), Kind::Note, Address::Speaker, "authorized")
+            .to(addr("senator::lead"))
+            .in_thread(root)
+            .with_id(crate::ExecutionAuthPayload::grant_id(target))
+            .with_meta(meta::EXECUTION_AUTH, auth.value())
+    };
+
+    let (log, root) = passed_on(false);
+    assert_eq!(state(&log, root), Some(AwaitingAuthorization));
+
+    let (mut log, root) = passed_on(true);
+    assert_eq!(state(&log, root), None);
+    let mut direct = Log(log.0.clone());
+    accepted_by(&mut log, root, "lead");
+    assert_eq!(state(&log, root), None);
+    let done = NewEvent::new(c(), Kind::Answer, addr("senator::lead"), "done");
+    log.push(done.in_thread(root));
+    assert_eq!(state(&log, root), Some(Completed));
+
+    // A person can authorize it all the same.
+    let grant = authorized(&direct, root);
+    direct.push(grant);
+    assert_eq!(state(&direct, root), Some(Authorized));
+}
+
 #[test]
 fn it_stays_with_the_chair_that_dealt_with_it() {
     let archive = |root| {

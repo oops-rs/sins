@@ -344,7 +344,8 @@ mod tests {
                     dirs.push(path);
                     continue;
                 }
-                let source = std::fs::read_to_string(&path).unwrap();
+                // Git may have checked it out with the line ends of Windows.
+                let source = std::fs::read_to_string(&path).unwrap().replace('\r', "");
                 let source = source.split("#[cfg(test)]\nmod tests {").next().unwrap();
                 let code = source.lines().map(str::trim);
                 let code: String = code.filter(|line| !line.starts_with("//")).collect();

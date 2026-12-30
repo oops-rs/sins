@@ -80,7 +80,8 @@ pub struct CommissionSignal {
 }
 
 /// Classify `event` in a thread rooted at `root` for `person`:
-/// - `StatusState::Suspended` (without takeover) -> `Blocked`
+/// - `StatusState::Suspended` -> `Blocked`, unless somebody took it over or it
+///   waits for a chair, the Speaker or an agent to decide
 /// - First non-provisional `Kind::Answer` -> `Completed`
 /// - Progress / `Processing` / unrelated threads -> `None`
 pub fn commission_signal(
@@ -104,7 +105,10 @@ pub fn commission_signal(
     match event.kind {
         Kind::Status => {
             let status = StatusPayload::of(event)?;
-            if status.state == StatusState::Suspended && status.takeover.is_none() {
+            if status.state == StatusState::Suspended
+                && status.takeover.is_none()
+                && status.waiting_on.is_none()
+            {
                 Some(CommissionSignal {
                     kind: CommissionSignalKind::Blocked,
                     origin_committee,
