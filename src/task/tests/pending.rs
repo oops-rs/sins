@@ -182,6 +182,8 @@ fn a_parked_thread_waits_for_the_one_it_is_done_for() {
     assert_eq!(listed(&log, None), [row("wendell", Decision, parked)]);
     assert_eq!(only.text.as_deref(), Some("no disk left"));
     assert_eq!((only.root, only.title.as_str()), (root, "do the thing"));
+    // Whoever parked it says so, and not whoever asked for the work.
+    assert_eq!(only.from, addr("senator::cursor"));
 }
 
 /// A person can have one thing to decide in a thread, and an office another.

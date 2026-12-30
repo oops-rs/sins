@@ -3,7 +3,8 @@
 use sins::{
     Awaiting, DocketPage, Pending,
     PendingReason::{self, Acceptance, Answer, Decision, Handoff, News},
-    api::{PendingQuery, SetAlias, SetCommitteeVisibility, StreamQuery},
+    Waiting,
+    api::{PendingQuery, SetAlias, SetCommitteeVisibility, StreamQuery, ThreadOperation},
     engine::{
         host::ops::secretary_work::work,
         procedure::{
@@ -563,6 +564,28 @@ async fn a_proposal_waits_for_one_level_after_the_other() {
     .await;
 }
 
+/// Whoever has a proposal to decide on can be asked something about it too.
+#[tokio::test]
+async fn a_question_about_a_proposal_waits_beside_it() {
+    on_both(async |log| {
+        let w = World::staffed(log, "claude").await?;
+        for (chain, on) in [(true, "chair"), (false, "senator::alice")] {
+            w.admin.set_command_chain(chain).await?;
+            let root = w.send(proposes("worker")).await?;
+            let ask = by("senator::worker", Kind::Question).in_thread(root.seq);
+            let ask = w.send(ask.to(address(on))).await?;
+            let list = w.pending("ios", PendingQuery::default()).await?;
+            let list = list.iter().filter(|p| p.root == root.seq);
+            let list: Vec<_> = list.map(|p| (p.seq, p.on.to_string(), p.reason)).collect();
+            let on = on.to_owned();
+            let expected = [(root.seq, on.clone(), Decision), (ask.seq, on, Answer)];
+            assert_eq!(list, expected, "{chain}");
+        }
+        Ok(())
+    })
+    .await;
+}
+
 /// The person who decides is the Speaker, or runs it. Is that nobody, it is the
 /// owner of the Senate.
 #[tokio::test]
@@ -786,6 +809,158 @@ async fn only_what_was_put_to_the_speaker_is_there_to_route() {
         let more = by(lead, Kind::Question).in_thread(own.seq);
         w.send(more.to(Address::Speaker)).await?;
         assert_eq!(to_route().await?, [Some(own.seq)]);
+        Ok(())
+    })
+    .await;
+}
+
+/// The Speaker answers for itself, and sees to the child Senate that is offline.
+#[tokio::test]
+async fn a_question_to_the_speaker_and_a_child_that_is_offline_is_two_things() {
+    on_both(async |log| {
+        let seen = chrono::Utc::now() - chrono::Duration::days(1);
+        let lab = json!({"name": "lab", "speaker": "bob", "last_seen": seen});
+        log.put_registry("child:lab", Some(lab)).await?;
+        let w = World::commanded(log, "claude", None).await?;
+        let lab = "lab::ios::speaker";
+        let ask = by("senator::alice", Kind::Question).to(Address::Speaker);
+        let ask = w.send(ask.to(address(lab))).await?;
+        for chain in [true, false] {
+            w.admin.set_command_chain(chain).await?;
+            let expected = [
+                row(&ask, lab, Answer),
+                row(&ask, "speaker", Answer),
+                stands_in(&ask, "speaker", Answer, &[lab]),
+            ];
+            assert_eq!(w.waiting(None).await?, expected, "{chain}");
+            let items = w.docket("ios", DocketRole::Speaker).await?;
+            let items: Vec<_> = items
+                .into_iter()
+                .map(|i| (i.event.seq, i.awaiting))
+                .collect();
+            let child = name("lab");
+            let expected = [Awaiting::Addressed, Awaiting::ChildOffline { child }];
+            assert_eq!(items, expected.map(|why| (ask.seq, why)), "{chain}");
+        }
+        Ok(())
+    })
+    .await;
+}
+
+/// A task can come to an office without anybody asking it: parked with no word of who
+/// decides, or passed on to it. While the chain is on its docket shows that too.
+#[tokio::test]
+async fn an_office_sees_what_came_to_it_unasked() {
+    on_both(async |log| {
+        let w = World::staffed(log, "claude").await?;
+        let parked = async || -> Result<(Event, Waiting)> {
+            let work = office("ios", Kind::Request, "ship it").to(senator("lead"));
+            let root = w.send(work).await?;
+            // A person takes part, so nobody is asked instead of the one it is for.
+            let word = by("senator::alice", Kind::Note).in_thread(root.seq);
+            w.send(word).await?;
+            let reason = Some("no disk left".to_owned());
+            let parks = says(StatusState::Suspended, |s| s.reason.clone_from(&reason));
+            let parks = w.send(report("senator::lead", root.seq, &parks)).await?;
+            let waits = Waiting {
+                on: Address::Speaker,
+                by: senator("lead"),
+                seq: parks.seq,
+                ts: parks.ts,
+                reason,
+            };
+            Ok((root, waits))
+        };
+        let shown = async || -> Reply<Vec<(Seq, Option<Waiting>)>> {
+            let items = w.docket("ios", DocketRole::Speaker).await?;
+            Ok((items.into_iter().map(|i| (i.event.seq, i.waiting))).collect())
+        };
+        let (root, waits) = parked().await?;
+        let list = w.pending("ios", PendingQuery::default()).await?;
+        assert_eq!(rows(&list), [row(&root, "speaker", Decision)]);
+        assert_eq!((&list[0].from, &list[0].text), (&waits.by, &waits.reason));
+        assert_eq!(shown().await?, [(root.seq, Some(waits))]);
+        // A docket without the chain is as it was, and what is older than the chain
+        // is not taken up.
+        w.admin.set_command_chain(false).await?;
+        assert_eq!(shown().await?, []);
+        w.admin.set_command_chain(true).await?;
+        assert_eq!(shown().await?, []);
+        assert_eq!(w.waiting(None).await?, [row(&root, "speaker", Decision)]);
+        let (other, waits) = parked().await?;
+        assert_eq!(shown().await?, [(other.seq, Some(waits))]);
+
+        let task = w
+            .put("senator::alice", Kind::Question, "senator::worker")
+            .await?;
+        let assign = ThreadOperation::Assign {
+            to: "senator::bob".parse()?,
+        };
+        let assign = assign.append_command(at("ios"), senator("alice"), task.seq, EventId::new());
+        w.send(assign).await?;
+        assert_eq!(
+            w.waiting_in(&task).await?,
+            [row(&task, "senator::bob", Answer)]
+        );
+        let gives = says(StatusState::Processing, |s| {
+            s.next_owner = Some(Address::Speaker);
+        });
+        w.send(report("senator::bob", task.seq, &gives)).await?;
+        assert_eq!(w.waiting_in(&task).await?, [row(&task, "speaker", Answer)]);
+        let shown: Vec<_> = shown().await?.into_iter().map(|(root, _)| root).collect();
+        assert_eq!(shown, [other.seq, task.seq]);
+        Ok(())
+    })
+    .await;
+}
+
+/// An agent that lost its seat decides nothing any more. The Speaker does.
+#[tokio::test]
+async fn what_an_agent_without_a_seat_was_to_decide_is_for_the_speaker() {
+    on_both(async |log| {
+        let w = World::staffed(log, "claude").await?;
+        let _worker = w.there("ios", "worker").await?;
+        let root = w
+            .put("senator::alice", Kind::Question, "senator::worker")
+            .await?;
+        let asks = says(StatusState::Suspended, |s| {
+            s.waiting_on = Some(senator("other"));
+            s.reason = Some("A or B?".into());
+        });
+        w.send(report("senator::worker", root.seq, &asks)).await?;
+        let other = "senator::other";
+        let expected = [row(&root, other, Decision)];
+        assert_eq!(w.waiting(None).await?, expected);
+        assert_eq!(w.docket("ios", DocketRole::Speaker).await?, []);
+
+        w.unseat("ios", "other").await?;
+        let expected = [stands_in(&root, "speaker", Decision, &[other])];
+        assert_eq!(w.waiting(None).await?, expected);
+        assert_eq!(w.waiting(Some("other")).await?, []);
+        let items = w.docket("ios", DocketRole::Speaker).await?;
+        let [item] = items.as_slice() else {
+            panic!("{items:?}");
+        };
+        let agents = vec![seat("other")];
+        assert_eq!(
+            (item.event.seq, &item.awaiting),
+            (root.seq, &Awaiting::Away { agents })
+        );
+        let asked = item.waiting.as_ref().expect("a question");
+        assert_eq!(
+            (&asked.on, &asked.by),
+            (&senator("other"), &senator("worker"))
+        );
+        w.admin.set_command_chain(false).await?;
+        let expected = [row(&root, other, Decision)];
+        assert_eq!(w.waiting(None).await?, expected);
+        w.admin.set_command_chain(true).await?;
+
+        let decides = office("ios", Kind::Answer, "A").in_thread(root.seq);
+        w.send(decides).await?;
+        let expected = [row(&root, "senator::worker", Answer)];
+        assert_eq!(w.waiting(None).await?, expected);
+        assert_eq!(w.docket("ios", DocketRole::Speaker).await?, []);
         Ok(())
     })
     .await;

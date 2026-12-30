@@ -133,9 +133,15 @@ fn awaiting(event: &Event, instead_of: &[Address]) -> Awaiting {
     }
 }
 
+/// The child Senate in whose place somebody is asked.
+fn child_of(p: &Pending) -> Option<&Name> {
+    let mut children = p.instead_of.iter().filter_map(Address::as_child);
+    children.next().map(|(child, _)| child)
+}
+
 /// What the task threads wait for. A request that was `handed` to the chair and
 /// that nobody took on waits for that office, not for the agent it names.
-fn task_rows(board: &TaskBoard, handed: &[(Seq, bool)], news: Option<Seq>) -> Vec<Row> {
+fn task_rows(board: &TaskBoard, handed: &[(Seq, bool)], wanted: Wanted<'_>) -> Vec<Row> {
     // Not while it waits for something else, nor once it was answered.
     let handed = handed.iter().filter_map(|(root, is_stuck)| {
         let thread = board.get(*root)?;
@@ -143,14 +149,17 @@ fn task_rows(board: &TaskBoard, handed: &[(Seq, bool)], news: Option<Seq>) -> Ve
     });
     let handed: Vec<_> = handed.collect();
     let mut rows = Vec::new();
-    for pending in board.pending(news) {
+    for pending in board.pending(wanted.news) {
         let is_handed = handed.iter().any(|(thread, _)| thread.root == pending.root);
         if is_handed && pending.reason.waits() {
             continue;
         }
         let asks = board.get(pending.root).is_some_and(|t| t.waiting.is_some());
+        // Also what came to an office without anybody asking it.
+        let came = wanted.inside.is_some_and(|from| pending.since >= from);
         let docket = match pending.reason {
-            PendingReason::Decision if asks => OnDocket::Inside,
+            PendingReason::Decision if asks || came => OnDocket::Inside,
+            PendingReason::Answer if came => OnDocket::Inside,
             _ => OnDocket::No,
         };
         rows.push(Row { pending, docket });
@@ -490,22 +499,36 @@ impl ServerHub {
                     (row, t.agents.clone())
                 });
                 let unanswered = unanswered.collect::<Vec<_>>();
-                (task_rows(board, &handed, wanted.news), unanswered)
+                (task_rows(board, &handed, wanted), unanswered)
             })
             .await?;
-        if passes && chain.is_some_and(|offices| !offices.chair) {
-            let pass = |row: Row| match row.pending.on {
-                Address::Chair => row.passed_to(Address::Speaker),
-                _ => row,
+        if let Some(offices) = chain.filter(|offices| offices.desk) {
+            // Nobody but the Speaker can decide it for whoever was to.
+            let is_gone = |p: &Pending| match &p.on {
+                Address::Chair => !offices.chair,
+                Address::Senator(agent) => {
+                    p.reason == PendingReason::Decision
+                        && self.presence.is_unseated(committee, agent)
+                }
+                _ => false,
+            };
+            let pass = |row: Row| match is_gone(&row.pending) {
+                true => row.passed_to(Address::Speaker),
+                false => row,
             };
             rows = rows.into_iter().map(pass).collect();
         }
         for row in self.asked(committee, wanted.inside, passes).await? {
             let p = &row.pending;
-            // Somebody decides on the proposal that it is.
-            let known = |q: &Row| (q.pending.root, &q.pending.on) == (p.root, &p.on);
-            // Two offices were asked, and one stands in for the other.
-            let is_same = |q: &Row| (q.pending.seq, &q.pending.on) == (p.seq, &p.on);
+            // Somebody decides on the proposal that it is. What is asked in its
+            // thread is another matter.
+            let known = |q: &Row| (q.pending.root, &q.pending.on) == (p.seq, &p.on);
+            // Two offices were asked, and one stands in for the other. What it does
+            // for a child Senate comes on top of what it was asked itself.
+            let is_same = |q: &Row| {
+                (q.pending.seq, &q.pending.on) == (p.seq, &p.on)
+                    && child_of(&q.pending) == child_of(p)
+            };
             if proposed.iter().any(known) {
                 continue;
             }

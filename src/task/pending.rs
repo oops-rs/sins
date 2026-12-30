@@ -114,6 +114,14 @@ impl ThreadSummary {
         self.waits_for(Address::Speaker, PendingReason::Decision)
     }
 
+    /// Which agent parked the thread, if one that has it did.
+    fn parked_by(&self, owed: Option<&ThreadObligations>) -> Option<Address> {
+        let said = owed?.recipients.iter();
+        let said = said.filter_map(|facts| Some((facts.progress?.0, &facts.recipient)));
+        let (_, by) = said.filter(|(seq, _)| *seq >= self.since).max()?;
+        Some(by.clone())
+    }
+
     fn pending(&self, owed: Option<&ThreadObligations>, news: Option<Seq>, out: &mut Vec<Pending>) {
         // A person and somebody else can have one thing to decide each.
         let escalation = self.escalation.as_ref().map(|e| {
@@ -137,15 +145,17 @@ impl ThreadSummary {
             Some(WaitsOn::Person) => {
                 // A person works on it now, or whoever parked it named nobody:
                 // then it is with the one it is done for.
-                let (on, reason) = match &self.takeover {
-                    Some(person) => (Address::senior(person), PendingReason::Answer),
-                    None => (self.acceptance_owner(), PendingReason::Decision),
+                let mut row = match &self.takeover {
+                    Some(person) => self.waits_for(Address::senior(person), PendingReason::Answer),
+                    None => {
+                        let owner = self.acceptance_owner();
+                        let mut row = self.waits_for(owner, PendingReason::Decision);
+                        row.from = self.parked_by(owed).unwrap_or(row.from);
+                        row
+                    }
                 };
-                let text = self.reason.clone();
-                out.push(Pending {
-                    text,
-                    ..self.waits_for(on, reason)
-                });
+                row.text.clone_from(&self.reason);
+                out.push(row);
             }
             Some(WaitsOn::Acceptance { owner }) => {
                 let mut row = self.waits_for(owner, PendingReason::Acceptance);
