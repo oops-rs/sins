@@ -3302,8 +3302,9 @@ impl AppendReceipt {
                 return Err(LogError::Invalid(crate::engine::auth::GRANT_LAPSED.into()));
             }
             let result = store.append_bound(event, &bindings).await?;
+            let result = result.ok_or_else(Self::conflict)?;
             self.stored.store(true, Ordering::Relaxed);
-            return result.ok_or_else(Self::conflict);
+            return Ok(result);
         }
         // Other derived deliveries are checked against their own stored
         // event, never bound as new inputs.

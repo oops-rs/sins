@@ -10,9 +10,9 @@ use std::{panic::AssertUnwindSafe, sync::Arc};
 use futures::FutureExt as _;
 use serde_json::{Value, json};
 use sins::{
-    Address, Admin, Administration, Awaiting, CommitteeId, Event, EventId, Kind, Locator, Name,
-    NewEvent, Origin, Principal, RosterConfig, SeatedAgent, SenatorName, Seq, StatusPayload,
-    StatusState,
+    Address, Admin, Administration, Awaiting, CommitteeId, Event, EventId, ExecutionAuthMode,
+    ExecutionAuthPayload, Kind, Locator, Name, NewEvent, Origin, Principal, RosterConfig,
+    SeatedAgent, SenatorName, Seq, StatusPayload, StatusState,
     api::{
         AppointChair, Heartbeat, SetAlias, SetCommitteeArchive, SetCommitteeVisibility,
         SetSecretaryScope, ThreadOperation,
@@ -997,6 +997,70 @@ async fn an_authorized_forward_does_not_call_the_secretary() {
         let own = w.send(forward("codex-local")?).await?;
         assert_eq!(own.to, [senator("codex-local")]);
         assert!(own.meta.contains_key(meta::EXECUTION_AUTH));
+        Ok(())
+    })
+    .await;
+}
+
+/// Nor when the office itself sends a request on, at once with the approval or
+/// approved later.
+#[tokio::test]
+async fn an_approval_by_the_office_is_for_whom_it_names() {
+    on_both(async |w: World| {
+        w.make_secretary("codex-local").await?;
+        let ask = NewEvent {
+            kind: Kind::Request,
+            ..say("ios", "worker", "@secretary, build it")
+        };
+        let ask = w.send(ask.to(Address::Speaker)).await?;
+        assert_eq!(ask.to, [Address::Speaker, senator("codex-local")]);
+        let path = w.admin.senate_path().expect("a running Senate");
+        let origin = Origin {
+            locator: Locator::at(path, at("ios"), ask.from.clone()),
+            thread: ask.seq,
+        };
+        let by_alice = |event: NewEvent| {
+            let event = event.with_meta(meta::ACTED_BY, "alice".into());
+            event.with_meta(meta::DESK_PERSON, "alice".into())
+        };
+        let sent_on = |to: &str| {
+            let copy = NewEvent::new(at("web"), Kind::Request, Address::Speaker, &ask.body);
+            by_alice(copy.to(senator(to))).with_meta(meta::ORIGIN, origin.value())
+        };
+        let approval = |of: Option<&Event>| ExecutionAuthPayload {
+            authorized_by: sins::Name::new("alice").unwrap(),
+            mode: ExecutionAuthMode::Direct,
+            note: None,
+            target_event_id: of.map(|request| request.id.clone()),
+        };
+        // The secretary may be the one it is for, by any name.
+        for (to, stored) in [
+            ("worker", "worker"),
+            ("codex-local", "codex-local"),
+            ("secretary", "codex-local"),
+        ] {
+            let copy = sent_on(to).with_meta(meta::EXECUTION_AUTH, approval(None).value());
+            let sent = w.send(copy.clone()).await?;
+            assert_eq!(sent.to, [senator(stored)], "{to}");
+            assert!(sent.meta.contains_key(meta::EXECUTION_AUTH), "{to}");
+            assert_eq!(w.send_as("alice", copy).await?, (sent, true), "{to}");
+        }
+
+        let approves = |request: &Event| {
+            let grant = NewEvent::new(at("web"), Kind::Note, Address::Speaker, "go ahead");
+            by_alice(grant.with_to(request.to.clone()))
+                .in_thread(request.seq)
+                .with_meta(meta::EXECUTION_AUTH, approval(Some(request)).value())
+        };
+        // Without the approval it calls the secretary there too.
+        let called = w.send(sent_on("worker")).await?;
+        assert_eq!(called.to, [senator("worker"), senator("codex-local")]);
+        let (status, why) = w.refused(approves(&called)).await;
+        assert_eq!(status, 400, "{why}");
+        let mut plain = sent_on("worker");
+        plain.body = "build it".into();
+        let plain = w.send(plain).await?;
+        w.send(approves(&plain)).await?;
         Ok(())
     })
     .await;

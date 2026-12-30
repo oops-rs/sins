@@ -15,6 +15,9 @@ See the [standalone service](../verification/standalone/src/main.rs) for a bound
 ## Budget boundaries
 
 A person's approval covers one request and carries no budget for others.
+It is for one seat. A text that calls `@secretary` calls it where it was
+written, and the approved copy on another committee goes only to the seat it
+names. A forward with an approval is refused if its text calls the secretary.
 An explicit service run ceiling applies independently to each execution
 policy or scheduled window at startup. It is 8 unless `service_run_limit` is
 set. A former `[delegation]` section with a lower `max_children` still lowers
@@ -113,10 +116,10 @@ taken is a conflict.
 
 These depend on more than the record:
 
-- A message to another committee is not repeated once one of the two committees is
-  private. What is left of one under a standing mandate is delivered only while
-  that mandate allows it and its recipient has a seat there. Otherwise the repeat
-  answers 409.
+- What the server delivers to another committee is not repeated once one of the two
+  committees is private. What is left of a message under a standing mandate is
+  delivered only while that mandate allows it and its recipient has a seat there.
+  Otherwise the repeat answers 409.
 - A request has one decision. Whoever repeats an approval after somebody else has
   decided gets 409, not the receipt of the other.
 - What is written as the Speaker's office should name who acts, in
@@ -726,6 +729,9 @@ end, also not a message that was waiting for that writer. A dissolution waits
 for the messages that are being stored, and its time is later than theirs. A
 sender whose message was not delivered has its own copy in its committee and
 gets an error.
+
+What is delivered goes only to the seat that the sender named. A text that calls
+`@secretary` calls it on the sender's committee, not on the other one.
 
 ## Tasks a secretary may do
 

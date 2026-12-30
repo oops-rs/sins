@@ -34,8 +34,8 @@ fn conflict(hub: &ServerHub) -> ApiFailure {
 fn delivers(copy: &Event, root: &Event) -> bool {
     copy.from == Address::Speaker
         && copy.meta.get(meta::JOINT) == root.meta.get(meta::JOINT)
-        && copy.to.len() == 1
-        && Some(&json!(copy.to[0])) == root.meta.get(meta::JOINT_RECIPIENT)
+        // Up to 0.9.1 the copy called the secretary too.
+        && pinned(root).is_some_and(|to| copy.to.first() == Some(&to))
         && Origin::of(copy).is_some_and(|origin| {
             origin.thread == root.seq
                 && origin.locator.committee() == Some(&root.committee)

@@ -5,6 +5,7 @@ use crate::mention::Mention;
 use serde::{Deserialize, Serialize};
 
 use super::*;
+use crate::engine::actors::committee::delivered_under;
 
 const SUMMON: &str = meta::SECRETARY_SUMMON;
 const DELIVERY: &str = meta::SECRETARY_DELIVERY;
@@ -36,6 +37,17 @@ fn message(kind: &Kind) -> bool {
 fn at_mention(body: &str, name: &str) -> bool {
     body.split(|c: char| !c.is_alphanumeric() && !"@:_-./".contains(c))
         .any(|word| word.trim_end_matches(['.', ':']) == name)
+}
+
+/// Whether `event` is a copy that a mandate delivers or that carries an approval.
+/// That is for the seat it names. Its text called the secretary where it was
+/// written. A forward can have a note of its own: [`ServerHub::append`] refuses one
+/// with an approval that calls the secretary.
+fn is_for_one(event: &NewEvent) -> bool {
+    let is_approved = event.thread.is_none()
+        && event.meta.contains_key(meta::EXECUTION_AUTH)
+        && !event.meta.contains_key(meta::THREAD_FORWARD);
+    is_approved || delivered_under(event).is_some()
 }
 
 fn human_origin(roster: &Roster, event: &NewEvent) -> bool {
@@ -126,9 +138,10 @@ impl ServerHub {
             .is_some_and(|worker| event.to.contains(&Address::senator(&worker)));
         drop(aliases);
         let address = Address::senator(&alias);
-        let mut bare = event.to.contains(&address) || at_mention(&event.body, "@secretary");
-        let mut qualified = at_mention(&event.body, "@office::secretary");
-        for found in Mention::scan(&event.body) {
+        let text = if is_for_one(event) { "" } else { &event.body };
+        let mut bare = event.to.contains(&address) || at_mention(text, "@secretary");
+        let mut qualified = at_mention(text, "@office::secretary");
+        for found in Mention::scan(text) {
             let loc = found.mention.locator();
             if loc.senate().is_none() && loc.address() == &address {
                 bare |= loc.committee().is_none();

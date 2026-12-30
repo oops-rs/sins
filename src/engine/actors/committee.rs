@@ -417,7 +417,7 @@ fn is_outside_chain(event: &NewEvent, receipt: Option<&AppendReceipt>) -> bool {
 
 /// The mandate under which the server delivers `event` from another
 /// committee. The sender's own copy names it too, and authorizes nothing.
-fn delivered_under(event: &NewEvent) -> Option<&serde_json::Value> {
+pub(in crate::engine) fn delivered_under(event: &NewEvent) -> Option<&serde_json::Value> {
     (event.meta.get(crate::meta::JOINT)).filter(|_| event.from == Address::Speaker)
 }
 

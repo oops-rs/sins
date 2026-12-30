@@ -585,6 +585,12 @@ async fn check_execution_auth_grant(state: &Context, event: &NewEvent) -> Result
     if &root.id != target {
         return refused("target_event_id does not name the thread's root");
     }
+    // Its text can have called the secretary.
+    if root.to.len() != 1 {
+        return refused(
+            "the forwarded request went to several, and an approval is for one: forward it again with the approval",
+        );
+    }
     if crate::access::authority::authorizes(&root) {
         return refused("the forwarded request already carries an execution authorization");
     }

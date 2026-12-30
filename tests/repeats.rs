@@ -318,6 +318,25 @@ impl World {
         })
     }
 
+    /// What the mandate delivers of `root`, for `to`. No call stores it like that.
+    fn copy_of(&self, root: &Event, to: &[&str]) -> NewEvent {
+        let at_ms = root.ts.timestamp_millis().cast_unsigned();
+        let id = EventId::derived(at_ms, &format!("joint:ios:{}", root.id));
+        let origin = Origin {
+            locator: Locator::at(
+                self.admin.senate_path().unwrap(),
+                at("ios"),
+                root.from.clone(),
+            ),
+            thread: root.seq,
+        };
+        NewEvent::new(at("web"), root.kind.clone(), Address::Speaker, &root.body)
+            .with_id(id)
+            .with_to(to.iter().map(|to| senator(to)).collect())
+            .with_meta(meta::JOINT, root.meta[meta::JOINT].clone())
+            .with_meta(meta::ORIGIN, origin.value())
+    }
+
     /// What is wrong when every command is sent again.
     async fn wrong(&self, sent: &[Sent], after: &str) -> Vec<String> {
         let before = self.all().await;
@@ -432,11 +451,26 @@ async fn commands(w: &World) -> Result<Vec<Sent>> {
     let hand = meant_for(event("ios", Kind::Request, "lead", "take it"), "web::chair");
     let hand = send!("a request to another chair", hand);
     assert!(hand.meta.contains_key(meta::HANDOFF), "{hand:?}");
+    // The text of these calls somebody else as well.
+    let call = |kind: Kind, from: &str, to: &str| {
+        let call = event("ios", kind.clone(), from, &format!("@secretary, a {kind}"));
+        meant_for(call, to)
+    };
+    let ask = call(Kind::Question, "lead", "web::chair");
+    let ask = send!("a question to another chair that calls the secretary", ask);
+    assert!(ask.meta.contains_key(meta::CHAIR_DISCUSSION), "{ask:?}");
     w.mandate().await?;
     let across = event("ios", Kind::Question, "codex-worker", "how?");
     let across = meant_for(across, "web::senator::codex-web");
     let across = send!("a question under a mandate", across);
     assert!(across.meta.contains_key(meta::JOINT), "{across:?}");
+    let across = call(Kind::Note, "codex-worker", "web::senator::codex-web");
+    let across = send!("a note under a mandate that calls the secretary", across);
+    assert!(across.meta.contains_key(meta::JOINT), "{across:?}");
+    assert_eq!(across.to, [senator("codex-desk")]);
+    // The secretary is called where it was written.
+    let copy = w.copy(&across).await.expect("delivered");
+    assert_eq!(copy.to, [senator("codex-web")]);
     let desk = event("ios", Kind::Question, "aide", "who knows?");
     let desk = send!("a question to the desk", desk.to(Address::Speaker));
     let path = w.admin.senate_path().unwrap();
@@ -769,7 +803,10 @@ async fn a_mandate_delivers_the_rest_to_whom_it_was_meant_for() {
         ("the alias was removed", Some("codex-web")),
         // Older versions kept no receipt.
         ("the chair changed in an older log", Some("web-lead")),
+        // It has arrived.
+        ("an older copy called the secretary too", Some("codex-web")),
         ("another message has the ID", None),
+        ("somebody else has the copy", None),
         ("it lost its seat", None),
         ("the mandate ended", None),
         ("another mandate took its place", None),
@@ -803,10 +840,16 @@ async fn a_mandate_delivers_the_rest_to_whom_it_was_meant_for() {
                     w.appoint("web", "codex-pal").await?;
                 }
                 "another message has the ID" => {
-                    let at_ms = stored.ts.timestamp_millis().cast_unsigned();
-                    let id = EventId::derived(at_ms, &format!("joint:ios:{}", stored.id));
+                    let id = w.copy_of(&stored, &[]).id;
                     w.first(event("web", Kind::Note, "codex-web", "mine").with_id(id))
                         .await?;
+                }
+                "somebody else has the copy" => {
+                    w.log.append(w.copy_of(&stored, &["codex-pal"])).await?;
+                }
+                "an older copy called the secretary too" => {
+                    let copy = w.copy_of(&stored, &["codex-web", "codex-desk"]);
+                    w.log.append(copy).await?;
                 }
                 "it lost its seat" => w.unseat("web", "codex-web").await?,
                 "the mandate ended" | "another mandate took its place" => {
@@ -839,8 +882,11 @@ async fn a_mandate_delivers_the_rest_to_whom_it_was_meant_for() {
                     "{change}"
                 );
                 let copy = w.copy(&stored).await.expect("delivered");
-                assert_eq!((copy.from, copy.to), (Address::Speaker, vec![senator(to)]));
-                assert_eq!(w.all().await.concat().len(), before + 1, "{change}");
+                assert_eq!((&copy.from, &copy.to[0]), (&Address::Speaker, &senator(to)));
+                let was_there = change == "an older copy called the secretary too";
+                assert_eq!(copy.to.len(), if was_there { 2 } else { 1 }, "{change}");
+                let after = w.all().await.concat().len();
+                assert_eq!(after, before + usize::from(!was_there), "{change}");
             }
             Ok(())
         })
@@ -856,7 +902,7 @@ async fn a_mandate_authorizes_no_rest_of_a_request_that_a_chair_decides_on() {
         w.admin.set_appointed_authority(false).await?;
         w.mandate().await?;
         let cut_off = async |body: &str| -> Result<(NewEvent, Event)> {
-            let ask = event("ios", Kind::Request, "aide", body);
+            let ask = event("ios", Kind::Request, "aide", &format!("@secretary, {body}"));
             let ask = meant_for(ask, "web::senator::codex-web");
             *w.log.fail.lock().unwrap() = Some(at("web"));
             assert!(w.send(ask.clone()).await.is_err());
@@ -868,6 +914,10 @@ async fn a_mandate_authorizes_no_rest_of_a_request_that_a_chair_decides_on() {
         assert_eq!(w.send(ask).await?, (stored.clone(), true));
         let copy = w.copy(&stored).await.expect("delivered");
         assert!(copy.meta.contains_key(meta::EXECUTION_AUTH), "{copy:?}");
+        // The mandate does not cover the seat of the secretary.
+        assert_eq!(copy.to, [senator("codex-web")]);
+        assert_eq!(stored.to, [senator("codex-desk")]);
+        assert!(!stored.meta.contains_key(meta::EXECUTION_AUTH));
         let (ask, stored) = cut_off("two").await?;
         w.admin.set_appointed_authority(true).await?;
         assert_eq!(w.send(ask).await.unwrap_err().status(), 409);
