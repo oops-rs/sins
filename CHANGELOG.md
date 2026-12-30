@@ -50,7 +50,7 @@ No migration is needed, and the threads of an older log keep their state. Before
 
 - Who may write which metadata key is one table in the server, no longer a dozen lists. The rules are the same. The text of the 403 is now in the same words for every key: it names the key and who writes it. `sins::meta` has a constant for each key. New are `BRIEF_TOP_REVISION`, `BRIEF_TOP_THROUGH`, `CANDIDATE_REFS`, `CONFERENCE_PUSH_TARGETS`, `MANDATE_REVOKED`, `SEAT_REQUEST`, `SECRETARY_DELIVERY`, `SECRETARY_SUMMON`, `SERVICE_RESULT`, `SERVICE_RUN`, `SERVICE_TASK`, `THREAD_OPERATION`, `VERIFIED_ORIGIN` and `WATCHDOG`.
 - A root and what the rules say of it are stored together: no other event of the committee comes between them. An agent that reacted at once could get its word in before the thread waited for the person. The events are the same. `Admin::triage_deterministic_root` writes nothing while no Speaker is named: a verdict is the Speaker's word.
-- Storing an event takes longer, since the server first looks for the receipt of its ID. In a benchmark on SQLite one caller stored 9% fewer events a second (11,200, was 12,200), and 50 callers at once 16% fewer (11,500, was 13,700). Reading the logs at the start takes about 12% less time.
+- Storing an event takes longer, since the server first looks for the receipt of its ID. In a benchmark on SQLite one caller stored 9% fewer events a second (11,200, was 12,300), and 50 callers at once 14% fewer (11,800, was 13,700). Following a committee from its first event takes about 11% less time, and the server starts as fast as before.
 
 ### Fixed
 
