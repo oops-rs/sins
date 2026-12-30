@@ -500,6 +500,57 @@ async fn an_expired_policy_refused_without_a_store_is_not_called_new() -> Out {
     Ok(())
 }
 
+/// So an earlier window stays closed if the clock is set back.
+#[cfg(feature = "embedded")]
+#[tokio::test]
+async fn a_window_is_marked_as_used_with_its_first_task() -> Out {
+    let (dir, ci, policy) = (tempfile::tempdir()?, Credentials::generate()?, live());
+    let schedule = BudgetSchedule {
+        starts_at: policy.expires_at - chrono::Duration::hours(2),
+        periods: 3,
+    };
+    let windows = schedule.windows(&policy)?;
+    let file = dir.path().join("senate.db");
+    let senate = Senate::charter("demo")
+        .sqlite(&file)
+        .service("ci", &ci)
+        .appoint_speaker("ci")
+        .agent("lead", "ci")
+        .agent("dev", "ci")
+        .authorize_dispatch("ios", "lead")
+        .scheduled_mandate(policy.clone(), schedule, ["dev".parse()?], |_| async {
+            Ok(String::new())
+        })
+        .convene()
+        .await?;
+    let client = senate.client();
+    for agent in ["lead", "dev"] {
+        let beat = serde_json::json!({"agent": agent, "sessions": 1, "cursor": 0});
+        let beat = SendHeartbeat("ios".parse()?, serde_json::from_value(beat)?);
+        client.invoke(&ci, beat).await?;
+    }
+    let put = PutChair {
+        committee: "ios".parse()?,
+        senator: "lead".parse()?,
+        acted_by: None,
+    };
+    client.invoke(&ci, put).await?;
+    let submit = SubmitBoundTask {
+        id: EventId::new(),
+        mandate: Mandate {
+            policy_id: windows[1].policy_id.clone(),
+            slot: 0,
+        },
+    };
+    client.invoke(&ci, submit).await?;
+    senate.adjourn().await?;
+    let store = sins::storage::connect(&format!("sqlite:{}", file.display())).await?;
+    let used = store.registry("service-window:").await?;
+    let mark = format!("service-window:v1:{}:1", policy.id);
+    assert_eq!(used, [(mark, true.into())]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_window_that_is_not_open_yet_is_not_called_expired() -> Out {
     let ci = Credentials::generate()?;

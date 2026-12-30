@@ -1059,8 +1059,21 @@ async fn an_approval_by_the_office_is_for_whom_it_names() {
         assert_eq!(status, 400, "{why}");
         let mut plain = sent_on("worker");
         plain.body = "build it".into();
+        let old = w
+            .send(NewEvent {
+                id: EventId::new(),
+                ..plain.clone()
+            })
+            .await?;
         let plain = w.send(plain).await?;
         w.send(approves(&plain)).await?;
+        // A request has one decision.
+        let (status, why) = w.refused(approves(&plain)).await;
+        assert_eq!(status, 400, "{why}");
+        // A version without receipts has only the approval itself.
+        let approved = approves(&old);
+        let stored = w.log.append(approved.clone()).await?.event;
+        assert_eq!(w.send_as("alice", approved).await?, (stored, true));
         Ok(())
     })
     .await;

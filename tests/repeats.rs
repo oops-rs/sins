@@ -5,7 +5,10 @@
 //! and anything else under the ID is refused.
 //!
 //! Every case runs on an in-memory store and on a SQLite one.
-use std::{panic::AssertUnwindSafe, sync::Arc};
+use std::{
+    panic::AssertUnwindSafe,
+    sync::{Arc, atomic::Ordering::SeqCst},
+};
 
 use futures::FutureExt as _;
 use serde_json::json;
@@ -29,7 +32,7 @@ use sins::{
         },
         procedure::{
             AppendEvent, AssignAlias, DeleteAlias, Procedure, ReplaceSecretaries, ResolveProposal,
-            SendHeartbeat, SetArchive, SetSeat, SetVisibility,
+            SendHeartbeat, SetArchive, SetBotSeat, SetSeat, SetSeatPolicy, SetVisibility,
         },
     },
     meta,
@@ -787,15 +790,100 @@ async fn a_command_that_was_not_stored_takes_no_id() {
         }
 
         // Changes of the committee itself.
-        let hide = json!({"private": true, "id": EventId::new()});
-        let hide = SetVisibility(at("one"), serde_json::from_value(hide)?);
-        let before = taken().await;
-        fail("one");
-        let answer = Box::pin(invoke(&w.host.requests, &w.local(), None, hide)).await;
-        assert!(answer.is_err() && has_failed());
-        fail("one");
-        assert!(w.unseat("one", "solo").await.is_err() && has_failed());
-        assert_eq!(taken().await, before);
+        let change = async |what: &str, id: &EventId| -> Reply<()> {
+            let (ctx, local) = (&w.host.requests, w.local());
+            let of = |change: serde_json::Value| {
+                let mut change = change;
+                change["id"] = json!(id);
+                change
+            };
+            macro_rules! set {
+                ($call:ident, $change:tt) => {{
+                    let change = serde_json::from_value(of(json!($change))).unwrap();
+                    let change = invoke(ctx, &local, None, $call(at("one"), change));
+                    Box::pin(change).await.map(drop)
+                }};
+            }
+            match what {
+                "a bot" => set!(SetBotSeat, {"change": {"action": "register",
+                    "platform": "feishu", "bot_id": "b1", "alias": "bot",
+                    "duty": "answers questions", "registered_by": "alice"}}),
+                "a policy" => set!(SetSeatPolicy, {"policy": {"owners": ["alice"]}}),
+                "a seat" => set!(SetSeat, {"senator": "solo", "action": "unseat"}),
+                "the visibility" => set!(SetVisibility, {"private": true}),
+                _ => set!(SetArchive, {"archived": true}),
+            }
+        };
+        for what in [
+            "a bot",
+            "a policy",
+            "a seat",
+            "the visibility",
+            "the archive",
+        ] {
+            let (id, before) = (EventId::new(), taken().await);
+            fail("one");
+            assert!(change(what, &id).await.is_err() && has_failed(), "{what}");
+            assert_eq!(taken().await, before, "{what}");
+            change(what, &id)
+                .await
+                .map_err(|e| format!("{what}: {e}"))?;
+            let key = format!("append-receipt:one:{id}");
+            assert!(taken().await.iter().any(|(k, _)| *k == key), "{what}");
+        }
+        Ok(())
+    })
+    .await;
+}
+
+/// An ID stands for one command, whatever that one stored and wherever.
+#[tokio::test]
+async fn no_other_command_gets_an_id_that_is_taken() {
+    on_both(async |w: World| {
+        let refused = async |other: NewEvent, what: &str| -> Result {
+            let before = w.all().await;
+            let answer = w.send(other).await;
+            assert_eq!(answer.unwrap_err().status(), 409, "{what}");
+            assert_eq!(w.all().await, before, "{what}");
+            Ok(())
+        };
+        let next = |id: &EventId| note("ios", "aide", "next").with_id(id.clone());
+
+        // What the host wrote has no receipt.
+        let own = w.admin.append(note("ios", "aide", "by the host")).await?;
+        let there = meant_for(note("ios", "alice", "hi"), "web::senator::codex-web");
+        let there = there.with_id(own.event.id.clone());
+        refused(there, "a message to another committee").await?;
+
+        // A close that got as far as its decision.
+        let ask = event("ios", Kind::Request, "aide", "do it").to(senator("codex-worker"));
+        let root = w.first(ask).await?;
+        let close = ThreadOperation::Close {
+            hold: false,
+            decision: Some("no".into()),
+            reason: None,
+        };
+        let close = on_thread(close, "alice", &root);
+        w.log.hold_stored.store(true, SeqCst);
+        let cut_off = async {
+            w.log.held.notified().await;
+            *w.log.fail.lock().unwrap() = Some(at("ios"));
+            w.log.go_on.notify_one();
+        };
+        let (answer, ()) = tokio::join!(w.send(close.clone()), cut_off);
+        assert!(answer.is_err() && w.log.fail.lock().unwrap().is_none());
+        refused(next(&close.id), "half a close").await?;
+        let (closed, _) = w.send(close).await?;
+        assert_eq!(closed.kind, Kind::Status);
+
+        // An approval that was made before by another call of hers.
+        let ask = event("ios", Kind::Request, "aide", "and this").to(senator("codex-worker"));
+        let root = w.first(ask).await?;
+        let approve = || on_thread(ThreadOperation::Authorize { refuse: false }, "alice", &root);
+        let (first, again) = (approve(), approve());
+        let made = w.first(first).await?;
+        assert_eq!(w.send(again.clone()).await?, (made, true));
+        refused(next(&again.id), "a second approval").await?;
         Ok(())
     })
     .await;
