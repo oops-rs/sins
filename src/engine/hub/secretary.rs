@@ -374,10 +374,11 @@ pub(super) fn keep_signature(event: &mut NewEvent, stored: &Event) {
     event.keep(stored, &[meta::ACTED_BY]);
 }
 
-/// A repeat goes to whom the first write went to, and calls the secretary it
-/// called. Only for a command known to be the same one.
+/// A repeat names whom the first write named, and calls the secretary it called.
+/// Only for a command known to be the same one.
 pub(super) fn keep_recipients(event: &mut NewEvent, stored: &Event) {
-    event.to.clone_from(&stored.to);
+    let named = crate::Redirected::of(stored).map(|was| was.to);
+    event.to = named.unwrap_or_else(|| stored.to.clone());
     // The server writes the seat a name stands for into `intended`.
     event.keep(stored, &[SUMMON, DELIVERY, meta::INTENDED]);
 }

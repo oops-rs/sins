@@ -3149,6 +3149,20 @@ impl AppendReceipt {
         }
         // Only the server writes it, by who was the Speaker then.
         expected.keep(stored, &[meta::FOR_OFFICE]);
+        // So it does when it puts an event to others than its sender named.
+        let named = crate::Redirected::named_by(&expected);
+        if let Some(was) = crate::Redirected::of(stored).filter(|was| *was == named) {
+            let status = crate::StatusPayload::of(stored);
+            crate::Redirected::named(&stored.to, status.as_ref()).put_in(&mut expected);
+            expected
+                .meta
+                .insert(crate::Redirected::META_KEY.into(), was.value());
+            // The desk is told whom it was meant for.
+            if let Some(meant) = stored.meta.get(meta::INTENDED) {
+                let named = expected.meta.entry(meta::INTENDED);
+                named.or_insert_with(|| meant.clone());
+            }
+        }
         expected.into_event(stored.seq, stored.ts) == *stored
     }
 
@@ -3172,19 +3186,6 @@ impl AppendReceipt {
                 .insert(meta::EXECUTION_AUTH.into(), stamp.value());
         }
         event.meta.remove(meta::REDIRECTED);
-        let named = crate::Redirected::named_by(&event);
-        if let Some(was) = crate::Redirected::of(stored).filter(|was| *was == named) {
-            let status = crate::StatusPayload::of(stored);
-            crate::Redirected::named(&stored.to, status.as_ref()).put_in(&mut event);
-            event
-                .meta
-                .insert(crate::Redirected::META_KEY.into(), was.value());
-            // The desk is told whom it was meant for.
-            if let Some(meant) = stored.meta.get(meta::INTENDED) {
-                let named = event.meta.entry(meta::INTENDED);
-                named.or_insert_with(|| meant.clone());
-            }
-        }
         Self::matches(event, stored)
     }
 

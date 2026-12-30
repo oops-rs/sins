@@ -538,8 +538,9 @@ pub enum InPerson {
 }
 
 /// `meta["redirected"]` on an event that the command chain put to somebody else
-/// than its sender named: what the sender wrote. Whoever is named only here was
-/// not told. With nothing in it the sender named nobody.
+/// than its sender named, or that also goes to whoever asked what it answers: what
+/// the sender wrote. Whoever is named only here was not told. With nothing in it the
+/// sender named nobody.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Redirected {

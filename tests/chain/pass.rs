@@ -1,6 +1,13 @@
 //! Who ends what a thread waits for, and who passes it on.
 
-use sins::{api::PendingQuery, engine::procedure::ReadPending};
+use sins::{
+    Redirected,
+    api::{PendingQuery, RegisterChild, SetCommitteeVisibility, ThreadOperation},
+    engine::{
+        host::ops::roles::put_child,
+        procedure::{ReadPending, SetVisibility},
+    },
+};
 
 use super::*;
 
@@ -18,11 +25,32 @@ fn names(who: &str) -> StatusPayload {
     status
 }
 
+fn operates(who: &str, operation: &ThreadOperation) -> NewEvent {
+    let event = event("ios", Kind::Status, who, "");
+    event.with_meta(ThreadOperation::META_KEY, json!(operation))
+}
+
 fn decision(owner: Address) -> Option<WaitsOn> {
     Some(WaitsOn::Decision { owner })
 }
 
 impl World {
+    /// The chair gives the worker something to do, and the worker asks it back. The
+    /// question went on to each of `went_to`.
+    async fn asked_up_to(&self, went_to: &[&str]) -> Reply<Event> {
+        let root = gives(self, "lead", "worker").await?;
+        let asks = status("ios", "worker", root.seq, &waits_for("chair"));
+        self.send(asks).await?;
+        for to in went_to {
+            let (from, asks) = match *to {
+                "speaker" => ("lead", waits_for("speaker")),
+                to => ("claude", names(to)),
+            };
+            self.send(status("ios", from, root.seq, &asks)).await?;
+        }
+        Ok(root)
+    }
+
     /// Whether the list has the thread at `root` for `on`.
     async fn lists(&self, root: &Event, on: &Address) -> Reply<bool> {
         let list = ReadPending(root.committee.clone(), PendingQuery::default());
@@ -71,7 +99,9 @@ async fn a_question_goes_up_in_the_thread_of_whoever_gave_the_work() {
 
             let said = event("ios", Kind::Answer, "alice", "B").in_thread(root.seq);
             w.send(said.to(senator("worker"))).await?;
-            assert_eq!(w.waits(&root).await?, None);
+            let task = w.task(&root).await?;
+            assert_eq!(task.waits(), Some(WaitsOn::Agents));
+            assert!(!task.answered, "it answers the question, not the task");
         }
 
         let root = gives(&w, "claude", "lead").await?;
@@ -215,7 +245,14 @@ async fn whoever_passed_a_question_on_takes_it_back() {
         let closed = w.send(status("ios", "claude", root.seq, &closed)).await;
         assert_eq!(closed.unwrap_err().status(), 403);
         assert_eq!(w.waits(&root).await?, Some(WaitsOn::Person));
+        // The worker still needs an answer.
         withdraws("claude").await?;
+        assert_eq!(w.task(&root).await?.escalation, None);
+        assert_eq!(w.waits(&root).await?, decision(Address::Speaker));
+        assert!(w.lists(&root, &Address::Speaker).await?);
+        w.send(status("ios", "claude", root.seq, &names("alice")))
+            .await?;
+        withdraws("worker").await?;
         let task = w.task(&root).await?;
         assert_eq!(
             (task.waits(), task.escalation),
@@ -278,6 +315,246 @@ async fn the_speaker_answers_for_its_office_under_its_own_name() {
             log.put_registry(&key, None).await?;
             assert_eq!(w.send(said).await?, stored);
             assert_eq!(w.task(&root).await?, task);
+        }
+        Ok(())
+    })
+    .await;
+}
+
+/// What ends a question goes to whoever asked it, whomever else its author names.
+#[tokio::test]
+async fn whoever_asked_hears_the_answer() {
+    on_both(async |log| {
+        let mut w = World::commanded(log.clone(), "claude", Some("lead")).await?;
+        let by_office = || office("ios", Kind::Note, "B");
+        let by = |who: &str, kind: Kind| event("ios", kind, who, "B");
+        let goes_on = StatusPayload::new(StatusState::Processing);
+        let goes_on = || status("ios", "alice", Seq::ZERO, &goes_on);
+        for chain in [true, false] {
+            w.admin.set_command_chain(chain).await?;
+            // Up to whom the worker's question went, who says what to whom, and who
+            // else is told.
+            let alice = ["speaker", "alice"];
+            let up = |to: &[&'static str]| to.to_vec();
+            for (went_to, said, told) in [
+                (up(&[]), by("lead", Kind::Answer), vec!["worker"]),
+                (
+                    up(&[]),
+                    by("lead", Kind::Note).to(senator("other")),
+                    vec!["worker"],
+                ),
+                (up(&[]), by("lead", Kind::Question), vec!["worker"]),
+                (
+                    up(&[]),
+                    by("lead", Kind::Note).to(senator("worker")),
+                    vec![],
+                ),
+                (up(&[]), by("other", Kind::Answer), vec![]),
+                // It puts somebody else to work, and the question still waits.
+                (
+                    up(&[]),
+                    by("lead", Kind::Request).to(senator("other")),
+                    vec![],
+                ),
+                (
+                    up(&[]),
+                    by("lead", Kind::Request).to(senator("worker")),
+                    vec![],
+                ),
+                (
+                    up(&["speaker"]),
+                    by("claude", Kind::Answer).to(senator("lead")),
+                    vec!["worker"],
+                ),
+                (
+                    up(&["speaker"]),
+                    by("alice", Kind::Answer).to(senator("lead")),
+                    vec!["worker"],
+                ),
+                (up(&["speaker"]), by_office(), vec!["worker"]),
+                (up(&["speaker"]), by("lead", Kind::Note), vec![]),
+                (
+                    up(&alice),
+                    by("alice", Kind::Answer).to(senator("lead")),
+                    vec!["worker", "claude"],
+                ),
+                (
+                    up(&alice),
+                    by("alice", Kind::Decision),
+                    vec!["worker", "claude"],
+                ),
+                (up(&alice), goes_on(), vec!["worker", "claude"]),
+                (
+                    up(&alice),
+                    by("alice", Kind::Request).to(senator("other")),
+                    vec![],
+                ),
+                (
+                    up(&alice),
+                    by("alice", Kind::Request).to(senator("worker")),
+                    vec![],
+                ),
+                (up(&alice), by("claude", Kind::Note), vec![]),
+            ] {
+                let root = w.asked_up_to(&went_to).await?;
+                let said = said.with_id(EventId::new()).in_thread(root.seq);
+                let stored = w.send(said.clone()).await?;
+                let told = told.into_iter().map(senator);
+                let expected: Vec<_> = said.to.iter().cloned().chain(told).collect();
+                assert_eq!(stored.to, expected, "{chain} {went_to:?} {said:?}");
+                // Whoever asked hears of it, or somebody still has to decide.
+                let hears = stored.to.contains(&senator("worker"));
+                let over = w.waits(&root).await?.is_none();
+                assert_eq!(over, hears, "{chain} {went_to:?} {said:?}");
+                let wrote = Redirected::of(&stored).map(|was| was.to);
+                assert_eq!(wrote, (expected != said.to).then(|| said.to.clone()));
+                // The server's record of the command is gone.
+                let key = format!("append-receipt:ios:{}", stored.id);
+                log.put_registry(&key, None).await?;
+                assert_eq!(w.send(said).await?, stored);
+            }
+        }
+        // Whoever holds the office by then needs not tell itself.
+        let root = gives(&w, "alice", "worker").await?;
+        w.send(status("ios", "worker", root.seq, &waits_for("speaker")))
+            .await?;
+        w = w.restart("worker").await?;
+        let said = by("worker", Kind::Note).in_thread(root.seq);
+        assert_eq!(w.send(said).await?.to, []);
+        assert_eq!(w.waits(&root).await?, None);
+        // The chain puts it to somebody else too.
+        w = w.restart("claude").await?;
+        w.admin.set_command_chain(true).await?;
+        let root = gives(&w, "lead", "worker").await?;
+        w.send(status("ios", "worker", root.seq, &waits_for("chair")))
+            .await?;
+        let said = by("lead", Kind::Answer).to(senator("alice"));
+        let stored = w.send(said.in_thread(root.seq)).await?;
+        assert_eq!(stored.to, [Address::Speaker, senator("worker")]);
+        assert_eq!(Redirected::of(&stored).unwrap().to, [senator("alice")]);
+        Ok(())
+    })
+    .await;
+}
+
+/// Nobody goes on with what is closed or given to somebody else, and a status that
+/// takes a question back or on ends nothing.
+#[tokio::test]
+async fn whoever_asked_is_told_nothing_when_no_work_goes_on() {
+    on_both(async |log| {
+        let w = World::commanded(log, "claude", Some("lead")).await?;
+        let mut withdraws = StatusPayload::new(StatusState::Processing);
+        withdraws.withdraw = true;
+        let archives = StatusPayload::new(StatusState::Archived);
+        let mut takes_over = StatusPayload::new(StatusState::Suspended);
+        takes_over.takeover = Some(name("alice"));
+        let assigns = ThreadOperation::Assign {
+            to: "ios::senator::other".parse()?,
+        };
+        let says = |who: &str, said: &StatusPayload| status("ios", who, Seq::ZERO, said);
+        let by_office = |said: &StatusPayload| {
+            let event = office("ios", Kind::Status, "");
+            event.with_meta(meta::STATUS, said.value())
+        };
+        for chain in [true, false] {
+            w.admin.set_command_chain(chain).await?;
+            for (said, to) in [
+                (says("lead", &archives), vec![]),
+                (says("alice", &archives), vec![]),
+                (says("alice", &takes_over), vec![]),
+                (says("claude", &withdraws), vec![]),
+                (says("worker", &withdraws), vec![]),
+                (by_office(&names("bob")), vec![]),
+                (by_office(&waits_for("senator::other")), vec!["other"]),
+                (operates("alice", &assigns), vec!["other"]),
+            ] {
+                let root = w.asked_up_to(&["speaker", "alice"]).await?;
+                let said = said.with_id(EventId::new()).in_thread(root.seq);
+                let stored = w.send(said.clone()).await?;
+                let to: Vec<_> = to.into_iter().map(senator).collect();
+                assert_eq!(stored.to, to, "{chain} {said:?}");
+            }
+        }
+        Ok(())
+    })
+    .await;
+}
+
+/// What the server writes for a command finds itself again, although it went to
+/// whoever asked as well.
+#[tokio::test]
+async fn a_command_that_ends_a_question_can_be_repeated() {
+    on_both(async |log| {
+        let w = World::commanded(log.clone(), "claude", Some("lead")).await?;
+        w.admin.set_command_chain(false).await?;
+        // A forward leaves a note in the thread.
+        let root = gives(&w, "alice", "worker").await?;
+        w.send(status("ios", "worker", root.seq, &waits_for("speaker")))
+            .await?;
+        let forwards = ThreadOperation::Forward {
+            to: "web::senator::web-worker".parse()?,
+            authorize: false,
+            note: None,
+        };
+        let command = operates("claude", &forwards).in_thread(root.seq);
+        let sent = w.send(command.clone()).await?;
+        let leaves = |e: &&Event| e.meta.contains_key(meta::FORWARDED_TO);
+        let thread = log.thread(&at("ios"), root.seq).await?;
+        let left: Vec<_> = thread.iter().filter(leaves).collect();
+        assert_eq!(left[0].to, [senator("alice"), senator("worker")]);
+        assert_eq!(Redirected::of(left[0]).unwrap().to, [senator("alice")]);
+        assert_eq!(w.waits(&root).await?, None);
+        assert_eq!(w.send(command).await?, sent);
+        assert_eq!(log.thread(&at("ios"), root.seq).await?, thread);
+
+        // A request has one decision, whoever repeats it by whatever command.
+        let root = gives(&w, "bobs", "worker").await?;
+        w.send(status("ios", "worker", root.seq, &waits_for("speaker")))
+            .await?;
+        w.send(status("ios", "claude", root.seq, &names("alice")))
+            .await?;
+        let approves = ThreadOperation::Authorize { refuse: false };
+        let approves = || operates("alice", &approves).in_thread(root.seq);
+        let made = w.decide("alice", AppendEvent(approves())).await?.event;
+        assert_eq!(made.to, [senator("worker"), senator("claude")]);
+        assert_eq!(Redirected::of(&made).unwrap().to, [senator("worker")]);
+        let again = w.decide("alice", AppendEvent(approves())).await?;
+        assert_eq!((again.event, again.duplicate), (made, true));
+        Ok(())
+    })
+    .await;
+}
+
+/// The office of a child Senate hears it too, unless the committee has become
+/// private since it asked: nothing said there leaves the Senate.
+#[tokio::test]
+async fn a_child_senate_hears_nothing_from_a_private_committee() {
+    on_both(async |log| {
+        let w = World::commanded(log, "alice", Some("lead")).await?;
+        let speaker = "/senate::senator::bob".parse()?;
+        let (ctx, bob) = (w.host.requests.clone(), w.in_person("bob"));
+        let body = Ok(RegisterChild { speaker });
+        Box::pin(put_child(ctx, bob, Ok("north".into()), body)).await?;
+        let north = Address::child(name("north"), at("ios"));
+        for private in [false, true] {
+            let work = event("ios", Kind::Question, "alice", "how far?");
+            let root = w.send(work.to(north.clone())).await?;
+            let asks = NewEvent::new(at("ios"), Kind::Status, north.clone(), "");
+            let asks = asks.with_meta(meta::STATUS, waits_for("speaker").value());
+            w.send(asks.in_thread(root.seq)).await?;
+            assert_eq!(w.waits(&root).await?, decision(Address::Speaker));
+            if private {
+                let hide = SetCommitteeVisibility {
+                    private: true,
+                    members: None,
+                    id: EventId::new(),
+                };
+                w.call("alice", SetVisibility(at("ios"), hide)).await?;
+            }
+            let said = event("ios", Kind::Note, "alice", "B").in_thread(root.seq);
+            let told = w.send(said).await?.to;
+            assert_eq!(told.contains(&north), !private);
+            assert_eq!(w.waits(&root).await?, None);
         }
         Ok(())
     })

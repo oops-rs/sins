@@ -163,9 +163,9 @@ pub const HANDOFF: &str = "handoff";
 /// On the `status` by which a chair accepted a [`HANDOFF`]: the id of the
 /// chair's own appointment. Written by the server only.
 pub const HANDOFF_ACCEPTED: &str = "handoff_accepted";
-/// On an event the command chain sent to somebody else than its sender named:
-/// what the sender wrote ([`Redirected`](super::Redirected)). Written by the
-/// server only.
+/// On an event the command chain sent to somebody else than its sender named, or
+/// that also goes to whoever asked what it answers: what the sender wrote
+/// ([`Redirected`](super::Redirected)). Written by the server only.
 pub const REDIRECTED: &str = "redirected";
 /// On an event `from: speaker`: the senator who acted for the Speaker's
 /// office (the Speaker itself, or which secretary), as a name.

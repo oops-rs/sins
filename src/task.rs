@@ -75,10 +75,11 @@
 //! committee's chair, to the Speaker or to another agent ([`Waiting`]). It
 //! lasts by the same rules as an escalation: until that one says anything in
 //! the thread, its author withdraws it, or the thread is archived or taken
-//! over. A wait on `chair` or `speaker` belongs to the office. Whoever chairs
-//! by then ends it, and so does the Speaker's office. Its answer is one to the
-//! wait and not to the thread, which goes back to `processing`: the agent that
-//! asked goes on. A thread that is assigned to another agent waits no longer.
+//! over. Only a request to somebody else says nothing to whoever asked. A wait
+//! on `chair` or `speaker` belongs to the office. Whoever chairs by then ends
+//! it, and so does the Speaker's office. Its answer is one to the wait and not
+//! to the thread, which goes back to `processing`: the agent that asked goes
+//! on. A thread that is assigned to another agent waits no longer.
 //!
 //! # Triage gating
 //!
@@ -412,6 +413,10 @@ pub struct Escalation {
     /// Why, as its author wrote it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// What `by` was asked itself, if it put that to the person. It is asked again
+    /// when it takes this back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passed_on: Option<Box<Waiting>>,
 }
 
 /// A decision that the chair, the Speaker or an agent still owes a thread. The
@@ -420,7 +425,7 @@ pub struct Escalation {
 pub struct Waiting {
     /// Whom it waits on. An office stays one: whoever holds it decides.
     pub on: Address,
-    /// Who asked. It stays the same when the chair passes the question on.
+    /// Who asked. It stays the same when the question is passed on.
     pub by: Address,
     /// The status that says so: the latest one, when it was passed on.
     pub seq: Seq,
@@ -771,6 +776,28 @@ pub(crate) fn speaks(event: &Event, people: &People) -> bool {
         && !is_provisional(event)
         && TriagePayload::of(event).is_none()
         && !event.meta.contains_key(meta::DESK_OUTCOME)
+}
+
+/// Whether whoever asked what `event` ends has to be told by it, because the work
+/// goes on. A request names whom it puts to work, and a status that does more than
+/// report leaves nothing to go on with, or the question to somebody else.
+#[cfg(feature = "memory")]
+pub(crate) fn tells(event: &crate::NewEvent) -> bool {
+    let reports = |status: StatusPayload| {
+        status.state != StatusState::Archived
+            && status.takeover.is_none()
+            && !status.withdraw
+            && status.escalated_to.is_none()
+            && status.waiting_on.is_none()
+    };
+    match event.kind {
+        Kind::Request => false,
+        Kind::Status => {
+            !event.meta.contains_key(meta::THREAD_ASSIGNEE)
+                && StatusPayload::of_new(event).is_some_and(reports)
+        }
+        _ => true,
+    }
 }
 
 /// Whether it is the word of the Speaker's office: written as the office or, as the

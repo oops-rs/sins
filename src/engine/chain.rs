@@ -32,8 +32,8 @@ use super::{authority, chairs::ChairView, handoffs};
 use crate::{
     Address, Appointment, Event, EventId, ExecutionAuthMode, ExecutionAuthPayload, Handoff,
     HandoffBasis, Kind, Locale, Locator, Name, NewEvent, Office, Redirected, Roster, SenatorKind,
-    SenatorName, Seq, StatusPayload, StatusState, TaskBoard, TriagePayload, TriageVerdict, meta,
-    task, triage,
+    SenatorName, Seq, StatusPayload, StatusState, TaskBoard, ThreadSummary, TriagePayload,
+    TriageVerdict, meta, task, triage,
 };
 
 /// Who is above whom on one committee, as its writer reads it now.
@@ -118,10 +118,13 @@ fn is_settled(event: &NewEvent) -> bool {
 /// Let `event` name `names` instead, and keep what its sender wrote. An office
 /// is told whom a new thread was meant for.
 pub(crate) fn redirect(event: &mut NewEvent, names: Redirected) {
-    let was = Redirected::named_by(event);
-    if was == names {
+    let now = Redirected::named_by(event);
+    if now == names {
         return;
     }
+    let first =
+        (event.meta.get(Redirected::META_KEY)).and_then(|was| Redirected::deserialize(was).ok());
+    let was = first.unwrap_or(now);
     if event.thread.is_none()
         && matches!(names.to.as_slice(), [Address::Chair | Address::Speaker])
         && let [to @ Address::Senator(_)] = asked(event).as_slice()
@@ -532,19 +535,33 @@ impl<'a> Chain<'a> {
     }
 
     /// The task as `thread` leaves it, before `event`.
-    fn task(&self, event: &NewEvent, thread: &[Event]) -> Option<crate::ThreadSummary> {
-        task_of(self.view, self.roster, event.thread?, thread)
+    fn task(&self, event: &NewEvent, thread: &[Event]) -> Option<ThreadSummary> {
+        let board = board_of(self.view, self.roster, thread);
+        board.get(event.thread?).cloned()
     }
 }
 
-/// The task at `root` as `thread`, all of its events, leaves it.
-pub(crate) fn task_of(
-    view: &ChairView,
-    roster: &Roster,
-    root: Seq,
-    thread: &[Event],
-) -> Option<crate::ThreadSummary> {
+/// The tasks in `thread`, all events of one thread.
+pub(crate) fn board_of(view: &ChairView, roster: &Roster, thread: &[Event]) -> TaskBoard {
     let mut board = TaskBoard::new(roster.people()).chaired_by(view.fold().clone());
     thread.iter().for_each(|event| board.observe(event));
-    board.get(root).cloned()
+    board
+}
+
+/// Who asked what is over with a new event in a thread, given its task `before` and
+/// `after` that: whoever wrote the question and whoever put it to a person.
+pub(crate) fn askers(before: &ThreadSummary, after: &ThreadSummary) -> Vec<Address> {
+    let mut askers = Vec::new();
+    if let Some(asked) = &before.waiting
+        && after.waiting.is_none()
+    {
+        askers.push(asked.by.clone());
+    }
+    if let Some(asked) = &before.escalation
+        && let Some(first) = &asked.passed_on
+        && after.escalation.is_none()
+    {
+        askers.extend([first.by.clone(), asked.by.clone()]);
+    }
+    askers
 }

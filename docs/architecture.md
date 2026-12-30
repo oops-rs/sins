@@ -430,16 +430,23 @@ the task: the thread goes back to `processing` and the agent goes on.
   event with `for_office`. With the command chain on it marks whatever the Speaker
   writes in a thread, and every answer of that person there. That takes any other
   message to the office off the docket too.
+- What answers a question goes to whoever asked it, whomever else its author names.
+  A request to somebody else is no answer, so the question still waits. On a
+  private committee the office of a child Senate is told nothing.
 - Whoever a question waits for can pass it on, also in a thread that they asked
   themselves: with `waiting_on`, to the office above them, or with `escalated_to`,
   to a person. They write nothing else there but a `reason`. Without one the
-  question keeps its own. With `waiting_on` it stays its author's, who can withdraw
-  it. Whoever names a person asks that person themselves, and withdraws it.
+  question keeps its own. It stays its author's, who can withdraw it.
+- Whoever puts it to a person asks that person themselves. `Escalation::passed_on`
+  keeps what they were asked. The person's answer goes to both of them, and it does
+  not answer the task either. Whoever takes such a question back from the person is
+  asked again, and so are they when the person answered in the Senate above: only
+  they have heard what was said there.
 - A person is asked with `escalated_to`, as before. One `status` cannot do both.
   With the command chain on, only the Speaker's office can
   [ask a person who takes no part](#whom-a-message-can-name).
 - Assigning the thread to another agent, taking it over and archiving it end the
-  question.
+  question, whoever has it by then.
 
 ### What waits, for whom and why
 

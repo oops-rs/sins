@@ -95,7 +95,12 @@ fn a_decision_gives_the_thread_back_to_the_agent_that_asked() {
     for (on, by) in deciders {
         for kind in [Kind::Answer, Kind::Note, Kind::Question, Kind::Request] {
             let (mut log, root) = undecided(on);
-            say(&mut log, kind.clone(), by, root);
+            let said = NewEvent::new(c(), kind.clone(), addr(by), "B").in_thread(root);
+            log.push(if kind == Kind::Request {
+                said.to(addr("senator::cursor"))
+            } else {
+                said.to(addr("senator::codex"))
+            });
             let t = task(&log, root);
             assert_eq!(t.waiting, None, "{on} {by} {kind}");
             assert_eq!(t.state, StatusState::Processing, "{on} {by} {kind}");
@@ -203,8 +208,7 @@ fn a_chair_passes_a_question_on_in_the_name_of_who_asked() {
 #[test]
 fn an_office_puts_a_question_to_a_person_in_its_own_name() {
     let (mut log, root) = undecided("speaker");
-    let mut asks = StatusPayload::new(StatusState::Suspended);
-    asks.escalated_to = Some(name("wendell"));
+    let mut asks = names("wendell");
     asks.session = Some("s-claude".into());
     let asks = status(root, addr("senator::claude"), asks);
     let asked = log.push(asks.with_meta(meta::FOR_OFFICE, serde_json::json!("speaker")));
@@ -221,14 +225,199 @@ fn an_office_puts_a_question_to_a_person_in_its_own_name() {
     assert!(told.escalation.is_some());
     assert!(t.directed.iter().any(|d| d.line.contains("A or B?")));
     assert_eq!(t.owner, None);
-    // It takes that back, and has not taken the work on by it.
+    let passed_on = escalation.passed_on.clone().unwrap();
+    assert_eq!(
+        (passed_on.on, passed_on.by),
+        (Address::Speaker, addr("senator::cursor"))
+    );
+    // It takes that back and is asked again, and has not taken the work on by it.
     let mut back = StatusPayload::new(StatusState::Processing);
     back.withdraw = true;
     back.session = Some("s-claude".into());
     let back = status(root, addr("senator::claude"), back);
-    log.push(back.with_meta(meta::FOR_OFFICE, serde_json::json!("speaker")));
+    let before = log.0.clone();
+    let again = log.push(back.with_meta(meta::FOR_OFFICE, serde_json::json!("speaker")));
     let t = task(&log, root);
-    assert_eq!((t.waits(), t.owner), (Some(WaitsOn::Agents), None));
+    assert_eq!((t.escalation, t.owner), (None, None));
+    let waiting = t.waiting.unwrap();
+    assert_eq!((waiting.on, waiting.seq), (Address::Speaker, again));
+    assert_eq!(waiting.ts, log.0.last().unwrap().ts);
+    assert_eq!(waiting.by, addr("senator::cursor"));
+    assert_eq!(waiting.reason.as_deref(), Some("A or B?"));
+    assert_eq!(
+        (t.state, t.reason.as_deref()),
+        (StatusState::Suspended, Some("A or B?"))
+    );
+    assert!(t.directed.is_empty());
+
+    // Whoever asked first can ask something else too, and take all of it back.
+    let mut log = Log(before.clone());
+    from_agent(&mut log, root, waits_for("chair"));
+    let t = task(&log, root);
+    assert_eq!(t.waiting.unwrap().on, Address::Chair);
+    assert_eq!(t.escalation.unwrap().to, name("wendell"));
+    let both = log.0.clone();
+    let mut mine = StatusPayload::new(StatusState::Processing);
+    mine.withdraw = true;
+    from_agent(&mut log, root, mine.clone());
+    let t = task(&log, root);
+    assert_eq!((t.waits(), t.escalation), (Some(WaitsOn::Agents), None));
+    // Then the office is not asked again: it is something else by now.
+    let mut log = Log(both);
+    log.push(status(root, addr("senator::claude"), mine));
+    let t = task(&log, root);
+    assert_eq!(t.escalation, None);
+    assert_eq!(t.waiting.unwrap().on, Address::Chair);
+
+    // The person's answer is for the question, not for the task.
+    for kind in [Kind::Answer, Kind::Note] {
+        let mut log = Log(before.clone());
+        say(&mut log, kind, "senator::wendell", root);
+        let t = task(&log, root);
+        assert_eq!((t.waits(), t.answered), (Some(WaitsOn::Agents), false));
+        assert_eq!((t.state, t.escalation), (StatusState::Processing, None));
+    }
+}
+
+/// It puts those to work whom it names, and tells whoever asked nothing.
+#[test]
+fn a_request_to_somebody_else_answers_no_question() {
+    let asks = |log: &mut Log, by: &str, root: Seq, to: &str| {
+        let request = NewEvent::new(c(), Kind::Request, addr(by), "look into it");
+        log.push(request.in_thread(root).to(addr(to)));
+    };
+    let (mut log, root) = undecided("chair");
+    asks(&mut log, "senator::lead", root, "senator::codex");
+    assert_eq!(owner(&log, root), Some(Address::Chair));
+    assert_eq!(task(&log, root).state, StatusState::Suspended);
+
+    // Nor does what the person asks for who has the question by now.
+    let (mut log, root) = undecided("speaker");
+    log.push(status(root, Address::Speaker, names("wendell")));
+    asks(&mut log, "senator::wendell", root, "senator::codex");
+    assert_eq!(task(&log, root).waits(), Some(WaitsOn::Person));
+    asks(&mut log, "senator::wendell", root, "senator::cursor");
+    assert_eq!(task(&log, root).waits(), Some(WaitsOn::Agents));
+
+    // A person's own request ended what was put to them directly in every version.
+    let mut log = Log(Vec::new());
+    let root = request_to_own_agent(&mut log);
+    escalate(&mut log, root, "A or B?");
+    asks(&mut log, "senator::wendell", root, "senator::codex");
+    assert_eq!(task(&log, root).escalation, None);
+}
+
+fn names(person: &str) -> StatusPayload {
+    let mut status = StatusPayload::new(StatusState::Suspended);
+    status.escalated_to = Some(name(person));
+    status
+}
+
+/// Whoever puts a question elsewhere than it was put before, it stays the question
+/// of whoever asked first.
+#[test]
+fn a_question_can_go_elsewhere_than_it_went_first() {
+    let first = |log: &Log, root| {
+        let t = task(log, root);
+        let asked = (t.waiting).or_else(|| Some(*t.escalation?.passed_on?));
+        asked.map(|asked| (asked.by, asked.reason.unwrap()))
+    };
+    let mut asks_other = waits_for("senator::other");
+    asks_other.reason = None;
+    let mut asks_chair = waits_for("chair");
+    asks_chair.reason = None;
+    let speaker = || Address::Speaker;
+    let own_name = || addr("senator::claude");
+    let wendell = || addr("senator::wendell");
+    // The office, in either of its voices, and the person who was asked.
+    for (by, next, waits) in [
+        (speaker(), names("carol"), WaitsOn::Person),
+        (own_name(), names("carol"), WaitsOn::Person),
+        (wendell(), names("carol"), WaitsOn::Person),
+        (
+            speaker(),
+            asks_other.clone(),
+            WaitsOn::Decision {
+                owner: addr("senator::other"),
+            },
+        ),
+        (
+            wendell(),
+            asks_chair,
+            WaitsOn::Decision {
+                owner: Address::Chair,
+            },
+        ),
+    ] {
+        let (mut log, root) = undecided("speaker");
+        log.push(status(root, speaker(), names("wendell")));
+        let to = next.escalated_to.clone();
+        log.push(status(root, by.clone(), next));
+        let t = task(&log, root);
+        assert_eq!(t.waits(), Some(waits), "{by}");
+        let asked = t.escalation.map(|asked| (asked.to, asked.by));
+        assert_eq!(asked, to.map(|to| (to, by)));
+        let cursors = (addr("senator::cursor"), "A or B?".to_owned());
+        assert_eq!(first(&log, root), Some(cursors));
+    }
+    // What the person then says is no reason, and asking something else is no
+    // passing on.
+    let (mut log, root) = undecided("speaker");
+    let mut asks = names("wendell");
+    asks.reason = Some("I suggest A".into());
+    log.push(status(root, speaker(), asks));
+    assert_eq!(task(&log, root).reason.as_deref(), Some("I suggest A"));
+    let before = log.0.clone();
+    let mut other = waits_for("chair");
+    other.reason = Some("C?".into());
+    log.push(status(root, addr("senator::other"), other));
+    let t = task(&log, root);
+    let asked = t.waiting.unwrap();
+    assert_eq!(
+        (asked.by, asked.reason.as_deref()),
+        (addr("senator::other"), Some("C?"))
+    );
+    assert!(t.escalation.unwrap().passed_on.is_some());
+    let mut back = StatusPayload::new(StatusState::Processing);
+    let mut log = Log(before.clone());
+    log.push(status(root, wendell(), back.clone()));
+    assert_eq!(task(&log, root).reason, None);
+    back.withdraw = true;
+    let mut log = Log(before);
+    log.push(status(root, speaker(), back));
+    assert_eq!(task(&log, root).reason.as_deref(), Some("A or B?"));
+    // What it asks a person directly is not passed on.
+    let (mut log, root) = undecided("speaker");
+    log.push(status(root, speaker(), names("wendell")));
+    from_agent(&mut log, root, names("carol"));
+    assert_eq!(first(&log, root), None);
+    say(&mut log, Kind::Answer, "senator::carol", root);
+    assert!(task(&log, root).answered);
+    // Closing the thread is no word on the question.
+    for asks_a_person in [false, true] {
+        let (mut log, root) = undecided("speaker");
+        if asks_a_person {
+            log.push(status(root, speaker(), names("wendell")));
+        }
+        let archives = StatusPayload::new(StatusState::Archived);
+        log.push(status(root, speaker(), archives));
+        let t = task(&log, root);
+        assert_eq!((t.waits(), t.reason), (None, None));
+    }
+}
+
+/// The Senate above says here only that the person there has spoken. Whoever put it
+/// to them heard what they said, and whoever asked first did not.
+#[test]
+fn an_answer_from_the_senate_above_is_for_the_office_to_give() {
+    let (mut log, root) = undecided("speaker");
+    log.push(status(root, Address::Speaker, names("wendell")));
+    let mut over = StatusPayload::new(StatusState::Processing);
+    over.withdraw = true;
+    log.push(status(root, Address::Committee, over));
+    assert_eq!(owner(&log, root), Some(Address::Speaker));
+    let asked = task(&log, root).waiting.unwrap();
+    assert_eq!(asked.by, addr("senator::cursor"));
 }
 
 /// A thread keeps one question of one author, whoever it is put to.
@@ -282,17 +471,32 @@ fn a_thread_closed_taken_over_or_reassigned_waits_no_more() {
         let t = task(&log, root);
         assert_eq!((t.waiting, t.state), (None, state));
     }
-    let (mut log, root) = undecided("chair");
     let mut assign = StatusPayload::new(StatusState::Processing);
     assign.next_owner = Some(addr("senator::other"));
-    let assign = status(root, addr("senator::wendell"), assign);
-    log.push(assign.with_meta(meta::THREAD_ASSIGNEE, serde_json::json!("senator::other")));
-    let t = task(&log, root);
-    assert_eq!(
-        (t.waiting.as_ref(), t.state),
-        (None, StatusState::Processing)
-    );
-    assert!(t.is_for(&path("other")));
+    let assign = |root| {
+        let assign = status(root, addr("senator::wendell"), assign.clone());
+        assign.with_meta(meta::THREAD_ASSIGNEE, serde_json::json!("senator::other"))
+    };
+    for asks_a_person in [false, true] {
+        let (mut log, root) = undecided("chair");
+        if asks_a_person {
+            log.push(status(root, Address::Speaker, names("carol")));
+        }
+        log.push(assign(root));
+        let t = task(&log, root);
+        assert_eq!(
+            (t.waiting.as_ref(), t.state),
+            (None, StatusState::Processing)
+        );
+        assert!(t.escalation.is_none() && t.directed.is_empty());
+        assert!(t.is_for(&path("other")));
+    }
+    // What the former agent asked a person itself stays, as in every version.
+    let mut log = Log(Vec::new());
+    let root = request_to_own_agent(&mut log);
+    escalate(&mut log, root, "A or B?");
+    log.push(assign(root));
+    assert_eq!(task(&log, root).waits(), Some(WaitsOn::Person));
 }
 
 /// One of two agents that share a task answers for itself, not only for the

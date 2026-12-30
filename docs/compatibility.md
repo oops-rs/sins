@@ -233,8 +233,9 @@ to decide it. Earlier releases ignore it and do not write it. What they let thro
 has no such word here: approve an action on the list again if it did not start yet.
 
 With the switch on, an event can have `redirected`: whom its sender named before
-the server put it to somebody else. Earlier releases ignore that too, and show the
-event as it is stored.
+the server put it to somebody else. What answers a question to an office has it as well,
+also with the switch off, if its author did not name whoever asked. Earlier releases
+ignore that too, and show the event as it is stored.
 
 `for_office` says that an event in a thread is the word of the Speaker's office,
 although the Speaker or the person who runs it wrote it under their own name. The

@@ -776,24 +776,44 @@ impl CommitteeState {
         Ok(decided)
     }
 
-    /// Note on an event in the thread at `root` that it is the word of the Speaker's
-    /// office ([`chain::speaks_for_office`]): the log does not say who that was.
-    /// Without the command chain an office speaks as the office, as before it, and
-    /// only what ends a wait there is noted.
-    async fn note_office(&self, event: &mut NewEvent, root: Seq) -> Result<(), LogError> {
-        if !self.args.seats.command_chain() {
-            if !self.views.asked.contains(&root) {
-                return Ok(());
-            }
-            let thread = self.args.store.thread(&self.args.committee, root).await?;
-            let roster = self.args.seats.snapshot();
-            let task = chain::task_of(&self.views.chair, &roster, root, &thread);
-            if task.is_none_or(|task| task.waiting.is_none()) {
-                return Ok(());
+    /// Somebody may be asked to decide in the thread at `root`
+    /// ([`crate::StatusPayload::waiting_on`]). Whoever asked hears what answers
+    /// that, whomever else the event names.
+    ///
+    /// The log does not say who was the Speaker, so what is the word of that office
+    /// ([`chain::speaks_for_office`]) is noted on the event. Without the command
+    /// chain an office speaks as the office, as before it, and only what a question
+    /// waits for is noted.
+    async fn answer_question(&self, event: &mut NewEvent, root: Seq) -> Result<(), LogError> {
+        let roster = self.args.seats.snapshot();
+        let mut thread = Vec::new();
+        if self.views.asked.contains(&root) {
+            thread = self.args.store.thread(&self.args.committee, root).await?;
+        }
+        let mut board = chain::board_of(&self.views.chair, &roster, &thread);
+        let before = board.get(root).cloned();
+        let waits = before.as_ref().is_some_and(|task| task.waiting.is_some());
+        if (waits || self.args.seats.command_chain()) && chain::speaks_for_office(&roster, event) {
+            let office = serde_json::json!(Address::Speaker);
+            event.meta.insert(crate::meta::FOR_OFFICE.into(), office);
+        }
+        let Some(before) = before.filter(|_| crate::task::tells(event)) else {
+            return Ok(());
+        };
+        let stored = event
+            .clone()
+            .into_event(Seq(u64::MAX), crate::storage::now());
+        board.observe(&stored);
+        let after = board.get(root).expect("the task is still there");
+        let mut names = crate::Redirected::named_by(event);
+        for asker in chain::askers(&before, after) {
+            // Nothing said on a private committee goes to a child Senate.
+            let hidden = asker.as_child().is_some() && self.views.visibility.is_private();
+            if asker != event.from && !names.to.contains(&asker) && !hidden {
+                names.to.push(asker);
             }
         }
-        let office = serde_json::json!(Address::Speaker);
-        event.meta.insert(crate::meta::FOR_OFFICE.into(), office);
+        chain::redirect(event, names);
         Ok(())
     }
 
@@ -1658,9 +1678,10 @@ impl CommitteeState {
         };
         if let Some(root) = event.thread
             && chained
-            && chain::speaks_for_office(&self.args.seats.snapshot(), &event)
+            && (self.views.asked.contains(&root)
+                || chain::speaks_for_office(&self.args.seats.snapshot(), &event))
         {
-            Box::pin(self.note_office(&mut event, root)).await?;
+            Box::pin(self.answer_question(&mut event, root)).await?;
         }
         if proof.is_some_and(|p| !p.grants_current(&self.args.seats.snapshot(), &event)) {
             return refused(auth::GRANT_LAPSED);

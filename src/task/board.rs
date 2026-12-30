@@ -345,6 +345,11 @@ impl TaskBoard {
                 enter(thread, StatusState::Processing);
             }
         };
+        // What was put to a person is over without a word of theirs.
+        let forget = |thread: &mut ThreadSummary, asked: &Escalation| {
+            let is_it = |d: &Directed| d.escalated && d.seq == asked.seq;
+            thread.directed.retain(|d| !is_it(d));
+        };
         if let Some(assignee) = mailbox_assignee(event) {
             thread.agents = self
                 .people
@@ -354,8 +359,13 @@ impl TaskBoard {
                 .collect();
             thread.next_owner = Some(assignee);
             thread.owner = None;
-            // It was the former agent that waited.
-            if thread.waiting.take().is_some() {
+            // It was the former agent that waited, also if a person has its question
+            // by now.
+            let asked = thread.escalation.take_if(|asked| asked.passed_on.is_some());
+            if let Some(asked) = &asked {
+                forget(thread, asked);
+            }
+            if thread.waiting.take().is_some() || asked.is_some() {
                 resume(thread);
             }
             return;
@@ -385,8 +395,11 @@ impl TaskBoard {
         // act. A provisional answer is the Speaker's, not theirs.
         let by_person = person_of(event.uplink_chat_sender().unwrap_or(&event.from));
         let seen = seen_by_author(event);
+        // A request puts somebody to work. It is no answer for anybody else.
+        let hears = |asker: &Address| event.kind != Kind::Request || event.to.contains(asker);
         let mut acted = false;
-        //
+        // The question it deals with, if somebody put that to the person for another.
+        let mut for_another = None;
         // A `chat` is the exception for the escalation: a person's words in
         // a chat group are the Speaker's to read (a hand-off, a takeover),
         // and it writes the status that follows.
@@ -399,12 +412,12 @@ impl TaskBoard {
                 .directed
                 .retain(|d| &d.person != person || seen.is_some_and(|s| d.seq > s));
             if event.kind != Kind::Chat
-                && thread
-                    .escalation
-                    .as_ref()
-                    .is_some_and(|e| &e.to == person && seen.is_none_or(|s| s >= e.seq))
+                && thread.escalation.as_ref().is_some_and(|e| {
+                    let first = e.passed_on.as_ref().map(|first| &first.by);
+                    &e.to == person && seen.is_none_or(|s| s >= e.seq) && first.is_none_or(hears)
+                })
             {
-                thread.escalation = None;
+                for_another = thread.escalation.take().and_then(|asked| asked.passed_on);
                 acted = true;
             }
         }
@@ -417,6 +430,7 @@ impl TaskBoard {
         };
         let decided = thread.waiting.take_if(|waiting| {
             speaks(event, &self.people)
+                && hears(&waiting.by)
                 && seen.is_none_or(|seen| seen >= waiting.seq)
                 && (event.from == waiting.on
                     || waiting.on == Address::Chair && chairs()
@@ -432,7 +446,9 @@ impl TaskBoard {
             Kind::Answer if is_provisional(event) => {}
             // It answers what the thread waited on. The thread's own answer is
             // still to come, unless this one was given in the agent's name.
-            Kind::Answer if decided.is_some() && !works_on_it && !in_its_name => {}
+            Kind::Answer
+                if (decided.is_some() || for_another.is_some()) && !works_on_it && !in_its_name => {
+            }
             Kind::Answer => {
                 thread.answered = true;
                 thread.answered_by = Some(event.from.clone());
@@ -458,8 +474,13 @@ impl TaskBoard {
                 // (`from: committee` is written in process only, by the
                 // uplink: no senator can append as it).
                 let own = |by: &Address| *by == event.from || event.from == Address::Committee;
+                // So does whoever asked first, before somebody put it to a person.
+                let takes_back = |e: &Escalation| {
+                    let first = e.passed_on.as_ref().is_some_and(|w| w.by == event.from);
+                    own(&e.by) || status.withdraw && first
+                };
                 let withdraws = status.withdraw
-                    && (thread.escalation.as_ref().is_some_and(|e| own(&e.by))
+                    && (thread.escalation.as_ref().is_some_and(takes_back)
                         || thread.waiting.as_ref().is_some_and(|w| own(&w.by)));
                 // An office of a child Senate that the root does not name
                 // speaks for its own question alone: what others delivered
@@ -469,27 +490,46 @@ impl TaskBoard {
                 // Whoever hands the thread on again gives up what it asked for
                 // before, of whomever that was.
                 let hands_on = status.escalated_to.is_some() || status.waiting_on.is_some();
+                // Whoever only passes on what was put to it leaves the
+                // question its author's. A person is asked by whoever does so.
+                // Another person can be asked instead of the first.
+                let put = (thread.escalation.as_ref())
+                    .filter(|asked| own(&asked.by) || status.escalated_to.is_some())
+                    .and_then(|asked| asked.passed_on.as_deref())
+                    .filter(|first| first.by != event.from && (hands_on || withdraws));
+                let given = decided.as_ref().or(for_another.as_deref());
+                let given = given.filter(|_| hands_on && !works_on_it);
+                let passed_on = given.or(put).cloned();
+                let mut asked_again = false;
                 if archives || takes {
                     thread.escalation = None;
                     thread.waiting = None;
                 } else {
                     let moves = status.waiting_on.is_some();
                     if (withdraws || moves)
-                        && let Some(gone) = thread.escalation.take_if(|e| own(&e.by))
+                        && let Some(asked) = thread.escalation.take_if(|e| takes_back(e))
                     {
-                        thread
-                            .directed
-                            .retain(|d| !(d.escalated && d.seq == gone.seq));
+                        forget(thread, &asked);
                     }
                     if withdraws || hands_on {
                         thread.waiting.take_if(|w| own(&w.by));
                     }
+                    // The person need not answer it, but somebody still does.
+                    if withdraws
+                        && thread.waiting.is_none()
+                        && let Some(asked) = &passed_on
+                    {
+                        thread.waiting = Some(Waiting {
+                            seq: event.seq,
+                            ts: event.ts,
+                            ..asked.clone()
+                        });
+                        thread.reason.clone_from(&asked.reason);
+                        asked_again = true;
+                    }
                 }
-                // Whoever only passes on what was put to it leaves the
-                // question its author's. A person is asked by whoever does so.
-                let passed_on = (decided.as_ref()).filter(|_| hands_on && !works_on_it);
                 let reason = (status.reason.clone())
-                    .or_else(|| passed_on.and_then(|waiting| waiting.reason.clone()));
+                    .or_else(|| passed_on.as_ref().and_then(|asked| asked.reason.clone()));
                 if let Some(to) = &status.escalated_to
                     && !archives
                     && !takes
@@ -500,6 +540,7 @@ impl TaskBoard {
                         seq: event.seq,
                         ts: event.ts,
                         reason: reason.clone(),
+                        passed_on: passed_on.clone().map(Box::new),
                     });
                 }
                 if let Some(on) = &status.waiting_on
@@ -508,7 +549,7 @@ impl TaskBoard {
                 {
                     thread.waiting = Some(Waiting {
                         on: on.clone(),
-                        by: passed_on.map_or(&event.from, |w| &w.by).clone(),
+                        by: (passed_on.as_ref()).map_or(&event.from, |w| &w.by).clone(),
                         seq: event.seq,
                         ts: event.ts,
                         reason: reason.clone(),
@@ -520,7 +561,8 @@ impl TaskBoard {
                     .escalation
                     .as_ref()
                     .is_some_and(|e| e.seq != event.seq)
-                    || thread.waiting.as_ref().is_some_and(|w| w.seq != event.seq);
+                    || thread.waiting.as_ref().is_some_and(|w| w.seq != event.seq)
+                    || asked_again;
                 if !parked {
                     enter(thread, status.state);
                     thread.reason.clone_from(&reason);
@@ -595,7 +637,7 @@ impl TaskBoard {
             }
             _ => {}
         }
-        if decided.is_some() || acted && event.kind != Kind::Answer {
+        if decided.is_some() || acted && (event.kind != Kind::Answer || for_another.is_some()) {
             resume(thread);
         }
         if matches!(
