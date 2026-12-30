@@ -2,6 +2,10 @@
 
 ## 0.10.0 (unreleased)
 
+A command chain. With it, work goes down and requests and questions go up one level at a time: from an agent to its chair, to the Speaker, and only from there to a person. It is off until a host switches it on, and it is the same for a Senate that a person, an agent or a service leads. This version also removes configured triggers, batch plans, seat grants and the authorizations that appointments replaced in 0.6.0. A repeated command gets its first receipt in many cases in which it was refused.
+
+No migration is needed, and the threads of an older log keep their state. Before you update, read [Upgrading](#upgrading-to-0100): some of it has to be done with the earlier version. 0.9.2 was not published, and its fixes are in this version.
+
 ### Removed
 
 - Configured triggers: the schedules and webhooks in `[triggers]`. A [standing order](docs/design/order-runs.md) does both. It runs on a cron schedule, on items that another system delivers, or on both, and a person approved it. The server does not start while `[triggers]` still names a schedule or a webhook, so none stops without a word. Messages that triggers wrote stay as they are, and a request of theirs that waits for the chair goes on waiting. This removes `sins::trigger`, `ServerConfig::triggers`, `OrderSchedule::parsed`, and `has_hooks`, `webhook` and `manage_trigger` of the host's `Context`. A store no longer compares webhook deliveries: a host that appends them itself gives a repeated delivery the same event ID.
@@ -13,7 +17,7 @@
   This removes `sins::batch_plan` with all its items, and `ReadBatchContext`. What actions use as well has a new name and the same JSON: `BatchReceiptPhase` is `ActionReceiptPhase`, `BatchDelivery` is `ActionDelivery`, `BatchProgress` is `ActionProgress` and `BatchStage` is `ActionStage`, without `AwaitingVerification` and `Refused`. `ReconcileReason` has no `ActivityWithoutGrant` any more. `is_agent_request_in_thread` is in `sins::triage`.
 - The authorizations that appointments replaced in 0.6.0: personal grants, budgets for child requests on a person's approval, and execution proxies. None has been issued since then, but what an earlier version had issued still counted. Now no work starts on it: `ReadDelegation` gives no permit, and `delegation::grant_id` still tells a receiver to ask for one. Threads that were authorized this way keep their state, and a repeated approval gets its receipt. Before you update, let such work finish. Afterwards it needs a new request. If you may go back to the earlier version, revoke there what should not return. See [what to use instead](docs/architecture.md#what-appointments-replace) and [going back](docs/compatibility.md#older-authorizations). A grant for intelligent tasks still counts.
 
-  This removes `list_grants` and `revoke_grant` in `host::ops::secretary_work`, `secretary_work::SecretaryGrant`, `ThreadOperation::Delegate` and `RevokeDelegation`, `Delegation`, `DelegationBudget`, `DelegationUsage`, `DelegationPermit::expires_at`, `ExecutionProxyGrant`, everything named `execution_proxies` or `active_execution_proxy` on `SetSecretaries`, `RosterConfig`, `Roster` and `Office`, and `RosterError::ExecutionProxyNotSecretary`. `DelegationPermit::allows` no longer takes the time. The server ignores `execution_proxies` from an older client. `Admin::set_principals` no longer fails because a committee could not record the end of a budget.
+  This removes `list_grants` and `revoke_grant` in `host::ops::secretary_work`, `secretary_work::SecretaryGrant`, `Admin::set_secretaries_with_proxies` of the `fixture` feature, `ThreadOperation::Delegate` and `RevokeDelegation`, `Delegation`, `DelegationBudget`, `DelegationUsage`, `DelegationPermit::expires_at`, `ExecutionProxyGrant`, everything named `execution_proxies` or `active_execution_proxy` on `SetSecretaries`, `RosterConfig`, `Roster` and `Office`, and `RosterError::ExecutionProxyNotSecretary`. `DelegationPermit::allows` no longer takes the time. The server ignores `execution_proxies` from an older client. `Admin::set_principals` no longer fails because a committee could not record the end of a budget.
 - Seat grants, with which a person let somebody else, and also that person's agents, send requests to one of their agents without asking each time. Such a request now waits for the person who owns the agent, also one from another person's agent that a grant covered. A log keeps the grants, and the threads they released keep their state. Before you update, list the grants in force with `ListSeatGrants`: some have no end. Three things follow for a log that has them:
   - A person approves each such request, or a standing order for regular work. For a grant to your own agents, appoint a [chair](docs/architecture.md#appointed-chairs) instead: it gives them work without asking.
   - A request that was released but not delivered yet cannot be checked against its grant any more. A receiver should ask the person instead of delivering it.
@@ -46,19 +50,56 @@
 
 - Who may write which metadata key is one table in the server, no longer a dozen lists. The rules are the same. The text of the 403 is now in the same words for every key: it names the key and who writes it. `sins::meta` has a constant for each key. New are `BRIEF_TOP_REVISION`, `BRIEF_TOP_THROUGH`, `CANDIDATE_REFS`, `CONFERENCE_PUSH_TARGETS`, `MANDATE_REVOKED`, `SEAT_REQUEST`, `SECRETARY_DELIVERY`, `SECRETARY_SUMMON`, `SERVICE_RESULT`, `SERVICE_RUN`, `SERVICE_TASK`, `THREAD_OPERATION`, `VERIFIED_ORIGIN` and `WATCHDOG`.
 - A root and what the rules say of it are stored together: no other event of the committee comes between them. An agent that reacted at once could get its word in before the thread waited for the person. The events are the same. `Admin::triage_deterministic_root` writes nothing while no Speaker is named: a verdict is the Speaker's word.
+- Storing an event takes longer, since the server first looks for the receipt of its ID. In a benchmark on SQLite one caller stored 9% fewer events a second (11,200, was 12,200), and 50 callers at once 16% fewer (11,500, was 13,700). Reading the logs at the start takes about 12% less time.
 
 ### Fixed
 
-- A command repeated with the same ID gets its first receipt, whatever has changed since: what an alias or `@secretary` stands for, who chairs or covers the committee, who has a seat, the state of the thread, a joint mandate or an archived committee. It is not judged a second time. Many such repeats answered 400, 403 or 409, also when the first call had stored its message and only the answer was lost. A repeat stores nothing new, except what the first call could not deliver to another committee or record in a thread. That still goes to those it was meant for then. Two things are still refused. The caller has to be allowed to act as the sender and to see the committees concerned, as for any call. And a changed command under an ID that is taken answers 409. This also covers what earlier versions stored. Events that a host wrote by itself, without a command, are compared by their content as before.
+- A command repeated with the same ID gets its first receipt, whatever has changed since: what an alias or `@secretary` stands for, who chairs or covers the committee, who has a seat, the state of the thread, a joint mandate or an archived committee. It is not judged a second time. Many such repeats answered 400, 403 or 409, also when the first call had stored its message and only the answer was lost. A repeat stores nothing new, except what the first call could not deliver to another committee or record in a thread. That still goes to those it was meant for then, under a joint mandate only while the mandate allows it. Nobody else is called either: send a new message to reach a new secretary. Two things are still refused. The caller has to be allowed to act as the sender and to see the committees concerned, as for any call. And a changed command under an ID that is taken answers 409. `SubmitBoundTask` and `DelegateTask` are judged each time, as before. See [repeats](docs/architecture.md#repeats). This also covers what earlier versions stored. Events without a record of the command, which a host wrote by itself or which are older than 0.1.0, are compared by their content as before.
+- Forwarding a thread whose text calls `@secretary` no longer answers 409 after the forward was delivered. The receipt in the thread was missing too. Repeat the call with the same ID to complete such a forward. If the forward also authorizes execution, it is now refused before anything is stored: an approval is for one seat. Send that senator a new request instead. An authorized forward that an older version stored for both keeps both recipients when it is repeated.
 - A conference or a joint mandate that ended is completed at once when all its records are stored and only the last save failed. It took up to 15 seconds.
 - A question or request in a thread that names nobody asks whoever has the thread by then. After the thread was assigned to another agent, it asked the earlier ones again too, and the watchdog reported them as silent. `RecipientFacts::relieved` is now also set for an agent that had answered before the thread was assigned to somebody else.
 
-## 0.9.2 (2026-12-30)
+### Breaking changes
 
-Fixes for repeated messages and for forwards. No event format changes since 0.9.1, and no migration is needed. No public item changes. One call answers differently: a forward that authorizes execution and whose text calls `@secretary` is refused with 400. It was stored, and answered 409.
+These come on top of what is listed above as removed.
 
-- A repeat with the same ID no longer answers 409 because `@secretary`, or an alias that the message was sent to, stands for another agent since the first write, or because its recipient has become the office's secretary. A first message between two committees that had not reached the other side could then not be completed. The repeat returns the first receipt, and nobody else is called: send a new message to reach the new secretary. A forward can also be repeated after the author of its thread has become the secretary, or no longer is. This needs the server's record of the first command, which very old logs do not have. A repeat can still be refused, for example if `senator::*` now means more agents, if an alias is no longer unique, stands for the sender or, for a forward, no longer exists, for some requests and assignments, or for a note under a joint mandate.
-- Forwarding a thread whose text calls `@secretary` no longer answers 409 after the forward was delivered. The receipt in the thread was missing too. Repeat the call with the same ID to complete such a forward. If the forward also authorizes execution, it is now refused with 400 before anything is stored: an approval is for one seat. Send that senator a new request instead. An authorized forward that an older version stored for both keeps both recipients when it is repeated, under the same condition as above.
+- These structs have new fields, and a struct literal has to name them: `StatusPayload` has `waiting_on`, `Escalation` has `passed_on`, `DocketItem` has `waiting`, `ProposalRecord`, `ProposalSummary` and `api::ProposalDetail` have `in_person`, `api::Me` has `command_chain` and `in_person_actions`, and `ThreadObligations` has `delivered_by` and `assigned_since`. All of them can be absent from the JSON.
+- `WaitsOn` has a new variant, `Decision`. A thread can wait for the chair, the Speaker or an agent to decide, and it is not a person's then.
+- `ActionReceipt::phase` is an `ActionReceiptPhase`, and `action_progress` takes an `ActionDelivery` and returns an `ActionProgress`.
+- Three enums that already need a wildcard arm have new values: `ExecutionAuthMode::Speaker`, `HandoffBasis::Chain` and `HandoffLapse::NoChair`. A client of 0.9 cannot read the second.
+
+### Changed answers since 0.9.1
+
+Whether the command chain is on or off:
+
+- A command repeated with the same ID: its first receipt, was 400, 403 or 409 if something had changed since the first call.
+- A message with a metadata key of a removed feature: 403. The thread operations `delegate` and `revoke_delegation`: 400, also when the same command is repeated.
+- `ReadDelegation` for work that an older authorization started: no permit.
+- Changing somebody's secretaries with `execution_proxies`: the field is ignored. A new or wider right answered 403.
+- A forward that authorizes execution and whose text calls `@secretary`: 400 and nothing is stored. It was stored, and answered 409.
+- A `status` with `waiting_on`: 400 if that is a person, a service, a team, the agent itself or a name that this Senate does not have. The field was ignored.
+- A question or request in a thread that names nobody: it goes to whoever has the thread by then, no longer also to those who had it before.
+- A 403 about a metadata key: other words. Look at the status and the code, not at the text.
+- The server does not start while `[triggers]` has a schedule or a webhook.
+- `Admin::triage_deterministic_root`: `None` while no Speaker is named.
+
+What changes once a host switches the chain on is listed above, under Added.
+
+### Upgrading to 0.10.0
+
+1. With the earlier version, before the update:
+   - Let work finish that runs under a batch plan, a personal grant, a budget for child requests or an execution proxy. What has not started by then needs a new request.
+   - List the seat grants in force with `ListSeatGrants`. Decide who approves such requests from now on: a person each time, a standing order, or an appointed chair for the agents of one person.
+   - If you may go back to the earlier version, revoke there what should not return. See [older authorizations](docs/compatibility.md#older-authorizations), [batch plans](docs/compatibility.md#batch-plans) and [seat grants](docs/compatibility.md#seat-grants).
+   - Replace the schedules and webhooks of `[triggers]` with standing orders, or let the host send the messages itself, and take them out of the configuration.
+2. Remove what your code uses of the removed features, name the new fields where you build one of the structs above, and handle `WaitsOn::Decision`.
+3. No SQLite migration is needed. The chain is off after the upgrade, and the list of actions that need a person is empty.
+4. Before you switch the chain on:
+   - Update every client and every machine. An older client cannot read what the chain writes, and SINS does not see client versions, so the host has to turn older ones away.
+   - Let the host say which calls a person makes themselves, with `Person::in_person` or `Admin::in_person`. Without that, nobody can approve anything with their token while the chain is on. Never say it for a call that comes from an agent.
+   - Show each person what waits for them with `ReadPending`. A docket is for an office, not for a person.
+   - Switch appointed authority on and appoint the chairs. The Speaker decides for a committee without one.
+5. Rolling back: switch the chain off first, and let what waits for the chair or the Speaker be finished or closed. An earlier version shows such a thread as suspended and does not say for whom. See [compatibility](docs/compatibility.md#the-command-chain).
 
 ## 0.9.1 (2026-12-29)
 
