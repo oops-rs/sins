@@ -16,7 +16,7 @@ use sins::{
     },
 };
 
-use super::{ask::*, *};
+use super::{ask::*, gate::Gate, *};
 
 /// The thread, for whom, why, and in whose place.
 pub(super) type Row = (Seq, String, PendingReason, Vec<String>);
@@ -723,6 +723,44 @@ async fn what_no_chair_can_decide_waits_for_the_speaker() {
         w.appoint("ios", "next").await?;
         assert_eq!(w.waiting(None).await?, on("chair", &[]));
         assert_eq!(w.waiting(Some("next")).await?.len(), 3);
+        Ok(())
+    })
+    .await;
+}
+
+/// The chair can leave while somebody reads what waits. All of it is for the chair
+/// then, or all of it for the Speaker.
+#[tokio::test]
+async fn one_list_knows_one_chair() {
+    on_both(async |log| {
+        let gate = Gate::on(log);
+        let w = World::staffed(gate.clone(), "claude").await?;
+        let _worker = w.there("ios", "worker").await?;
+        let (worker, lead) = ("senator::worker", "senator::lead");
+        let given = w.put(lead, Kind::Request, worker).await?;
+        let wait = status("ios", "worker", given.seq, &waits_for("chair"));
+        w.send(wait).await?;
+        let proposal = w.send(proposes("worker")).await?;
+        let on_chair = [
+            row(&given, "chair", Decision),
+            row(&proposal, "chair", Decision),
+        ];
+        assert_eq!(w.waiting(None).await?, on_chair);
+
+        *gate.hold_lookup.lock().unwrap() = Some(at("ios"));
+        let leave = async {
+            gate.held.notified().await;
+            let left = w.unseat("ios", "lead").await;
+            gate.go_on.notify_one();
+            left
+        };
+        let (list, left) = tokio::join!(w.waiting(None), leave);
+        left?;
+        let on_speaker = [
+            stands_in(&given, "speaker", Decision, &["chair"]),
+            row(&proposal, "speaker", Decision),
+        ];
+        assert_eq!(list?, on_speaker);
         Ok(())
     })
     .await;

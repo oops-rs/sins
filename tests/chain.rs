@@ -306,6 +306,8 @@ impl World {
 mod ask;
 #[path = "chain/decide.rs"]
 mod decide;
+#[path = "support/gate.rs"]
+mod gate;
 #[path = "chain/pass.rs"]
 mod pass;
 #[path = "chain/pending.rs"]

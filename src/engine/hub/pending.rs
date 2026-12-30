@@ -190,7 +190,7 @@ impl ServerHub {
             news: query.news_after,
             ..Default::default()
         };
-        let mut rows = self.rows(committee, wanted).await?;
+        let (mut rows, _) = self.rows(committee, wanted).await?;
         if let Some(who) = &query.who {
             let who = self.primary_name(who, committee).await?;
             let chairs = self.chair(committee).await?.chair.as_ref() == Some(&who);
@@ -228,14 +228,12 @@ impl ServerHub {
             inside: Some(since),
             ..Default::default()
         };
-        let has_desk = self.with_chain(committee, |chain| chain.has_desk());
-        let has_desk = has_desk.await?;
-        let rows = self.rows(committee, wanted).await?.into_iter();
-        let mut items: Vec<_> = rows.map(|row| row.pending).collect();
+        let (rows, offices) = self.rows(committee, wanted).await?;
+        let mut items: Vec<_> = rows.into_iter().map(|row| row.pending).collect();
         items.retain(|p| {
             let is_office = match p.on {
                 Address::Chair => true,
-                Address::Speaker => has_desk == Some(true),
+                Address::Speaker => offices.is_some_and(|offices| offices.desk),
                 _ => false,
             };
             is_office && p.reason.waits() && p.since >= since
@@ -322,7 +320,7 @@ impl ServerHub {
             inside: self.seats.command_chain_since(),
             news: None,
         };
-        let mut rows = self.rows(committee, wanted).await?;
+        let (mut rows, _) = self.rows(committee, wanted).await?;
         // A thread that is an item itself shows what is asked inside it too.
         rows.sort_by_key(|row| matches!(row.docket, OnDocket::Inside));
         let mut items = Vec::<DocketItem>::new();
@@ -440,16 +438,16 @@ impl ServerHub {
         Ok(facts.collect())
     }
 
-    /// Ask the command chain, if it is on and somebody is Speaker, as it stands for a
-    /// reader. The committee's writer has the last word on what it stores.
-    async fn with_chain<T>(
+    /// One look at the command chain, on since `since`, so that all that waits is for the
+    /// same offices: which there are, and which has yet to put forward each of the
+    /// `open` proposals. `None` while nobody is Speaker. The committee's writer has the
+    /// last word on what it stores.
+    async fn offices(
         &self,
         committee: &CommitteeId,
-        ask: impl FnOnce(&Chain<'_>) -> T,
-    ) -> Result<Option<T>, HubError> {
-        if !self.seats.command_chain() {
-            return Ok(None);
-        }
+        since: DateTime<Utc>,
+        open: &[(String, Event)],
+    ) -> Result<Option<(Offices, Vec<Option<Address>>)>, HubError> {
         let visible = self.committee_visibility(committee).await?;
         let view = self.folded(&self.chairs, committee).await?;
         let roster = self.seats.snapshot();
@@ -457,28 +455,45 @@ impl ServerHub {
         // An appointment ends with the seat.
         let takes_work = |worker: &SenatorName| roster.owner_of(worker).is_some_and(reads);
         let reads = |who: Option<&Name>| who.map_or(!visible.private, reads);
-        Ok(Chain::new(&view, &roster, &takes_work, reads).map(|chain| ask(&chain)))
+        let chain = Chain::new(&view, &roster, &takes_work, reads);
+        Ok(chain.map(|chain| {
+            let offices = Offices {
+                chair: chain.has_chair(),
+                desk: chain.has_desk(),
+            };
+            let decides = |(_, event): &(String, Event)| {
+                let counts = event.ts >= since;
+                counts.then(|| chain.decides(event)).flatten()
+            };
+            (offices, open.iter().map(decides).collect())
+        }))
     }
 
-    /// Everything that waits now. For a docket that includes what others cover for,
-    /// and what is for another office.
+    /// Everything that waits now, and the offices as they were then while the command
+    /// chain is on. For a docket that includes what others cover for, and what is for
+    /// another office.
     async fn rows(
         &self,
         committee: &CommitteeId,
         wanted: Wanted<'_>,
-    ) -> Result<Vec<Row>, HubError> {
-        let chain = self.with_chain(committee, |chain| Offices {
-            chair: chain.has_chair(),
-            desk: chain.has_desk(),
-        });
-        let chain = chain.await?;
+    ) -> Result<(Vec<Row>, Option<Offices>), HubError> {
+        // Without the chain no docket shows proposals or what was handed over.
+        let since = self.seats.command_chain_since();
+        let mut open = Vec::new();
+        if wanted.office.is_none() || since.is_some() {
+            open = self.open_proposals(committee).await?;
+        }
+        let look = match since {
+            Some(since) => self.offices(committee, since, &open).await?,
+            None => None,
+        };
+        let (chain, decide) = look.unzip();
+        let decide = decide.unwrap_or_else(|| vec![None; open.len()]);
         // Whether what no chair can deal with is for the Speaker.
         let passes = chain.is_some_and(|offices| offices.desk);
-        // Without the chain no docket shows these two.
-        let is_all = wanted.office.is_none() || chain.is_some();
         let (mut handed, mut proposed) = (Vec::new(), Vec::new());
-        if is_all {
-            proposed = self.waiting_proposals(committee).await?;
+        if wanted.office.is_none() || chain.is_some() {
+            proposed = self.waiting_proposals(open, decide);
             if self.seats.appointed_authority() {
                 handed = self.waiting_handoffs(committee).await?;
                 for (_, is_stuck) in &mut handed {
@@ -544,7 +559,7 @@ impl ServerHub {
             self.covers(committee, wanted.office, chain, unanswered)
                 .await?,
         );
-        Ok(rows)
+        Ok((rows, chain))
     }
 
     /// The requests handed to the chair that nobody took on yet, each with whether no
@@ -570,9 +585,11 @@ impl ServerHub {
         Ok(waiting.collect())
     }
 
-    /// The proposals that nobody decided on. Each waits for a person or, while the
-    /// command chain is on, for the office that has yet to put it forward.
-    async fn waiting_proposals(&self, committee: &CommitteeId) -> Result<Vec<Row>, HubError> {
+    /// The proposals that nobody decided on: the title, and the last revision.
+    async fn open_proposals(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<Vec<(String, Event)>, HubError> {
         let open = self.with_governance(committee, |governance| {
             let open = governance.proposals().waiting();
             open.map(|p| (p.title.clone(), p.revision.clone()))
@@ -584,17 +601,18 @@ impl ServerHub {
                 latest.push((title, event));
             }
         }
-        let since = self.seats.command_chain_since();
-        let offices = self.with_chain(committee, |chain| {
-            let office = |event: &Event| {
-                let counts = since.is_some_and(|since| event.ts >= since);
-                counts.then(|| chain.decides(event)).flatten()
-            };
-            latest.iter().map(|(_, event)| office(event)).collect()
-        });
-        let offices = offices.await?.unwrap_or_else(|| vec![None; latest.len()]);
+        Ok(latest)
+    }
+
+    /// Each of the `open` proposals waits for the office that has yet to put it forward,
+    /// if there is one, else for a person.
+    fn waiting_proposals(
+        &self,
+        open: Vec<(String, Event)>,
+        offices: Vec<Option<Address>>,
+    ) -> Vec<Row> {
         let person = self.deciding_person();
-        let rows = latest.into_iter().zip(offices);
+        let rows = open.into_iter().zip(offices);
         let rows = rows.filter_map(|((title, event), office)| {
             let on = office.or_else(|| person.clone())?;
             let pending = put_to(on, &event, PendingReason::Decision);
@@ -603,7 +621,7 @@ impl ServerHub {
                 docket: OnDocket::Item(None),
             })
         });
-        Ok(rows.collect())
+        rows.collect()
     }
 
     /// Who decides on what is for a person: whoever is Speaker or runs it, else the
