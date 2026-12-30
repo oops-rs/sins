@@ -55,20 +55,8 @@ impl Gate {
 #[async_trait]
 impl LogStore for Gate {
     async fn append(&self, event: NewEvent) -> Stored<Appended> {
-        let failed = (self.fail.lock().unwrap()).take_if(|c| *c == event.committee);
-        if failed.is_some() {
-            return Err(LogError::Task("injected".into()));
-        }
-        if self.hold.swap(false, SeqCst) {
-            self.held.notify_one();
-            self.go_on.notified().await;
-        }
-        let done = self.inner.append(event).await;
-        if self.hold_stored.swap(false, SeqCst) {
-            self.held.notify_one();
-            self.go_on.notified().await;
-        }
-        done
+        let stored = self.append_bound(event, &[]).await?;
+        Ok(stored.expect("nothing is bound"))
     }
     async fn head(&self, c: &CommitteeId) -> Stored<Seq> {
         let head = self.inner.head(c).await;
@@ -78,8 +66,25 @@ impl LogStore for Gate {
     async fn put_registry(&self, key: &str, value: Option<Value>) -> Stored<()> {
         self.inner.put_registry(key, value).await
     }
-    async fn append_bound(&self, e: NewEvent, b: &[(String, Value)]) -> Stored<Option<Appended>> {
-        self.inner.append_bound(e, b).await
+    async fn append_bound(
+        &self,
+        event: NewEvent,
+        bindings: &[(String, Value)],
+    ) -> Stored<Option<Appended>> {
+        let failed = (self.fail.lock().unwrap()).take_if(|c| *c == event.committee);
+        if failed.is_some() {
+            return Err(LogError::Task("injected".into()));
+        }
+        if self.hold.swap(false, SeqCst) {
+            self.held.notify_one();
+            self.go_on.notified().await;
+        }
+        let done = self.inner.append_bound(event, bindings).await;
+        if self.hold_stored.swap(false, SeqCst) {
+            self.held.notify_one();
+            self.go_on.notified().await;
+        }
+        done
     }
     async fn insert_registry(&self, key: &str, value: Value) -> Stored<bool> {
         self.inner.insert_registry(key, value).await

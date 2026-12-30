@@ -743,6 +743,64 @@ async fn a_repeat_that_overtakes_the_first_call_is_the_same_command() {
     .await;
 }
 
+/// A command takes its ID in the write that stores it. One that was not stored
+/// leaves the ID to whatever comes next.
+#[tokio::test]
+async fn a_command_that_was_not_stored_takes_no_id() {
+    on_both(async |w: World| {
+        let taken = async || w.log.registry("append-receipt:").await.unwrap();
+        let fail = |on: &str| *w.log.fail.lock().unwrap() = Some(at(on));
+        let has_failed = || w.log.fail.lock().unwrap().is_none();
+
+        let ask = event("ios", Kind::Request, "aide", "do it").to(senator("codex-worker"));
+        let asked = w.first(ask.clone()).await?;
+        let of_alice = |operation| on_thread(operation, "alice", &asked);
+        let there = meant_for(note("ios", "alice", "hi"), "web::senator::codex-web");
+        let forward = ThreadOperation::Forward {
+            to: "web::senator::codex-web".parse()?,
+            authorize: false,
+            note: None,
+        };
+        let close = ThreadOperation::Close {
+            hold: false,
+            decision: Some("no".into()),
+            reason: None,
+        };
+        for (on, command) in [
+            ("ios", note("ios", "aide", "here")),
+            ("ios", ask.with_id(EventId::new())),
+            ("web", there),
+            ("web", of_alice(forward)),
+            (
+                "ios",
+                of_alice(ThreadOperation::Authorize { refuse: false }),
+            ),
+            ("ios", of_alice(close)),
+        ] {
+            let before = taken().await;
+            fail(on);
+            assert!(w.send(command.clone()).await.is_err(), "{command:?}");
+            assert!(has_failed(), "{command:?}");
+            assert_eq!(taken().await, before, "{command:?}");
+            w.first(note("ios", "aide", "next").with_id(command.id))
+                .await?;
+        }
+
+        // Changes of the committee itself.
+        let hide = json!({"private": true, "id": EventId::new()});
+        let hide = SetVisibility(at("one"), serde_json::from_value(hide)?);
+        let before = taken().await;
+        fail("one");
+        let answer = Box::pin(invoke(&w.host.requests, &w.local(), None, hide)).await;
+        assert!(answer.is_err() && has_failed());
+        fail("one");
+        assert!(w.unseat("one", "solo").await.is_err() && has_failed());
+        assert_eq!(taken().await, before);
+        Ok(())
+    })
+    .await;
+}
+
 /// A request has one decision, and it is the receipt of whoever made it. Somebody
 /// whose own call was cut off learns that the request was decided by another person.
 #[tokio::test]

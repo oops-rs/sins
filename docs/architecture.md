@@ -99,11 +99,11 @@ that releases aliases is recorded in the registry until it has. See
 
 ### Repeats
 
-A command is judged once. With each command the server records its ID, a digest
-of what was sent and who sent it. A call with the same ID, content and sender is
-a repeat and gets the first receipt, whatever has changed since: what a name
-stands for, who holds an office or a seat, the state of the thread or an archived
-committee. If the first call stored its message and could not deliver it to
+A command is judged once. In one write with what it stores, the server records its
+ID, a digest of what was sent and who sent it. A call with the same ID, content and
+sender is a repeat and gets the first receipt, whatever has changed since: what a
+name stands for, who holds an office or a seat, the state of the thread or an
+archived committee. If the first call stored its message and could not deliver it to
 another committee, or could not record a forward in its thread, the repeat does
 that, for those it was meant for then. It stores nothing else.
 

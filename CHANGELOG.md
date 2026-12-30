@@ -50,7 +50,7 @@ No migration is needed, and the threads of an older log keep their state. Before
 
 - Who may write which metadata key is one table in the server, no longer a dozen lists. The rules are the same. The text of the 403 is now in the same words for every key: it names the key and who writes it. `sins::meta` has a constant for each key. New are `BRIEF_TOP_REVISION`, `BRIEF_TOP_THROUGH`, `CANDIDATE_REFS`, `CONFERENCE_PUSH_TARGETS`, `MANDATE_REVOKED`, `SEAT_REQUEST`, `SECRETARY_DELIVERY`, `SECRETARY_SUMMON`, `SERVICE_RESULT`, `SERVICE_RUN`, `SERVICE_TASK`, `THREAD_OPERATION`, `VERIFIED_ORIGIN` and `WATCHDOG`.
 - A root and what the rules say of it are stored together: no other event of the committee comes between them. An agent that reacted at once could get its word in before the thread waited for the person. The events are the same. `Admin::triage_deterministic_root` writes nothing while no Speaker is named: a verdict is the Speaker's word.
-- Storing an event takes longer, since the server first looks for the receipt of its ID. In a benchmark on SQLite one caller stored 9% fewer events a second (11,200, was 12,300), and 50 callers at once 14% fewer (11,800, was 13,700). Following a committee from its first event takes about 11% less time, and the server starts as fast as before.
+- A command and its receipt are stored in one write. They were two, and the server now looks for the receipt first. In a benchmark on SQLite one caller stores 11% more events a second (13,500, was 12,200), and 50 callers at once as many as before (13,800). The server starts as fast as before.
 
 ### Fixed
 
@@ -65,6 +65,7 @@ No migration is needed, and the threads of an older log keep their state. Before
 These come on top of what is listed above as removed.
 
 - These structs have new fields, and a struct literal has to name them: `StatusPayload` has `waiting_on`, `Escalation` has `passed_on`, `DocketItem` has `waiting`, `ProposalRecord`, `ProposalSummary` and `api::ProposalDetail` have `in_person`, `api::Me` has `command_chain` and `in_person_actions`, and `ThreadObligations` has `delivered_by` and `assigned_since`. All of them can be absent from the JSON.
+- A `LogStore` of your own has to implement `append_bound`, which had a default that refused. The server stores every command with it. The case `an_event_and_what_it_binds_are_one_write` in `tests/conformance.rs` checks it.
 - `WaitsOn` has a new variant, `Decision`. A thread can wait for the chair, the Speaker or an agent to decide, and it is not a person's then.
 - `ActionReceipt::phase` is an `ActionReceiptPhase`, and `action_progress` takes an `ActionDelivery` and returns an `ActionProgress`.
 - Three enums that already need a wildcard arm have new values: `ExecutionAuthMode::Speaker`, `HandoffBasis::Chain` and `HandoffLapse::NoChair`. A client of 0.9 cannot read the second.
@@ -75,6 +76,7 @@ Whether the command chain is on or off:
 
 - A command repeated with the same ID: its first receipt, was 400, 403 or 409 if something had changed since the first call.
 - A message with a metadata key of a removed feature: 403. The thread operations `delegate` and `revoke_delegation`: 400, also when the same command is repeated.
+- A command under the ID of one that failed before it was stored: it is stored, was 409.
 - `ReadDelegation` for work that an older authorization started: no permit.
 - Changing somebody's secretaries with `execution_proxies`: the field is ignored. A new or wider right answered 403.
 - A forward that authorizes execution and whose text calls `@secretary`: 400 and nothing is stored. It was stored, and answered 409.

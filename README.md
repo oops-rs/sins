@@ -258,7 +258,7 @@ ResolveTask checks the epoch, uses the log's event-ID index and repeats GetTask'
 
 InspectReservation is a narrower diagnostic for a configured bound policy. It requires the matching Service Speaker, committee and slot. An incompatible or incomplete key pair returns a conflict. An orphan with two matching keys is never released automatically. Only the identical, still-authorized original submission may finish that old reservation. Keep the original input. Never mint a new task or spend a new slot merely because a receipt was lost.
 
-In the built-in stores, service control events commit together with their append receipt, optional slot binding and any window marker. SQLite uses one immediate transaction. Memory uses one lock. A custom LogStore must implement append_bound to accept these writes. The default refuses nonempty bindings. Existing unbound history cannot be retroactively claimed. Ordinary routing and unrelated multi-event workflows retain their previous boundaries. A separate host database cannot join this transaction.
+A command is stored together with its append receipt, and a service control event also with its optional slot binding and any window marker. SQLite uses one immediate transaction. Memory uses one lock. A custom LogStore does this in append_bound. Existing unbound history cannot be retroactively claimed. A workflow of several events is still several writes. A separate host database cannot join this transaction.
 
 ## Finite budget schedules
 

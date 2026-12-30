@@ -119,12 +119,27 @@ impl Gate {
 #[async_trait]
 impl LogStore for Gate {
     async fn append(&self, event: NewEvent) -> Stored<Appended> {
+        let stored = self.append_bound(event, &[]).await?;
+        Ok(stored.expect("nothing is bound"))
+    }
+    async fn put_registry(&self, key: &str, value: Option<Value>) -> Stored<()> {
+        let stop = self.check(&Write::Put(key, value.is_some()))?;
+        self.pass(When::Before, stop).await;
+        let done = self.inner.put_registry(key, value).await;
+        self.pass(When::After, stop).await;
+        done
+    }
+    async fn append_bound(
+        &self,
+        event: NewEvent,
+        bindings: &[(String, Value)],
+    ) -> Stored<Option<Appended>> {
         let stop = self.check(&Write::Append(&event))?;
         let lose = |(_, hit): &mut (Lost, Hit)| hit(&Write::Append(&event));
         let lost = self.lose.lock().unwrap().take_if(lose).map(|(how, _)| how);
         self.pass(When::Before, stop).await;
         let committee = event.committee.clone();
-        let done = self.inner.append(event).await;
+        let done = self.inner.append_bound(event, bindings).await;
         self.pass(When::After, stop).await;
         if let Some(how) = lost {
             done?;
@@ -136,16 +151,6 @@ impl LogStore for Gate {
             return Err(LogError::Task("injected".into()));
         }
         done
-    }
-    async fn put_registry(&self, key: &str, value: Option<Value>) -> Stored<()> {
-        let stop = self.check(&Write::Put(key, value.is_some()))?;
-        self.pass(When::Before, stop).await;
-        let done = self.inner.put_registry(key, value).await;
-        self.pass(When::After, stop).await;
-        done
-    }
-    async fn append_bound(&self, e: NewEvent, b: &[(String, Value)]) -> Stored<Option<Appended>> {
-        self.inner.append_bound(e, b).await
     }
     async fn insert_registry(&self, key: &str, value: Value) -> Stored<bool> {
         self.inner.insert_registry(key, value).await

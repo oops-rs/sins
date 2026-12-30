@@ -89,15 +89,20 @@ impl Gate {
 #[async_trait]
 impl LogStore for Gate {
     async fn append(&self, event: NewEvent) -> Stored<Appended> {
-        self.pass(Write::Append(&event)).await;
-        self.inner.append(event).await
+        let stored = self.append_bound(event, &[]).await?;
+        Ok(stored.expect("nothing is bound"))
     }
     async fn put_registry(&self, key: &str, value: Option<Value>) -> Stored<()> {
         self.pass(Write::Put(key)).await;
         self.inner.put_registry(key, value).await
     }
-    async fn append_bound(&self, e: NewEvent, b: &[(String, Value)]) -> Stored<Option<Appended>> {
-        self.inner.append_bound(e, b).await
+    async fn append_bound(
+        &self,
+        event: NewEvent,
+        bindings: &[(String, Value)],
+    ) -> Stored<Option<Appended>> {
+        self.pass(Write::Append(&event)).await;
+        self.inner.append_bound(event, bindings).await
     }
     async fn insert_registry(&self, key: &str, value: Value) -> Stored<bool> {
         self.inner.insert_registry(key, value).await

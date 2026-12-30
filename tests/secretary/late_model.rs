@@ -191,7 +191,8 @@ impl Script {
         &self,
         store: &dyn LogStore,
         event: NewEvent,
-    ) -> Stored<Appended> {
+        bindings: &[(String, serde_json::Value)],
+    ) -> Stored<Option<Appended>> {
         let ours = event.meta.contains_key(meta::SECRETARY_APPOINTMENT);
         let plan = {
             let mut plans = self.book.appends.lock().unwrap();
@@ -203,7 +204,7 @@ impl Script {
         {
             self.book.late.fetch_add(1, Relaxed);
         }
-        self.write(plan, store.append(event)).await
+        self.write(plan, store.append_bound(event, bindings)).await
     }
 
     pub(in super::super) async fn put_registry(

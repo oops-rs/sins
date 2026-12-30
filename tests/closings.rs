@@ -300,35 +300,8 @@ impl LogStore for Faulty {
         self.inner.close().await
     }
     async fn append(&self, event: NewEvent) -> Stored<Appended> {
-        let ours = closing_event(&event);
-        if ours {
-            let end = event.meta.contains_key(meta::CONFERENCE_REPORT)
-                || event.meta.contains_key(meta::CONFERENCE_DECISION)
-                || !event.meta.contains_key(meta::CONFERENCE_ID);
-            let handed = (event.committee.clone(), event.id.clone(), end);
-            self.appended.lock().unwrap().push(handed);
-            while self.stall.lock().unwrap().contains(&event.committee) {
-                (self.waiting.lock().unwrap()).insert(event.committee.clone());
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            self.waiting.lock().unwrap().remove(&event.committee);
-        }
-        if ours && self.down.lock().unwrap().as_ref() == Some(&event.committee) {
-            self.refused.fetch_add(1, SeqCst);
-            return injected();
-        }
-        if self.holds(ours) {
-            let inner = self.inner.clone();
-            return self.late(async move { inner.append(event).await }).await;
-        }
-        let (write, reply) = self.admit(ours);
-        if write {
-            let done = self.inner.append(event).await;
-            if reply {
-                return done;
-            }
-        }
-        injected()
+        let stored = self.append_bound(event, &[]).await?;
+        Ok(stored.expect("nothing is bound"))
     }
     async fn put_registry(&self, key: &str, value: Option<Value>) -> Stored<()> {
         if self.holds(closing_key(key)) {
@@ -352,7 +325,38 @@ impl LogStore for Faulty {
         event: NewEvent,
         bindings: &[(String, Value)],
     ) -> Stored<Option<Appended>> {
-        self.inner.append_bound(event, bindings).await
+        let bindings = bindings.to_vec();
+        let ours = closing_event(&event);
+        if ours {
+            let end = event.meta.contains_key(meta::CONFERENCE_REPORT)
+                || event.meta.contains_key(meta::CONFERENCE_DECISION)
+                || !event.meta.contains_key(meta::CONFERENCE_ID);
+            let handed = (event.committee.clone(), event.id.clone(), end);
+            self.appended.lock().unwrap().push(handed);
+            while self.stall.lock().unwrap().contains(&event.committee) {
+                (self.waiting.lock().unwrap()).insert(event.committee.clone());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            self.waiting.lock().unwrap().remove(&event.committee);
+        }
+        if ours && self.down.lock().unwrap().as_ref() == Some(&event.committee) {
+            self.refused.fetch_add(1, SeqCst);
+            return injected();
+        }
+        if self.holds(ours) {
+            let inner = self.inner.clone();
+            return self
+                .late(async move { inner.append_bound(event, &bindings).await })
+                .await;
+        }
+        let (write, reply) = self.admit(ours);
+        if write {
+            let done = self.inner.append_bound(event, &bindings).await;
+            if reply {
+                return done;
+            }
+        }
+        injected()
     }
     async fn insert_registry(&self, key: &str, value: Value) -> Stored<bool> {
         self.inner.insert_registry(key, value).await

@@ -198,13 +198,22 @@ impl LogStore for Faulty {
         self.inner.close().await
     }
     async fn append(&self, event: NewEvent) -> Stored<Appended> {
+        let stored = self.append_bound(event, &[]).await?;
+        Ok(stored.expect("nothing is bound"))
+    }
+    async fn append_bound(
+        &self,
+        event: NewEvent,
+        bindings: &[(String, serde_json::Value)],
+    ) -> Stored<Option<Appended>> {
+        let bindings = bindings.to_vec();
         if let Some(script) = &self.script {
-            return script.append(self.inner.as_ref(), event).await;
+            return script.append(self.inner.as_ref(), event, &bindings).await;
         }
         match self.fault(Write::Append(&event)) {
             Some(Act::Fail) => return injected(),
             Some(Act::LoseReply) => {
-                self.inner.append(event).await?;
+                self.inner.append_bound(event, &bindings).await?;
                 return injected();
             }
             Some(Act::Late) => unreachable!("only a registry write is late"),
@@ -216,7 +225,7 @@ impl LogStore for Faulty {
                 let (inner, late) = (self.inner.clone(), self.late.clone());
                 tokio::spawn(async move {
                     late.release.notified().await;
-                    let stored = inner.append(event).await;
+                    let stored = inner.append_bound(event, &bindings).await;
                     late.stored.notify_one();
                     stored
                 });
@@ -226,7 +235,7 @@ impl LogStore for Faulty {
                 let (inner, late) = (self.inner.clone(), self.late.clone());
                 tokio::spawn(async move {
                     late.release.notified().await;
-                    let stored = inner.append(event).await;
+                    let stored = inner.append_bound(event, &bindings).await;
                     late.stored.notify_one();
                     stored
                 });
@@ -247,21 +256,14 @@ impl LogStore for Faulty {
             || event.meta.contains_key(meta::ORIGIN))
             && self.failing.lock().unwrap().contains(&event.committee);
         if !hit {
-            let done = self.inner.append(event).await;
+            let done = self.inner.append_bound(event, &bindings).await;
             self.step().await;
             return done;
         }
         if self.lose_reply.load(Relaxed) {
-            self.inner.append(event).await?;
+            self.inner.append_bound(event, &bindings).await?;
         }
         injected()
-    }
-    async fn append_bound(
-        &self,
-        event: NewEvent,
-        bindings: &[(String, serde_json::Value)],
-    ) -> Stored<Option<Appended>> {
-        self.inner.append_bound(event, bindings).await
     }
     async fn read(&self, c: &CommitteeId, after: Seq, limit: usize) -> Stored<Vec<Event>> {
         self.reads.fetch_add(1, Relaxed);

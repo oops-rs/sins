@@ -2591,7 +2591,7 @@ impl ServerHub {
         event: NewEvent,
         mut receipt: AppendReceipt,
     ) -> Result<Appended, HubError> {
-        receipt.atomic = true;
+        receipt.exact = true;
         let receipt = Some(Arc::new(receipt));
         Ok(self.commit_scoped(event, receipt).await?.appended)
     }
@@ -2944,7 +2944,7 @@ tokio::task_local! {
 pub(crate) struct AppendReceipt {
     #[cfg(feature = "federation")]
     pub(super) treaty: Option<std::sync::Arc<crate::federation::Permit>>,
-    atomic: bool,
+    exact: bool,
     #[cfg(feature = "rpc")]
     exchange: Option<(String, serde_json::Value)>,
     pub(crate) window: Option<Arc<super::BudgetWindow>>,
@@ -2971,7 +2971,7 @@ pub(crate) struct AppendReceipt {
 impl AppendReceipt {
     #[cfg(feature = "rpc")]
     pub(super) fn bind_exchange(&mut self, key: String, value: serde_json::Value) {
-        self.atomic = true;
+        self.exact = true;
         self.exchange = Some((key, value));
     }
 
@@ -2993,7 +2993,7 @@ impl AppendReceipt {
         Ok(Self {
             #[cfg(feature = "federation")]
             treaty: None,
-            atomic: false,
+            exact: false,
             #[cfg(feature = "rpc")]
             exchange: None,
             window: None,
@@ -3088,27 +3088,10 @@ impl AppendReceipt {
             .chain(self.slot_key.clone())
     }
 
-    pub(crate) async fn reserve(
-        &self,
-        store: &dyn LogStore,
-        target: &CommitteeId,
-    ) -> Result<(), LogError> {
+    /// What the store is to hold of this command, once it has stored it on `target`.
+    fn bindings(&self, target: &CommitteeId) -> Vec<(String, serde_json::Value)> {
         let value = self.value(target);
-        let mut claimed = None;
-        for key in self.keys(target) {
-            if store.insert_registry(&key, value.clone()).await? {
-                claimed = Some(key);
-            } else if store.registry_value(&key).await?.as_ref() != Some(&value) {
-                // Another route won the destination key. Undo only our
-                // fresh source reservation. A matching request can run only
-                // on this same destination writer, behind us in its mailbox.
-                if let Some(source) = claimed {
-                    store.put_registry(&source, None).await?;
-                }
-                return Err(Self::conflict());
-            }
-        }
-        Ok(())
+        self.keys(target).map(|key| (key, value.clone())).collect()
     }
 
     /// A fully delivered joint can replay directly without calling append.
@@ -3208,10 +3191,10 @@ impl AppendReceipt {
         Self::matches(event, stored)
     }
 
-    /// Whether the event and its bindings are one write, which the store
-    /// itself answers when it is repeated.
-    pub(crate) fn is_atomic(&self) -> bool {
-        self.atomic || self.slot_key.is_some()
+    /// Whether only the very same event is a repeat, with the same bindings. The
+    /// store itself compares them.
+    pub(crate) fn is_exact(&self) -> bool {
+        self.exact || self.slot_key.is_some()
     }
 
     /// Answer a repeat of `event` from what the log holds under its ID.
@@ -3235,10 +3218,13 @@ impl AppendReceipt {
                 }
                 // An event without a binding predates scoped receipts. A bad
                 // retry must not claim its key.
-                if grants {
-                    self.reserve(store, &event.committee).await?;
-                } else {
+                if !grants {
                     self.check_binding(store, &event.committee).await?;
+                } else if !store
+                    .bind_registry(&self.bindings(&event.committee))
+                    .await?
+                {
+                    return Err(Self::conflict());
                 }
             }
         }
@@ -3268,59 +3254,50 @@ impl AppendReceipt {
         Ok(redirected && store.get_by_id(&self.committee, &self.id).await?.is_some())
     }
 
-    /// Store a new event.
+    /// Store a new event. One that this command stores under its own name is one
+    /// write with the receipt, whatever becomes of the caller.
     pub(crate) async fn append(
         &self,
         store: &dyn LogStore,
         event: NewEvent,
     ) -> Result<Appended, LogError> {
-        // Refuse unrepresentable SQL thread numbers before reserving an ID.
+        // Not every store refuses it.
         if let Some(seq) = event.thread
             && i64::try_from(seq.0).is_err()
         {
             return Err(LogError::Invalid(format!("seq {seq} exceeds i64::MAX")));
         }
         // Service roots, worker slots, claims, outcomes and revocations
-        // have a single, unmodified destination. Commit the event and every
-        // binding as one operation, including on cancellation or a lost reply.
-        if self.is_atomic() {
-            if !self.matches_event(&event) {
-                return Err(Self::conflict());
-            }
-            let value = self.value(&event.committee);
-            let mut bindings: Vec<_> = self
-                .keys(&event.committee)
-                .map(|k| (k, value.clone()))
-                .collect();
-            #[cfg(feature = "rpc")]
-            bindings.extend(self.exchange.clone());
-            if let Some(w) = &self.window {
-                bindings.push((w.marker(), serde_json::Value::Bool(true)));
-            }
-            #[cfg(feature = "federation")]
-            if self.treaty.as_ref().is_some_and(|t| !t.live()) {
-                return Err(LogError::Invalid(crate::engine::auth::GRANT_LAPSED.into()));
-            }
-            let result = store.append_bound(event, &bindings).await?;
-            let result = result.ok_or_else(Self::conflict)?;
-            self.stored.store(true, Ordering::Relaxed);
-            return Ok(result);
+        // have a single, unmodified destination.
+        if self.is_exact() && !self.matches_event(&event) {
+            return Err(Self::conflict());
         }
         // Other derived deliveries are checked against their own stored
         // event, never bound as new inputs.
-        if event.id == self.id || self.closes(&event) || self.grants(&event) {
-            if self.is_taken(store, &event).await? {
+        if event.id != self.id && !self.closes(&event) && !self.grants(&event) {
+            let result = store.append(event.clone()).await?;
+            self.stored.store(true, Ordering::Relaxed);
+            if result.duplicate && !self.repeats(event, &result.event) {
                 return Err(Self::conflict());
             }
-            // Reserve a new command before the first effect, even if the
-            // client drops its reply channel.
-            self.reserve(store, &event.committee).await?;
+            return Ok(result);
         }
-        let result = store.append(event.clone()).await?;
-        self.stored.store(true, Ordering::Relaxed);
-        if result.duplicate && !self.repeats(event, &result.event) {
+        if self.is_taken(store, &event).await? {
             return Err(Self::conflict());
         }
+        let mut bindings = self.bindings(&event.committee);
+        #[cfg(feature = "rpc")]
+        bindings.extend(self.exchange.clone());
+        if let Some(w) = &self.window {
+            bindings.push((w.marker(), serde_json::Value::Bool(true)));
+        }
+        #[cfg(feature = "federation")]
+        if self.treaty.as_ref().is_some_and(|t| !t.live()) {
+            return Err(LogError::Invalid(crate::engine::auth::GRANT_LAPSED.into()));
+        }
+        let result = store.append_bound(event, &bindings).await?;
+        let result = result.ok_or_else(Self::conflict)?;
+        self.stored.store(true, Ordering::Relaxed);
         Ok(result)
     }
 }

@@ -95,18 +95,19 @@ impl LogStore for Slow {
         self.inner.close().await
     }
     async fn append(&self, event: NewEvent) -> Stored<Appended> {
-        let hit = self.hold.lock().unwrap().take_if(|hits| hits(&event));
-        if hit.is_some() {
-            *self.written.lock().unwrap() = Some(event.clone());
-            self.wait().await;
-        }
-        self.inner.append(event).await
+        let stored = self.append_bound(event, &[]).await?;
+        Ok(stored.expect("nothing is bound"))
     }
     async fn append_bound(
         &self,
         event: NewEvent,
         bindings: &[(String, Value)],
     ) -> Stored<Option<Appended>> {
+        let hit = self.hold.lock().unwrap().take_if(|hits| hits(&event));
+        if hit.is_some() {
+            *self.written.lock().unwrap() = Some(event.clone());
+            self.wait().await;
+        }
         self.inner.append_bound(event, bindings).await
     }
     async fn read(&self, c: &CommitteeId, after: Seq, limit: usize) -> Stored<Vec<Event>> {

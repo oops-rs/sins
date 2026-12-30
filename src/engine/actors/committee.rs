@@ -408,7 +408,7 @@ pub(crate) struct CommitteeActor;
 /// began, and the task of a service goes by its policy.
 fn is_outside_chain(event: &NewEvent, receipt: Option<&AppendReceipt>) -> bool {
     let by_policy =
-        |r: &AppendReceipt| r.is_atomic() || r.service_dispatch.is_some() && !r.service_request;
+        |r: &AppendReceipt| r.is_exact() || r.service_dispatch.is_some() && !r.service_request;
     event.kind == Kind::Presence
         || event.meta.contains_key(crate::meta::CHAIR_DISCUSSION)
         || crate::is_conference_stream(&event.committee)
@@ -1437,8 +1437,8 @@ impl CommitteeState {
             Some(decision) => Some(decision),
             None => store.get_by_id(&event.committee, &event.id).await?,
         };
-        // The store itself answers a repeat of what it binds in one write.
-        let Some(stored) = stored.filter(|_| receipt.is_none_or(|r| !r.is_atomic())) else {
+        // The store itself compares some.
+        let Some(stored) = stored.filter(|_| receipt.is_none_or(|r| !r.is_exact())) else {
             return Ok(None);
         };
         if let Some(proof) = proof {
@@ -2126,12 +2126,8 @@ impl CommitteeState {
             (false, Locale::En) => format!("{by} unarchived the committee `{committee}`."),
         };
         let archived = change.archived;
-        receipt
-            .reserve(self.args.store.as_ref(), &committee)
-            .await?;
-        let appended = self
-            .commit(change.event(committee.clone(), id, body))
-            .await?;
+        let event = change.event(committee.clone(), id, body);
+        let appended = self.commit_scoped(event, Some(&receipt)).await?;
         Ok(CommitteeArchiveInfo {
             committee,
             archived,
@@ -2202,9 +2198,6 @@ impl CommitteeState {
             return stale();
         }
 
-        receipt
-            .reserve(self.args.store.as_ref(), &committee)
-            .await?;
         // Before committing the visibility event, sever any live watcher or
         // agent stream that is no longer authorized so evicted clients do not
         // receive the visibility event or anything that follows.
@@ -2235,9 +2228,8 @@ impl CommitteeState {
             (false, Locale::Zh) => format!("{by} 将委员会 `{committee}` 恢复为公开。"),
             (false, Locale::En) => format!("{by} made committee `{committee}` public."),
         };
-        let appended = self
-            .commit(change.event(committee.clone(), id, body))
-            .await?;
+        let event = change.event(committee.clone(), id, body);
+        let appended = self.commit_scoped(event, Some(&receipt)).await?;
         let mut info = self.views.visibility.info(committee);
         info.seq = Some(appended.event.seq);
         Ok(info)
@@ -2508,10 +2500,8 @@ impl CommitteeState {
                 "{by} reset the runtime seat policy override of `{committee}` to server defaults."
             ),
         };
-        receipt
-            .reserve(self.args.store.as_ref(), &committee)
-            .await?;
-        self.commit(change.event(committee, id, body)).await?;
+        let event = change.event(committee, id, body);
+        self.commit_scoped(event, Some(&receipt)).await?;
         Ok(self.seat_policy_snapshot())
     }
 
@@ -2667,12 +2657,8 @@ impl CommitteeState {
                 format!("{by} removed external bot guest::{platform}/{bot_id} from `{committee}`.")
             }
         };
-        receipt
-            .reserve(self.args.store.as_ref(), &committee)
-            .await?;
-        let appended = self
-            .commit(change.event(committee.clone(), id, body))
-            .await?;
+        let event = change.event(committee.clone(), id, body);
+        let appended = self.commit_scoped(event, Some(&receipt)).await?;
         Ok(ExternalBotSeatInfo {
             committee,
             change,
@@ -2702,10 +2688,8 @@ impl CommitteeState {
                 return Err(LogError::Invalid(self.archived_refusal()));
             }
             let event = self.seat_event(&change, request.id);
-            receipt
-                .reserve(self.args.store.as_ref(), &committee)
-                .await?;
-            self.commit(event).await?.duplicate
+            let appended = self.commit_scoped(event, Some(&receipt)).await?;
+            appended.duplicate
         };
         let Some((seq, action)) = self.views.seats.status(&change.senator) else {
             return Err(LogError::Invalid("missing committee seat state".into()));
