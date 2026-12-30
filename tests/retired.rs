@@ -14,6 +14,7 @@ use sins::{
     ExecutionAuthPayload, HubError, Kind, Locator, Name, NewEvent, Origin, Principal, RosterConfig,
     SeatedAgent, Seq,
     api::{AppendResponse, ThreadOperation, ThreadsQuery},
+    delegation::grant_id,
     engine::{
         ApiFailure, Server, ServerConfig, TokenConfig, assembly,
         host::{self, procedure::invoke},
@@ -248,10 +249,17 @@ async fn an_older_authorization_stands_and_starts_nothing() -> Result {
         senate.admin.set_appointed_authority(on).await?;
         assert_eq!(senate.board().await?, OLDER.list("threads"));
         let log = senate.log().await?;
+        let mut stamps = 0;
         for event in &log {
             let permit = senate.call("alice", ReadDelegation(ios(), event.seq));
             assert_eq!(permit.await?, None, "{event:?}");
+            // A receiver knows that it has to ask.
+            let auth = ExecutionAuthPayload::of(event).map(|auth| auth.mode);
+            let is_older = auth.is_some_and(|mode| mode != ExecutionAuthMode::Direct);
+            assert_eq!(grant_id(event).is_some(), is_older, "{event:?}");
+            stamps += usize::from(is_older);
         }
+        assert_eq!(stamps, 6);
 
         // Asking again for a decision that is in the log gets that decision.
         let again = (senate.decide("alice", &OLDER.note("approved"), false)).await?;

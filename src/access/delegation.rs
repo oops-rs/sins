@@ -29,6 +29,10 @@ pub fn is_self_request(kind: &Kind, from: &Address, to: &[Address]) -> bool {
 /// ID of the committee event a permit rests on: the chair's appointment, also
 /// when the chair accepted the work from elsewhere. Work that the Speaker gave
 /// an agent itself rests on nothing but the request.
+///
+/// Where there is one, a receiver asks for the permit before it starts. That
+/// includes what a version before 0.6 authorized in another way: the server
+/// gives no permit for it, so it does not start.
 pub fn grant_id(event: &Event) -> Option<EventId> {
     if let Some(handoff) = crate::Handoff::of(event) {
         return Some(handoff.term);
@@ -38,7 +42,12 @@ pub fn grant_id(event: &Event) -> Option<EventId> {
         ExecutionAuthMode::Speaker { appointment } => {
             Some(appointment.unwrap_or_else(|| event.id.clone()))
         }
-        _ => None,
+        ExecutionAuthMode::Delegated { grant_id, .. }
+        | ExecutionAuthMode::PersonalSecretary { grant_id, .. } => Some(grant_id),
+        ExecutionAuthMode::SecretaryProxy { .. } => Some(event.id.clone()),
+        ExecutionAuthMode::Direct
+        | ExecutionAuthMode::Joint { .. }
+        | ExecutionAuthMode::Unknown(_) => None,
     }
 }
 

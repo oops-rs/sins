@@ -712,10 +712,11 @@ whether appointed authority is on or off:
 
 What one of them authorized stays on record as authorized, and its thread keeps
 its state. `ReadDelegation` gives no permit for it, so work that had not started
-needs a new request. Repeating an approval that is in the log returns the stored
-one to the person who gave it. Anyone else gets 409. See
-[compatibility](compatibility.md#older-authorizations) for a log that goes back
-to an earlier version.
+needs a new request. `delegation::grant_id` is still `Some` for it: a receiver
+that then asks for a permit gets none and does not start the work. Repeating an
+approval that is in the log returns the stored one to the person who gave it.
+Anyone else gets 409. See [compatibility](compatibility.md#older-authorizations)
+for a log that goes back to an earlier version.
 
 Seat grants, with which a person let somebody else or their own agents send
 requests to one of their agents, are gone as well. Such a request waits for the
