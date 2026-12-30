@@ -37,6 +37,7 @@
 //! | GET  | `/v1/committees/{committee}/threads?state=&agent=` | → [`ThreadsPage`] |
 //! | GET  | `/v1/committees/{committee}/presence` | → [`PresencePage`] |
 //! | GET  | `/v1/committees/{committee}/checkpoints/latest?agent=` | → [`CheckpointRecord`](crate::CheckpointRecord) (404 `not_found` when none) |
+//! | GET  | `/v1/committees/{committee}/pending?who=&news_after=` | → [`PendingPage`] |
 //! | GET  | `/v1/committees/{committee}/docket` | → [`DocketPage`](crate::DocketPage) |
 //! | GET  | `/v1/resolve?name=&committee=` | → [`Resolved`] |
 //! | GET  | `/v1/committees/{committee}/chair` | → [`ChairInfo`] |
@@ -164,7 +165,6 @@
 //!
 //! Errors are a non-2xx status with an [`ApiError`] body.
 
-pub mod trigger;
 pub mod worker;
 
 mod discovery;
@@ -176,6 +176,8 @@ mod routes;
 pub use routes::*;
 
 use serde::{Deserialize, Serialize};
+
+use std::collections::BTreeSet;
 
 use crate::address::Address;
 use crate::chair::ChairSource;
@@ -260,7 +262,9 @@ pub struct AppointChair {
 #[non_exhaustive]
 pub struct HandoffInfo {
     pub handoff: crate::Handoff,
-    /// The chair it was put to.
+    /// The chair that may accept it or did. By the command chain
+    /// ([`HandoffBasis::Chain`](crate::HandoffBasis::Chain)) that is whoever is
+    /// appointed now, until one of them accepts it or answers.
     pub chair: SenatorName,
     /// `false`: recorded where it was sent, but the delivery was cut off.
     /// Repeating the request finishes it or says why it cannot be.
@@ -272,6 +276,30 @@ pub struct HandoffInfo {
     pub lapsed: Option<crate::HandoffLapse>,
 }
 
+/// What to list of what waits on a committee.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingQuery {
+    /// Only what waits for this agent or person, also as the chair, as the Speaker
+    /// or at its desk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub who: Option<SenatorName>,
+    /// Also what is there to read and was written after this
+    /// ([`PendingReason::News`](crate::PendingReason::News)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub news_after: Option<Seq>,
+}
+
+/// What waits on one committee.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct PendingPage {
+    pub committee: CommitteeId,
+    /// Oldest first, by the event that asks for it.
+    pub items: Vec<crate::Pending>,
+    /// The committee's last event when it was read: nothing before it is missing.
+    pub head: Seq,
+}
+
 /// One request in a listing of those handed to or from a committee's chairs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -279,7 +307,8 @@ pub struct HandoffEntry {
     /// Its root on the committee that was asked about.
     pub root: Seq,
     pub direction: HandoffDirection,
-    /// The other committee. `None`: a secretary put it to the chair of its own.
+    /// The other committee. `None`: it was asked on the committee itself, by a
+    /// secretary or by the command chain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer: Option<CommitteeId>,
     /// The senator who asked.
@@ -574,8 +603,6 @@ pub struct CommitteeSeatPolicyInfo {
 /// secretaries in order.
 pub type Secretaries = std::collections::BTreeMap<SenatorName, Vec<SenatorName>>;
 
-pub use crate::roster::ExecutionProxyGrant;
-
 /// `PUT /v1/secretaries/{senator}`: `senator`'s secretaries, in order
 /// (empty removes them). `POST` at the same path appends new secretaries
 /// in order. Allowed for the senator itself, the principal
@@ -583,10 +610,6 @@ pub use crate::roster::ExecutionProxyGrant;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetSecretaries {
     pub secretaries: Vec<SenatorName>,
-    /// Optional execution proxy grants (subset of `secretaries`); `None` keeps
-    /// existing grants for retained secretaries.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub execution_proxies: Option<Vec<ExecutionProxyGrant>>,
     /// Writing for the Speaker's office: who acts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acted_by: Option<SenatorName>,
@@ -1009,6 +1032,16 @@ pub struct Me {
     /// 0.6 cannot decode, so a host should turn such clients away.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub appointed_authority: bool,
+    /// Whether the command chain is in force here: work goes down and questions
+    /// go up one level at a time. While it is on, a host should turn away
+    /// clients older than 0.10.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub command_chain: bool,
+    /// The actions that count here only if a person approves them in person
+    /// ([`Event::in_person`](crate::Event::in_person)). Whoever is to do one
+    /// opens a proposal for it ([`crate::action`]) and waits for its dispatch.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub in_person_actions: BTreeSet<Name>,
 }
 
 impl Me {
@@ -1106,11 +1139,6 @@ pub enum ThreadOperation {
         #[serde(default)]
         refuse: bool,
     },
-    RevokeDelegation,
-    Delegate {
-        worker: crate::SenatorName,
-        body: String,
-    },
     Assign {
         to: Locator,
     },
@@ -1129,7 +1157,7 @@ pub enum ThreadOperation {
 }
 
 impl ThreadOperation {
-    pub const META_KEY: &'static str = "thread_operation";
+    pub const META_KEY: &'static str = crate::meta::THREAD_OPERATION;
 
     pub fn requires_execution_authority(&self) -> bool {
         matches!(
@@ -1138,7 +1166,6 @@ impl ThreadOperation {
                 authorize: true,
                 ..
             } | Self::Authorize { .. }
-                | Self::RevokeDelegation
         )
     }
 

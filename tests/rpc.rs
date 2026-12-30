@@ -155,6 +155,59 @@ async fn session_profile_refuses_unadmitted_work_and_binds_exactly_one_root()
     Ok(())
 }
 
+/// The command chain starts what the Speaker itself asks. A task from another
+/// organization only comes in under its name.
+#[tokio::test]
+async fn a_received_task_is_not_the_word_of_the_speaker() -> Result<(), Box<dyn std::error::Error>>
+{
+    let ci = Credentials::generate()?;
+    let (senate, admin) = Senate::charter("demo")
+        .service("ci", &ci)
+        .agent("lead", "ci")
+        .appoint_speaker("ci")
+        .authorize_dispatch("ios", "lead")
+        .convene_administered(Administration::Governance)
+        .await?;
+    let client = senate.client();
+    client.join_as_chair(&ci, "ios", "lead").await?;
+    admin.set_appointed_authority(true).await?;
+    admin.set_command_chain(true).await?;
+    let route = Route {
+        peer: "caller".into(),
+        destination: "bugs".into(),
+        committee: "ios".parse()?,
+        agent: "lead".parse()?,
+    };
+    admin
+        .appoint_chair(&route.committee, route.agent.clone())
+        .await?;
+    let d = Dispatcher::new(client.clone(), "host");
+    let offer = call(&d, &ci, &route, "sins.discover", json!({})).await;
+    let offer: Discovery = serde_json::from_value(offer["result"].clone())?;
+    let selected = offer.negotiate(&[SESSION_EXCHANGE]).unwrap();
+    let task = json!({"profile":SESSION_EXCHANGE,"epoch":selected.epoch,"request_id":"a","destination":"bugs","text":"Review"});
+    let first = call(&d, &ci, &route, "task.submit", task.clone()).await;
+    assert_eq!(first["result"]["status"], "accepted");
+    assert_eq!(call(&d, &ci, &route, "task.submit", task).await, first);
+
+    let own = NewEvent::new(
+        route.committee.clone(),
+        Kind::Request,
+        Address::Speaker,
+        "Review",
+    );
+    let own = own.to(Address::senator(&route.agent));
+    client.append(&ci, own).await?;
+    let query = Default::default();
+    let events = client.events(&ci, &route.committee, query).await?.events;
+    let asked = events.iter().filter(|e| e.kind == Kind::Request);
+    let started: Vec<_> = asked
+        .map(|e| sins::ExecutionAuthPayload::of(e).is_some())
+        .collect();
+    assert_eq!(started, [false, true]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn sender_pins_intent_and_checks_ticket_before_reading()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -245,7 +298,6 @@ async fn withdrawal_before_the_reply_hides_the_ticket_but_does_not_reissue_work(
         RosterConfig {
             speaker: Some("senator::ci".parse()?),
             secretaries: Default::default(),
-            execution_proxies: Default::default(),
             principals: vec![Principal::of_kind(ci.clone(), PrincipalKind::Service)],
             agents: vec![SeatedAgent::new(route.agent.clone(), ci.clone())],
         },

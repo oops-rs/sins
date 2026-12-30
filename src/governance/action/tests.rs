@@ -2,11 +2,11 @@ use chrono::{Duration, TimeZone, Utc};
 use serde_json::json;
 
 use super::*;
-use crate::batch_plan::{BatchStage, ReconcileReason};
-use crate::event::Source;
+use crate::event::{Source, StatusState};
+use crate::locale::Locale;
 use crate::proposal::{ProposalFold, ProposalPayload, ProposalVote};
 use crate::roster::People;
-use crate::task::needs_triage;
+use crate::task::{StatusPayload, needs_triage};
 
 const SHA: &str = "0a6e8a10c0ffee0a6e8a10c0ffee0a6e8a10c0ff";
 
@@ -197,14 +197,18 @@ fn validation_bounds_every_field() {
         },
         "bytes",
     );
-    refuse(
-        &|s| s.commit_sha = Some("abc1234".into()),
-        "full Git commit id",
-    );
-    refuse(
-        &|s| s.commit_sha = Some("g".repeat(40)),
-        "full Git commit id",
-    );
+    for sha in [
+        String::new(),
+        "abc1234".into(),
+        "a".repeat(39),
+        "a".repeat(41),
+        "a".repeat(63),
+        "a".repeat(65),
+        "g".repeat(40),
+        format!("{} ", "a".repeat(39)),
+    ] {
+        refuse(&|s| s.commit_sha = Some(sha.clone()), "full Git commit id");
+    }
     refuse(&|s| s.commit_sha = Some(SHA.to_uppercase()), "lowercase");
     // At the byte cap exactly: allowed.
     let mut at_cap = spec();
@@ -422,7 +426,7 @@ fn a_dispatch_skips_triage() {
 
 // ---- receipts ----
 
-fn receipt(root: &Event, phase: BatchReceiptPhase) -> NewEvent {
+fn receipt(root: &Event, phase: ActionReceiptPhase) -> NewEvent {
     let r = ActionReceipt::for_dispatch(
         root,
         phase,
@@ -451,30 +455,30 @@ fn dispatched() -> (Log, Event) {
 #[test]
 fn a_receipt_verifies_only_from_the_seat_as_itself_in_the_thread() {
     let (mut log, root) = dispatched();
-    let good = log.push(receipt(&root, BatchReceiptPhase::Started));
+    let good = log.push(receipt(&root, ActionReceiptPhase::Started));
     assert_eq!(
         ActionReceipt::verified(&good, &root).unwrap().phase,
-        BatchReceiptPhase::Started
+        ActionReceiptPhase::Started
     );
 
-    let mut other = receipt(&root, BatchReceiptPhase::Completed);
+    let mut other = receipt(&root, ActionReceiptPhase::Completed);
     other.from = Address::senator(&seat("intruder"));
     assert!(ActionReceipt::verified(&log.push(other), &root).is_none());
 
-    let proxied = receipt(&root, BatchReceiptPhase::Completed)
+    let proxied = receipt(&root, ActionReceiptPhase::Completed)
         .on_behalf_of(Address::senior(&name("wendell")));
     assert!(ActionReceipt::verified(&log.push(proxied), &root).is_none());
 
-    let mut sourced = receipt(&root, BatchReceiptPhase::Completed);
+    let mut sourced = receipt(&root, ActionReceiptPhase::Completed);
     sourced.source = Some(
         serde_json::from_value::<Source>(json!({"platform": "feishu", "group_id": "g"})).unwrap(),
     );
     assert!(ActionReceipt::verified(&log.push(sourced), &root).is_none());
 
-    let elsewhere = receipt(&root, BatchReceiptPhase::Completed).in_thread(Seq(1));
+    let elsewhere = receipt(&root, ActionReceiptPhase::Completed).in_thread(Seq(1));
     assert!(ActionReceipt::verified(&log.push(elsewhere), &root).is_none());
 
-    let mut wrong_action = receipt(&root, BatchReceiptPhase::Completed);
+    let mut wrong_action = receipt(&root, ActionReceiptPhase::Completed);
     let mut r = ActionReceipt::of_new(&wrong_action).unwrap();
     r.action = name("rollback");
     wrong_action
@@ -482,13 +486,13 @@ fn a_receipt_verifies_only_from_the_seat_as_itself_in_the_thread() {
         .insert(meta::ACTION_RECEIPT.into(), r.value());
     assert!(ActionReceipt::verified(&log.push(wrong_action), &root).is_none());
 
-    let mut wrong_id = receipt(&root, BatchReceiptPhase::Completed);
+    let mut wrong_id = receipt(&root, ActionReceiptPhase::Completed);
     let mut r = ActionReceipt::of_new(&wrong_id).unwrap();
     r.dispatch_id = EventId::new();
     wrong_id.meta.insert(meta::ACTION_RECEIPT.into(), r.value());
     assert!(ActionReceipt::verified(&log.push(wrong_id), &root).is_none());
 
-    let mut multiline = receipt(&root, BatchReceiptPhase::Completed);
+    let mut multiline = receipt(&root, ActionReceiptPhase::Completed);
     let mut r = ActionReceipt::of_new(&multiline).unwrap();
     r.detail = Some("one\ntwo".into());
     multiline
@@ -501,7 +505,7 @@ fn a_receipt_verifies_only_from_the_seat_as_itself_in_the_thread() {
 fn receipt_shape_is_bounded() {
     let (_, root) = dispatched();
     let base =
-        ActionReceipt::for_dispatch(&root, BatchReceiptPhase::Completed, None, None).unwrap();
+        ActionReceipt::for_dispatch(&root, ActionReceiptPhase::Completed, None, None).unwrap();
     base.check().unwrap();
     let with = |evidence: Option<&str>, detail: Option<&str>| ActionReceipt {
         evidence_ref: evidence.map(str::to_owned),
@@ -524,12 +528,12 @@ fn receipt_shape_is_bounded() {
 fn receipt_ids_are_derived_per_phase() {
     let id = EventId::new();
     assert_eq!(
-        ActionReceipt::event_id(&id, BatchReceiptPhase::Started),
-        ActionReceipt::event_id(&id, BatchReceiptPhase::Started)
+        ActionReceipt::event_id(&id, ActionReceiptPhase::Started),
+        ActionReceipt::event_id(&id, ActionReceiptPhase::Started)
     );
     assert_ne!(
-        ActionReceipt::event_id(&id, BatchReceiptPhase::Started),
-        ActionReceipt::event_id(&id, BatchReceiptPhase::Completed)
+        ActionReceipt::event_id(&id, ActionReceiptPhase::Started),
+        ActionReceipt::event_id(&id, ActionReceiptPhase::Completed)
     );
 }
 
@@ -537,30 +541,30 @@ fn receipt_ids_are_derived_per_phase() {
 fn progress_starts_granted_and_moves_only_on_verified_receipts() {
     let (mut log, root) = dispatched();
     let stage = |log: &Log| {
-        action_progress(&root, &log.events, BatchDelivery::Unknown)
+        action_progress(&root, &log.events, ActionDelivery::Unknown)
             .unwrap()
             .stage
     };
-    assert_eq!(stage(&log), BatchStage::Granted);
+    assert_eq!(stage(&log), ActionStage::Granted);
     assert_eq!(
-        action_progress(&root, &log.events, BatchDelivery::Delivered)
+        action_progress(&root, &log.events, ActionDelivery::Delivered)
             .unwrap()
             .stage,
-        BatchStage::Delivered
+        ActionStage::Delivered
     );
-    log.push(receipt(&root, BatchReceiptPhase::Started));
-    assert_eq!(stage(&log), BatchStage::Started);
-    log.push(receipt(&root, BatchReceiptPhase::Completed));
-    assert_eq!(stage(&log), BatchStage::Completed);
+    log.push(receipt(&root, ActionReceiptPhase::Started));
+    assert_eq!(stage(&log), ActionStage::Started);
+    log.push(receipt(&root, ActionReceiptPhase::Completed));
+    assert_eq!(stage(&log), ActionStage::Completed);
 
     // Failed.
     let (mut log, root2) = dispatched();
-    log.push(receipt(&root2, BatchReceiptPhase::Failed));
+    log.push(receipt(&root2, ActionReceiptPhase::Failed));
     assert_eq!(
-        action_progress(&root2, &log.events, BatchDelivery::Unknown)
+        action_progress(&root2, &log.events, ActionDelivery::Unknown)
             .unwrap()
             .stage,
-        BatchStage::Failed
+        ActionStage::Failed
     );
 }
 
@@ -576,35 +580,141 @@ fn unverified_activity_means_reconcile() {
         )
         .in_thread(root.seq),
     );
-    let p = action_progress(&root, &log.events, BatchDelivery::Unknown).unwrap();
+    let p = action_progress(&root, &log.events, ActionDelivery::Unknown).unwrap();
     assert_eq!(p.reconcile, Some(ReconcileReason::UnverifiedActivity));
 
     let (mut log, root) = dispatched();
-    let mut forged = receipt(&root, BatchReceiptPhase::Completed);
+    let mut forged = receipt(&root, ActionReceiptPhase::Completed);
     forged.from = Address::senator(&seat("intruder"));
     log.push(forged);
-    let p = action_progress(&root, &log.events, BatchDelivery::Unknown).unwrap();
+    let p = action_progress(&root, &log.events, ActionDelivery::Unknown).unwrap();
     assert_eq!(p.reconcile, Some(ReconcileReason::UnverifiedReceipt));
 
     // Not an action dispatch at all.
     let plain = log.events[0].clone();
-    assert!(action_progress(&plain, &log.events, BatchDelivery::Unknown).is_none());
+    assert!(action_progress(&plain, &log.events, ActionDelivery::Unknown).is_none());
+}
+
+/// The seat's `processing` status, its artifacts or its answer is no start and
+/// no completion.
+#[test]
+fn generic_progress_or_an_answer_never_starts_or_completes_an_action() {
+    let by_seat = |root: &Event, kind: Kind| {
+        let from = Address::senator(&seat("deployer"));
+        NewEvent::new(committee(), kind, from, "x").in_thread(root.seq)
+    };
+    let mut status = StatusPayload::new(StatusState::Processing);
+    let plain = status.value();
+    status.artifacts = vec![crate::ArtifactRef {
+        label: "log".into(),
+        value: "out/deploy.log".into(),
+    }];
+    for state in [plain, status.value()] {
+        let (mut log, root) = dispatched();
+        log.push(by_seat(&root, Kind::Status).with_meta(meta::STATUS, state));
+        let p = action_progress(&root, &log.events, ActionDelivery::Delivered).unwrap();
+        assert_eq!(p.reconcile, Some(ReconcileReason::UnverifiedActivity));
+        // Once it has started, more progress is what one expects.
+        log.push(receipt(&root, ActionReceiptPhase::Started));
+        log.push(by_seat(&root, Kind::Answer));
+        let p = action_progress(&root, &log.events, ActionDelivery::Delivered).unwrap();
+        assert_eq!((p.stage, p.reconcile), (ActionStage::Started, None));
+    }
+}
+
+#[test]
+fn what_disagrees_with_the_delivery_or_the_thread_needs_reconciling() {
+    use ActionDelivery::{Delivered, NotDelivered, Uncertain};
+    let close = |root: &Event| {
+        let from = Address::senior(&name("wendell"));
+        let status = StatusPayload::new(StatusState::Archived);
+        NewEvent::new(committee(), Kind::Status, from, "closed")
+            .in_thread(root.seq)
+            .with_meta(meta::STATUS, status.value())
+    };
+    let (mut log, root) = dispatched();
+    let progress = |log: &Log, delivery| action_progress(&root, &log.events, delivery).unwrap();
+    let why = |log: &Log, delivery| progress(log, delivery).reconcile;
+    assert_eq!(progress(&log, NotDelivered).stage, ActionStage::Granted);
+    assert_eq!(
+        why(&log, Uncertain),
+        Some(ReconcileReason::DeliveryUncertain)
+    );
+    log.push(receipt(&root, ActionReceiptPhase::Started));
+    assert_eq!(
+        why(&log, Uncertain),
+        Some(ReconcileReason::DeliveryUncertain)
+    );
+    assert_eq!(
+        why(&log, NotDelivered),
+        Some(ReconcileReason::ReceiptWithoutDelivery)
+    );
+    log.push(close(&root));
+    assert_eq!(
+        why(&log, Delivered),
+        Some(ReconcileReason::ArchivedWithoutCompletion)
+    );
+    log.push(receipt(&root, ActionReceiptPhase::Completed));
+    assert_eq!(progress(&log, Delivered).stage, ActionStage::Completed);
+}
+
+/// Stored by earlier versions, and read by other programs.
+#[test]
+fn the_names_on_the_wire_and_the_labels_are_distinct() {
+    use ActionStage as S;
+    use ReconcileReason as R;
+    let stages = [
+        (S::Granted, "granted"),
+        (S::Delivered, "delivered"),
+        (S::Started, "started"),
+        (S::Completed, "completed"),
+        (S::Failed, "failed"),
+        (S::ReconcileNeeded, "reconcile_needed"),
+    ];
+    for (stage, wire) in stages {
+        assert_eq!(json!(stage), json!(wire));
+        assert_eq!(stage.wire(), wire);
+        assert_ne!(stage.label(Locale::En), stage.label(Locale::Zh));
+    }
+    let reasons = [
+        (R::UnverifiedActivity, "unverified_activity"),
+        (R::UnverifiedReceipt, "unverified_receipt"),
+        (R::DeliveryUncertain, "delivery_uncertain"),
+        (R::ReceiptWithoutDelivery, "receipt_without_delivery"),
+        (R::ArchivedWithoutCompletion, "archived_without_completion"),
+    ];
+    for (reason, wire) in reasons {
+        assert_eq!(json!(reason), json!(wire));
+        assert_eq!(reason.wire(), wire);
+        assert_ne!(reason.label(Locale::En), reason.label(Locale::Zh));
+    }
+    for (phase, wire) in [
+        (ActionReceiptPhase::Started, "started"),
+        (ActionReceiptPhase::Completed, "completed"),
+        (ActionReceiptPhase::Failed, "failed"),
+    ] {
+        assert_eq!(json!(phase), json!(wire));
+        assert_eq!(
+            (phase.wire(), phase.is_terminal()),
+            (wire, wire != "started")
+        );
+    }
 }
 
 #[test]
 fn verified_receipts_lists_only_sound_ones_in_order() {
     let (mut log, root) = dispatched();
-    log.push(receipt(&root, BatchReceiptPhase::Started));
-    let mut forged = receipt(&root, BatchReceiptPhase::Failed);
+    log.push(receipt(&root, ActionReceiptPhase::Started));
+    let mut forged = receipt(&root, ActionReceiptPhase::Failed);
     forged.from = Address::senator(&seat("intruder"));
     log.push(forged);
-    log.push(receipt(&root, BatchReceiptPhase::Completed));
+    log.push(receipt(&root, ActionReceiptPhase::Completed));
     let phases: Vec<_> = verified_receipts(&root, &log.events)
         .map(|(_, r)| r.phase)
         .collect();
     assert_eq!(
         phases,
-        [BatchReceiptPhase::Started, BatchReceiptPhase::Completed]
+        [ActionReceiptPhase::Started, ActionReceiptPhase::Completed]
     );
 }
 
@@ -642,11 +752,11 @@ fn completion(order: &str, proposal: Seq, sha: &str) -> NewEvent {
 fn the_fold_keeps_dispatches_and_verified_receipts() {
     let (mut log, root) = dispatched();
     let mut fold = ActionFold::new();
-    log.push(receipt(&root, BatchReceiptPhase::Started));
-    let mut forged = receipt(&root, BatchReceiptPhase::Completed);
+    log.push(receipt(&root, ActionReceiptPhase::Started));
+    let mut forged = receipt(&root, ActionReceiptPhase::Completed);
     forged.from = Address::senator(&seat("intruder"));
     log.push(forged);
-    let done = log.push(receipt(&root, BatchReceiptPhase::Failed));
+    let done = log.push(receipt(&root, ActionReceiptPhase::Failed));
     for e in &log.events {
         fold.observe(e);
     }
@@ -656,7 +766,7 @@ fn the_fold_keeps_dispatches_and_verified_receipts() {
     let (seq, terminal) = fold.terminal(root.seq).unwrap();
     assert_eq!(
         (*seq, terminal.phase),
-        (done.seq, BatchReceiptPhase::Failed)
+        (done.seq, ActionReceiptPhase::Failed)
     );
     assert!(fold.dispatch_seq(&EventId::new()).is_none());
 }
@@ -722,7 +832,7 @@ fn approval_needs_the_run_to_attest_the_same_commit() {
 #[test]
 fn the_outcome_point_is_one_bounded_line() {
     let (mut log, root) = dispatched();
-    let done = log.push(receipt(&root, BatchReceiptPhase::Completed));
+    let done = log.push(receipt(&root, ActionReceiptPhase::Completed));
     let dispatch = ActionDispatchPayload::of(&root).unwrap();
     let r = ActionReceipt::verified(&done, &root).unwrap();
     let line = outcome_point(&dispatch, &r);

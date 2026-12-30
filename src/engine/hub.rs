@@ -30,8 +30,8 @@ use crate::alias::{AliasMatch, AliasName, CommitteeAliases, QualifiedAlias};
 #[cfg(feature = "host")]
 use crate::api::ChildSeat;
 use crate::api::{
-    ChairInfo, ChildSenate, CommitteeSeatInfo, ExecutionProxyGrant, HandoffDirection, HandoffEntry,
-    HandoffInfo, Heartbeat, PresencePage, Resolved, Secretaries,
+    ChairInfo, ChildSenate, CommitteeSeatInfo, HandoffDirection, HandoffEntry, HandoffInfo,
+    Heartbeat, PresencePage, Resolved, Secretaries,
 };
 use crate::hub::SCAN_PAGE;
 use crate::storage::{CursorOwner, LogError, LogStore};
@@ -39,20 +39,21 @@ use crate::{
     Address, AgentPresence, Appended, Awaiting, Brief, BriefBuilder, CheckpointFacts,
     CheckpointRecord, Checkpoints, CommitteeId, CommitteeSeatChange, DocketItem, DocketPage,
     DutyFold, Event, EventId, HubError, Kind, Locale, Locator, MemoryHit, MirrorRef, Name,
-    NewEvent, Office, Origin, PresenceState, Principal, Roster, RosterError, SeatFacts,
-    SeatGrantFold, SenatePath, SenatorName, Seq, SpeakerDocket, SpeakerSeat, StatusState,
-    TaskBoard, TriagePayload, TriageVerdict, meta,
+    NewEvent, Office, Origin, PresenceState, Principal, Roster, RosterError, SeatFacts, SenatePath,
+    SenatorName, Seq, SpeakerSeat, StatusState, TaskBoard, TriagePayload, TriageVerdict, meta,
 };
 use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 use ractor::rpc::CallResult;
 use ractor::{ActorRef, MessagingErr};
 use tokio::sync::{broadcast, mpsc};
 
-use crate::engine::actors::committee::{Appoint, CommitteeMsg, HandoffState, VisibilitySeen};
+use crate::engine::actors::committee::{
+    Appoint, CommitteeMsg, HandoffState, Stored, VisibilitySeen,
+};
 use crate::engine::actors::presence::{ConnId, Listing, Presence};
 use crate::engine::actors::proxy::ProxyMsg;
 use crate::engine::actors::supervisor::{Registry, SupervisorMsg};
-use crate::engine::chairs::{ChairDocket, ChairView};
+use crate::engine::chairs::ChairView;
 use crate::engine::registry;
 use crate::engine::rules::check_may_change_state;
 use crate::engine::seats::Seats;
@@ -68,6 +69,7 @@ pub mod intelligent_work;
 mod joint;
 mod naming;
 pub mod orders;
+mod pending;
 #[cfg(feature = "host")]
 pub(crate) mod personal_api;
 pub(crate) mod relay;
@@ -76,7 +78,6 @@ mod secretary_scope;
 #[cfg(feature = "host")]
 mod secretary_work;
 pub(super) mod server;
-pub mod triggers;
 
 #[cfg(feature = "fixture")]
 pub use actions::ActionSweep;
@@ -189,16 +190,14 @@ pub struct ServerHub {
     tasks: Caches<TaskBoard>,
     discussions: Caches<DiscussionBoard>,
     checkpoints: Caches<Checkpoints>,
-    dockets: Caches<SpeakerDocket>,
+    asks: Caches<crate::engine::asks::Asks>,
     chairs: Caches<ChairView>,
-    chair_dockets: Caches<ChairDocket>,
     duties: Caches<DutyFold>,
-    seat_grants: Caches<SeatGrantFold>,
     governance: Caches<crate::GovernanceFold>,
     /// Serializes the governance endpoints (resolutions, agendas, order
     /// state changes), so a standing order's next revision is computed and
     /// written with nothing in between.
-    pub(crate) governance_gate: tokio::sync::Mutex<()>,
+    pub(crate) governance_gate: Arc<tokio::sync::Mutex<()>>,
     /// See [`ServerHub::seat_lock`].
     seat_gates: Mutex<HashMap<CommitteeId, Arc<tokio::sync::Mutex<()>>>>,
     /// The standing-order engine, once it runs (`orders::OrderEngine::start`).
@@ -256,18 +255,6 @@ impl Fold for DiscussionBoard {
     }
 }
 
-impl Fold for SpeakerDocket {
-    fn fresh(_: &CommitteeId, roster: &Roster) -> Self {
-        SpeakerDocket::with_people(roster.people())
-    }
-    fn head(&self) -> Seq {
-        SpeakerDocket::head(self)
-    }
-    fn observe(&mut self, event: &Event) {
-        SpeakerDocket::observe(self, event);
-    }
-}
-
 impl Fold for ChairView {
     fn fresh(_: &CommitteeId, roster: &Roster) -> Self {
         ChairView::new(roster.people())
@@ -277,18 +264,6 @@ impl Fold for ChairView {
     }
     fn observe(&mut self, event: &Event) {
         ChairView::observe(self, event);
-    }
-}
-
-impl Fold for ChairDocket {
-    fn fresh(_: &CommitteeId, roster: &Roster) -> Self {
-        ChairDocket::new(roster.people())
-    }
-    fn head(&self) -> Seq {
-        ChairDocket::head(self)
-    }
-    fn observe(&mut self, event: &Event) {
-        ChairDocket::observe(self, event);
     }
 }
 
@@ -325,23 +300,6 @@ impl Fold for crate::GovernanceFold {
     }
     fn observe(&mut self, event: &Event) {
         crate::GovernanceFold::observe(self, event);
-    }
-}
-
-impl Fold for SeatGrantFold {
-    fn fresh(_: &CommitteeId, roster: &Roster) -> Self {
-        SeatGrantFold::with_human_people(roster.people(), roster.human_people())
-    }
-    fn head(&self) -> Seq {
-        SeatGrantFold::head(self)
-    }
-    fn observe(&mut self, event: &Event) {
-        SeatGrantFold::observe(self, event);
-    }
-    /// It leaves out a grant to or from somebody who is not listed.
-    fn holds(&self, seats: &Seats) -> bool {
-        let roster = seats.snapshot();
-        self.is_for(&roster.people(), &roster.human_people())
     }
 }
 
@@ -661,32 +619,19 @@ impl ServerHub {
     /// store. The roster's rules apply ([`Roster::set_secretaries`]), and a
     /// secretary is an agent seated here or the built-in session. The
     /// caller has checked who may.
-    #[cfg(feature = "fixture")]
     pub async fn set_secretaries(
         &self,
         principal: SenatorName,
         secretaries: Vec<SenatorName>,
     ) -> Result<Secretaries, HubError> {
-        self.set_secretaries_with_proxies(principal, secretaries, None)
-            .await
-    }
-
-    pub async fn set_secretaries_with_proxies(
-        &self,
-        principal: SenatorName,
-        secretaries: Vec<SenatorName>,
-        execution_proxies: Option<Vec<ExecutionProxyGrant>>,
-    ) -> Result<Secretaries, HubError> {
         let guard = self.secretary_updates.clone().lock_owned().await;
-        self.write_secretaries(guard, principal, secretaries, execution_proxies)
-            .await
+        self.write_secretaries(guard, principal, secretaries).await
     }
 
-    pub(crate) async fn add_secretaries_with_proxies(
+    pub(crate) async fn add_secretaries(
         &self,
         principal: SenatorName,
         additions: Vec<SenatorName>,
-        execution_proxies: Option<Vec<ExecutionProxyGrant>>,
     ) -> Result<Secretaries, HubError> {
         let guard = self.secretary_updates.clone().lock_owned().await;
         let mut secretaries = self.seats.snapshot().secretaries_of(&principal).to_vec();
@@ -695,8 +640,7 @@ impl ServerHub {
                 secretaries.push(secretary);
             }
         }
-        self.write_secretaries(guard, principal, secretaries, execution_proxies)
-            .await
+        self.write_secretaries(guard, principal, secretaries).await
     }
 
     async fn write_secretaries(
@@ -704,17 +648,11 @@ impl ServerHub {
         guard: tokio::sync::OwnedMutexGuard<()>,
         principal: SenatorName,
         secretaries: Vec<SenatorName>,
-        execution_proxies: Option<Vec<ExecutionProxyGrant>>,
     ) -> Result<Secretaries, HubError> {
-        // Keep principal refresh from changing the grantor or delegate
+        // Keep principal refresh from changing the principal or an agent
         // between validation, persistence and publication.
         let principals = self.aliases.clone().read_owned().await;
         let mut check = Roster::clone(&self.seats.snapshot());
-        if execution_proxies.is_some() && !check.is_human_person(&principal) {
-            return Err(HubError::Rejected(
-                "only a human principal may change execution proxy grants".into(),
-            ));
-        }
         for secretary in &secretaries {
             if check.owner_of(secretary).is_none() && check.built_in() != Some(secretary) {
                 return Err(HubError::Rejected(format!(
@@ -726,39 +664,12 @@ impl ServerHub {
         check
             .set_secretaries(principal.clone(), secretaries.clone())
             .map_err(|e| HubError::Rejected(e.to_string()))?;
-        if let Some(wanted) = &execution_proxies
-            && !crate::engine::authority::proxies_within(
-                wanted,
-                check.execution_proxies_of(&principal),
-            )
-        {
-            return Err(HubError::Rejected(crate::engine::authority::RETIRED.into()));
-        }
-        let final_proxies = match execution_proxies {
-            Some(grants) => {
-                check
-                    .set_execution_proxies(principal.clone(), grants.clone())
-                    .map_err(|e| HubError::Rejected(e.to_string()))?;
-                grants
-            }
-            None => check.execution_proxies_of(&principal).to_vec(),
-        };
-        // A crash between the two legacy registry keys must never pair a
-        // new desk with an old, possibly orphaned, execution grant.
         let (store, seats) = (self.store.clone(), self.seats.clone());
         finish(async move {
             let _guards = (guard, principals);
-            let store = store.as_ref();
-            registry::put_execution_proxies(store, &principal, &[]).await?;
-            registry::put_secretaries(store, &principal, &secretaries).await?;
-            if !final_proxies.is_empty() {
-                registry::put_execution_proxies(store, &principal, &final_proxies).await?;
-            }
+            registry::put_secretaries(store.as_ref(), &principal, &secretaries).await?;
             seats
-                .update(|roster| -> Result<(), crate::RosterError> {
-                    roster.set_secretaries(principal.clone(), secretaries)?;
-                    roster.set_execution_proxies(principal, final_proxies)
-                })
+                .update(|roster| roster.set_secretaries(principal, secretaries))
                 .map_err(|e| LogError::Invalid(e.to_string()))
         })
         .await?;
@@ -1167,21 +1078,107 @@ impl ServerHub {
         })
     }
 
+    /// Who chaired `committee` when.
+    pub(crate) async fn chairs(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<crate::ChairFold, HubError> {
+        Ok(self.folded(&self.chairs, committee).await?.fold().clone())
+    }
+
     pub fn appointed_authority(&self) -> bool {
         self.seats.appointed_authority()
     }
 
     /// Switch appointed authority on or off for the whole Senate. Off takes
     /// effect before it is stored and on only after, so a failure either way
-    /// leaves it off in this process.
+    /// leaves it off in this process. The command chain rests on it: it ends
+    /// with it, and does not come back by itself.
     pub async fn set_appointed_authority(&self, on: bool) -> Result<(), HubError> {
-        let gate = self.seats.personal_gate.clone().write_owned().await;
+        let gate = self.seats.authority_gate.clone().write_owned().await;
         let (store, seats) = (self.store.clone(), self.seats.clone());
+        let chain = on && seats.command_chain();
         finish(async move {
             let _gate = gate;
             seats.set_appointed_authority(false);
+            if !chain {
+                seats.set_command_chain(None);
+                registry::put_command_chain(store.as_ref(), None).await?;
+            }
             registry::put_appointed_authority(store.as_ref(), on).await?;
             seats.set_appointed_authority(on);
+            Ok(())
+        })
+        .await
+    }
+
+    pub fn command_chain(&self) -> bool {
+        self.seats.command_chain()
+    }
+
+    /// Whether an agent may write to whoever chairs `committee` only by way of
+    /// the Speaker: the command chain is on, and that is a person.
+    pub(crate) async fn is_chaired_from_above(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<bool, HubError> {
+        if !self.command_chain() {
+            return Ok(false);
+        }
+        let (chair, roster) = (self.chair(committee).await?.chair, self.roster_now());
+        Ok(chair.is_some_and(|chair| roster.kind_of(&chair).is_human_person()))
+    }
+
+    /// Switch the command chain on or off, in the same order. What is on stays on
+    /// since then.
+    pub async fn set_command_chain(&self, on: bool) -> Result<(), HubError> {
+        let gate = self.seats.authority_gate.clone().write_owned().await;
+        if on && !self.seats.appointed_authority() {
+            return Err(HubError::Rejected(
+                "the command chain rests on appointed chairs: switch appointed authority on first"
+                    .into(),
+            ));
+        }
+        let (store, seats) = (self.store.clone(), self.seats.clone());
+        let was = seats.command_chain_since();
+        let since = on.then(|| was.unwrap_or_else(crate::storage::now));
+        finish(async move {
+            let _gate = gate;
+            seats.set_command_chain(None);
+            registry::put_command_chain(store.as_ref(), since).await?;
+            seats.set_command_chain(since);
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) fn in_person_actions(&self) -> BTreeSet<Name> {
+        self.seats.in_person_actions().clone()
+    }
+
+    /// Whether a person approves `action` in person only.
+    pub(crate) fn needs_in_person(&self, action: &Name) -> bool {
+        self.seats.in_person_actions().contains(action)
+    }
+
+    /// Replace the list of actions that a person approves in person only. No
+    /// vote that was let through by the former list is written after this.
+    pub(crate) async fn set_in_person_actions(
+        &self,
+        actions: BTreeSet<Name>,
+    ) -> Result<(), HubError> {
+        if let Some(action) = actions.iter().find(|action| !action.is_slug()) {
+            return Err(HubError::Rejected(format!(
+                "action {:?} must be a slug: [a-z0-9-]+",
+                action.as_str()
+            )));
+        }
+        let gate = self.governance_gate.clone().lock_owned().await;
+        let (store, seats) = (self.store.clone(), self.seats.clone());
+        finish(async move {
+            let _gate = gate;
+            registry::put_in_person_actions(store.as_ref(), &actions).await?;
+            seats.set_in_person_actions(actions);
             Ok(())
         })
         .await
@@ -1211,7 +1208,7 @@ impl ServerHub {
             })
             .await?
             .map_err(log_error)?;
-        let info = |handoff, chair, state: Option<HandoffState>| HandoffInfo {
+        let info = |handoff, chair: SenatorName, state: Option<HandoffState>| HandoffInfo {
             handoff,
             chair,
             delivered: state.is_some(),
@@ -1226,7 +1223,7 @@ impl ServerHub {
                 peer: r.handoff.source.as_ref().map(|s| s.committee.clone()),
                 from: r.from,
                 title: r.title,
-                info: info(r.handoff, r.chair, Some(r.state)),
+                info: info(r.handoff, r.state.chair.clone(), Some(r.state)),
                 settled: r.settled,
             })
             .collect();
@@ -1322,7 +1319,39 @@ impl ServerHub {
         self.chair(committee).await
     }
 
-    #[cfg(feature = "host")]
+    /// Appoint `senator` as the host of a Speaker that is a service.
+    pub(crate) async fn appoint_chair_for_service(
+        &self,
+        committee: &CommitteeId,
+        senator: SenatorName,
+    ) -> Result<crate::api::AppointedChair, HubError> {
+        let roster = self.roster_now();
+        let service = roster.named_speaker().filter(|speaker| {
+            let kind = roster.kind_of(speaker);
+            kind.is_principal() && !kind.is_human_person()
+        });
+        let Some(service) = service else {
+            return Err(HubError::Rejected(
+                "the host appoints a chair only for a Speaker that is a service".into(),
+            ));
+        };
+        let senator = self.primary_name(&senator, committee).await?;
+        let chair = self.chair(committee).await?;
+        if let Some(appointment) = chair.appointment().filter(|a| a.chair == senator) {
+            return Ok(crate::api::AppointedChair {
+                appointment: appointment.clone(),
+                chair,
+            });
+        }
+        let appoint = Appoint {
+            id: EventId::new(),
+            expected: Some(chair.state()),
+            unverified: false,
+        };
+        self.appoint_chair(committee, senator, Address::senator(service), appoint)
+            .await
+    }
+
     pub(crate) async fn appoint_chair(
         &self,
         committee: &CommitteeId,
@@ -1362,7 +1391,6 @@ impl ServerHub {
             senator: senator.clone(),
             by: by.clone(),
             appoint: appoint.clone(),
-            locale: self.locale,
             reply,
         })
         .await?
@@ -1572,226 +1600,6 @@ impl ServerHub {
     /// The roster as it is now, without the async `Admin::roster`.
     pub fn roster_now(&self) -> Arc<Roster> {
         self.seats.snapshot()
-    }
-
-    /// What awaits the Speaker's desk on `committee`
-    /// ([`crate::docket`]): the messages addressed to `speaker` that
-    /// the desk has not dealt with, then every root question to an agent of
-    /// this Senate that is not connected and has no answer, with the facts
-    /// about every seated agent (connected, presence, latest checkpoint,
-    /// open threads).
-    pub async fn docket(&self, committee: &CommitteeId) -> Result<DocketPage, HubError> {
-        let mut items = self.folded(&self.dockets, committee).await?.items();
-        let chair = self.chair(committee).await?.chair;
-        if chair
-            .as_ref()
-            .is_none_or(|chair| !self.presence.is_connected(committee, chair))
-        {
-            // Carry the same open approval to the desk if its chair goes
-            // away between the original notice and the viewer's input.
-            let people = self.seats.snapshot().people();
-            let office = self.office();
-            items.extend(
-                self.folded(&self.chair_dockets, committee)
-                    .await?
-                    .items()
-                    .into_iter()
-                    .filter(|item| {
-                        item.event.is_hosted_approval(&people)
-                            && !item.event.from.as_senator().is_some_and(|agent| {
-                                office.as_ref().is_some_and(|o| o.works_desk(agent))
-                            })
-                    }),
-            );
-        }
-        // A question put to a child Senate that is offline, with nothing
-        // said of it yet, is the office's: answered for the child, or said
-        // held. Whoever works the desk sees it, the person presiding too.
-        let now = chrono::Utc::now();
-        let children = self.children();
-        items.extend(
-            self.folded(&self.dockets, committee)
-                .await?
-                .of_children()
-                .filter(|(_, child)| {
-                    children
-                        .iter()
-                        .any(|c| c.name == **child && c.is_offline(now))
-                })
-                .map(|(event, child)| DocketItem {
-                    awaiting: Awaiting::ChildOffline {
-                        child: child.clone(),
-                    },
-                    intended: crate::locator::intended(event),
-                    event: event.clone(),
-                }),
-        );
-        // Covering for an absent agent is the desk's duty toward other
-        // agents: what is addressed to the seat's holder is that agent's
-        // own question, delivered when its session opens.
-        let holder = self.desk_seat().and_then(|seat| seat.senator().cloned());
-        self.docket_page(committee, items, holder).await
-    }
-
-    /// What awaits the committee's chair: the roots addressed to `chair`
-    /// (picks the server put to it among them) that the chair has not
-    /// dealt with, then the unanswered questions to away members, as for
-    /// the desk ([`ServerHub::docket`]).
-    pub async fn chair_docket(&self, committee: &CommitteeId) -> Result<DocketPage, HubError> {
-        let items = self.folded(&self.chair_dockets, committee).await?.items();
-        let chair = self.chair(committee).await?.chair;
-        self.docket_page(committee, items, chair).await
-    }
-
-    async fn docket_page(
-        &self,
-        committee: &CommitteeId,
-        mut items: Vec<DocketItem>,
-        holder: Option<SenatorName>,
-    ) -> Result<DocketPage, HubError> {
-        let head = self.head(committee).await?;
-        let (open_threads, unanswered) = self
-            .with_tasks(committee, |board| {
-                let mut open = HashMap::<SenatorName, usize>::new();
-                for thread in board.threads_where(|t| t.waits().is_some()) {
-                    // An agent named twice still has the thread once.
-                    for agent in thread.agents().collect::<BTreeSet<_>>() {
-                        *open.entry(agent.clone()).or_default() += 1;
-                    }
-                }
-                let unanswered: Vec<(Seq, Vec<SenatorName>)> = board
-                    .threads_where(|t| {
-                        t.state == StatusState::Processing
-                            && t.kind == Kind::Question
-                            && !t.answered
-                    })
-                    .into_iter()
-                    .map(|t| (t.root, t.agents.clone()))
-                    .collect();
-                (open, unanswered)
-            })
-            .await?;
-        let roster = self.seats.snapshot();
-        let latest: HashMap<SenatorName, CheckpointFacts> = {
-            let cached = self.folded(&self.checkpoints, committee).await?;
-            roster
-                .agents()
-                .iter()
-                .filter_map(|agent| {
-                    let c = cached.latest(agent)?;
-                    Some((
-                        agent.clone(),
-                        CheckpointFacts {
-                            seq: c.seq,
-                            ts: c.ts,
-                            summary: c.body.clone(),
-                            branch: c.checkpoint.branch.clone(),
-                        },
-                    ))
-                })
-                .collect()
-        };
-        let presence = match self.presence(committee).await {
-            Ok(page) => page.agents,
-            Err(e) => {
-                tracing::debug!(%committee, "docket without presence: {e}");
-                Vec::new()
-            }
-        };
-        let duties = self.duties(committee).await?;
-        let mut seats = Vec::new();
-        for agent in &roster.agents() {
-            if self.presence.is_unseated(committee, agent) {
-                continue;
-            }
-            seats.push(SeatFacts {
-                hosted: presence
-                    .iter()
-                    .find(|p| &p.agent == agent)
-                    .and_then(|p| p.hosted),
-                agent: agent.clone(),
-                connected: self.presence.is_connected(committee, agent),
-                presence: presence.iter().find(|p| &p.agent == agent).map(|p| p.state),
-                last_seen: presence
-                    .iter()
-                    .find(|p| &p.agent == agent)
-                    .and_then(|p| p.last_seen),
-                checkpoint: latest.get(agent).cloned(),
-                open_threads: open_threads.get(agent).copied().unwrap_or_default(),
-                duty: duties.get(agent).cloned(),
-                paused: presence
-                    .iter()
-                    .find(|p| &p.agent == agent)
-                    .is_some_and(|p| p.paused),
-            });
-        }
-        let mut covered = BTreeMap::new();
-        for (root, mut agents) in unanswered {
-            agents
-                .retain(|a| Some(a) != holder.as_ref() && !self.presence.is_unseated(committee, a));
-            let away = !agents.is_empty()
-                && agents
-                    .iter()
-                    .all(|a| roster.knows(a) && !self.presence.is_connected(committee, a));
-            if !away {
-                continue;
-            }
-            let Some(event) = self.get(committee, root).await? else {
-                continue;
-            };
-            if event.is_chair_discussion() {
-                continue;
-            }
-            // An agent secretary of the away agent with a live session
-            // covers it first: the chain reaches the chair and the desk
-            // only when none is present.
-            if let [only] = agents.as_slice()
-                && let Some(secretary) = self.present_secretary(&roster, committee, only)
-            {
-                covered.insert(root, secretary);
-                continue;
-            }
-            items.push(DocketItem {
-                event,
-                awaiting: Awaiting::Away { agents },
-                intended: None,
-            });
-        }
-        items.sort_by_key(|item| item.event.seq);
-        Ok(DocketPage {
-            committee: committee.clone(),
-            speaker: roster.speaker_seat(self.built_in.is_some()).ok().flatten(),
-            office: roster.office(),
-            items,
-            covered,
-            seats,
-            head,
-        })
-    }
-
-    /// The agent secretary that covers for `agent` now: the first of its
-    /// secretaries, in order, that is an agent of this Senate with a live
-    /// connection on `committee`. The built-in session ends the search
-    /// (it covers by its own timers, after any agent listed before it has
-    /// had its turn), as does anyone who is no agent.
-    fn present_secretary(
-        &self,
-        roster: &Roster,
-        committee: &CommitteeId,
-        agent: &SenatorName,
-    ) -> Option<SenatorName> {
-        crate::select_away_cover_secretary(
-            roster.secretaries_of(agent),
-            self.built_in.as_ref(),
-            |secretary| roster.is_agent(secretary),
-            |secretary| {
-                if self.presence.is_connected(committee, secretary) {
-                    crate::SecretaryAvailability::Online
-                } else {
-                    crate::SecretaryAvailability::Offline
-                }
-            },
-        )
     }
 
     /// The committee's fold in `caches`, brought up to the log's head. A failed
@@ -2015,10 +1823,7 @@ impl ServerHub {
     /// is still listed stay seated; the named Speaker is kept. Refused,
     /// changing nothing, when the new people break the roster's rules.
     ///
-    /// Every committee then records which delegations that ended. The new
-    /// people are in force also when one of them could not. This finishes
-    /// although its caller goes away: whoever is added again next must not
-    /// find an old delegation that no log says has ended.
+    /// This finishes although its caller goes away.
     pub async fn set_principals(
         self: &Arc<Self>,
         principals: Vec<Principal>,
@@ -2038,7 +1843,6 @@ impl ServerHub {
         let next_roster = preview.snapshot();
         let mut next = aliases.clone();
         next.retain(|primary| next_roster.owner_of(primary).is_some());
-        let committees = self.committees().await?;
         let hub = self.clone();
         tokio::spawn(async move {
             let _guard = guard;
@@ -2049,20 +1853,7 @@ impl ServerHub {
             };
             hub.seats
                 .replace_principals(principals)
-                .map_err(|e| HubError::Rejected(e.to_string()))?;
-            // Noted first: a writer that cannot be asked now must still learn
-            // of this change after the next one.
-            for committee in &committees {
-                let people = next_roster.clone();
-                hub.seats.owed(committee, |owed| owed.check(people));
-            }
-            let recheck = committees.iter().map(|committee| async {
-                hub.ask_writer(committee, CommitteeMsg::RecheckOwners)
-                    .await?
-                    .map_err(log_error)
-            });
-            let done = futures::future::join_all(recheck).await;
-            done.into_iter().collect()
+                .map_err(|e| HubError::Rejected(e.to_string()))
         })
         .await
         .map_err(|e| HubError::Other(Box::new(e)))?
@@ -2262,7 +2053,6 @@ impl ServerHub {
         self.ask_writer(committee, |reply| CommitteeMsg::SetArchive {
             change: change.clone(),
             id: id.clone(),
-            locale: self.locale,
             reply,
         })
         .await?
@@ -2306,7 +2096,6 @@ impl ServerHub {
             change: change.clone(),
             seen: Some(seen),
             id: id.clone(),
-            locale: self.locale,
             reply,
         })
         .await?
@@ -2330,7 +2119,6 @@ impl ServerHub {
             },
             seen: None,
             id: id.clone(),
-            locale: self.locale,
             reply,
         })
         .await?
@@ -2492,7 +2280,6 @@ impl ServerHub {
             .ask_writer(committee, |reply| CommitteeMsg::SetSeatPolicy {
                 change: change.clone(),
                 id: id.clone(),
-                locale: self.locale,
                 reply,
             })
             .await?
@@ -2616,7 +2403,6 @@ impl ServerHub {
         self.ask_writer(committee, |reply| CommitteeMsg::SetExternalBotSeat {
             change: change.clone(),
             id: id.clone(),
-            locale: self.locale,
             reply,
         })
         .await?
@@ -2691,7 +2477,6 @@ impl ServerHub {
             .ask_writer(committee, |reply| CommitteeMsg::SetSeat {
                 change: change.clone(),
                 request: request.clone(),
-                locale: self.locale,
                 reply,
             })
             .await?
@@ -2735,7 +2520,7 @@ impl ServerHub {
 
     /// Internal producers deliberately deduplicate by event ID alone.
     async fn commit(&self, event: NewEvent) -> Result<Appended, HubError> {
-        self.commit_scoped(event, None).await
+        Ok(self.commit_scoped(event, None).await?.appended)
     }
 
     #[cfg(feature = "federation")]
@@ -2806,15 +2591,16 @@ impl ServerHub {
         event: NewEvent,
         mut receipt: AppendReceipt,
     ) -> Result<Appended, HubError> {
-        receipt.atomic = true;
-        self.commit_scoped(event, Some(Arc::new(receipt))).await
+        receipt.exact = true;
+        let receipt = Some(Arc::new(receipt));
+        Ok(self.commit_scoped(event, receipt).await?.appended)
     }
 
     async fn commit_scoped(
         &self,
         event: NewEvent,
         receipt: Option<Arc<AppendReceipt>>,
-    ) -> Result<Appended, HubError> {
+    ) -> Result<Stored, HubError> {
         let committee = event.committee.clone();
         self.ask_writer(&committee, |reply| {
             CommitteeMsg::Append(
@@ -2849,91 +2635,32 @@ impl ServerHub {
             )
         })
         .await?
+        .map(|stored| stored.appended)
         .map_err(log_error)
     }
 
-    /// Evaluate and commit deterministic root triage (`RULE_OWN_AGENT`,
-    /// `RULE_BATCH_PLAN`, `RULE_SEAT_GRANT`, `RULE_REQUEST`) in-server without
-    /// requiring a model or the built-in session. Returns `Ok(None)` when
-    /// `event` is not a triage candidate or needs semantic model triage
-    /// (a cross-principal `Kind::Question`).
-    pub async fn triage_deterministic_root(
+    /// Write what is missing of the triage of a stored root, by the rules
+    /// alone (`RULE_OWN_AGENT`, `RULE_REQUEST`): no model and no built-in
+    /// session is asked. A root is triaged in the turn that stores it, so this
+    /// is for one where that failed. With `untouched`, only while nobody else
+    /// has written in its thread. `Ok(None)`: that is not so, `root` is no
+    /// candidate, or it is a question to somebody else's agent, which no rule
+    /// decides.
+    pub(super) async fn triage_root(
         &self,
-        event: &Event,
+        root: &Event,
+        untouched: bool,
     ) -> Result<Option<TriagePayload>, HubError> {
-        let roster = self.roster_now();
-        if !crate::is_triage_candidate(event, &roster) {
+        if !crate::is_triage_candidate(root, &self.roster_now()) {
             return Ok(None);
         }
-        let thread_events = self.thread(&event.committee, event.seq).await?;
-        if let Some((note, existing)) = thread_events
-            .iter()
-            .filter(|e| e.from == Address::Speaker && e.thread == Some(event.seq))
-            .find_map(|e| TriagePayload::of(e).map(|payload| (e, payload)))
-        {
-            // A retry may fill the missing owner park only while the verdict
-            // is still the last word. Never override later handling.
-            if existing.verdict == TriageVerdict::NeedsHuman
-                && thread_events
-                    .last()
-                    .is_some_and(|last| last.seq == note.seq)
-                && !thread_events
-                    .iter()
-                    .any(|e| e.kind == Kind::Status && e.thread == Some(event.seq))
-                && let Some(park) =
-                    crate::park_on_owner_event(event, &roster, &existing, None, self.locale)
-            {
-                self.commit(park).await?;
-            }
-            return Ok(Some(existing));
-        }
-        let plan_thread = if crate::is_dispatch(event) {
-            match crate::BatchDispatch::of(event) {
-                Some(dispatch) => self.thread(&event.committee, dispatch.parent_root).await?,
-                None => Vec::new(),
-            }
-        } else {
-            Vec::new()
-        };
-        let (seat_grants, seated) = if crate::is_dispatch(event) {
-            (Default::default(), self.batch_seats(&event.committee))
-        } else if event.kind == Kind::Request {
-            (
-                self.seat_grants(&event.committee).await?,
-                self.committee_agents(&event.committee).await?,
-            )
-        } else {
-            (Default::default(), Vec::new())
-        };
-        let Some(triage) = crate::deterministic_root_triage(
-            event,
-            &roster,
-            &plan_thread,
-            &seat_grants,
-            &seated,
-            self.locale,
-            chrono::Utc::now(),
-        ) else {
-            return Ok(None);
-        };
-        if crate::is_dispatch(event) && triage.verdict != TriageVerdict::Agent {
-            tracing::info!(
-                committee = %event.committee,
-                seq = %event.seq,
-                reason = ?triage.reason,
-                "batch dispatch refused by the scope check"
-            );
-        }
-        let note =
-            crate::triage_note_event(&event.committee, event.seq, &triage, None, self.locale);
-        self.commit(note).await?;
-        if triage.verdict == TriageVerdict::NeedsHuman
-            && let Some(park) =
-                crate::park_on_owner_event(event, &roster, &triage, None, self.locale)
-        {
-            self.commit(park).await?;
-        }
-        Ok(Some(triage))
+        self.ask_writer(&root.committee, |reply| CommitteeMsg::Triage {
+            root: root.seq,
+            untouched,
+            reply,
+        })
+        .await?
+        .map_err(log_error)
     }
 
     /// Recover interrupted deterministic writes before serving requests.
@@ -2962,6 +2689,7 @@ impl ServerHub {
                         !thread.answered
                             && !thread.is_authorized()
                             && thread.escalation.is_none()
+                            && thread.waiting.is_none()
                             && thread.takeover.is_none()
                             && match (&thread.kind, thread.triage) {
                                 (Kind::Request | Kind::Question, None) => {
@@ -2999,7 +2727,7 @@ impl ServerHub {
                         continue;
                     }
                 };
-                if let Err(error) = self.triage_deterministic_root(&event).await {
+                if let Err(error) = self.triage_root(&event, false).await {
                     tracing::warn!(
                         %committee,
                         %root,
@@ -3212,10 +2940,13 @@ tokio::task_local! {
     static APPEND_RECEIPT: Arc<AppendReceipt>;
 }
 
+#[derive(Clone)]
 pub(crate) struct AppendReceipt {
     #[cfg(feature = "federation")]
     pub(super) treaty: Option<std::sync::Arc<crate::federation::Permit>>,
-    atomic: bool,
+    /// Whether only the very same event is a repeat, with the same bindings. The
+    /// store itself compares them.
+    pub(crate) exact: bool,
     #[cfg(feature = "rpc")]
     exchange: Option<(String, serde_json::Value)>,
     pub(crate) window: Option<Arc<super::BudgetWindow>>,
@@ -3226,16 +2957,23 @@ pub(crate) struct AppendReceipt {
     pub(crate) service_expiry: Option<chrono::DateTime<chrono::Utc>>,
     // In-flight admission only. Never serialized or restored from a receipt.
     pub(crate) service_dispatch: Option<(Name, crate::SenatorName)>,
-    committee: CommitteeId,
+    /// A request that a service sends itself or as an agent it runs.
+    pub(crate) service_request: bool,
+    pub(crate) committee: CommitteeId,
     id: EventId,
     digest: String,
     command: bool,
+    /// Whom it speaks for. The append takes `on_behalf_of` only from a registered
+    /// secretary.
+    pub(crate) speaker: Address,
+    /// Whether this call of it has stored anything. Its clones share this.
+    stored: Arc<AtomicBool>,
 }
 
 impl AppendReceipt {
     #[cfg(feature = "rpc")]
     pub(super) fn bind_exchange(&mut self, key: String, value: serde_json::Value) {
-        self.atomic = true;
+        self.exact = true;
         self.exchange = Some((key, value));
     }
 
@@ -3257,11 +2995,12 @@ impl AppendReceipt {
         Ok(Self {
             #[cfg(feature = "federation")]
             treaty: None,
-            atomic: false,
+            exact: false,
             #[cfg(feature = "rpc")]
             exchange: None,
             window: None,
             service_dispatch: None,
+            service_request: false,
             delegation: None,
             revocation: None,
             service_task: None,
@@ -3273,11 +3012,24 @@ impl AppendReceipt {
             command: request
                 .meta
                 .contains_key(crate::api::ThreadOperation::META_KEY),
+            speaker: request
+                .on_behalf_of
+                .as_ref()
+                .unwrap_or(&request.from)
+                .clone(),
+            stored: Arc::default(),
         })
     }
 
-    pub(crate) async fn scope<F: Future>(self, future: F) -> F::Output {
-        APPEND_RECEIPT.scope(Arc::new(self), future).await
+    /// Whether this call can have been `refused` because another call of the same
+    /// command came first. After a failure nobody knows what is stored, and what
+    /// this call has stored is no receipt from another.
+    pub(crate) fn can_be_late(&self, refused: &super::ApiFailure) -> bool {
+        refused.status() < 500 && !self.stored.load(Ordering::Relaxed)
+    }
+
+    pub(crate) async fn scope<F: Future>(self: Arc<Self>, future: F) -> F::Output {
+        APPEND_RECEIPT.scope(self, future).await
     }
 
     fn conflict() -> LogError {
@@ -3338,27 +3090,10 @@ impl AppendReceipt {
             .chain(self.slot_key.clone())
     }
 
-    pub(crate) async fn reserve(
-        &self,
-        store: &dyn LogStore,
-        target: &CommitteeId,
-    ) -> Result<(), LogError> {
+    /// What the store is to hold of this command, once it has stored it on `target`.
+    fn bindings(&self, target: &CommitteeId) -> Vec<(String, serde_json::Value)> {
         let value = self.value(target);
-        let mut claimed = None;
-        for key in self.keys(target) {
-            if store.insert_registry(&key, value.clone()).await? {
-                claimed = Some(key);
-            } else if store.registry_value(&key).await?.as_ref() != Some(&value) {
-                // Another route won the destination key. Undo only our
-                // fresh source reservation. A matching request can run only
-                // on this same destination writer, behind us in its mailbox.
-                if let Some(source) = claimed {
-                    store.put_registry(&source, None).await?;
-                }
-                return Err(Self::conflict());
-            }
-        }
-        Ok(())
+        self.keys(target).map(|key| (key, value.clone())).collect()
     }
 
     /// A fully delivered joint can replay directly without calling append.
@@ -3370,6 +3105,30 @@ impl AppendReceipt {
                 .map_err(log_error)?;
         }
         Ok(())
+    }
+
+    /// Whether this very command took its ID before.
+    pub(crate) async fn was_judged(&self, hub: &ServerHub) -> Result<bool, HubError> {
+        let bound = self.is_bound(hub.store.as_ref(), &self.committee).await;
+        bound.map_err(log_error)
+    }
+
+    /// What this very command stored, if it did. A command is judged once:
+    /// whom its names stand for now, who holds an office and what became of
+    /// its thread do not matter. The caller has checked who sends it.
+    pub(crate) async fn first(&self, hub: &ServerHub) -> Result<Option<Event>, HubError> {
+        let key = self.key(&self.committee);
+        let bound = hub.store.registry_value(&key).await.map_err(log_error)?;
+        let target = bound
+            .as_ref()
+            .and_then(|bound| CommitteeId::new(bound["target"].as_str()?).ok());
+        match target {
+            Some(target) if bound == Some(self.value(&target)) => {
+                hub.get_by_id(&target, &self.id).await
+            }
+            // Nobody, or another command, took the ID. The writer decides.
+            _ => Ok(None),
+        }
     }
 
     // Older logs have only the resolved event. Compare every field other
@@ -3392,120 +3151,149 @@ impl AppendReceipt {
         {
             expected.meta.insert(meta::ORIGIN.into(), form.clone());
         }
+        // Only the server writes it, by who was the Speaker then.
+        expected.keep(stored, &[meta::FOR_OFFICE]);
+        // So it does when it puts an event to others than its sender named.
+        let named = crate::Redirected::named_by(&expected);
+        if let Some(was) = crate::Redirected::of(stored).filter(|was| *was == named) {
+            let status = crate::StatusPayload::of(stored);
+            crate::Redirected::named(&stored.to, status.as_ref()).put_in(&mut expected);
+            expected
+                .meta
+                .insert(crate::Redirected::META_KEY.into(), was.value());
+            // The desk is told whom it was meant for.
+            if let Some(meant) = stored.meta.get(meta::INTENDED) {
+                let named = expected.meta.entry(meta::INTENDED);
+                named.or_insert_with(|| meant.clone());
+            }
+        }
         expected.into_event(stored.seq, stored.ts) == *stored
     }
 
-    /// [`Self::matches`], for what a caller sends again.
-    fn repeats(mut event: NewEvent, stored: &Event) -> bool {
+    /// [`Self::matches`], but for what the server added to `stored` and would
+    /// add differently, or not at all, today.
+    fn repeats(&self, mut event: NewEvent, stored: &Event) -> bool {
         secretary::keep_signature(&mut event, stored);
+        // The receipt of a forward goes to the author of the thread, who can
+        // have become the secretary, or no longer be it.
+        if self.command && event.meta.contains_key(meta::FORWARDED_TO) {
+            secretary::keep_recipients(&mut event, stored);
+        }
+        event.keep(stored, &[meta::HANDOFF, meta::IN_PERSON]);
+        let given = crate::ExecutionAuthPayload::of(stored).filter(|auth| {
+            use crate::ExecutionAuthMode::{Appointed, Speaker};
+            matches!(auth.mode, Appointed { .. } | Speaker { .. })
+        });
+        if let Some(stamp) = given {
+            event
+                .meta
+                .insert(meta::EXECUTION_AUTH.into(), stamp.value());
+        }
+        event.meta.remove(meta::REDIRECTED);
         Self::matches(event, stored)
     }
 
+    /// Answer a repeat of `event` from what the log holds under its ID.
+    pub(crate) async fn answer(
+        &self,
+        store: &dyn LogStore,
+        event: &NewEvent,
+        stored: Event,
+    ) -> Result<Appended, LogError> {
+        // This very command may have stored it: whatever its names stand for
+        // now, it is the same one. Otherwise the content decides.
+        let own = event.id == self.id && self.is_bound(store, &event.committee).await?;
+        if !own {
+            if !self.repeats(event.clone(), &stored) {
+                return Err(Self::conflict());
+            }
+            let (closes, grants) = (self.closes(event), self.grants(event));
+            if event.id == self.id || closes || grants {
+                if !closes && self.is_taken(store, event).await? {
+                    return Err(Self::conflict());
+                }
+                // An event without a binding predates scoped receipts. A bad
+                // retry must not claim its key.
+                if !grants {
+                    self.check_binding(store, &event.committee).await?;
+                } else if !store
+                    .bind_registry(&self.bindings(&event.committee))
+                    .await?
+                {
+                    return Err(Self::conflict());
+                }
+            }
+        }
+        Ok(Appended {
+            event: stored,
+            duplicate: true,
+        })
+    }
+
+    /// A close writes its optional decision first.
+    fn closes(&self, event: &NewEvent) -> bool {
+        self.command && event.kind == Kind::Decision
+    }
+
+    /// Authorization uses a single stored decision across issuers.
+    fn grants(&self, event: &NewEvent) -> bool {
+        self.command
+            && event.thread.is_some()
+            && (event.meta.contains_key(meta::EXECUTION_REFUSED)
+                || crate::access::authority::is_stamped(&event.meta))
+    }
+
+    /// Whether another command has stored an event under the ID of this one,
+    /// which stores `event` elsewhere or under another ID.
+    async fn is_taken(&self, store: &dyn LogStore, event: &NewEvent) -> Result<bool, LogError> {
+        let redirected = event.committee != self.committee || event.id != self.id;
+        Ok(redirected && store.get_by_id(&self.committee, &self.id).await?.is_some())
+    }
+
+    /// Store a new event. One that this command stores under its own name is one
+    /// write with the receipt, whatever becomes of the caller.
     pub(crate) async fn append(
         &self,
         store: &dyn LogStore,
         event: NewEvent,
     ) -> Result<Appended, LogError> {
-        // Refuse unrepresentable SQL thread numbers before reserving an ID.
+        // Not every store refuses it.
         if let Some(seq) = event.thread
             && i64::try_from(seq.0).is_err()
         {
             return Err(LogError::Invalid(format!("seq {seq} exceeds i64::MAX")));
         }
         // Service roots, worker slots, claims, outcomes and revocations
-        // have a single, unmodified destination. Commit the event and every
-        // binding as one operation, including on cancellation or a lost reply.
-        if self.atomic || self.slot_key.is_some() {
-            if !self.matches_event(&event) {
-                return Err(Self::conflict());
-            }
-            let value = self.value(&event.committee);
-            let mut bindings: Vec<_> = self
-                .keys(&event.committee)
-                .map(|k| (k, value.clone()))
-                .collect();
-            #[cfg(feature = "rpc")]
-            bindings.extend(self.exchange.clone());
-            if let Some(w) = &self.window {
-                bindings.push((w.marker(), serde_json::Value::Bool(true)));
-            }
-            #[cfg(feature = "federation")]
-            if self.treaty.as_ref().is_some_and(|t| !t.live()) {
-                return Err(LogError::Invalid(crate::engine::auth::GRANT_LAPSED.into()));
-            }
-            return store
-                .append_bound(event, &bindings)
-                .await?
-                .ok_or_else(Self::conflict);
-        }
-        let prior = store.get_by_id(&event.committee, &event.id).await?;
-        if let Some(stored) = &prior
-            && !Self::repeats(event.clone(), stored)
-        {
-            // Whom a name or `@secretary` stands for may have changed since.
-            // The same command still means whom it reached.
-            let repeats = {
-                let mut again = event.clone();
-                secretary::keep_recipients(&mut again, stored);
-                Self::repeats(again, stored)
-            };
-            // Every message to the writer pays for what this future holds:
-            // keep no copy of the event in it, and box the rare lookup.
-            let same = if event.id == self.id {
-                repeats && Box::pin(self.is_bound(store, &event.committee)).await?
-            } else {
-                // The receipt of a forward. Its ID comes from the command,
-                // which was checked when the forward itself was written.
-                repeats && self.command && event.meta.contains_key(meta::FORWARDED_TO)
-            };
-            if !same {
-                return Err(Self::conflict());
-            }
-        }
-        // A close writes its optional decision first. Authorization uses a
-        // single stored decision across issuers. Other derived deliveries are
-        // checked against their own stored event, never bound as new inputs.
-        let decision = self.command && event.kind == Kind::Decision;
-        let grant = self.command
-            && (event.meta.contains_key(meta::EXECUTION_REFUSED)
-                || event.meta.contains_key(meta::DELEGATION_REVOKED)
-                || (event.thread.is_some()
-                    && crate::access::authority::is_stamped(&event.meta)
-                    && !matches!(
-                        crate::ExecutionAuthPayload::of_new(&event).map(|a| a.mode),
-                        Some(crate::ExecutionAuthMode::Appointed { .. })
-                    ))
-                || matches!(
-                    crate::ExecutionAuthPayload::of_new(&event).map(|a| a.mode),
-                    Some(crate::ExecutionAuthMode::Delegated { .. })
-                ));
-        if event.id == self.id || decision || grant {
-            let redirected = event.committee != self.committee || event.id != self.id;
-            if redirected
-                && (!decision || prior.is_none())
-                && store.get_by_id(&self.committee, &self.id).await?.is_some()
-            {
-                return Err(Self::conflict());
-            }
-            // A prior event without a binding predates scoped receipts. A
-            // bad retry must not claim its key. Reserve a new command before
-            // the first effect, even if the client drops its reply channel.
-            if prior.is_some() && !grant {
-                self.check_binding(store, &event.committee).await?;
-            } else {
-                self.reserve(store, &event.committee).await?;
-            }
-        }
-        if let Some(event) = prior {
-            return Ok(Appended {
-                event,
-                duplicate: true,
-            });
-        }
-        let result = store.append(event.clone()).await?;
-        if result.duplicate && !Self::repeats(event, &result.event) {
+        // have a single, unmodified destination.
+        if self.exact && !self.matches_event(&event) {
             return Err(Self::conflict());
         }
+        // Other derived deliveries are checked against their own stored
+        // event, never bound as new inputs.
+        if event.id != self.id && !self.closes(&event) && !self.grants(&event) {
+            let result = store.append(event.clone()).await?;
+            self.stored.store(true, Ordering::Relaxed);
+            if result.duplicate && !self.repeats(event, &result.event) {
+                return Err(Self::conflict());
+            }
+            return Ok(result);
+        }
+        if self.is_taken(store, &event).await? {
+            return Err(Self::conflict());
+        }
+        let mut bindings = self.bindings(&event.committee);
+        #[cfg(feature = "rpc")]
+        bindings.extend(self.exchange.clone());
+        if let Some(w) = &self.window {
+            bindings.push((w.marker(), serde_json::Value::Bool(true)));
+        }
+        #[cfg(feature = "federation")]
+        if self.treaty.as_ref().is_some_and(|t| !t.live()) {
+            return Err(LogError::Invalid(crate::engine::auth::GRANT_LAPSED.into()));
+        }
+        let result = store.append_bound(event, &bindings).await?;
+        let result = result.ok_or_else(Self::conflict)?;
+        self.stored.store(true, Ordering::Relaxed);
         Ok(result)
     }
 }
@@ -3576,7 +3364,7 @@ impl ServerHub {
                     *name = primary;
                 }
             }
-            if changed || event.meta.contains_key(secretary::SUMMON) {
+            if changed || event.meta.contains_key(meta::SECRETARY_SUMMON) {
                 let mut seen = std::collections::BTreeSet::new();
                 event.to.retain(|address| seen.insert(address.clone()));
             }
@@ -3589,8 +3377,8 @@ impl ServerHub {
     /// and a sender that may not change state (a guest) cannot write a kind
     /// or a meta key that does.
     pub(super) async fn append(&self, mut event: NewEvent) -> Result<Appended, HubError> {
-        event.meta.remove(secretary::SUMMON);
-        event.meta.remove(secretary::DELIVERY);
+        event.meta.remove(meta::SECRETARY_SUMMON);
+        event.meta.remove(meta::SECRETARY_DELIVERY);
         self.sign_secretary_reply(&mut event).await?;
         self.settle_recipients(&mut event).await?;
         if !event.is_resolved() {
@@ -3604,7 +3392,6 @@ impl ServerHub {
         if event.meta.contains_key(meta::THREAD_FORWARD)
             && event.meta.contains_key(meta::EXECUTION_AUTH)
             && event.to.len() != 1
-            && (self.get_by_id(&event.committee, &event.id).await?).is_none()
         {
             return Err(HubError::Rejected(
                 "the forward calls the secretary, but execution is authorized for one named senator: this call stored nothing; send a new request instead".into(),
@@ -3612,8 +3399,11 @@ impl ServerHub {
         }
         let receipt = APPEND_RECEIPT.try_with(Arc::clone).ok();
         let owed = (event.thread.is_none()).then(|| self.owed(&event.committee, &event.id));
-        let appended = match self.commit_scoped(event, receipt).await {
-            Ok(appended) => appended,
+        let Stored {
+            appended,
+            untriaged,
+        } = match self.commit_scoped(event, receipt).await {
+            Ok(stored) => stored,
             Err(error) => {
                 if let (HubError::Rejected(_), Some(owed)) = (&error, owed) {
                     owed.settled();
@@ -3621,9 +3411,31 @@ impl ServerHub {
                 return Err(error);
             }
         };
-        // Everything below is the server's own follow-up to a durable,
-        // admitted event. It runs without the caller's bearer: revoking it
-        // now must not strand them.
+        // Dropped here, it is left to the task.
+        let owed = owed.filter(|_| !untriaged);
+        self.follow(&appended, owed).await?;
+        Ok(appended)
+    }
+
+    /// Answer a repeat of the command that stored `event`. It does what the
+    /// first call could not.
+    pub(super) async fn follow_again(&self, event: Event) -> Result<Appended, HubError> {
+        let owed = (event.thread.is_none()).then(|| self.owed(&event.committee, &event.id));
+        let repeat = Appended {
+            event,
+            duplicate: true,
+        };
+        self.follow(&repeat, owed).await?;
+        Ok(repeat)
+    }
+
+    /// The server's own follow-up to a durable, admitted event. It runs
+    /// without the caller's bearer: revoking it now must not strand them.
+    async fn follow(
+        &self,
+        appended: &Appended,
+        owed: Option<follow_ups::Owed<'_>>,
+    ) -> Result<(), HubError> {
         crate::engine::auth::consequence(async {
             if !appended.duplicate
                 && let Some(agent) = appended.event.from.as_senator()
@@ -3631,12 +3443,15 @@ impl ServerHub {
                 self.name_session(&appended.event.committee, agent, None)
                     .await;
             }
-            // A repeat does what the first call could not.
             if let Some(owed) = owed {
+                let root = &appended.event;
                 let followed = if appended.duplicate {
-                    self.follow_root_again(&appended.event).await
+                    // A repeat does what the first call could not. It writes
+                    // no note about the child Senate: the root may have
+                    // reached it long ago.
+                    self.triage_root(root, true).await.map(drop)
                 } else {
-                    self.follow_root(&appended.event).await
+                    self.note_offline_child_hold(root).await.map(drop)
                 };
                 match followed {
                     Ok(()) => owed.settled(),
@@ -3655,10 +3470,9 @@ impl ServerHub {
                     "relaying the answer back to where it was asked: {e}"
                 );
             }
-            Ok::<_, HubError>(())
+            Ok(())
         })
-        .await?;
-        Ok(appended)
+        .await
     }
 
     pub(super) async fn read(
@@ -3710,14 +3524,6 @@ impl ServerHub {
     ) -> Result<Vec<SenatorName>, HubError> {
         let page = self.presence(committee).await?;
         Ok(self.agents_with_presence(committee, &page, &self.roster_now()))
-    }
-
-    /// The agents a batch plan may use on the committee: every agent of this
-    /// Senate that was not removed from it, whether it has connected or not.
-    pub(super) fn batch_seats(&self, committee: &CommitteeId) -> Vec<SenatorName> {
-        let mut agents = self.roster_now().agents();
-        agents.retain(|agent| !self.presence.is_unseated(committee, agent));
-        agents
     }
 
     /// An open stream, and either a heartbeat or the stream's opening within
@@ -3893,13 +3699,6 @@ impl ServerHub {
         self.with_tasks(committee, TaskBoard::clone).await
     }
 
-    pub(super) async fn seat_grants(
-        &self,
-        committee: &CommitteeId,
-    ) -> Result<SeatGrantFold, HubError> {
-        Ok(self.folded(&self.seat_grants, committee).await?.clone())
-    }
-
     pub(super) async fn latest_checkpoint(
         &self,
         committee: &CommitteeId,
@@ -3925,6 +3724,17 @@ impl ServerHub {
     pub(super) async fn presence(&self, committee: &CommitteeId) -> Result<PresencePage, HubError> {
         let answer = self.ask_writer(committee, CommitteeMsg::Presence).await?;
         self.presence_page(committee, answer).await
+    }
+
+    /// The state of each agent on `committee`, and since when.
+    pub(crate) async fn presence_map(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<BTreeMap<SenatorName, (PresenceState, chrono::DateTime<chrono::Utc>)>, HubError>
+    {
+        let (_, agents) = self.ask_writer(committee, CommitteeMsg::Presence).await?;
+        let states = agents.into_iter().map(|p| (p.agent, (p.state, p.since)));
+        Ok(states.collect())
     }
 
     /// Who is where on each of `committees`, for [`Self::presence_page`]. The

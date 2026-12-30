@@ -45,13 +45,8 @@ macro_rules! dispatch {
 }
 impl Admin {
     /// Replace the people of this Senate. The engine still owns seat and roster
-    /// validation: people it refuses change nothing.
-    ///
-    /// After any other error the new people may be in force while a committee
-    /// has not recorded which older delegations that ended. They grant nothing,
-    /// also after another change, and are recorded once its log can be read and
-    /// written. Only the record outlasts a restart.
-    /// Repeat the call with the same people until it succeeds.
+    /// validation: people it refuses change nothing. The same is true if the
+    /// aliases of those who leave cannot be released, so repeat the call then.
     pub async fn set_principals(&self, principals: Vec<crate::Principal>) -> Result<(), HubError> {
         self.govern()?;
         self.live
@@ -77,6 +72,57 @@ impl Admin {
             .set_appointed_authority(on)
             .await
     }
+    /// Let work go down and questions go up one level at a time, or stop that:
+    /// an agent's superior is the appointed chair of its committee, the chair's
+    /// is the Speaker, and an agent Speaker's is its person. See the command
+    /// chain in `docs/architecture.md`.
+    ///
+    /// It needs appointed authority and ends with it. Switch it on only once
+    /// every client of this Senate is 0.10 or later. It is off until then, and
+    /// the choice is stored. What was decided before keeps its place either way.
+    pub async fn set_command_chain(&self, on: bool) -> Result<(), HubError> {
+        self.govern()?;
+        self.live
+            .as_ref()
+            .ok_or_else(|| HubError::Unavailable("no running kernel".into()))?
+            .set_command_chain(on)
+            .await
+    }
+    /// Name the actions that count only if a person approves them in person, for
+    /// example `publish` or `delete-repo`. The kernel does not know what they do.
+    /// It refuses to approve a proposal of one by a token alone
+    /// ([`code::IN_PERSON`](crate::api::code::IN_PERSON)), and to record that one
+    /// started whose approval was not in person
+    /// ([`Event::in_person`](crate::Event::in_person)). Clients read the list from
+    /// [`Me::in_person_actions`](crate::api::Me::in_person_actions).
+    ///
+    /// The list is stored, replaces the former one and is empty at first. It does
+    /// not depend on the command chain, which wants every decision of a person in
+    /// person. Like the switches above, the people of this Senate and its Speaker,
+    /// only the host can change it: confirm it with whoever leads the Senate.
+    pub async fn set_in_person_actions(
+        &self,
+        actions: std::collections::BTreeSet<Name>,
+    ) -> Result<(), HubError> {
+        self.govern()?;
+        self.live
+            .as_ref()
+            .ok_or_else(|| HubError::Unavailable("no running kernel".into()))?
+            .set_in_person_actions(actions)
+            .await
+    }
+    /// The same credentials for one call that the person makes themselves, as
+    /// this host knows. Say so once it has shown them what they decide by the
+    /// call, and never for a call that it passes on for an agent. See
+    /// [`InPerson`](crate::InPerson).
+    pub fn in_person(
+        &self,
+        who: &super::Credentials,
+        how: crate::InPerson,
+    ) -> Result<super::Credentials, HubError> {
+        self.govern()?;
+        Ok(who.clone().in_person(how))
+    }
     /// Set the chair as the host. This is no appointment: the chair
     /// coordinates, and it cannot replace one the Speaker appointed.
     pub async fn set_chair(
@@ -89,6 +135,28 @@ impl Admin {
             .as_ref()
             .ok_or_else(|| HubError::Unavailable("no running kernel".into()))?
             .set_chair(committee, senator)
+            .await
+    }
+    /// Appoint `senator` chair of `committee` for a Speaker that is a service:
+    /// nobody else decides for it. The chair may then give work to the other
+    /// agents of whoever runs it.
+    ///
+    /// A person who is Speaker decides themselves, and so does an agent. The
+    /// host asks them and passes their word on with `ops::roles::appoint_chair`
+    /// of the `host` feature.
+    ///
+    /// Appointing the sitting chair again keeps its appointment and writes
+    /// nothing, so a service may do it at every start.
+    pub async fn appoint_chair(
+        &self,
+        committee: &CommitteeId,
+        senator: SenatorName,
+    ) -> Result<crate::api::AppointedChair, HubError> {
+        self.govern()?;
+        self.live
+            .as_ref()
+            .ok_or_else(|| HubError::Unavailable("no running kernel".into()))?
+            .appoint_chair_for_service(committee, senator)
             .await
     }
 
@@ -577,13 +645,6 @@ impl Admin {
     ) -> impl std::future::Future<Output = Result<TaskBoard, HubError>> + Send {
         dispatch!(self, check, tasks(committee))
     }
-    pub fn seat_grants(
-        &self,
-        committee: &CommitteeId,
-    ) -> impl std::future::Future<Output = Result<crate::seat_grant::SeatGrantFold, HubError>> + Send
-    {
-        dispatch!(self, check, seat_grants(committee))
-    }
     pub fn presence(
         &self,
         committee: &CommitteeId,
@@ -761,7 +822,7 @@ impl Admin {
             self.live
                 .as_ref()
                 .ok_or_else(|| HubError::Unavailable("no running kernel".into()))?
-                .triage_deterministic_root(event)
+                .triage_root(event, false)
                 .await
         })
     }

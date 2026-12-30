@@ -1,12 +1,10 @@
 //! Authenticated task board reads and thread commands.
 use super::{AppendEvent, ops};
 use crate::api::{
-    AppendResponse, HandoffEntry, HandoffInfo, ThreadOperation, ThreadsPage, ThreadsQuery,
+    AppendResponse, HandoffEntry, HandoffInfo, PendingPage, PendingQuery, ThreadOperation,
+    ThreadsPage, ThreadsQuery,
 };
-use crate::{
-    Address, BatchContext, BatchContextQuery, CommitteeId, DelegationPermit, EventId, SenatorName,
-    Seq,
-};
+use crate::{Address, CommitteeId, DelegationPermit, EventId, SenatorName, Seq};
 
 /// Read the task board visible to the caller.
 pub struct ReadThreads(pub CommitteeId, pub ThreadsQuery);
@@ -14,23 +12,36 @@ procedure!(ReadThreads => ThreadsPage, |input, ctx, p, caller|
     ops::threads(ctx, p, caller, input.0, Ok(input.1))
 );
 
+/// What waits on a committee, for whom and why ([`Pending`](crate::Pending)): the
+/// tasks, what was put to the Speaker, to the chair or to a person, requests to
+/// accept, and proposals.
+///
+/// [`PendingReason`](crate::PendingReason) tells what they have to do from what is
+/// only news to them. [`ReadDocket`](super::ReadDocket) shows the part of one office
+/// with the events themselves.
+pub struct ReadPending(pub CommitteeId, pub PendingQuery);
+procedure!(ReadPending => PendingPage, |input, ctx, p, caller|
+    ops::common::read_pending(ctx, p, caller, input.0, input.1)
+);
+
 /// Whether the caller's agent may start now on the request at this sequence.
 /// Ask before each start, and check the permit with
 /// [`DelegationPermit::allows`].
 ///
 /// A permit is given for work that starts without a person approving that
-/// piece: under a chair's appointment, by a handoff the chair accepted, or on
-/// a delegation budget from an earlier version. Work that a person approved
-/// directly never has one. That approval is on the task
+/// piece: under a chair's appointment, by a handoff the chair accepted, or by a
+/// request of the Speaker while the command chain is on. Work that a person
+/// approved directly never has one. That approval is on the task
 /// ([`ThreadSummary::is_authorized`](crate::ThreadSummary::is_authorized)).
 ///
 /// `None` means that the work may not start on a permit now. It gives no reason
 /// and does not say whether to wait or to drop the work:
 ///
-/// - Some reasons pass: the host switched appointed authority off, the worker
-///   has not joined, the committee is archived, or the chair has not accepted
-///   the handoff yet.
-/// - Others do not: the task was closed, or the appointment behind it ended.
+/// - Some reasons pass: the host switched appointed authority or the chain off,
+///   the worker has not joined, the committee is archived, or the chair has not
+///   accepted the handoff yet.
+/// - Others do not: the task was closed, the appointment behind it ended, somebody
+///   else is the Speaker, or it was authorized in a way that 0.10 removed.
 ///
 /// [`ReadHandoff`] gives the reason for a handoff. For an assignment, compare
 /// [`GetChair`](super::GetChair) and [`ReadThreads`].
@@ -82,18 +93,6 @@ pub struct AcceptHandoff {
 }
 procedure!(AcceptHandoff => AppendResponse, |input, ctx, p, caller|
     ops::common::accept_handoff(ctx, p, caller, input.committee, input.root, input.chair)
-);
-
-/// Read both histories and current roster needed for a dispatch check.
-pub struct ReadBatchContext(pub CommitteeId, pub BatchContextQuery);
-procedure!(ReadBatchContext => BatchContext, |input, ctx, p, caller|
-    ops::common::batch_context(
-        ctx.clone(),
-        p.for_call(),
-        caller.cloned(),
-        Ok(input.0.to_string()),
-        Ok(input.1),
-    )
 );
 
 /// Apply an existing thread operation, including authorization, delegation

@@ -148,6 +148,11 @@ pub struct StatusPayload {
     /// An escalation: the person the request now waits on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escalated_to: Option<Name>,
+    /// Who decides what the thread now waits on, when that is no person: the
+    /// committee's `chair`, the `speaker` or an agent. Versions before 0.10
+    /// ignore it and show the thread as suspended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_on: Option<Address>,
     /// The person who took the thread over: they replied before any answer,
     /// or took it explicitly. Bridges cancel any queued delivery of the
     /// thread when they see it.
@@ -157,7 +162,8 @@ pub struct StatusPayload {
     /// escalation reason, who stopped it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// Withdraws the escalation in force, when the author of this status is
+    /// Withdraws the escalation in force, or what the thread waits on
+    /// ([`waiting_on`](Self::waiting_on)), when the author of this status is
     /// the one who made it. An ordinary progress update never does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub withdraw: bool,
@@ -178,6 +184,7 @@ impl StatusPayload {
             awaiting_acceptance: false,
             session: None,
             escalated_to: None,
+            waiting_on: None,
             takeover: None,
             reason: None,
             withdraw: false,
@@ -190,6 +197,15 @@ impl StatusPayload {
             return None;
         }
         serde_json::from_value(event.meta.get(meta::STATUS)?.clone()).ok()
+    }
+
+    /// The payload of a `status` that is not stored yet.
+    #[cfg(feature = "memory")]
+    pub(crate) fn of_new(event: &crate::NewEvent) -> Option<Self> {
+        if event.kind != Kind::Status {
+            return None;
+        }
+        Self::deserialize(event.meta.get(meta::STATUS)?).ok()
     }
 
     /// The payload as a `meta` value.
@@ -208,6 +224,18 @@ impl StatusPayload {
             return Err(
                 "a withdrawal names the state the thread goes back to (not suspended) and \
                  neither escalates nor takes over"
+                    .to_string(),
+            );
+        }
+        if self.waiting_on.is_some()
+            && (self.escalated_to.is_some()
+                || self.takeover.is_some()
+                || self.withdraw
+                || self.state == StatusState::Archived)
+        {
+            return Err(
+                "waiting_on says who decides next: it goes with no escalation, takeover, \
+                 withdrawal or archive"
                     .to_string(),
             );
         }

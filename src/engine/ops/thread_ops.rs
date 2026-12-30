@@ -1,14 +1,20 @@
 //! Server-authored links, receipts and execution decisions for mailbox threads.
 
+use std::sync::Arc;
+
 use crate::api::{AppendResponse, Resolved, ThreadOperation};
 use crate::{
-    Address, Appended, CommitteeId, Event, EventId, ExecutionAuthMode, ExecutionAuthPayload, Kind,
-    Locator, NewEvent, Origin, Roster, StatusPayload, StatusState, meta,
+    Address, Appended, CommitteeId, Event, EventId, ExecutionAuthMode, ExecutionAuthPayload,
+    InPerson, Kind, Locator, NewEvent, Origin, Roster, Seq, StatusPayload, StatusState, meta,
 };
 
 use super::append::{asked_it, is_current_chair};
-use super::{ApiFailure, Context, Person};
-use crate::engine::hub::{AppendReceipt, Sight, secretary::wrote};
+use super::{ApiFailure, Context, Person, Sender, boxed};
+use crate::access::authority::is_decision;
+use crate::engine::{
+    hub::{AppendReceipt, Sight, secretary::wrote},
+    rules::check_keys,
+};
 
 pub(crate) async fn execute(
     state: &Context,
@@ -26,18 +32,6 @@ pub(crate) async fn execute(
         ThreadOperation::META_KEY.into(),
         serde_json::json!(operation),
     );
-    AppendReceipt::new(&person.0, &command)?
-        .scope(apply(state, person, caller, command, operation))
-        .await
-}
-
-async fn apply(
-    state: &Context,
-    person: &Person,
-    caller: Option<&CommitteeId>,
-    command: NewEvent,
-    operation: ThreadOperation,
-) -> Result<AppendResponse, ApiFailure> {
     let actor = command
         .from
         .as_senator()
@@ -47,7 +41,10 @@ async fn apply(
         .filter(|_| {
             command.kind == Kind::Status
                 && command.meta.keys().all(|key| {
-                    matches!(key.as_str(), ThreadOperation::META_KEY | "verified_origin")
+                    matches!(
+                        key.as_str(),
+                        ThreadOperation::META_KEY | meta::VERIFIED_ORIGIN
+                    )
                 })
                 && command.on_behalf_of.is_none()
                 && command.to.is_empty()
@@ -61,6 +58,98 @@ async fn apply(
         .require_committee_access(person, &command.committee, caller)
         .await?;
     state.act_as(person, actor).await?;
+    let receipt = Arc::new(AppendReceipt::new(&person.0, &command)?);
+    let again = || boxed(|| repeat(state, person, &receipt, &command, &operation, seq));
+    let done = if let Some(first) = again().await? {
+        first
+    } else {
+        check_keys(&command, Sender::Senator, person.machine_local())
+            .map_err(ApiFailure::forbidden)?;
+        let applied = apply(state, person, caller, &command, operation.clone(), seq);
+        match receipt.clone().scope(applied).await {
+            // Of two equal calls at the same time the later one can meet what the
+            // first has changed.
+            Err(refused) if receipt.can_be_late(&refused) => again().await?.ok_or(refused)?,
+            done => done?,
+        }
+    };
+    Ok(AppendResponse {
+        event: done.event,
+        duplicate: done.duplicate,
+    })
+}
+
+/// The first receipt of `command`, if it was carried out before. What is left of it
+/// is done now.
+async fn repeat(
+    state: &Context,
+    person: &Person,
+    receipt: &Arc<AppendReceipt>,
+    command: &NewEvent,
+    operation: &ThreadOperation,
+    seq: Seq,
+) -> Result<Option<Appended>, ApiFailure> {
+    let mut first = receipt.first(&state.hub).await?;
+    if let ThreadOperation::Authorize { refuse } = *operation
+        && first.is_none()
+        && receipt.was_judged(&state.hub).await?
+    {
+        // A request has one decision, which has an ID of its own. Somebody else can
+        // have made it meanwhile.
+        let root = thread_root(state, &command.committee, seq).await?;
+        let history = state.hub.thread(&root.committee, root.seq).await?;
+        let made = decision(&history)
+            .filter(|made| matches_decision(made, &root, refuse) && wrote(&command.from, made));
+        first = made.cloned();
+    }
+    let Some(stored) = first else {
+        return Ok(None);
+    };
+    let finish = async {
+        let first = super::append::finish(state, person, receipt, stored).await?;
+        if matches!(operation, ThreadOperation::Forward { .. }) {
+            let root = thread_root(state, &command.committee, seq).await?;
+            record_forward(state, &root, &command.id, &command.from, &first.event).await?;
+        }
+        Ok(Some(first))
+    };
+    receipt.clone().scope(finish).await
+}
+
+/// The root of the thread that the event at `seq` is in.
+async fn thread_root(
+    state: &Context,
+    committee: &CommitteeId,
+    seq: Seq,
+) -> Result<Event, ApiFailure> {
+    let event = state
+        .hub
+        .get(committee, seq)
+        .await?
+        .ok_or_else(|| ApiFailure::bad_request(format!("no thread at #{seq}")))?;
+    let Some(root) = event.thread else {
+        return Ok(event);
+    };
+    state
+        .hub
+        .get(committee, root)
+        .await?
+        .filter(|event| event.thread.is_none())
+        .ok_or_else(|| ApiFailure::bad_request("thread root does not exist"))
+}
+
+async fn apply(
+    state: &Context,
+    person: &Person,
+    caller: Option<&CommitteeId>,
+    command: &NewEvent,
+    operation: ThreadOperation,
+    seq: Seq,
+) -> Result<Appended, ApiFailure> {
+    let actor = command
+        .from
+        .as_senator()
+        .ok_or_else(|| ApiFailure::forbidden("thread operations require a senator"))?;
     let roster = state.hub.roster().await?;
     let human = actor.name() == &person.0
         && roster
@@ -68,22 +157,9 @@ async fn apply(
             .is_some_and(|p| p.kind.is_person());
     let auth = operation
         .requires_execution_authority()
-        .then(|| execution_authority(person, human))
+        .then(|| execution_authority(state, person, human))
         .transpose();
-    let root = state
-        .hub
-        .get(&command.committee, seq)
-        .await?
-        .ok_or_else(|| ApiFailure::bad_request(format!("no thread at #{}", seq)))?;
-    let root = match root.thread {
-        Some(seq) => state
-            .hub
-            .get(&root.committee, seq)
-            .await?
-            .filter(|event| event.thread.is_none())
-            .ok_or_else(|| ApiFailure::bad_request("thread root does not exist"))?,
-        None => root,
-    };
+    let root = thread_root(state, &command.committee, seq).await?;
     if auth.is_err()
         && matches!(operation, ThreadOperation::Authorize { .. })
         && decision(&state.hub.thread(&root.committee, root.seq).await?).is_some()
@@ -93,16 +169,9 @@ async fn apply(
         ));
     }
     let auth = auth?;
-    if matches!(
-        operation,
-        ThreadOperation::Delegate { .. } | ThreadOperation::RevokeDelegation
-    ) && (caller.is_some_and(|c| c != &root.committee) || seq != root.seq)
-    {
-        return Err(ApiFailure::forbidden("delegation requires a local root"));
-    }
-    check_mandate_decision(state, &roster, person, caller, &root, &operation, human).await?;
-    let from = command.from;
-    let result = match operation {
+    check_self_request_decision(state, &roster, person, caller, &root, &operation, human).await?;
+    let (id, from) = (command.id.clone(), command.from.clone());
+    Ok(match operation {
         ThreadOperation::Forward { to, note, .. } => {
             // The answer on a committee outside their scope names nobody
             // there. A private one is resolved as an absent one.
@@ -116,61 +185,11 @@ async fn apply(
             state
                 .check_cross_committee_privacy(&root.committee, &there)
                 .await?;
-            forward(state, &root, command.id, from, (there, to), auth, note).await?
+            forward(state, &root, id, from, (there, to), auth, note).await?
         }
         ThreadOperation::Authorize { refuse } => {
             let auth = auth.ok_or_else(|| ApiFailure::forbidden("execution authority required"))?;
             decide_execution(state, &roster, &root, from, auth, refuse).await?
-        }
-        ThreadOperation::Delegate { worker, body } => {
-            if body.trim().is_empty() {
-                return Err(ApiFailure::bad_request("empty child request"));
-            }
-            let history = state.hub.thread(&root.committee, root.seq).await?;
-            let mandate = crate::engine::delegation::Mandate::read(&history)
-                .ok_or_else(|| ApiFailure::forbidden(crate::engine::delegation::LAPSED))?;
-            // Admit a request under the parent. Only the serialized
-            // writer can decide whether this worker may use a slot.
-            let authority = mandate.authority(None);
-            if from != Address::senator(mandate.chair)
-                || &worker == mandate.chair
-                || roster.owner_of(&worker) != Some(&mandate.owner)
-                || !authority.holds(&roster, &person.0)
-                || !mandate.active(&history, &roster)
-                || !is_current_chair(state, &root.committee, &from).await?
-            {
-                return Err(ApiFailure::forbidden(crate::engine::delegation::LAPSED));
-            }
-            crate::engine::auth::rely(authority);
-            state
-                .hub
-                .append(
-                    NewEvent::new(root.committee.clone(), Kind::Request, from, body)
-                        .with_id(command.id)
-                        .to(Address::senator(&worker))
-                        .with_meta(meta::DELEGATION_PENDING, serde_json::json!(root.seq)),
-                )
-                .await?
-        }
-        ThreadOperation::RevokeDelegation => {
-            let history = state.hub.thread(&root.committee, root.seq).await?;
-            let mandate = crate::engine::delegation::Mandate::read(&history)
-                .filter(|m| human && m.owner == person.0)
-                .ok_or_else(|| ApiFailure::forbidden("only the grantor may revoke delegation"))?;
-            let id = command.id;
-            let event = NewEvent::new(
-                root.committee.clone(),
-                Kind::Note,
-                from,
-                "Delegation revoked.",
-            )
-            .in_thread(root.seq)
-            .with_id(id)
-            .with_meta(
-                meta::DELEGATION_REVOKED,
-                serde_json::json!(mandate.grant.id),
-            );
-            state.hub.append(event).await?
         }
         ThreadOperation::ReplyTo { to, body } => {
             if body.trim().is_empty() {
@@ -183,7 +202,7 @@ async fn apply(
             let kind = if human { Kind::Note } else { Kind::Answer };
             let event = NewEvent::new(root.committee.clone(), kind, from, body)
                 .in_thread(root.seq)
-                .with_id(command.id)
+                .with_id(id)
                 .to(to);
             super::routing::append_routed(state, &roster, super::Sender::Senator, event).await?
         }
@@ -200,7 +219,7 @@ async fn apply(
             state
                 .hub
                 .append(
-                    status_event(&root, from, command.id, &status)
+                    status_event(&root, from, id, &status)
                         .with_meta(meta::THREAD_ASSIGNEE, serde_json::json!(to))
                         .to(to),
                 )
@@ -230,8 +249,8 @@ async fn apply(
                 StatusState::Archived
             });
             status.reason = reason;
-            let decision_id = derived_id(&root, "thread-close-decision", &command.id);
-            let status = status_event(&root, from.clone(), command.id, &status);
+            let decision_id = derived_id(&root, "thread-close-decision", &id);
+            let status = status_event(&root, from.clone(), id, &status);
             // A legacy close has no separate command fingerprint. Check
             // both parts before allowing a retry to record a new decision.
             let prior = state.hub.get_by_id(&root.committee, &status.id).await?;
@@ -269,10 +288,6 @@ async fn apply(
             }
             state.hub.append(status).await?
         }
-    };
-    Ok(AppendResponse {
-        event: result.event,
-        duplicate: result.duplicate,
     })
 }
 
@@ -288,19 +303,7 @@ async fn require_thread_editor(
             "use the hosted approval workflow for this thread",
         ));
     }
-    if human || asked_it(root, from) || root.to.contains(from) {
-        return Ok(());
-    }
-    if state
-        .hub
-        .thread(&root.committee, root.seq)
-        .await?
-        .iter()
-        .rev()
-        .find_map(crate::task::mailbox_assignee)
-        .as_ref()
-        == Some(from)
-    {
+    if human || asked_it(root, from) || works_on(state, root, from).await? {
         return Ok(());
     }
     Err(ApiFailure::forbidden(
@@ -308,11 +311,32 @@ async fn require_thread_editor(
     ))
 }
 
-/// A chair's request to itself is the mandate its person authorizes before
-/// it delegates. Only that person, in person and locally, decides it: no
-/// Speaker forward authorizes it. Approval also needs the sender to chair the
-/// committee still.
-async fn check_mandate_decision(
+/// Whether the thread at `root` is for `who`: the root names it, the thread was
+/// last assigned to it, or it is the chair that has the request.
+pub(super) async fn works_on(
+    state: &Context,
+    root: &Event,
+    who: &Address,
+) -> Result<bool, ApiFailure> {
+    if root.to.contains(who) {
+        return Ok(true);
+    }
+    let thread = state.hub.thread(&root.committee, root.seq).await?;
+    let assignee = thread.iter().rev().find_map(crate::task::mailbox_assignee);
+    if assignee.as_ref() == Some(who) {
+        return Ok(true);
+    }
+    if crate::Handoff::of(root).is_none() {
+        return Ok(false);
+    }
+    let held = state.hub.handoff_state(&root.committee, root.seq).await?;
+    Ok(held.is_some_and(|held| Some(&held.chair) == who.as_senator()))
+}
+
+/// Only the chair's own person, in person and locally, decides what the chair
+/// asked itself: no Speaker forward authorizes it. Approval also needs the
+/// sender to chair the committee still.
+async fn check_self_request_decision(
     state: &Context,
     roster: &Roster,
     person: &Person,
@@ -323,7 +347,6 @@ async fn check_mandate_decision(
 ) -> Result<(), ApiFailure> {
     if !crate::delegation::is_self_request(&root.kind, &root.from, &root.to)
         || !operation.requires_execution_authority()
-        || matches!(operation, ThreadOperation::RevokeDelegation)
     {
         return Ok(());
     }
@@ -337,30 +360,40 @@ async fn check_mandate_decision(
         || owner != Some(&person.0)
     {
         return Err(ApiFailure::forbidden(
-            "only the chair's own person decides its mandate request",
+            "only the chair's own person decides what it asked itself",
         ));
     }
     if !matches!(operation, ThreadOperation::Authorize { refuse: true })
         && !is_current_chair(state, &root.committee, &root.from).await?
     {
-        return Err(ApiFailure::forbidden(crate::engine::delegation::LAPSED));
+        return Err(ApiFailure::forbidden(
+            "the chair that asked this no longer chairs the committee",
+        ));
     }
     Ok(())
 }
 
 /// Only a person, in person, authorizes execution.
-fn execution_authority(person: &Person, human: bool) -> Result<ExecutionAuthPayload, ApiFailure> {
+/// The authorization of `person`, and how the host knows that they give it
+/// themselves.
+fn execution_authority(
+    state: &Context,
+    person: &Person,
+    human: bool,
+) -> Result<(ExecutionAuthPayload, Option<InPerson>), ApiFailure> {
     if !human {
         return Err(ApiFailure::forbidden(
             "execution authority requires a person",
         ));
     }
-    Ok(ExecutionAuthPayload {
+    let how = state.decides(person)?;
+    let auth = ExecutionAuthPayload {
         authorized_by: person.0.clone(),
         mode: ExecutionAuthMode::Direct,
         note: None,
         target_event_id: None,
-    })
+    };
+    Ok((auth, how))
 }
 
 async fn resolve_forward(
@@ -440,13 +473,17 @@ fn derived_id(root: &Event, purpose: &str, key: &EventId) -> EventId {
     )
 }
 
+fn forward_receipt_id(root: &Event, command: &EventId) -> EventId {
+    derived_id(root, "thread-forward-receipt", command)
+}
+
 async fn forward(
     state: &Context,
     root: &Event,
     id: EventId,
     from: Address,
     (committee, to): (CommitteeId, Address),
-    auth: Option<ExecutionAuthPayload>,
+    auth: Option<(ExecutionAuthPayload, Option<InPerson>)>,
     note: Option<String>,
 ) -> Result<Appended, ApiFailure> {
     if auth.is_some() && to.as_senator().is_none() {
@@ -485,14 +522,16 @@ async fn forward(
         .to(to.clone())
         .with_meta(meta::ORIGIN, origin.value())
         .with_meta(meta::THREAD_FORWARD, serde_json::Value::Bool(true));
-    let auth = auth.map(|mut auth| {
+    let auth = auth.map(|(mut auth, how)| {
         auth.note = note.map(str::to_owned);
-        auth
+        (auth, how)
     });
-    if let Some(auth) = &auth {
-        event = event.with_meta(meta::EXECUTION_AUTH, auth.value());
+    if let Some((auth, how)) = &auth {
+        event = event
+            .with_meta(meta::EXECUTION_AUTH, auth.value())
+            .decided(*how);
     }
-    let receipt_id = derived_id(root, "thread-forward-receipt", &event.id);
+    let receipt_id = forward_receipt_id(root, &event.id);
     // Older forwards used the command ID only at the destination. If the
     // source already has a receipt, a retry must not create a second root
     // elsewhere before discovering that the receipt belongs to another send.
@@ -522,28 +561,41 @@ async fn forward(
         || stored.body != expected.body
         || Origin::of(stored).as_ref() != Some(&origin)
         || stored.meta.get(meta::THREAD_FORWARD) != Some(&serde_json::Value::Bool(true))
-        || ExecutionAuthPayload::of(stored) != auth
+        || ExecutionAuthPayload::of(stored) != auth.map(|(auth, _)| auth)
     {
         return Err(ApiFailure::conflict(
             "forward id already names a different event",
         ));
     }
 
-    let to = stored.to.first().cloned().unwrap_or(to);
-    let destination = Locator::at(path, stored.committee.clone(), to);
+    record_forward(state, root, &expected.id, &from, stored).await?;
+    Ok(delivered)
+}
+
+/// Say in the thread at `root` where the command `id` of `from` sent it on:
+/// as `stored`.
+async fn record_forward(
+    state: &Context,
+    root: &Event,
+    id: &EventId,
+    from: &Address,
+    stored: &Event,
+) -> Result<(), ApiFailure> {
+    let to = stored.to.first().cloned().unwrap_or(Address::Speaker);
+    let destination = Locator::at(state.hub.senate_path(), stored.committee.clone(), to);
     let mut receipt = NewEvent::new(
         root.committee.clone(),
         Kind::Note,
         from.clone(),
         format!("Forwarded to {} #{}.", destination.in_text(), stored.seq),
     )
-    .with_id(receipt_id)
+    .with_id(forward_receipt_id(root, id))
     .in_thread(root.seq)
     .with_meta(
         meta::FORWARDED_TO,
         serde_json::json!(destination.to_string()),
     );
-    if root.from.as_senator().is_some() && root.from != from {
+    if root.from.as_senator().is_some() && &root.from != from {
         receipt.to.push(root.from.clone());
     }
     let audit = state.hub.append(receipt.clone()).await.map_err(|error| {
@@ -563,7 +615,7 @@ async fn forward(
             stored.seq
         )));
     }
-    Ok(delivered)
+    Ok(())
 }
 
 async fn decide_execution(
@@ -571,7 +623,7 @@ async fn decide_execution(
     roster: &Roster,
     root: &Event,
     from: Address,
-    mut auth: ExecutionAuthPayload,
+    (mut auth, how): (ExecutionAuthPayload, Option<InPerson>),
     refuse: bool,
 ) -> Result<Appended, ApiFailure> {
     let pending = root.kind == Kind::Request
@@ -623,7 +675,8 @@ async fn decide_execution(
     )
     .with_id(prior.map_or(id, |p| p.id.clone()))
     .in_thread(root.seq)
-    .with_to(root.to.clone());
+    .with_to(root.to.clone())
+    .decided(how);
     if refuse {
         event = event.with_meta(meta::EXECUTION_REFUSED, serde_json::json!(root.id));
     } else {
@@ -641,10 +694,7 @@ async fn decide_execution(
 
 /// The one decision on a request, whoever made it.
 fn decision(history: &[Event]) -> Option<&Event> {
-    history.iter().find(|event| {
-        ExecutionAuthPayload::grant_of(event).is_some()
-            || event.meta.contains_key(meta::EXECUTION_REFUSED)
-    })
+    history.iter().find(|event| is_decision(event))
 }
 
 fn matches_decision(event: &Event, root: &Event, refuse: bool) -> bool {

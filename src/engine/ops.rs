@@ -66,6 +66,13 @@ pub struct Context {
     pub(crate) stopped: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
+/// What `make` returns, on the heap: for what a call seldom does. Every call would
+/// carry the size of it otherwise, and without optimization so would its stack.
+#[inline(never)]
+fn boxed<F: Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make())
+}
+
 /// The authenticated person. A token never names an agent; what the person
 /// does as an agent names it in the request.
 pub struct Person(
@@ -73,16 +80,38 @@ pub struct Person(
     pub(crate) bool,
     std::sync::Weak<ServerHub>,
     Option<std::sync::Weak<crate::engine::auth::Proof>>,
+    pub(in crate::engine) Option<crate::InPerson>,
 );
 impl Person {
     // Owned handler arguments must retain both the issuer and request binding.
     pub(super) fn for_call(&self) -> Self {
-        Self(self.0.clone(), self.1, self.2.clone(), self.3.clone())
+        Self(
+            self.0.clone(),
+            self.1,
+            self.2.clone(),
+            self.3.clone(),
+            self.4,
+        )
     }
 
     #[cfg(feature = "host")]
     pub(super) fn local(name: Name, machine: bool, ctx: &Context) -> Self {
-        Self(name, machine, Arc::downgrade(&ctx.hub), None)
+        Self(name, machine, Arc::downgrade(&ctx.hub), None, None)
+    }
+
+    /// Say that the person makes this one call themselves and no session of
+    /// theirs does. Only the host can know. It says so once it has shown them
+    /// what they decide by the call, and never for a call that it passes on for
+    /// an agent: every agent of a person holds the same token.
+    ///
+    /// While the command chain is on, what is decided in a person's name is
+    /// refused without this ([`code::IN_PERSON`](crate::api::code::IN_PERSON)).
+    /// The log keeps `how` ([`Event::in_person`](crate::Event::in_person)).
+    #[cfg(feature = "host")]
+    #[must_use]
+    pub fn in_person(mut self, how: crate::InPerson) -> Self {
+        self.4 = Some(how);
+        self
     }
     pub(crate) fn check(&self, ctx: &Context) -> Result<(), ApiFailure> {
         ctx.running()?;
@@ -131,6 +160,7 @@ pub async fn identify(ctx: &Context, token: Option<&str>) -> Result<Person, ApiF
                     false,
                     Arc::downgrade(&ctx.hub),
                     Some(Arc::downgrade(&proof)),
+                    None,
                 )
             })
         })
@@ -155,6 +185,26 @@ pub(crate) fn require_committee(id: &CommitteeId) -> Result<(), ApiFailure> {
 }
 
 impl Context {
+    /// How the host knows that `person` makes this call themselves. A service or
+    /// a team is nobody who could.
+    pub(crate) fn in_person(&self, person: &Person) -> Option<crate::InPerson> {
+        let roster = self.hub.roster_now();
+        let human = roster
+            .principal(&person.0)
+            .is_some_and(|p| p.kind.is_person());
+        person.4.filter(|_| human)
+    }
+
+    /// Like [`Context::in_person`], for what is decided in the name of `person`.
+    /// The command chain leaves that to them alone, so a token is not enough.
+    pub(crate) fn decides(&self, person: &Person) -> Result<Option<crate::InPerson>, ApiFailure> {
+        let how = self.in_person(person);
+        if how.is_none() && self.hub.command_chain() {
+            return Err(ApiFailure::not_in_person());
+        }
+        Ok(how)
+    }
+
     /// `person` acts as `senator`: themselves, or an agent under their own
     /// name that could sit in this Senate, which is seated if this is its
     /// first contact. Anyone else's, and the built-in session, is 403.
@@ -295,9 +345,7 @@ impl Context {
                 }
             }
         };
-        if office.built_in.as_ref() == Some(&acted_by)
-            || !crate::engine::authority::office(&roster, &person.0, &acted_by)
-        {
+        if !crate::engine::authority::office_as(&roster, &person.0, &acted_by) {
             return Err(ApiFailure::forbidden(format!(
                 "{} may not act for the office of the Speaker {speaker} as {}: only the Speaker, or a secretary of the Speaker that {} runs",
                 person.0,
@@ -341,15 +389,12 @@ impl Context {
             }
             match &auth.mode {
                 crate::ExecutionAuthMode::PersonalSecretary { .. }
+                | crate::ExecutionAuthMode::Delegated { .. }
                 | crate::ExecutionAuthMode::SecretaryProxy { .. } => {
                     return Err(ApiFailure::forbidden(crate::engine::authority::RETIRED));
                 }
-                crate::ExecutionAuthMode::Delegated { .. } => {
-                    return Err(ApiFailure::forbidden(
-                        "delegated execution authorizations are issued by the server",
-                    ));
-                }
                 crate::ExecutionAuthMode::Appointed { .. }
+                | crate::ExecutionAuthMode::Speaker { .. }
                 | crate::ExecutionAuthMode::Unknown(_) => {
                     return Err(ApiFailure::forbidden(
                         "this kind of execution authorization is issued by the server",
@@ -513,6 +558,8 @@ pub async fn me(
         version: Some(state.product_version.to_owned()),
         seat_duty_policy: state.hub.seat_duty_policy(),
         appointed_authority: state.hub.appointed_authority(),
+        command_chain: state.hub.command_chain(),
+        in_person_actions: state.hub.in_person_actions(),
     })
 }
 

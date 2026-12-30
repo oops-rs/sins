@@ -150,7 +150,6 @@ impl ServerHub {
             let answers = join_all(parts.iter().map(|(committee, change)| {
                 self.ask_writer(committee, |reply| CommitteeMsg::SetSecretary {
                     change: change.clone(),
-                    locale: self.locale,
                     reply,
                 })
             }))

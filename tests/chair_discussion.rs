@@ -10,9 +10,9 @@ use std::{panic::AssertUnwindSafe, sync::Arc};
 use futures::FutureExt as _;
 use serde_json::{Value, json};
 use sins::{
-    Address, Admin, Administration, Awaiting, BatchPlanRevocation, CommitteeId, Event, EventId,
-    Kind, Locator, Name, NewEvent, Origin, Principal, RosterConfig, SeatedAgent, SenatorName, Seq,
-    StatusPayload, StatusState,
+    Address, Admin, Administration, Awaiting, CommitteeId, Event, EventId, ExecutionAuthMode,
+    ExecutionAuthPayload, Kind, Locator, Name, NewEvent, Origin, Principal, RosterConfig,
+    SeatedAgent, SenatorName, Seq, StatusPayload, StatusState,
     api::{
         AppointChair, Heartbeat, SetAlias, SetCommitteeArchive, SetCommitteeVisibility,
         SetSecretaryScope, ThreadOperation,
@@ -135,7 +135,6 @@ impl World {
             secretaries: ["ios-lead", "web-lead", "bob"]
                 .map(|who| (seat(who), vec![seat("next")]))
                 .into(),
-            ..Default::default()
         };
         let mut config = ServerConfig::new(
             roster,
@@ -1003,6 +1002,83 @@ async fn an_authorized_forward_does_not_call_the_secretary() {
     .await;
 }
 
+/// Nor when the office itself sends a request on, at once with the approval or
+/// approved later.
+#[tokio::test]
+async fn an_approval_by_the_office_is_for_whom_it_names() {
+    on_both(async |w: World| {
+        w.make_secretary("codex-local").await?;
+        let ask = NewEvent {
+            kind: Kind::Request,
+            ..say("ios", "worker", "@secretary, build it")
+        };
+        let ask = w.send(ask.to(Address::Speaker)).await?;
+        assert_eq!(ask.to, [Address::Speaker, senator("codex-local")]);
+        let path = w.admin.senate_path().expect("a running Senate");
+        let origin = Origin {
+            locator: Locator::at(path, at("ios"), ask.from.clone()),
+            thread: ask.seq,
+        };
+        let by_alice = |event: NewEvent| {
+            let event = event.with_meta(meta::ACTED_BY, "alice".into());
+            event.with_meta(meta::DESK_PERSON, "alice".into())
+        };
+        let sent_on = |to: &str| {
+            let copy = NewEvent::new(at("web"), Kind::Request, Address::Speaker, &ask.body);
+            by_alice(copy.to(senator(to))).with_meta(meta::ORIGIN, origin.value())
+        };
+        let approval = |of: Option<&Event>| ExecutionAuthPayload {
+            authorized_by: sins::Name::new("alice").unwrap(),
+            mode: ExecutionAuthMode::Direct,
+            note: None,
+            target_event_id: of.map(|request| request.id.clone()),
+        };
+        // The secretary may be the one it is for, by any name.
+        for (to, stored) in [
+            ("worker", "worker"),
+            ("codex-local", "codex-local"),
+            ("secretary", "codex-local"),
+        ] {
+            let copy = sent_on(to).with_meta(meta::EXECUTION_AUTH, approval(None).value());
+            let sent = w.send(copy.clone()).await?;
+            assert_eq!(sent.to, [senator(stored)], "{to}");
+            assert!(sent.meta.contains_key(meta::EXECUTION_AUTH), "{to}");
+            assert_eq!(w.send_as("alice", copy).await?, (sent, true), "{to}");
+        }
+
+        let approves = |request: &Event| {
+            let grant = NewEvent::new(at("web"), Kind::Note, Address::Speaker, "go ahead");
+            by_alice(grant.with_to(request.to.clone()))
+                .in_thread(request.seq)
+                .with_meta(meta::EXECUTION_AUTH, approval(Some(request)).value())
+        };
+        // Without the approval it calls the secretary there too.
+        let called = w.send(sent_on("worker")).await?;
+        assert_eq!(called.to, [senator("worker"), senator("codex-local")]);
+        let (status, why) = w.refused(approves(&called)).await;
+        assert_eq!(status, 400, "{why}");
+        let mut plain = sent_on("worker");
+        plain.body = "build it".into();
+        let old = w
+            .send(NewEvent {
+                id: EventId::new(),
+                ..plain.clone()
+            })
+            .await?;
+        let plain = w.send(plain).await?;
+        w.send(approves(&plain)).await?;
+        // A request has one decision.
+        let (status, why) = w.refused(approves(&plain)).await;
+        assert_eq!(status, 400, "{why}");
+        // A version without receipts has only the approval itself.
+        let approved = approves(&old);
+        let stored = w.log.append(approved.clone()).await?.event;
+        assert_eq!(w.send_as("alice", approved).await?, (stored, true));
+        Ok(())
+    })
+    .await;
+}
+
 /// The secretary can be named after the forward was checked, too.
 #[tokio::test]
 async fn a_secretary_named_during_an_authorized_forward_does_not_share_the_approval() {
@@ -1196,6 +1272,14 @@ async fn a_question_to_the_secretary_is_triaged_and_covered_as_any_other() {
             listed.push(item.event.seq);
         }
         assert_eq!(listed, asked);
+
+        // Nobody stands in for the other side of a discussion.
+        w.discuss(Kind::Question, "web").await?;
+        for role in [DocketRole::Chair, DocketRole::Speaker] {
+            let read = ReadDocket(at("web"), role);
+            let page = Box::pin(invoke(&w.host.requests, &w.person("alice"), None, read)).await?;
+            assert_eq!(page.items, []);
+        }
         Ok(())
     })
     .await;
@@ -1376,43 +1460,43 @@ async fn a_notice_that_names_a_seat_goes_where_any_message_does() {
     .await;
 }
 
-/// Each needs this very thread: a revocation belongs where the plan is, and a
-/// seat takes over the thread it is named in.
+/// What a note may set as a duty is judged on the note's own committee, and a
+/// request to oneself by where it goes.
 #[tokio::test]
-async fn a_participant_can_still_revoke_a_plan_and_hand_the_thread_on() {
+async fn an_intended_seat_passes_no_rule_by() {
     on_both(async |w: World| {
-        let [_, lab] = w.discuss(Kind::Question, "lab").await?;
-        // As an earlier version stored it.
-        let id = EventId::new();
-        let plan = json!({
-            "plan_id": id, "committee": "lab", "parent_root": lab.root.seq,
-            "repo": "acme/app", "base_sha": "0a6e8a10c0ffee0a6e8a10c0ffee0a6e8a10c0ff",
-            "authorized_by": "bob", "authorized_caller": "worker",
-            "execution_seat": "bob-agent", "allowed_batches": ["a"],
-            "allowed_actions": ["test"],
-            "expires_at": chrono::Utc::now() + chrono::Duration::hours(1),
-        });
-        let grant = |id: &EventId, plan: &Value| {
-            let note = lab.reply(Kind::Note, "granted").with_id(id.clone());
-            note.with_meta(meta::BATCH_PLAN, plan.clone())
+        let duty = |seat: &str| {
+            say("ios", "bob", "duty")
+                .with_meta(
+                    meta::DUTY,
+                    json!({"senator": "bob-agent", "duty": "reviews"}),
+                )
+                .with_meta(meta::INTENDED, seat.into())
         };
-        w.admin.append(grant(&id, &plan)).await?;
-        let revoke = BatchPlanRevocation {
-            plan_id: id,
-            revoked_by: name("bob"),
-            reason: None,
-        };
-        let revoke = lab
-            .reply(Kind::Note, "revoked")
-            .with_meta(meta::BATCH_PLAN_REVOKE, revoke.value());
-        w.stays(revoke).await;
-        // A new one can go into any other thread.
-        let (id, mut plan) = (EventId::new(), plan);
-        plan["plan_id"] = json!(id);
-        let (status, why) = w.refused(grant(&id, &plan)).await;
-        assert_eq!(status, 400);
-        assert!(why.contains("meta.batch_plan "), "{why}");
+        w.send(say("ios", "bob-agent", "ready")).await?;
+        let (status, why) = w.refused(duty("web::chair")).await;
+        assert_eq!(status, 400, "{why}");
+        assert!(why.contains("meta.duty belongs on ios"), "{why}");
+        w.send(duty("ios::senator::worker")).await?;
 
+        // Only the chair may ask itself.
+        let mut own = say("ios", "bob-agent", "mine");
+        own.kind = Kind::Request;
+        let elsewhere = own.clone();
+        let there = elsewhere.with_meta(meta::INTENDED, "ios::senator::bob-agent".into());
+        for own in [own.to(senator("bob-agent")), there] {
+            let (status, why) = w.refused(own).await;
+            assert_eq!(status, 403, "{why}");
+        }
+        Ok(())
+    })
+    .await;
+}
+
+/// It needs this very thread: a seat takes over the thread it is named in.
+#[tokio::test]
+async fn a_participant_can_still_hand_the_thread_on() {
+    on_both(async |w: World| {
         for side in w.discuss(Kind::Question, "web").await? {
             let handed = side.reply(Kind::Note, "yours now").to(senator("worker"));
             let handed = handed.with_meta(meta::HANDED_TO, "worker".into());

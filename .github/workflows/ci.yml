@@ -110,7 +110,7 @@ jobs:
               --test loopback --test ablations
       - name: Read older authorizations across releases
         if: matrix.compare == 'authorizations'
-        run: python3 verification/tenure/older.py --fetch "$RUNNER_TEMP/tenure"
+        run: python3 verification/retired/run.py --fetch "$RUNNER_TEMP/retired"
         env: *probe
       - name: Read appointments across releases
         if: matrix.compare == 'appointments'

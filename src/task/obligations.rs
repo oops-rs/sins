@@ -2,9 +2,9 @@
 use super::*;
 
 /// `meta` key naming a solicited external-bot call on a Speaker root.
-pub const BOT_CALL_ID_META: &str = "bot_call_id";
+pub const BOT_CALL_ID_META: &str = meta::BOT_CALL_ID;
 /// `meta` key of a server watchdog note ([`WatchdogPayload`]).
-pub const WATCHDOG_META: &str = "watchdog";
+pub const WATCHDOG_META: &str = meta::WATCHDOG;
 
 /// Whether `event` is the root of a solicited external-bot call: a
 /// `question` or `request` the Speaker wrote to a guest, carrying
@@ -24,8 +24,7 @@ fn is_obligated(address: &Address, people: &People) -> bool {
     people.is_agent_address(address) || address.as_guest().is_some() || address.as_child().is_some()
 }
 
-/// Why a recipient no longer owes the thread anything, though it never
-/// answered.
+/// Why a recipient owes the thread nothing more, whether it answered or not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Relief {
@@ -128,10 +127,20 @@ pub struct WatchdogPayload {
 impl WatchdogPayload {
     /// The payload of a watchdog note: only the committee's own.
     pub fn of(event: &Event) -> Option<Self> {
-        if event.kind != Kind::Note || event.from != Address::Committee {
+        Self::in_note(&event.kind, &event.from, &event.meta)
+    }
+
+    /// The same of a note that is not stored yet.
+    #[cfg(feature = "memory")]
+    pub(crate) fn of_new(event: &crate::NewEvent) -> Option<Self> {
+        Self::in_note(&event.kind, &event.from, &event.meta)
+    }
+
+    fn in_note(kind: &Kind, from: &Address, meta: &Map<String, Value>) -> Option<Self> {
+        if *kind != Kind::Note || *from != Address::Committee {
             return None;
         }
-        serde_json::from_value(event.meta.get(WATCHDOG_META)?.clone()).ok()
+        Self::deserialize(meta.get(WATCHDOG_META)?).ok()
     }
 
     pub fn value(&self) -> Value {
@@ -153,6 +162,13 @@ pub struct ThreadObligations {
     /// When the thread last started awaiting acceptance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acceptance_since: Option<(Seq, DateTime<Utc>)>,
+    /// Who delivered the work that awaits it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_by: Option<Address>,
+    /// When the thread last went to somebody else
+    /// ([`ThreadSummary::next_owner`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_since: Option<(Seq, DateTime<Utc>)>,
     /// Watchdog notes already in the thread, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub watchdog: Vec<WatchdogMark>,
@@ -174,6 +190,8 @@ impl ThreadObligations {
             gated: needs_triage(event, people),
             recipients,
             acceptance_since: None,
+            delivered_by: None,
+            assigned_since: None,
             watchdog: Vec::new(),
         }
     }
@@ -188,6 +206,19 @@ impl ThreadObligations {
         self.watchdog
             .iter()
             .any(|m| m.phase == phase && m.recipient == recipient && m.seq > window)
+    }
+
+    /// From `event` on the thread is for `to` alone.
+    pub(super) fn assign(&mut self, to: Option<&Address>, event: &Event) {
+        self.assigned_since = Some((event.seq, event.ts));
+        for facts in &mut self.recipients {
+            if Some(&facts.recipient) != to {
+                facts.relieved = Some(Relief::Reassigned);
+            }
+        }
+        if let Some(to) = to {
+            self.ask(to, event);
+        }
     }
 
     fn ask(&mut self, recipient: &Address, event: &Event) {
@@ -275,14 +306,7 @@ pub fn classify_recipient(
         };
     let away = agent
         .and_then(|a| inputs.presence.get(a))
-        .filter(|(state, _)| {
-            matches!(
-                state,
-                crate::PresenceState::Absent
-                    | crate::PresenceState::TakenOver
-                    | crate::PresenceState::Reassigned
-            )
-        });
+        .filter(|(state, _)| state.has_left());
     let (obligation, since) = if let Some((_, at)) = facts.answered {
         match obligations.acceptance_since {
             Some((_, accepting)) if thread.awaiting_acceptance => {
@@ -389,22 +413,17 @@ impl TaskBoard {
             return;
         }
         if !thread.awaiting_acceptance {
-            ob.acceptance_since = None;
+            (ob.acceptance_since, ob.delivered_by) = (None, None);
         } else if was_awaiting != Some(true) || ob.acceptance_since.is_none() {
             ob.acceptance_since = Some((event.seq, event.ts));
+            ob.delivered_by = Some(event.from.clone());
         }
         if is_provisional(event) {
             return;
         }
         if let Some(assignee) = mailbox_assignee(event) {
-            for facts in ob.recipients.iter_mut().filter(|r| r.recipient != assignee) {
-                if facts.answered.is_none() {
-                    facts.relieved = Some(Relief::Reassigned);
-                }
-            }
-            if is_obligated(&assignee, &self.people) {
-                ob.ask(&assignee, event);
-            }
+            let assignee = Some(&assignee).filter(|to| is_obligated(to, &self.people));
+            ob.assign(assignee, event);
             return;
         }
         let by_recipient = |r: &RecipientFacts| r.recipient == event.from;
@@ -437,23 +456,21 @@ impl TaskBoard {
                     facts.last_recipient_activity = event.ts;
                 }
             }
-            // A follow-up ask opens a new window for whom it names, or for
-            // every recipient when it names nobody.
+            // A follow-up ask opens a new window for whom it names. One that
+            // names nobody is for all that have the thread by then.
             Kind::Question | Kind::Request => {
-                let named: Vec<Address> = event
-                    .to
-                    .iter()
-                    .filter(|a| is_obligated(a, &self.people))
-                    .cloned()
-                    .collect();
-                if named.is_empty() && event.to.is_empty() {
-                    for facts in &mut ob.recipients {
-                        facts.ask_again(event);
-                    }
+                let asked: Vec<Address> = if !event.to.is_empty() {
+                    let named = event.to.iter().filter(|a| is_obligated(a, &self.people));
+                    named.cloned().collect()
+                } else if self.offered.contains(&root) {
+                    thread.agents.iter().map(Address::senator).collect()
                 } else {
-                    for to in &named {
-                        ob.ask(to, event);
-                    }
+                    let left = |r: &&RecipientFacts| r.relieved != Some(Relief::Reassigned);
+                    let still = ob.recipients.iter().filter(left);
+                    still.map(|r| r.recipient.clone()).collect()
+                };
+                for to in &asked {
+                    ob.ask(to, event);
                 }
             }
             _ => {}

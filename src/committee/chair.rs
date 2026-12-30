@@ -165,6 +165,8 @@ pub struct ChairFold {
     seats: CommitteeSeats,
     /// Oldest first; at most the last is in force.
     appointments: Vec<Appointment>,
+    /// Who chaired from which event on, oldest first.
+    chairs: Vec<(Seq, Option<SenatorName>)>,
 }
 
 impl ChairFold {
@@ -185,6 +187,7 @@ impl ChairFold {
             && let Some(author) = event.from.as_senator()
         {
             self.creator = Some(author.clone());
+            self.note_chair(event.seq);
         }
         if let Some(change) = CommitteeSeatChange::of(event) {
             self.seats.apply(&change, event.seq);
@@ -198,6 +201,7 @@ impl ChairFold {
                 }
                 CommitteeSeatAction::Join => self.observe_agent(&change.senator, event.seq),
             }
+            self.note_chair(event.seq);
         } else if let Some(chair) = ChairPayload::of(event) {
             if !self.seats.is_unseated(&chair.senator) {
                 // Setting the sitting chair again keeps its appointment, so
@@ -218,6 +222,7 @@ impl ChairFold {
                     }
                 }
                 self.set = Some(chair.senator);
+                self.note_chair(event.seq);
             }
         } else if event.from == Address::Committee
             && event.kind == Kind::Presence
@@ -229,9 +234,31 @@ impl ChairFold {
 
     /// The author of an event the caller's roster identifies as an agent.
     pub fn observe_agent(&mut self, agent: &SenatorName, seq: Seq) {
-        if !self.seats.is_unseated(agent) {
-            self.agents.entry(agent.clone()).or_insert(seq);
+        if !self.seats.is_unseated(agent) && !self.agents.contains_key(agent) {
+            self.agents.insert(agent.clone(), seq);
+            self.note_chair(seq);
         }
+    }
+
+    fn note_chair(&mut self, at: Seq) {
+        let now = self.chair().map(|(chair, _)| chair);
+        if self.chair_at(at) != now {
+            let now = now.cloned();
+            self.chairs.push((at, now));
+        }
+    }
+
+    /// Who chaired once the event at `seq` was written.
+    pub fn chair_at(&self, seq: Seq) -> Option<&SenatorName> {
+        let known = self.chairs.partition_point(|(from, _)| *from <= seq);
+        self.chairs[..known].last()?.1.as_ref()
+    }
+
+    /// The event since which the chair of now chairs.
+    #[cfg(feature = "memory")]
+    pub(crate) fn chair_since(&self) -> Option<Seq> {
+        let (since, chair) = self.chairs.last()?;
+        chair.as_ref().map(|_| *since)
     }
 
     fn end_appointment(&mut self, at: Seq) {
@@ -243,6 +270,13 @@ impl ChairFold {
     /// The appointment in force, if the chair may authorize work.
     pub fn appointment(&self) -> Option<&Appointment> {
         self.appointments.last().filter(|a| a.ended.is_none())
+    }
+
+    /// The appointment in force once the event at `seq` was written.
+    pub fn appointment_at(&self, seq: Seq) -> Option<&Appointment> {
+        let begun = self.appointments.partition_point(|a| a.since <= seq);
+        let last = self.appointments[..begun].last()?;
+        last.ended.is_none_or(|end| end > seq).then_some(last)
     }
 
     /// Every appointment on this committee, oldest first.
@@ -419,6 +453,35 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(3, Some(6)), (6, Some(7)), (7, Some(8))]
         );
+    }
+
+    #[test]
+    fn who_chaired_then_is_known_later() {
+        let unseat = |who: &str| {
+            let change = CommitteeSeatChange {
+                senator: name(who),
+                action: CommitteeSeatAction::Unseat,
+                by: crate::Name::new("wendell").unwrap(),
+            };
+            change.event(c(), EventId::new())
+        };
+        let events = log(vec![
+            NewEvent::new(c(), Kind::Note, Address::senator(&name("wendell")), "x"),
+            presence("claude"),
+            presence("codex"),
+            appointed("codex"),
+            appointed("codex"),
+            unseat("codex"),
+            unseat("claude"),
+        ]);
+        let whole = ChairFold::of(&events);
+        assert_eq!(whole.chair_at(Seq::ZERO), None);
+        for n in 1..=events.len() {
+            let then = ChairFold::of(&events[..n]);
+            let then = then.chair().map(|(chair, _)| chair);
+            assert_eq!(whole.chair_at(Seq(n as u64)), then, "#{n}");
+        }
+        assert_eq!(whole.chairs.len(), 5, "only changes: {:?}", whole.chairs);
     }
 
     #[test]

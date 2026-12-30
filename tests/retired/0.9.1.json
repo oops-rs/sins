@@ -1,0 +1,681 @@
+{
+  "sent": [
+    {
+      "command": {
+        "body": "here",
+        "committee": "ios",
+        "from": "senator::lead",
+        "id": "01MB1GTTPKCAXFWTWR44QNNFP2",
+        "kind": "note"
+      },
+      "seq": 1
+    },
+    {
+      "command": {
+        "body": "here",
+        "committee": "ios",
+        "from": "senator::runner",
+        "id": "01MB1GTTPPN1NPBQZ2SS0634PS",
+        "kind": "note"
+      },
+      "seq": 2
+    },
+    {
+      "command": {
+        "body": "here",
+        "committee": "ios",
+        "from": "senator::scout",
+        "id": "01MB1GTTPRDTX0FF0WR962Z9X5",
+        "kind": "note"
+      },
+      "seq": 3
+    },
+    {
+      "command": {
+        "body": "Evaluate",
+        "committee": "ios",
+        "from": "senator::alice",
+        "id": "01MB1GTTPR3301YAPY53JHS7QA",
+        "kind": "note"
+      },
+      "seq": 4
+    },
+    {
+      "command": {
+        "body": "Run the four batches",
+        "committee": "ios",
+        "from": "senator::alice",
+        "id": "01MB1GTTPS8YMXW4EMBTY8Q9KX",
+        "kind": "note",
+        "meta": {
+          "batch_plan": {
+            "allowed_actions": [
+              "test"
+            ],
+            "allowed_batches": [
+              "a",
+              "b",
+              "c",
+              "d"
+            ],
+            "authorized_by": "alice",
+            "authorized_caller": "scout",
+            "base_sha": "0a6e8a10c0ffee0a6e8a10c0ffee0a6e8a10c0ff",
+            "committee": "ios",
+            "evaluation_id": "eval-7",
+            "execution_seat": "runner",
+            "expires_at": "2027-01-28T18:26:06.169460Z",
+            "parent_root": 4,
+            "plan_id": "01MB1GTTPS8YMXW4EMBTY8Q9KX",
+            "repo": "acme/app"
+          }
+        },
+        "thread": 4
+      },
+      "seq": 5
+    },
+    {
+      "command": {
+        "body": "Test batch a",
+        "committee": "ios",
+        "from": "senator::scout",
+        "id": "01MB1GTTPS4QXWGZABQHPNM00Y",
+        "kind": "request",
+        "meta": {
+          "batch_dispatch": {
+            "action": "test",
+            "base_sha": "0a6e8a10c0ffee0a6e8a10c0ffee0a6e8a10c0ff",
+            "batch_id": "a",
+            "parent_root": 4,
+            "plan_id": "01MB1GTTPS8YMXW4EMBTY8Q9KX",
+            "repo": "acme/app"
+          }
+        },
+        "to": [
+          "senator::runner"
+        ]
+      },
+      "seq": 6
+    },
+    {
+      "command": {
+        "body": "started",
+        "committee": "ios",
+        "from": "senator::runner",
+        "id": "01MB1GTTPWTS3RZXNM5ESEJBBS",
+        "kind": "status",
+        "meta": {
+          "batch_receipt": {
+            "action": "test",
+            "batch_id": "a",
+            "dispatch_id": "01MB1GTTPS4QXWGZABQHPNM00Y",
+            "phase": "started",
+            "plan_id": "01MB1GTTPS8YMXW4EMBTY8Q9KX",
+            "run_id": "run-7"
+          },
+          "status": {
+            "state": "processing"
+          }
+        },
+        "thread": 6
+      },
+      "seq": 8
+    },
+    {
+      "command": {
+        "body": "completed",
+        "committee": "ios",
+        "from": "senator::runner",
+        "id": "01MB1GTTPWAJWNB3MW58N67T9K",
+        "kind": "status",
+        "meta": {
+          "batch_receipt": {
+            "action": "test",
+            "batch_id": "a",
+            "dispatch_id": "01MB1GTTPS4QXWGZABQHPNM00Y",
+            "phase": "completed",
+            "plan_id": "01MB1GTTPS8YMXW4EMBTY8Q9KX",
+            "run_id": "run-7"
+          },
+          "status": {
+            "state": "processing"
+          }
+        },
+        "thread": 6
+      },
+      "seq": 9
+    },
+    {
+      "command": {
+        "body": "All green",
+        "committee": "ios",
+        "from": "senator::runner",
+        "id": "01MB1GTTPX74BZ1YDB4XHP8ERP",
+        "kind": "answer",
+        "thread": 6
+      },
+      "seq": 10
+    },
+    {
+      "command": {
+        "body": "Test batch b",
+        "committee": "ios",
+        "from": "senator::scout",
+        "id": "01MB1GTTPSMDP3YAKZNPD21H7S",
+        "kind": "request",
+        "meta": {
+          "batch_dispatch": {
+            "action": "test",
+            "base_sha": "0a6e8a10c0ffee0a6e8a10c0ffee0a6e8a10c0ff",
+            "batch_id": "b",
+            "parent_root": 4,
+            "plan_id": "01MB1GTTPS8YMXW4EMBTY8Q9KX",
+            "repo": "acme/app"
+          }
+        },
+        "to": [
+          "senator::runner"
+        ]
+      },
+      "seq": 11
+    },
+    {
+      "command": {
+        "body": "Test batch z",
+        "committee": "ios",
+        "from": "senator::scout",
+        "id": "01MB1GTTPSB2T2VVEGNRWJ3R1H",
+        "kind": "request",
+        "meta": {
+          "batch_dispatch": {
+            "action": "test",
+            "base_sha": "0a6e8a10c0ffee0a6e8a10c0ffee0a6e8a10c0ff",
+            "batch_id": "z",
+            "parent_root": 4,
+            "plan_id": "01MB1GTTPS8YMXW4EMBTY8Q9KX",
+            "repo": "acme/app"
+          }
+        },
+        "to": [
+          "senator::runner"
+        ]
+      },
+      "seq": 13
+    },
+    {
+      "command": {
+        "body": "Run the four batches",
+        "committee": "ios",
+        "from": "senator::alice",
+        "id": "01MB1GTTQ0166MXZH8NHCGYPYG",
+        "kind": "note",
+        "meta": {
+          "batch_plan": {
+            "allowed_actions": [
+              "test"
+            ],
+            "allowed_batches": [
+              "a",
+              "b",
+              "c",
+              "d"
+            ],
+            "authorized_by": "alice",
+            "authorized_caller": "scout",
+            "base_sha": "0a6e8a10c0ffee0a6e8a10c0ffee0a6e8a10c0ff",
+            "committee": "ios",
+            "evaluation_id": "eval-7",
+            "execution_seat": "runner",
+            "expires_at": "2027-01-28T18:26:06.176215Z",
+            "parent_root": 4,
+            "plan_id": "01MB1GTTQ0166MXZH8NHCGYPYG",
+            "repo": "acme/app"
+          }
+        },
+        "thread": 4
+      },
+      "seq": 16
+    },
+    {
+      "command": {
+        "body": "Revoked",
+        "committee": "ios",
+        "from": "senator::alice",
+        "id": "01MB1GTTQ00QF545CJXE6QE32J",
+        "kind": "note",
+        "meta": {
+          "batch_plan_revoke": {
+            "plan_id": "01MB1GTTQ0166MXZH8NHCGYPYG",
+            "reason": "Not needed",
+            "revoked_by": "alice"
+          }
+        },
+        "thread": 4
+      },
+      "seq": 17
+    },
+    {
+      "command": {
+        "body": "Test batch a",
+        "committee": "ios",
+        "from": "senator::scout",
+        "id": "01MB1GTTQ0RWXZ7PZW9ZVN42CJ",
+        "kind": "request",
+        "meta": {
+          "batch_dispatch": {
+            "action": "test",
+            "base_sha": "0a6e8a10c0ffee0a6e8a10c0ffee0a6e8a10c0ff",
+            "batch_id": "a",
+            "parent_root": 4,
+            "plan_id": "01MB1GTTQ0166MXZH8NHCGYPYG",
+            "repo": "acme/app"
+          }
+        },
+        "to": [
+          "senator::runner"
+        ]
+      },
+      "seq": 18
+    },
+    {
+      "command": {
+        "body": "Bob and his agents may ask",
+        "committee": "ios",
+        "from": "senator::alice",
+        "id": "01MB1GTTQ34VY4Z735S8VV33PT",
+        "kind": "note",
+        "meta": {
+          "seat_grant": {
+            "committee": "ios",
+            "granted_by": "alice",
+            "grantee": "bob",
+            "include_their_agents": true,
+            "target_seat": "lead"
+          }
+        }
+      },
+      "seq": 22
+    },
+    {
+      "command": {
+        "body": "Format the code",
+        "committee": "ios",
+        "from": "senator::scout",
+        "id": "01MB1GTTQ38VHMASJC5N9S7SMH",
+        "kind": "request",
+        "to": [
+          "senator::lead"
+        ]
+      },
+      "seq": 23
+    },
+    {
+      "command": {
+        "body": "Formatted",
+        "committee": "ios",
+        "from": "senator::lead",
+        "id": "01MB1GTTQ5RAG2G9E2KKHPJJYH",
+        "kind": "answer",
+        "thread": 23
+      },
+      "seq": 25
+    },
+    {
+      "command": {
+        "body": "Update the docs",
+        "committee": "ios",
+        "from": "senator::bob",
+        "id": "01MB1GTTQ5SK46V05F06CYMQ5M",
+        "kind": "request",
+        "to": [
+          "senator::lead"
+        ]
+      },
+      "seq": 26
+    },
+    {
+      "command": {
+        "body": "Bob and his agents may ask",
+        "committee": "ios",
+        "from": "senator::alice",
+        "id": "01MB1GTTQ6AZN6YRD9TXGPK36Y",
+        "kind": "note",
+        "meta": {
+          "seat_grant": {
+            "committee": "ios",
+            "granted_by": "alice",
+            "grantee": "bob",
+            "include_their_agents": true,
+            "target_seat": "runner"
+          }
+        }
+      },
+      "seq": 28
+    },
+    {
+      "command": {
+        "body": "Revoked",
+        "committee": "ios",
+        "from": "senator::alice",
+        "id": "01MB1GTTQ7ACQMQE6DJ0Q4KQTQ",
+        "kind": "note",
+        "meta": {
+          "seat_grant_revoke": {
+            "grant_id": "01MB1GTTQ6AZN6YRD9TXGPK36Y"
+          }
+        }
+      },
+      "seq": 29
+    },
+    {
+      "command": {
+        "body": "Merge it",
+        "committee": "ios",
+        "from": "senator::scout",
+        "id": "01MB1GTTQ77H1Q1T0J2PKXFQCA",
+        "kind": "request",
+        "to": [
+          "senator::runner"
+        ]
+      },
+      "seq": 30
+    }
+  ],
+  "threads": [
+    {
+      "activity": {
+        "addressee": null,
+        "last_at": "2026-12-29T18:26:06.177069Z",
+        "last_author": "senator::alice",
+        "message_count": 4,
+        "opener": null,
+        "other_committee": null
+      },
+      "answered": false,
+      "from": "senator::alice",
+      "kind": "note",
+      "root": 4,
+      "since": 4,
+      "since_ts": "2026-12-29T18:26:06.169309Z",
+      "state": "processing",
+      "title": "Evaluate",
+      "to": [],
+      "updated": 17
+    },
+    {
+      "activity": {
+        "addressee": null,
+        "last_at": "2026-12-29T18:26:06.173522Z",
+        "last_author": "senator::runner",
+        "message_count": 3,
+        "opener": null,
+        "other_committee": null
+      },
+      "agents": [
+        "runner"
+      ],
+      "answer_line": "All green",
+      "answer_seq": 10,
+      "answered": true,
+      "answered_by": "senator::runner",
+      "from": "senator::scout",
+      "kind": "request",
+      "root": 6,
+      "since": 10,
+      "since_ts": "2026-12-29T18:26:06.173522Z",
+      "state": "active",
+      "title": "Test batch a",
+      "to": [
+        "senator::runner"
+      ],
+      "triage": "agent",
+      "updated": 10
+    },
+    {
+      "activity": {
+        "addressee": null,
+        "last_at": "2026-12-29T18:26:06.174447Z",
+        "last_author": "speaker",
+        "message_count": 2,
+        "opener": null,
+        "other_committee": null
+      },
+      "agents": [
+        "runner"
+      ],
+      "answered": false,
+      "from": "senator::scout",
+      "kind": "request",
+      "root": 11,
+      "since": 11,
+      "since_ts": "2026-12-29T18:26:06.174077Z",
+      "state": "processing",
+      "title": "Test batch b",
+      "to": [
+        "senator::runner"
+      ],
+      "triage": "agent",
+      "updated": 12
+    },
+    {
+      "activity": {
+        "addressee": null,
+        "last_at": "2026-12-29T18:26:06.175817Z",
+        "last_author": "speaker",
+        "message_count": 2,
+        "opener": null,
+        "other_committee": null
+      },
+      "agents": [
+        "runner"
+      ],
+      "answered": false,
+      "directed": [
+        {
+          "escalated": true,
+          "from": "speaker",
+          "kind": "status",
+          "line": "Batch dispatch not authorized, needs a person: batch z is not on the plan's allowlist (rule batch_plan_refused)",
+          "person": "alice",
+          "seq": 15,
+          "ts": "2026-12-29T18:26:06.175817Z"
+        }
+      ],
+      "escalated_to": "alice",
+      "escalation": {
+        "by": "speaker",
+        "reason": "Batch dispatch not authorized, needs a person: batch z is not on the plan's allowlist (rule batch_plan_refused)",
+        "seq": 15,
+        "to": "alice",
+        "ts": "2026-12-29T18:26:06.175817Z"
+      },
+      "from": "senator::scout",
+      "kind": "request",
+      "reason": "Batch dispatch not authorized, needs a person: batch z is not on the plan's allowlist (rule batch_plan_refused)",
+      "root": 13,
+      "since": 15,
+      "since_ts": "2026-12-29T18:26:06.175817Z",
+      "state": "suspended",
+      "title": "Test batch z",
+      "to": [
+        "senator::runner"
+      ],
+      "triage": "needs_human",
+      "updated": 15
+    },
+    {
+      "activity": {
+        "addressee": null,
+        "last_at": "2026-12-29T18:26:06.179335Z",
+        "last_author": "senator::alice",
+        "message_count": 3,
+        "opener": null,
+        "other_committee": null
+      },
+      "agents": [
+        "runner"
+      ],
+      "answered": false,
+      "directed": [
+        {
+          "from": "senator::alice",
+          "kind": "note",
+          "line": "Execution authorized for this request.",
+          "person": "runner",
+          "seq": 21,
+          "ts": "2026-12-29T18:26:06.179335Z"
+        }
+      ],
+      "escalated_to": "alice",
+      "execution_auth": {
+        "authorized_by": "alice",
+        "mode": {
+          "kind": "direct"
+        },
+        "target_event_id": "01MB1GTTQ0RWXZ7PZW9ZVN42CJ"
+      },
+      "from": "senator::scout",
+      "kind": "request",
+      "reason": "Batch dispatch not authorized, needs a person: batch plan 01MB1GTTQ0166MXZH8NHCGYPYG was revoked by alice (rule batch_plan_refused)",
+      "root": 18,
+      "since": 21,
+      "since_ts": "2026-12-29T18:26:06.179335Z",
+      "state": "processing",
+      "title": "Test batch a",
+      "to": [
+        "senator::runner"
+      ],
+      "triage": "needs_human",
+      "updated": 21
+    },
+    {
+      "activity": {
+        "addressee": null,
+        "last_at": "2026-12-29T18:26:06.181795Z",
+        "last_author": "senator::lead",
+        "message_count": 3,
+        "opener": null,
+        "other_committee": null
+      },
+      "agents": [
+        "lead"
+      ],
+      "answer_line": "Formatted",
+      "answer_seq": 25,
+      "answered": true,
+      "answered_by": "senator::lead",
+      "from": "senator::scout",
+      "kind": "request",
+      "root": 23,
+      "since": 25,
+      "since_ts": "2026-12-29T18:26:06.181795Z",
+      "state": "active",
+      "title": "Format the code",
+      "to": [
+        "senator::lead"
+      ],
+      "triage": "agent",
+      "updated": 25
+    },
+    {
+      "activity": {
+        "addressee": null,
+        "last_at": "2026-12-29T18:26:06.182563Z",
+        "last_author": "speaker",
+        "message_count": 2,
+        "opener": null,
+        "other_committee": null
+      },
+      "agents": [
+        "lead"
+      ],
+      "answered": false,
+      "from": "senator::bob",
+      "kind": "request",
+      "root": 26,
+      "since": 26,
+      "since_ts": "2026-12-29T18:26:06.182161Z",
+      "state": "processing",
+      "title": "Update the docs",
+      "to": [
+        "senator::lead"
+      ],
+      "triage": "agent",
+      "updated": 27
+    },
+    {
+      "activity": {
+        "addressee": null,
+        "last_at": "2026-12-29T18:26:06.184549Z",
+        "last_author": "speaker",
+        "message_count": 2,
+        "opener": null,
+        "other_committee": null
+      },
+      "agents": [
+        "runner"
+      ],
+      "answered": false,
+      "directed": [
+        {
+          "escalated": true,
+          "from": "speaker",
+          "kind": "status",
+          "line": "A change request goes to the person first (rule request)",
+          "person": "alice",
+          "seq": 32,
+          "ts": "2026-12-29T18:26:06.184549Z"
+        }
+      ],
+      "escalated_to": "alice",
+      "escalation": {
+        "by": "speaker",
+        "reason": "A change request goes to the person first (rule request)",
+        "seq": 32,
+        "to": "alice",
+        "ts": "2026-12-29T18:26:06.184549Z"
+      },
+      "from": "senator::scout",
+      "kind": "request",
+      "reason": "A change request goes to the person first (rule request)",
+      "root": 30,
+      "since": 32,
+      "since_ts": "2026-12-29T18:26:06.184549Z",
+      "state": "suspended",
+      "title": "Merge it",
+      "to": [
+        "senator::runner"
+      ],
+      "triage": "needs_human",
+      "updated": 32
+    },
+    {
+      "activity": {
+        "addressee": null,
+        "last_at": "2026-12-29T18:26:06.185520Z",
+        "last_author": "speaker",
+        "message_count": 2,
+        "opener": null,
+        "other_committee": null
+      },
+      "answered": false,
+      "from": "trigger::nightly",
+      "kind": "request",
+      "root": 33,
+      "since": 33,
+      "since_ts": "2026-12-29T18:26:06.185115Z",
+      "state": "processing",
+      "title": "Look for stale branches",
+      "to": [
+        "chair"
+      ],
+      "triage": "needs_human",
+      "updated": 34
+    }
+  ],
+  "undecided": [
+    35,
+    36
+  ],
+  "version": "0.9.1"
+}

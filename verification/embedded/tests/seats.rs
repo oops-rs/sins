@@ -4,7 +4,7 @@ use sins::{
     api::{SetCommitteeSeat, SetCommitteeVisibility},
     engine::{
         Credentials,
-        procedure::{GetSeat, GetVisibility, ListSeatGrants, ReadPresence, SetSeat, SetVisibility},
+        procedure::{GetSeat, GetVisibility, ReadPresence, SetSeat, SetVisibility},
     },
 };
 use std::sync::Arc;
@@ -56,14 +56,6 @@ async fn private_membership_and_owned_seats_are_separate() {
                 .status(),
             status
         );
-        assert_eq!(
-            client
-                .invoke(who, ListSeatGrants(id.clone()))
-                .await
-                .unwrap_err()
-                .status(),
-            status
-        );
     }
 
     let agent: SenatorName = "codex".parse().unwrap();
@@ -98,14 +90,6 @@ async fn private_membership_and_owned_seats_are_separate() {
             .await
             .unwrap()
             .unseated
-    );
-    assert_eq!(
-        client
-            .invoke(&bob, ListSeatGrants(room.clone()))
-            .await
-            .unwrap()
-            .committee,
-        room
     );
     kernel.shutdown().await.unwrap();
 }

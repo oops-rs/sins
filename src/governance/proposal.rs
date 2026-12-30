@@ -35,7 +35,7 @@
 //! [`OrderRejectionNote`]; [`ProposalFold::recent_rejections`] hands the
 //! latest of them to the order's next runs, until the order is amended.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -44,10 +44,11 @@ use serde_json::Value;
 use crate::action::ActionSpec;
 use crate::address::Address;
 use crate::agenda::AgendaSpec;
-use crate::event::{Event, Kind, NewEvent, meta};
+use crate::event::{Event, InPerson, Kind, NewEvent, StatusState, meta};
 use crate::governance::{check_block, check_line};
 use crate::ids::{EventId, Name, Seq};
 use crate::standing_order::StandingOrderSpec;
+use crate::task::StatusPayload;
 
 /// The payload version this build writes and reads.
 pub const PROPOSAL_V1: u8 = 1;
@@ -299,6 +300,10 @@ pub struct ProposalRecord {
     pub state: ProposalState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vote: Option<ProposalVote>,
+    /// How the host knew that the person resolved it themselves
+    /// ([`meta::IN_PERSON`]). `None` once resolved: a token vouched for them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_person: Option<InPerson>,
     /// The event that resolved it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_seq: Option<Seq>,
@@ -330,6 +335,7 @@ impl ProposalRecord {
             revision_count: self.revision_count,
             origin_order: self.origin_order.clone(),
             vote: self.vote.clone(),
+            in_person: self.in_person,
             opened_at: self.opened_at,
             updated_at: self.updated_at,
         }
@@ -353,6 +359,9 @@ pub struct ProposalSummary {
     pub origin_order: Option<Name>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vote: Option<ProposalVote>,
+    /// As in [`ProposalRecord::in_person`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_person: Option<InPerson>,
     pub opened_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -381,6 +390,8 @@ pub struct ProposalFold {
     proposals: BTreeMap<Seq, ProposalRecord>,
     /// Rejections of order-opened proposals, oldest first.
     rejections: Vec<Rejection>,
+    /// Those whose thread was archived before anybody decided.
+    archived: BTreeSet<Seq>,
 }
 
 /// The first line of `text`, at most `max` characters.
@@ -419,6 +430,7 @@ impl ProposalFold {
                     revision_count: 1,
                     state: ProposalState::Open,
                     vote: None,
+                    in_person: None,
                     resolved_seq: None,
                     opened_at: event.ts,
                     updated_at: event.ts,
@@ -445,6 +457,7 @@ impl ProposalFold {
                         revision_count: 1,
                         state: ProposalState::Open,
                         vote: None,
+                        in_person: None,
                         resolved_seq: None,
                         opened_at: event.ts,
                         updated_at: event.ts,
@@ -458,6 +471,9 @@ impl ProposalFold {
         };
         if record.state.is_terminal() {
             return;
+        }
+        if StatusPayload::of(event).is_some_and(|s| s.state == StatusState::Archived) {
+            self.archived.insert(root);
         }
         if record.legacy {
             // Confirmed the older way: a decision in its thread.
@@ -494,6 +510,7 @@ impl ProposalFold {
                 });
             }
             record.vote = Some(vote);
+            record.in_person = event.in_person();
             return;
         }
         if let Some(payload) = ProposalPayload::of(event) {
@@ -501,6 +518,7 @@ impl ProposalFold {
             record.revision = event.id.clone();
             record.revision_count += 1;
             record.updated_at = event.ts;
+            self.archived.remove(&root);
         }
     }
 
@@ -518,6 +536,13 @@ impl ProposalFold {
         self.proposals
             .values()
             .filter(|p| p.state == ProposalState::Open)
+    }
+
+    /// Those that still wait for a decision: not in an archived thread, and in the
+    /// form that a person can resolve.
+    #[cfg(feature = "memory")]
+    pub(crate) fn waiting(&self) -> impl Iterator<Item = &ProposalRecord> {
+        (self.open()).filter(|p| !p.legacy && !self.archived.contains(&p.root_seq))
     }
 
     /// The latest [`MAX_ORDER_REJECTIONS`] rejections of proposals that

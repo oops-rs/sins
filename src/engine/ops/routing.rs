@@ -1,6 +1,6 @@
-//! Where an append goes once it is admitted: the keys only an office
-//! writes, a child Senate's office, a message meant for a seat outside its
-//! committee ([`meta::INTENDED`]), and a wildcard put to someone to pick.
+//! Where an append goes once it is admitted: a child Senate's office, a
+//! message meant for a seat outside its committee ([`meta::INTENDED`]), and a
+//! wildcard put to someone to pick.
 
 use crate::api::{ChildSenate, Resolved};
 use crate::{
@@ -8,66 +8,8 @@ use crate::{
     Roster, SenatePath, meta,
 };
 
-use super::{ApiFailure, Context, Person, Sender, chair_discussion};
-use crate::engine::hub::{Sight, Viewer};
-
-/// Keys only the Speaker's office (or a child's) writes: who acted for it,
-/// where a forwarded message started, where it was forwarded, who answered
-/// it there. A senator carrying one could pass a message off as the
-/// desk's, or have the server relay a "Speaker's" answer into another
-/// committee's thread.
-const OFFICE_KEYS: [&str; 15] = [
-    meta::ACTED_BY,
-    meta::INITIATED_BY,
-    meta::ORIGIN,
-    meta::FORWARDED_TO,
-    meta::ANSWERED_BY,
-    meta::DESK_PERSON,
-    meta::DESK_OUTCOME,
-    meta::EXECUTION_AUTH,
-    meta::RELAYED_EVENT_ID,
-    meta::CONFERENCE_ID,
-    meta::CONFERENCE_INVITE,
-    meta::CONFERENCE_DECISION,
-    meta::CONFERENCE_REPORT,
-    meta::CONFERENCE_STATE,
-    crate::conference::PUSH_TARGETS,
-];
-
-pub(crate) fn reject_office_keys(event: &NewEvent, sender: Sender) -> Result<(), ApiFailure> {
-    if sender != Sender::Speaker
-        && [
-            meta::DESK_PERSON,
-            meta::DESK_OUTCOME,
-            meta::EXECUTION_AUTH,
-            meta::INITIATED_BY,
-        ]
-        .iter()
-        .any(|key| event.meta.contains_key(*key))
-    {
-        return Err(ApiFailure::forbidden(
-            "only the Speaker's office writes desk receipts and execution authorizations",
-        ));
-    }
-    if sender != Sender::Senator {
-        return Ok(());
-    }
-    // A senator's escalation points back at the thread it is about, on its
-    // own committee: an origin there is no claim to speak for the office.
-    let own_thread = crate::Origin::of_new(event).is_some_and(|origin| {
-        origin.locator.committee() == Some(&event.committee)
-            && origin.locator.as_address().is_none()
-    });
-    match OFFICE_KEYS
-        .iter()
-        .find(|k| event.meta.contains_key(**k) && !(own_thread && **k == crate::meta::ORIGIN))
-    {
-        Some(key) => Err(ApiFailure::forbidden(format!(
-            "meta.{key} is written by the Speaker's office, not by senators"
-        ))),
-        None => Ok(()),
-    }
-}
+use super::{ApiFailure, Context, Person, Sender, boxed, chair_discussion, joint};
+use crate::engine::hub::{ServerHub, Sight, Viewer};
 
 /// `from: <child>::<committee>::speaker` is written only by the child's
 /// registered Speaker.
@@ -89,19 +31,13 @@ pub(crate) fn speak_for_child(
     }
 }
 
-/// A child Senate's office does not decide (people decide) and runs no
-/// work, as the Speaker's office does not.
+/// A child Senate's office does not decide (people decide), as the Speaker's
+/// office does not.
 pub(crate) fn check_child_write(event: &NewEvent) -> Result<(), ApiFailure> {
     if event.kind == Kind::Decision {
         return Err(ApiFailure::forbidden(
             "a Speaker's office does not decide; people decide",
         ));
-    }
-    if event.meta.contains_key(meta::WORK) {
-        return Err(ApiFailure::forbidden(format!(
-            "meta.{} is the built-in session's",
-            meta::WORK
-        )));
     }
     Ok(())
 }
@@ -270,21 +206,12 @@ pub(crate) async fn append_intended(
                     .await?;
                 if direct {
                     state.require_read_committee(person, &committee)?;
-                    // They are about their own committee. On another one a
-                    // grant gives nothing and a revocation ends nothing, and
-                    // a duty would pass that committee's own rules by.
-                    if let Some(key) = [
-                        meta::SEAT_GRANT,
-                        meta::SEAT_GRANT_REVOKE,
-                        meta::BATCH_PLAN,
-                        meta::BATCH_PLAN_REVOKE,
-                        meta::DUTY,
-                    ]
-                    .iter()
-                    .find(|key| event.meta.contains_key(**key))
-                    {
+                    // It is about its own committee, and would pass the rules
+                    // of the other one by.
+                    if event.meta.contains_key(meta::DUTY) {
                         return Err(ApiFailure::bad_request(format!(
-                            "meta.{key} belongs on {}, not on {committee}",
+                            "meta.{} belongs on {}, not on {committee}",
+                            meta::DUTY,
                             event.committee
                         )));
                     }
@@ -297,23 +224,10 @@ pub(crate) async fn append_intended(
                     Ok(event)
                 } else {
                     set_intended(&mut event, &locator);
-                    if event.kind == Kind::Request
-                        && let Some(receipt) =
-                            // Boxed: every append would carry its size otherwise.
-                            Box::pin(chair_discussion::request(
-                                &state.hub, roster, &event, &committee, &address,
-                            ))
-                            .await?
-                    {
+                    let hub = &state.hub;
+                    let goes = boxed(|| to_committee(hub, roster, &event, &committee, &address));
+                    if let Some(receipt) = goes.await? {
                         return Ok(receipt);
-                    }
-                    if let Some(receipt) =
-                        super::joint::route(&state.hub, &event, &committee, &address).await?
-                    {
-                        return Ok(receipt);
-                    }
-                    if address == Address::Chair && chair_discussion::can_start(roster, &event) {
-                        return chair_discussion::start(&state.hub, event, committee).await;
                     }
                     to_desk(event, &locator)
                 }
@@ -340,6 +254,35 @@ pub(crate) async fn append_intended(
     append_local(state, roster, event).await
 }
 
+/// Take an agent's message to another committee of this Senate itself: a request
+/// to its chair, what a mandate covers, or what opens a discussion with its chair.
+/// Anything else is for the desk.
+async fn to_committee(
+    hub: &ServerHub,
+    roster: &Roster,
+    event: &NewEvent,
+    committee: &CommitteeId,
+    address: &Address,
+) -> Result<Option<Appended>, ApiFailure> {
+    if event.kind == Kind::Request
+        && let Some(receipt) =
+            chair_discussion::request(hub, roster, event, committee, address).await?
+    {
+        return Ok(Some(receipt));
+    }
+    if let Some(receipt) = joint::route(hub, event, committee, address).await? {
+        return Ok(Some(receipt));
+    }
+    if *address == Address::Chair
+        && chair_discussion::can_start(roster, event)
+        && !hub.is_chaired_from_above(committee).await?
+    {
+        let opened = chair_discussion::start(hub, event.clone(), committee.clone());
+        return Ok(Some(opened.await?));
+    }
+    Ok(None)
+}
+
 /// Append a message that is meant for no seat elsewhere: to its own
 /// committee, and for a participant's reply in a discussion between two chairs
 /// also to the other one's. Such a reply is refused if it cannot go there
@@ -356,7 +299,7 @@ pub(crate) async fn append_routed(
         state
             .check_cross_committee_privacy(&event.committee, &peer.committee)
             .await?;
-        return chair_discussion::reply(&state.hub, event, peer).await;
+        return boxed(|| chair_discussion::reply(&state.hub, event, peer)).await;
     }
     append_local(state, roster, event).await
 }
@@ -367,8 +310,7 @@ async fn append_local(
     event: NewEvent,
 ) -> Result<Appended, ApiFailure> {
     if event.from.as_child().is_some() {
-        // Boxed: every append would carry its size otherwise.
-        Box::pin(super::append::check_child_thread(state, &event)).await?;
+        boxed(|| super::append::check_child_thread(state, &event)).await?;
     }
     let event = put_to_pick(state, roster, event).await?;
     if event.kind == Kind::Request {
@@ -379,16 +321,8 @@ async fn append_local(
         if !named.to.is_empty() {
             named.body.clear();
         }
-        // Boxed: every append would carry its size otherwise.
-        let to = Box::pin(state.hub.stored_recipients(named)).await?;
+        let to = boxed(|| state.hub.stored_recipients(named)).await?;
         super::append::check_self_request(state, &event, &to).await?;
-    }
-    if let Some(dispatch) = crate::BatchDispatch::of_new(&event) {
-        // Boxed: every append would carry its size otherwise.
-        Box::pin(super::append::check_dispatch_scope(
-            state, roster, &event, &dispatch,
-        ))
-        .await?;
     }
     let appended = state.hub.resolve_and_append(event).await?;
     Ok(appended)

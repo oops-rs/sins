@@ -299,6 +299,17 @@ impl Charter {
         builder.start_embedded().await
     }
 
+    /// Like [Self::convene], with the [Admin](super::Admin) that a trusted host
+    /// needs to appoint a chair for a service or to switch on the command chain.
+    pub async fn convene_administered(
+        self,
+        grant: super::Administration,
+    ) -> Result<(Senate, super::Admin), ServerError> {
+        let senate = self.convene().await?;
+        let admin = senate.admin_handle(grant);
+        Ok((senate, admin))
+    }
+
     /// Compatibility spelling for [Self::appoint_speaker].
     pub fn speaker(self, name: &str) -> Self {
         self.appoint_speaker(name)

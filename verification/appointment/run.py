@@ -57,7 +57,7 @@ def expected(version: str | None, act: str) -> tuple[dict, dict]:
              "permit crossing": False}
     if act == "use":
         # A retry must return the first receipt or be refused, never file twice.
-        there |= {"retry": True if new else 409, "handed retry": True if new else 409, "new work stamped": new, "child": 403}
+        there |= {"retry": True if new else 409, "handed retry": True if new else 409, "new work stamped": new}
     if act == "rechair":
         # Appointments protect a chair. A release that does not
         # know of appointments ends the term by naming someone else.

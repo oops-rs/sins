@@ -30,8 +30,7 @@
 //!   dispatch's thread, naming its id and action counts
 //!   ([`ActionReceipt::verified`]). A seat never reports "uncertain": a
 //!   reader derives *reconcile needed* from what is missing or
-//!   inconsistent ([`action_progress`]), with the same fold batch
-//!   dispatches use.
+//!   inconsistent ([`action_progress`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -41,15 +40,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::address::Address;
-use crate::batch_plan::{
-    BatchDelivery, BatchProgress, BatchReceiptPhase, check_sha, is_sole_addressee, receipt_progress,
-};
 use crate::event::{Event, Kind, NewEvent, meta};
 use crate::governance::check_line;
 use crate::ids::{CommitteeId, EventId, Name, Seq};
 use crate::proposal::{ProposalEffect, ProposalRecord, ProposalState};
 use crate::senator::SenatorName;
 use crate::standing_order::OrderRunPayload;
+
+mod progress;
+pub use progress::{
+    ActionDelivery, ActionProgress, ActionReceiptPhase, ActionStage, ReconcileReason,
+    action_progress,
+};
 
 /// Most params one action carries.
 pub const MAX_ACTION_PARAMS: usize = 32;
@@ -185,10 +187,13 @@ impl ActionSpec {
             ));
         }
         if let Some(sha) = &self.commit_sha {
-            check_sha(sha).map_err(|_| {
-                "commit_sha must be a full Git commit id: 40 (SHA-1) or 64 (SHA-256) hex digits"
-                    .to_owned()
-            })?;
+            // A shortened id can come to name another commit as the repo grows.
+            if !matches!(sha.len(), 40 | 64) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(
+                    "commit_sha must be a full Git commit id: 40 (SHA-1) or 64 (SHA-256) hex digits"
+                        .into(),
+                );
+            }
             if sha.bytes().any(|b| b.is_ascii_uppercase()) {
                 return Err("commit_sha must be lowercase hex".into());
             }
@@ -345,7 +350,7 @@ pub struct ActionReceipt {
     pub dispatch_id: EventId,
     /// The dispatch's action.
     pub action: Name,
-    pub phase: BatchReceiptPhase,
+    pub phase: ActionReceiptPhase,
     /// Where the evidence is (a path, a URL, a run id): one line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_ref: Option<String>,
@@ -369,7 +374,7 @@ impl ActionReceipt {
 
     /// The one id the receipt of `phase` on `dispatch_id` is written with:
     /// a retried `started` is stored once.
-    pub fn event_id(dispatch_id: &EventId, phase: BatchReceiptPhase) -> EventId {
+    pub fn event_id(dispatch_id: &EventId, phase: ActionReceiptPhase) -> EventId {
         EventId::derived(
             dispatch_id.timestamp_ms(),
             &format!("action-receipt:{dispatch_id}:{}", phase.wire()),
@@ -379,7 +384,7 @@ impl ActionReceipt {
     /// The receipt for the dispatch `root`, naming its id and action.
     pub fn for_dispatch(
         root: &Event,
-        phase: BatchReceiptPhase,
+        phase: ActionReceiptPhase,
         evidence_ref: Option<String>,
         detail: Option<String>,
     ) -> Option<Self> {
@@ -415,7 +420,9 @@ impl ActionReceipt {
             return false;
         };
         !sourced
-            && is_sole_addressee(from, on_behalf_of, root)
+            && !on_behalf_of
+            && matches!(from, Address::Senator(_))
+            && root.to.as_slice() == std::slice::from_ref(from)
             && self.dispatch_id == root.id
             && self.action == dispatch.spec.action
             && self.check().is_ok()
@@ -441,24 +448,6 @@ impl ActionReceipt {
 /// [`meta::ACTION_DISPATCH`].
 pub fn is_action_dispatch(event: &Event) -> bool {
     ActionDispatchPayload::of(event).is_some()
-}
-
-/// The stage of the action dispatch `root`, from its thread and what the
-/// reader knows of its delivery: the same fold as
-/// [`batch_progress`](crate::batch_progress). The server wrote the
-/// dispatch on a person's approval, so it starts out granted. `None` when
-/// `root` is no action dispatch.
-pub fn action_progress<'a>(
-    root: &Event,
-    replies: impl IntoIterator<Item = &'a Event>,
-    delivery: BatchDelivery,
-) -> Option<BatchProgress> {
-    if !is_action_dispatch(root) {
-        return None;
-    }
-    receipt_progress(root, replies, delivery, meta::ACTION_RECEIPT, true, |e| {
-        ActionReceipt::verified(e, root).map(|r| r.phase)
-    })
 }
 
 /// The verified receipts in a dispatch's thread, in log order: what a
@@ -549,7 +538,7 @@ impl ActionFold {
             && let Some(dispatch) = self.roots.get(&root)
             && let Some(receipt) = ActionReceipt::verified(event, dispatch)
         {
-            if receipt.phase == BatchReceiptPhase::Started {
+            if receipt.phase == ActionReceiptPhase::Started {
                 self.started.entry(root).or_insert((event.seq, event.ts));
             }
             self.receipts

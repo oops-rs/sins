@@ -472,7 +472,6 @@ async fn a_list_that_waits_for_a_writer_shows_what_changed_meanwhile() {
                 }
                 let mut now = people();
                 now[1].committees = Some([at("ios"), at("lab")].into());
-                // This waits for `lab` too, after it has changed who reads what.
                 let changed = w.admin.set_principals(now);
                 let seen = async {
                     let read = || ReadEvents(at("web"), Default::default());

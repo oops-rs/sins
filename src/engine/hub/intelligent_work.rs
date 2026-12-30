@@ -1309,9 +1309,8 @@ impl ServerHub {
                     ));
                 };
                 // Enforce deterministic authorization rules first: an intelligent
-                // worker may never override RULE_REQUEST, RULE_BATCH_PLAN,
-                // RULE_SEAT_GRANT, or RULE_OWN_AGENT.
-                if self.triage_deterministic_root(&root).await?.is_some() {
+                // worker may never override RULE_REQUEST or RULE_OWN_AGENT.
+                if self.triage_root(&root, false).await?.is_some() {
                     return Err(SecretaryWorkError::Conflict(
                         "thread is governed by deterministic triage rules".into(),
                     ));
@@ -1327,7 +1326,6 @@ impl ServerHub {
                     ));
                 }
                 let triage = TriagePayload {
-                    seat_grants: None,
                     verdict,
                     p_needs_human: f32::from(u8::from(verdict == crate::TriageVerdict::NeedsHuman)),
                     p_agent: f32::from(u8::from(verdict == crate::TriageVerdict::Agent)),
@@ -1531,10 +1529,13 @@ impl ServerHub {
                         ]))
                         .with_meta(meta::BRIEF_TOP, serde_json::json!(true))
                         .with_meta(
-                            "brief_top_revision",
+                            meta::BRIEF_TOP_REVISION,
                             serde_json::json!(item.input_revision.0),
                         )
-                        .with_meta("brief_top_through", serde_json::json!(item.through_seq.0))
+                        .with_meta(
+                            meta::BRIEF_TOP_THROUGH,
+                            serde_json::json!(item.through_seq.0),
+                        )
                         .with_meta(meta::ACTED_BY, serde_json::json!(actor));
                 let appended = write(note, head).await?;
                 Ok(Some(appended.event.seq))
@@ -1577,7 +1578,7 @@ impl ServerHub {
                             &item.through_seq.to_string(),
                         ]))
                         .with_meta(meta::PROPOSAL, proposal_value)
-                        .with_meta("candidate_refs", serde_json::json!(refs))
+                        .with_meta(meta::CANDIDATE_REFS, serde_json::json!(refs))
                         .with_meta(meta::ACTED_BY, serde_json::json!(actor));
                 commit(note).await
             }
@@ -1683,7 +1684,6 @@ mod tests {
                 SeatedAgent::new(desk.clone(), person.clone()),
             ],
             secretaries: [(principal.clone(), vec![desk.clone()])].into(),
-            ..Default::default()
         };
         let running = Server::builder(
             ServerConfig::new(roster, Vec::new()),

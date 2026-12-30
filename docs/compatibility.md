@@ -220,6 +220,54 @@ treats it as no authorization. `verification/appointment` runs each published
 release against a log written by this version, and this version against a log
 written by each release since 0.6.0.
 
+### The command chain
+
+`waiting_on` in a `status` is new in 0.10.0, and so are the registry keys
+`command-chain` and `in-person-actions`. Earlier releases ignore them. To them a
+thread that waits for an office is suspended without saying on whom, so they count
+it as waiting on a person. They take the answer to such a question for the answer
+to the task. A token is enough there to approve any action. No migration is needed.
+
+`in_person` in an event's metadata says that the host knew the person themselves
+to decide it. Earlier releases ignore it and do not write it. What they let through
+has no such word here: approve an action on the list again if it did not start yet.
+
+With the switch on, an event can have `redirected`: whom its sender named before
+the server put it to somebody else. What answers a question to an office has it as well,
+also with the switch off, if its author did not name whoever asked. Earlier releases
+ignore that too, and show the event as it is stored.
+
+`for_office` says that an event in a thread is the word of the Speaker's office,
+although the Speaker or the person who runs it wrote it under their own name. The
+server writes it with the switch on, and without it on what ends a question to an
+office. It does not judge older events by who is the Speaker now. Earlier releases
+ignore it, so a message to the Speaker stays on their docket until the office
+writes there as `speaker`.
+
+With the switch on, a log can also hold these. Earlier releases start no work on
+either:
+
+- `{"speaker": {…}}` as the mode of an `execution_auth`: work that the Speaker
+  gave an agent.
+- `{"kind": "chain"}` as the basis of a `handoff`: a request for the chair to take
+  on.
+
+They cannot read these values, so to them both are requests like any other. When
+their server starts, it asks the person who runs the addressed agent about each
+that nobody has written to yet. Those threads still wait on that person when you
+return to this release.
+
+An older client of this server cannot read them either: 0.9 gets an error for the
+whole of `ReadHandoffs` once one request has the new basis. Update every client
+before you switch the chain on.
+
+The watchdog writes two more notes with the switch on. One is about `chair` in the
+thread that waits, the other opens a thread on `office` and names no root (`0`).
+Earlier releases show them like its other notes.
+
+Before you go back to an earlier release, switch the chain off, and let what waits
+be finished or closed.
+
 ### Standing-order runs
 
 Since 0.7.0, an order's entry in the registry (`order-state:<committee>:<name>`)
@@ -316,7 +364,9 @@ needed.
   unseat or this version starts again.
 - `counted` in the status of a configured schedule (`trigger:schedule:<name>`):
   the same as for a [standing order](#standing-order-runs). Releases up to 0.7.1
-  ignore it and remove it with their next write of the status.
+  ignore it and remove it with their next write of the status. From 0.10.0 on
+  there are no configured schedules or webhooks. Their entries (`trigger:`) stay
+  as they are, and an earlier release goes on from them.
 - `host:<name>:<key>`: checkpoints that a host keeps with
   `Admin::save_checkpoint`. Releases up to 0.7.1 leave them as they are, but
   refuse to read or write them.
@@ -346,28 +396,48 @@ Later versions read it, and store the office in a field of its own:
 
 ### Older authorizations
 
-Earlier versions issued child budgets on a person's approval, execution proxies
-and, since 0.4.0, personal Secretary grants (`personal_secretary`). This version
-issues none of them and reads all of them. What is stored keeps its terms, apart
-from two limits: an unused slot of a personal grant can no longer be used, and a
-proxy decides nothing.
+Versions before 0.6.0 let work start on a budget for child requests that came
+with a person's approval, on the approval of an execution proxy and, since 0.4.0,
+on a personal secretary grant. From 0.10.0 on nothing starts on them. Their
+stamps `delegated`, `secretary_proxy` and `personal_secretary` still count as
+authorized, so every thread keeps its state.
 
-Until appointed authority is turned on, the log can go back to 0.5.0. The older
-authorizations still in force there work again, unused slots and proxies
-included. Revoke what should not return. Once it has been on, see
-[appointed chairs and secretaries](#appointed-chairs-and-secretaries).
+Until appointed authority is turned on, the log can go back to 0.5.0. Once it has
+been on, see [appointed chairs and secretaries](#appointed-chairs-and-secretaries).
+An earlier version goes on from what it finds:
 
-Going back further:
+- What has not run out works there again. This version has no call that revokes
+  it. Before the update, use the earlier version to revoke what should not
+  return: a personal grant with `revoke_grant`, a budget with
+  `ThreadOperation::RevokeDelegation`, and a proxy with an empty
+  `execution_proxies` list.
+- What ends here stays ended there. Another chair ends the budgets of the former
+  one and the personal grants that were bound to its term. Dismissing a session
+  removes its personal grants, and a change of somebody's secretaries removes the
+  proxies among them.
+- One thing is not recorded here: a budget also ended when its person was removed
+  from the Senate. If that person is added again before the log goes back, the
+  budget works there again until it runs out.
 
-- 0.4.0 cannot read a grant that is bound to a Chair's tenure. Using it there
-  fails, usually with 500, and it is never taken for an unbound one. Dismiss the
-  session to retire it. A later upgrade finds it as it was left.
-- Releases before 0.4.0 give no permit for any personal grant and retire none: a
-  session dismissed and appointed again there finds its unexpired grants usable
-  after an upgrade. Revoke every grant before such a downgrade. With a Speaker,
-  their triage also suspends a personal request no child was started for.
-- An ended tenure stays ended.
+### Batch plans
 
-`verification/tenure` lets 0.5.0 write such a log, opens it with every published
-release and this version, and goes back to 0.5.0. Keep readers that know the
-modes for as long as the log holds them.
+A batch plan (`meta.batch_plan`) was a person's approval of a list of runs in
+advance. From 0.10.0 on it releases nothing, and nobody can write or revoke one,
+or report on a run with `meta.batch_receipt`. A run that one released keeps its
+state and its verdict, with the rule `batch_plan`.
+
+The plans stay in the log, each with an end. An earlier version that opens the log
+again goes on from one that is not over, so use it before the update to revoke what
+should not return.
+
+### Seat grants
+
+Until 0.9 a person could let somebody else, and also that person's agents, send
+requests to one of their agents (`meta.seat_grant`). From 0.10.0 on such a grant
+releases nothing, and nobody can write or revoke one. A request that one released
+keeps its state and its verdict, with the rule `seat_grant`. A request that an
+earlier version stored without a verdict waits for the person who owns the agent.
+
+The grants stay in the log, and some have no end. An earlier version that opens
+the log again goes on from them, so use it before the update to revoke what
+should not return. Requests that waited here for a person go on waiting there.

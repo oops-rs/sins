@@ -106,13 +106,13 @@ Under the gate and as the server.
 3. **A dispatch whose order may no longer start it** is not appended. The engine asks the committee's writer one question (`ServerHub::is_archived`) and then looks the event up with `LogStore::get_by_id`.
 4. **Result of an append.**
    - Stored, or already stored: done.
-   - `HubError::Rejected`: the writer refused it this time, for example because the committee was archived since. The writer applies its own rules before it looks for the id, so this says nothing about an earlier attempt. Look the event up by id.
+   - `HubError::Rejected`: refused, for example because the committee was archived since. The writer looks for the id before it applies its rules, so an event that the log holds is never refused. Until 0.9.2 it was the other way round, and the engine looked the event up by id after a refusal.
    - Any other error: unknown. The entry stays staged, and the next holder of the gate, at the latest the next tick, tries again.
-5. **After a lookup.**
-   - Found: the event counts as appended. A dispatch becomes the run in flight even though its order is now paused or revoked or its committee archived, as a run dispatched a moment before the change is. The timeout still ends it, or the [revocation](#a-run-that-waits-for-a-machine).
-   - Not found: the event is dropped, with a warning. A dropped dispatch starts no run. Its matters and deliveries were stored at save 1 and stay pending. A dropped scheduled dispatch puts `next_tick` back to the tick it was for, so the tick runs once when the order is resumed or the committee opened again. A Run-Now whose own dispatch is dropped answers with the refusal. A delivery is acknowledged without a run.
+5. **An event the log holds, and one it does not take.**
+   - Held: the event counts as appended. A dispatch becomes the run in flight even though its order is now paused or revoked or its committee archived, as a run dispatched a moment before the change is. The timeout still ends it, or the [revocation](#a-run-that-waits-for-a-machine).
+   - Not held, and refused or not appended: the event is dropped, with a warning. A dropped dispatch starts no run. Its matters and deliveries were stored at save 1 and stay pending. A dropped scheduled dispatch puts `next_tick` back to the tick it was for, so the tick runs once when the order is resumed or the committee opened again. A Run-Now whose own dispatch is dropped answers with the refusal. A delivery is acknowledged without a run.
 
-**The lookup is exact** because it follows a round trip through the committee's writer made under the gate: the refused append, or the question in step 3. The writer handles its queue in order, so an attempt that a caller left there has been handled by then, and nobody else can append the event without the gate. `a_run_its_caller_left_in_the_queue_is_looked_up_after_the_writer_handled_it` fails without the question in step 3. See limit 8 for what this relies on.
+**The lookup in step 3 is exact** because it follows a round trip through the committee's writer made under the gate. The writer handles its queue in order, so an attempt that a caller left there has been handled by then, and nobody else can append the event without the gate. `a_run_its_caller_left_in_the_queue_is_looked_up_after_the_writer_handled_it` fails without the question in step 3. See limit 8 for what this relies on.
 
 **No deciding into a refusal.** An active order on an archived committee would otherwise decide, be refused and drop the same dispatch every 15 seconds, with two registry writes each time. So a change that would start a run asks first whether the committee is archived. If it is, Run-Now and a delivery that would start a run are refused in the writer's words and store nothing, as before. A due tick stays due and a waiting matter waits, each with a warning. A completion ends its run and starts no follow-up.
 
@@ -172,7 +172,7 @@ These stay at-least-once or at-most-once.
 5. **An error is not "nothing happened".** After save 1 the run is dispatched within a tick even if the caller saw an error, unless its order was stopped or its committee archived before the dispatch reached the log.
 6. **Downgrade with a staged entry**, and damage from before the upgrade, as above.
 7. **Schedule.** A missed stretch counts as one tick. A run that 0.7.1 or earlier dispatched for a tick has another id, so a clock that goes back over that tick right after an upgrade runs it once more.
-8. **An append that outlives its writer.** The lookup in step 5 is exact while one server holds the log and no append lands after the writer that sent it has gone. Checked for the two built-in stores:
+8. **An append that outlives its writer.** The lookup in step 3 is exact while one server holds the log and no append lands after the writer that sent it has gone. Checked for the two built-in stores:
    - A writer handles one message at a time. `stop` takes effect between messages (ractor 0.16.6, `ActorPortSet::listen_in_priority`), the supervisor waits for each writer when it stops, and nothing in SINS calls `kill`.
    - A writer is cut off during an append only if the store's own future panics, or if the supervisor itself fails, and then no writer answers in that server, so no lookup follows.
    - The in-memory store appends within one poll. SQLite finishes a write whose caller went away, and refuses a queued write once its engine lease is released, which a new server waits for.
@@ -208,7 +208,7 @@ Each rule was broken once in the code, the tests were run, and the code was rest
 | Rule broken | Tests that fail |
 | --- | --- |
 | The events are appended before the state is first stored | 18 |
-| A refused event is not looked up by id | 3: the dispatch stored before an archive, before a pause or a revocation, and the one its caller left in the queue |
+| An event whose order may no longer start it is not looked up by id, or the writer applies its rules before it looks | 3: the dispatch stored before an archive, before a pause or a revocation, and the one its caller left in the queue |
 | Staged events are appended with the caller's bearer | 1: `a_decided_run_is_dispatched_whatever_the_next_caller_may_do` |
 | The writer is not asked before the lookup | 1: `a_run_its_caller_left_in_the_queue_…` |
 | No `admit` before the first write | 5: the four `a_lapsed_bearer_*` and the one above them |

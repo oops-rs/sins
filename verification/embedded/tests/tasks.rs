@@ -55,7 +55,6 @@ async fn an_approval_is_recorded_once_and_does_not_imply_delegation() {
     };
     let grant = client.invoke(&bob, command.clone()).await.unwrap();
     assert!(grant.event.meta.contains_key(meta::EXECUTION_AUTH));
-    assert!(!grant.event.meta.contains_key(meta::DELEGATION_BUDGET));
     assert!(client.invoke(&bob, command).await.unwrap().duplicate);
     assert!(
         client

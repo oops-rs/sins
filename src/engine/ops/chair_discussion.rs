@@ -7,11 +7,14 @@
 
 use crate::{
     Address, Appended, CommitteeId, Event, EventId, Handoff, HandoffBasis, Kind, Locator, NewEvent,
-    Origin, Roster, SenatorName, Seq, api::HandoffInfo, joint::JointParticipants, meta,
+    Origin, Roster, SenatorName, Seq, api::HandoffInfo, meta,
 };
 use serde_json::Value;
 
-use super::ApiFailure;
+use super::{
+    ApiFailure,
+    joint::{Way, mandate_for},
+};
 use crate::engine::hub::{ServerHub, secretary::wrote};
 
 pub(crate) fn can_start(roster: &Roster, event: &NewEvent) -> bool {
@@ -64,7 +67,7 @@ pub(crate) async fn request(
         return Ok(None);
     }
     // A retry finishes what the first attempt recorded, and nothing else.
-    let (handoff, pinned) = match hub.joint_event(&event.committee, &event.id).await? {
+    let (handoff, pinned) = match hub.get_by_id(&event.committee, &event.id).await? {
         Some(root) => {
             let Some(handoff) = Handoff::of(&root) else {
                 return Ok(None);
@@ -137,22 +140,13 @@ async fn handoff(
             sending: Some(ours.id.clone()),
         }
     } else {
-        let now = chrono::Utc::now();
-        let leads = here.chair.as_ref() == Some(from);
-        let member = leads || hub.committee_agents(&event.committee).await?.contains(from);
-        let mandates = hub.open_joints().await?;
-        let open_to_sender = mandates
-            .open
-            .iter()
-            .filter(|j| {
-                j.covers(&event.committee, target, &Kind::Request, now)
-                    && (leads || member && j.mandate.participants == JointParticipants::AllMembers)
-            })
-            .collect();
-        let Some(joint) = hub
-            .first_covering(open_to_sender, &event.committee, target, &Kind::Request)
-            .await?
-        else {
+        let way = Way {
+            from: &event.committee,
+            agent: from,
+            to: target,
+            kind: &Kind::Request,
+        };
+        let Some(joint) = mandate_for(hub, way, None).await? else {
             return Ok(None);
         };
         HandoffBasis::Joint {
@@ -178,9 +172,9 @@ pub(crate) async fn handoff_info(
         return Ok(None);
     };
     let pinned = pinned_chair(&event);
-    let (chair, received) = if let Some(pinned) = &pinned {
+    let (named, received) = if let Some(pinned) = &pinned {
         let target = pinned.committee().ok_or_else(id_conflict)?;
-        let copy = hub.joint_event(target, &copy_id(&event)).await?;
+        let copy = hub.get_by_id(target, &copy_id(&event)).await?;
         (pinned.address(), copy.map(|copy| (target, copy.seq)))
     } else {
         let [chair] = event.to.as_slice() else {
@@ -188,7 +182,7 @@ pub(crate) async fn handoff_info(
         };
         (chair, Some((committee, root)))
     };
-    let Some(chair) = chair.as_senator().cloned() else {
+    let Some(named) = named.as_senator().cloned() else {
         return Ok(None);
     };
     let state = match received {
@@ -197,7 +191,7 @@ pub(crate) async fn handoff_info(
     };
     Ok(Some(HandoffInfo {
         handoff,
-        chair,
+        chair: state.as_ref().map_or(named, |state| state.chair.clone()),
         delivered: received.is_some(),
         accepted: state.as_ref().and_then(|s| s.accepted),
         lapsed: state.and_then(|s| s.lapsed),
@@ -267,14 +261,12 @@ pub(crate) fn pinned_chair(root: &Event) -> Option<Locator> {
 /// approval. They describe that machine, whose owner may be nobody the other
 /// committee knows.
 ///
-/// The last two act on this very thread and could go nowhere else: a batch plan
-/// is revoked in the thread that holds it, and a seat takes over the thread in
-/// which it is named.
-const LOCAL_KEYS: [&str; 5] = [
+/// The last one acts on this very thread and could go nowhere else: a seat takes
+/// over the thread in which it is named.
+const LOCAL_KEYS: [&str; 4] = [
     meta::DELIVERY_CHECK,
     meta::HOSTED_APPROVAL,
     meta::APPROVAL_WAIT,
-    meta::BATCH_PLAN_REVOKE,
     meta::HANDED_TO,
 ];
 
@@ -291,6 +283,22 @@ enum PeerThread {
     Asked(Seq),
     /// It was asked by this root, whose copy is its thread.
     CopyOf(Box<Event>),
+}
+
+impl ReplyPeer {
+    /// The thread there. A first message that never arrived is delivered now.
+    async fn thread(&self, hub: &ServerHub) -> Result<Seq, ApiFailure> {
+        Ok(match &self.thread {
+            PeerThread::Asked(root) => *root,
+            // Its copy has a known ID, which finds it and finishes a delivery
+            // that was interrupted. The store indexes IDs within a committee.
+            PeerThread::CopyOf(root) => {
+                append_copy(hub, root, &self.committee, &self.recipient, None)
+                    .await?
+                    .seq
+            }
+        })
+    }
 }
 
 /// Who takes part besides `who`. `None` when `who` does not take part, or when
@@ -315,14 +323,15 @@ fn peer_of(root: Event, who: &Address) -> Option<ReplyPeer> {
     })
 }
 
-/// The other side of the discussion that `event` is written in, when it speaks
-/// for somebody who takes part.
-async fn peer(hub: &ServerHub, event: &NewEvent) -> Result<Option<ReplyPeer>, ApiFailure> {
-    let Some(thread) = event.thread else {
-        return Ok(None);
-    };
+/// The other side of the discussion in `thread`, when `speaker` takes part.
+async fn peer(
+    hub: &ServerHub,
+    committee: &CommitteeId,
+    thread: Seq,
+    speaker: &Address,
+) -> Result<Option<ReplyPeer>, ApiFailure> {
     let Some(root) = hub
-        .get(&event.committee, thread)
+        .get(committee, thread)
         .await?
         .filter(|r| r.thread.is_none() && is_filed(r))
     else {
@@ -332,8 +341,6 @@ async fn peer(hub: &ServerHub, event: &NewEvent) -> Result<Option<ReplyPeer>, Ap
     // never delivered it. Its thread went on as a local one. Only a repeat of
     // the message itself delivers it.
     let calls = root.from != Address::Committee && !root.to.is_empty();
-    // The append took `on_behalf_of` only from a registered secretary.
-    let speaker = event.on_behalf_of.as_ref().unwrap_or(&event.from);
     let id = copy_id(&root);
     let Some(peer) = peer_of(root, speaker) else {
         return Ok(None);
@@ -366,7 +373,9 @@ pub(crate) async fn reply_peer(
     {
         return Ok(None);
     }
-    let Some(peer) = peer(hub, event).await? else {
+    // The append took `on_behalf_of` only from a registered secretary.
+    let speaker = event.on_behalf_of.as_ref().unwrap_or(&event.from);
+    let Some(peer) = peer(hub, &event.committee, thread, speaker).await? else {
         return Ok(None);
     };
     let refusal = refusal(hub, event, thread).await?;
@@ -421,9 +430,10 @@ async fn refusal(
 /// A key of `event` other than `key` and the bridge's own.
 fn other_key<'a>(event: &'a NewEvent, key: &str) -> Option<&'a String> {
     // The HTTP append guard restricts these keys to the verified local bridge.
-    event.meta.keys().find(|candidate| {
-        *candidate != key && !crate::engine::rules::BRIDGE_KEYS.contains(&candidate.as_str())
-    })
+    event
+        .meta
+        .keys()
+        .find(|candidate| *candidate != key && *candidate != meta::VERIFIED_ORIGIN)
 }
 
 /// Store a participant's reply here and its copy at `peer`. The caller has
@@ -433,16 +443,7 @@ pub(crate) async fn reply(
     event: NewEvent,
     peer: ReplyPeer,
 ) -> Result<Appended, ApiFailure> {
-    let thread = match peer.thread {
-        PeerThread::Asked(root) => root,
-        // Its copy has a known ID, which finds it and finishes a delivery that
-        // was interrupted. The store indexes IDs within a committee.
-        PeerThread::CopyOf(root) => {
-            append_copy(hub, &root, &peer.committee, &peer.recipient, None)
-                .await?
-                .seq
-        }
-    };
+    let thread = peer.thread(hub).await?;
     let intended = Locator::at(
         hub.senate_path(),
         peer.committee.clone(),
@@ -459,6 +460,34 @@ pub(crate) async fn reply(
     )
     .await?;
     Ok(receipt)
+}
+
+/// The committee that `stored`, a participant's message, is copied to.
+pub(crate) fn other_side(stored: &Event) -> Option<CommitteeId> {
+    is_filed(stored)
+        .then(|| crate::locator::intended(stored)?.committee().cloned())
+        .flatten()
+}
+
+/// Deliver what `speaker` sent and `stored` is, if it has not arrived: to the seat
+/// it was put to then. The caller has checked that the two committees may talk.
+pub(crate) async fn finish(
+    hub: &ServerHub,
+    speaker: &Address,
+    stored: &Event,
+) -> Result<(), ApiFailure> {
+    let Some(thread) = stored.thread else {
+        let pinned = pinned_chair(stored).ok_or_else(id_conflict)?;
+        let target = pinned.committee().ok_or_else(id_conflict)?;
+        append_copy(hub, stored, target, pinned.address(), None).await?;
+        return Ok(());
+    };
+    // The office may have signed what is stored: ask who sent it.
+    if let Some(peer) = peer(hub, &stored.committee, thread, speaker).await? {
+        let thread = Some(peer.thread(hub).await?);
+        append_copy(hub, stored, &peer.committee, &peer.recipient, thread).await?;
+    }
+    Ok(())
 }
 
 fn id_conflict() -> ApiFailure {
@@ -524,7 +553,7 @@ async fn append_copy(
             sending: Some(sending),
             ..
         } = &sent.basis
-            && hub.joint_event(committee, &copy.id).await?.is_none()
+            && hub.get_by_id(committee, &copy.id).await?.is_none()
             && hub
                 .chair(&source.committee)
                 .await?

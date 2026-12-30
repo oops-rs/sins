@@ -300,35 +300,8 @@ impl LogStore for Faulty {
         self.inner.close().await
     }
     async fn append(&self, event: NewEvent) -> Stored<Appended> {
-        let ours = closing_event(&event);
-        if ours {
-            let end = event.meta.contains_key(meta::CONFERENCE_REPORT)
-                || event.meta.contains_key(meta::CONFERENCE_DECISION)
-                || !event.meta.contains_key(meta::CONFERENCE_ID);
-            let handed = (event.committee.clone(), event.id.clone(), end);
-            self.appended.lock().unwrap().push(handed);
-            while self.stall.lock().unwrap().contains(&event.committee) {
-                (self.waiting.lock().unwrap()).insert(event.committee.clone());
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            self.waiting.lock().unwrap().remove(&event.committee);
-        }
-        if ours && self.down.lock().unwrap().as_ref() == Some(&event.committee) {
-            self.refused.fetch_add(1, SeqCst);
-            return injected();
-        }
-        if self.holds(ours) {
-            let inner = self.inner.clone();
-            return self.late(async move { inner.append(event).await }).await;
-        }
-        let (write, reply) = self.admit(ours);
-        if write {
-            let done = self.inner.append(event).await;
-            if reply {
-                return done;
-            }
-        }
-        injected()
+        let stored = self.append_bound(event, &[]).await?;
+        Ok(stored.expect("nothing is bound"))
     }
     async fn put_registry(&self, key: &str, value: Option<Value>) -> Stored<()> {
         if self.holds(closing_key(key)) {
@@ -352,7 +325,38 @@ impl LogStore for Faulty {
         event: NewEvent,
         bindings: &[(String, Value)],
     ) -> Stored<Option<Appended>> {
-        self.inner.append_bound(event, bindings).await
+        let bindings = bindings.to_vec();
+        let ours = closing_event(&event);
+        if ours {
+            let end = event.meta.contains_key(meta::CONFERENCE_REPORT)
+                || event.meta.contains_key(meta::CONFERENCE_DECISION)
+                || !event.meta.contains_key(meta::CONFERENCE_ID);
+            let handed = (event.committee.clone(), event.id.clone(), end);
+            self.appended.lock().unwrap().push(handed);
+            while self.stall.lock().unwrap().contains(&event.committee) {
+                (self.waiting.lock().unwrap()).insert(event.committee.clone());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            self.waiting.lock().unwrap().remove(&event.committee);
+        }
+        if ours && self.down.lock().unwrap().as_ref() == Some(&event.committee) {
+            self.refused.fetch_add(1, SeqCst);
+            return injected();
+        }
+        if self.holds(ours) {
+            let inner = self.inner.clone();
+            return self
+                .late(async move { inner.append_bound(event, &bindings).await })
+                .await;
+        }
+        let (write, reply) = self.admit(ours);
+        if write {
+            let done = self.inner.append_bound(event, &bindings).await;
+            if reply {
+                return done;
+            }
+        }
+        injected()
     }
     async fn insert_registry(&self, key: &str, value: Value) -> Stored<bool> {
         self.inner.insert_registry(key, value).await
@@ -1172,9 +1176,9 @@ async fn a_refused_record_is_tried_again_only_when_a_person_repeats_the_adjournm
     .await;
 }
 
-/// The writer of an archived committee refuses before it looks for the
-/// event's ID, so a record that is already stored is refused too. That is
-/// not a reason to keep the room unfinished, as it is on 0.6.2.
+/// The writer of an archived committee takes no new record, but answers for
+/// one that it holds. On 0.6.2 it refused that too, and the room stayed
+/// unfinished.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_record_stored_before_its_committee_was_archived_counts_as_written() {
     on_both(async |backing| {
@@ -1191,7 +1195,9 @@ async fn a_record_stored_before_its_committee_was_archived_counts_as_written() {
         let again = adjourn(&w, &id).await;
         let record = w.stored(&room_key(&id)).await?;
         let left = record["publications"].as_array().map_or(0, Vec::len);
-        assert!(again.is_ok() && left == 0, "{again:?}, {left} still owed");
+        // The server's own task may finish the room first.
+        let done = (again.as_ref()).map_or_else(|error| error.status() == 409, |_| true);
+        assert!(done && left == 0, "{again:?}, {left} still owed");
         assert!(record["refused"].is_null(), "{}", record["refused"]);
         assert_eq!(records(&w, &id).await?, finished());
         w.stop().await

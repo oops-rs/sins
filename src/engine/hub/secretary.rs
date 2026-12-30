@@ -5,9 +5,10 @@ use crate::mention::Mention;
 use serde::{Deserialize, Serialize};
 
 use super::*;
+use crate::engine::actors::committee::delivered_under;
 
-pub(crate) const SUMMON: &str = "secretary_summon";
-pub(crate) const DELIVERY: &str = "secretary_delivery";
+const SUMMON: &str = meta::SECRETARY_SUMMON;
+const DELIVERY: &str = meta::SECRETARY_DELIVERY;
 const ALIAS: &str = "secretary";
 const OFFICE: &str = "office";
 
@@ -36,6 +37,17 @@ fn message(kind: &Kind) -> bool {
 fn at_mention(body: &str, name: &str) -> bool {
     body.split(|c: char| !c.is_alphanumeric() && !"@:_-./".contains(c))
         .any(|word| word.trim_end_matches(['.', ':']) == name)
+}
+
+/// Whether `event` is a copy that a mandate delivers or that carries an approval.
+/// That is for the seat it names. Its text called the secretary where it was
+/// written. A forward can have a note of its own: [`ServerHub::append`] refuses one
+/// with an approval that calls the secretary.
+fn is_for_one(event: &NewEvent) -> bool {
+    let is_approved = event.thread.is_none()
+        && event.meta.contains_key(meta::EXECUTION_AUTH)
+        && !event.meta.contains_key(meta::THREAD_FORWARD);
+    is_approved || delivered_under(event).is_some()
 }
 
 fn human_origin(roster: &Roster, event: &NewEvent) -> bool {
@@ -126,9 +138,10 @@ impl ServerHub {
             .is_some_and(|worker| event.to.contains(&Address::senator(&worker)));
         drop(aliases);
         let address = Address::senator(&alias);
-        let mut bare = event.to.contains(&address) || at_mention(&event.body, "@secretary");
-        let mut qualified = at_mention(&event.body, "@office::secretary");
-        for found in Mention::scan(&event.body) {
+        let text = if is_for_one(event) { "" } else { &event.body };
+        let mut bare = event.to.contains(&address) || at_mention(text, "@secretary");
+        let mut qualified = at_mention(text, "@office::secretary");
+        for found in Mention::scan(text) {
             let loc = found.mention.locator();
             if loc.senate().is_none() && loc.address() == &address {
                 bare |= loc.committee().is_none();
@@ -371,23 +384,16 @@ pub(super) fn keep_signature(event: &mut NewEvent, stored: &Event) {
         return;
     }
     event.from.clone_from(&stored.from);
-    match stored.meta.get(meta::ACTED_BY) {
-        Some(by) => event.meta.insert(meta::ACTED_BY.into(), by.clone()),
-        None => event.meta.remove(meta::ACTED_BY),
-    };
+    event.keep(stored, &[meta::ACTED_BY]);
 }
 
-/// A repeat goes to whom the first write went to, and calls the secretary it
-/// called. Only for a command known to be the same one.
+/// A repeat names whom the first write named, and calls the secretary it called.
+/// Only for a command known to be the same one.
 pub(super) fn keep_recipients(event: &mut NewEvent, stored: &Event) {
-    event.to.clone_from(&stored.to);
+    let named = crate::Redirected::of(stored).map(|was| was.to);
+    event.to = named.unwrap_or_else(|| stored.to.clone());
     // The server writes the seat a name stands for into `intended`.
-    for key in [SUMMON, DELIVERY, meta::INTENDED] {
-        match stored.meta.get(key) {
-            Some(value) => event.meta.insert(key.into(), value.clone()),
-            None => event.meta.remove(key),
-        };
-    }
+    event.keep(stored, &[SUMMON, DELIVERY, meta::INTENDED]);
 }
 
 fn summoned_worker(event: &Event) -> Option<SenatorName> {

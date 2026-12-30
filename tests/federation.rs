@@ -417,7 +417,6 @@ async fn withdrawing_during_authority_recheck_prevents_the_queued_write() -> Res
         RosterConfig {
             speaker: Some("senator::ci".parse()?),
             secretaries: Default::default(),
-            execution_proxies: Default::default(),
             principals: vec![Principal::of_kind(ci.clone(), PrincipalKind::Service)],
             agents: vec![SeatedAgent::new("lead".parse()?, ci.clone())],
         },

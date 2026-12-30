@@ -33,14 +33,6 @@ pub(super) fn is_joint(key: &str) -> bool {
 }
 
 impl ServerHub {
-    pub(crate) async fn joint_event(
-        &self,
-        committee: &crate::CommitteeId,
-        id: &crate::EventId,
-    ) -> Result<Option<crate::Event>, HubError> {
-        self.store.get_by_id(committee, id).await.map_err(log_error)
-    }
-
     /// Every mandate stored, ended ones included.
     pub(crate) async fn joints(&self) -> Result<Vec<JointCommittee>, HubError> {
         self.store
@@ -138,7 +130,7 @@ impl ServerHub {
     /// let them store no more until the guard is gone: they rely on a
     /// mandate only while they hold the other side of this lock.
     pub(crate) async fn mandate_users(&self) -> MandateUsers {
-        self.seats.personal_gate.clone().write_owned().await
+        self.seats.authority_gate.clone().write_owned().await
     }
 
     /// Store what a call decided under `gate` and `users`. A mandate that will

@@ -73,7 +73,6 @@ pub fn config(dir: &Path) -> ServerConfig {
                 .unwrap_or_else(|e| panic!("desk: {e}")),
         ),
         secretaries: Default::default(),
-        execution_proxies: Default::default(),
         principals: vec![
             Principal::new(name("alice")),
             Principal::new(name("bob")),

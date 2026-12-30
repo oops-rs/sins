@@ -18,7 +18,7 @@ use crate::locator::Locator;
 /// Prefix shared by every isolated conference stream id (`conf-<ulid>`).
 pub const CONFERENCE_PREFIX: &str = "conf-";
 /// Server-computed turn recipients, independent of the post's display addressees.
-pub const PUSH_TARGETS: &str = "conference_push_targets";
+pub const PUSH_TARGETS: &str = crate::meta::CONFERENCE_PUSH_TARGETS;
 /// Maximum topic length for a conference.
 pub const MAX_TOPIC_CHARS: usize = 160;
 /// Maximum decisions in a conference report.

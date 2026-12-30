@@ -27,7 +27,9 @@ use crate::event::{Event, Kind, NewEvent, meta};
 use crate::governance::{check_block, check_line};
 use crate::ids::{EventId, Name, Seq};
 use crate::proposal::OrderRejectionNote;
-use crate::trigger::Cron;
+
+mod cron;
+use cron::Cron;
 
 /// Most characters of an order's title.
 pub const MAX_ORDER_TITLE_CHARS: usize = 160;
@@ -77,7 +79,9 @@ pub enum OrderScope {
 /// When an order runs by the clock.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrderSchedule {
-    /// Five-field cron ([`Cron`]).
+    /// Five cron fields: minute, hour, day of the month, month and day of the
+    /// week. Each takes lists (`1,15`), ranges (`mon-fri`) and steps (`*/10`).
+    /// When both days are limited, one of them is enough.
     pub cron: String,
     /// An IANA time zone; UTC when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -98,7 +102,7 @@ impl OrderSchedule {
         }
     }
 
-    pub fn parsed(&self) -> Result<(Cron, Tz), String> {
+    fn parsed(&self) -> Result<(Cron, Tz), String> {
         let zone = self.zone()?;
         let cron = Cron::parse(&self.cron)
             .filter(|c| c.next(Utc::now(), zone).is_some())
@@ -313,8 +317,8 @@ impl StandingOrderFold {
     }
 }
 
-/// Whether `address` is an automation's (`trigger::<name>`, a configured
-/// trigger or a standing order): never a person, never an agent.
+/// Whether `address` is an automation's (`trigger::<name>`, a standing order or
+/// a trigger of an earlier version): never a person, never an agent.
 pub fn is_automation_sender(address: &Address) -> bool {
     crate::task::is_trigger_address(address)
 }

@@ -5,14 +5,20 @@
 //! written as ([`Sender`]), the server-issued keys nobody else may write,
 //! and each payload's own rules, before it is routed and written.
 
+use std::sync::Arc;
+
+use serde::Deserialize as _;
+
 use crate::api::AppendResponse;
 use crate::{
-    Address, CheckpointPayload, CommitteeId, DutyPayload, Kind, MemoryPayload, Name, NewEvent,
-    Roster, Seq, StatusPayload, StatusState, meta,
+    Address, Appended, CheckpointPayload, CommitteeId, DutyPayload, Event, Kind, MemoryPayload,
+    Name, NewEvent, Roster, Seq, StatusPayload, StatusState, meta,
 };
 
-use super::{ApiFailure, Context, Person, routing, seat_duty, thread_ops};
-use crate::engine::rules::SPEAKER_KEYS;
+use super::{
+    ApiFailure, Context, Person, boxed, chair_discussion, joint, routing, seat_duty, thread_ops,
+};
+use crate::engine::{hub::AppendReceipt, rules::check_keys};
 
 /// `POST .../events`: `person` appends `event` to `committee`, from the
 /// committee the caller acts from. Only an engine-issued machine identity
@@ -45,18 +51,15 @@ pub(in crate::engine) async fn append_inner(
     committee: CommitteeId,
     event: NewEvent,
     #[cfg(feature = "rpc")] exchange: Option<(String, serde_json::Value)>,
-    #[cfg(feature = "federation")] treaty: Option<std::sync::Arc<crate::federation::Permit>>,
+    #[cfg(feature = "federation")] treaty: Option<Arc<crate::federation::Permit>>,
 ) -> Result<AppendResponse, ApiFailure> {
     person.check(state)?;
-    reject_service_receipts(&event)?;
     super::require_committee(&committee)?;
     if state.mandates.reserved(&committee, &event.id) {
         return Err(ApiFailure::conflict(
             "event id reserved for an execution receipt",
         ));
     }
-    crate::engine::rules::check_bridge_origin(&event, person.machine_local())
-        .map_err(ApiFailure::forbidden)?;
     if event.committee != committee {
         return Err(ApiFailure::bad_request(format!(
             "body committee {} does not match path committee {committee}",
@@ -76,7 +79,7 @@ pub(in crate::engine) async fn append_inner(
         .meta
         .contains_key(crate::api::ThreadOperation::META_KEY)
     {
-        return thread_ops::execute(state, person, caller, event).await;
+        return boxed(|| thread_ops::execute(state, person, caller, event)).await;
     }
     // Decoding keeps unknown address forms (`Address::Other`) so stored
     // events always read back; as input they are invalid.
@@ -94,11 +97,17 @@ pub(in crate::engine) async fn append_inner(
     // Speaker's office, naming who acts; or for a child Senate's office,
     // as its registered Speaker. Not as the committee, a guest, or
     // somebody else.
-    reject_issued_keys(&event)?;
     let mut event = event;
-    let service_dispatch = service_dispatch(state, person, caller, &mut event)?;
+    address_wait(&mut event);
+    let by_service = service_request(state, person, &mut event);
     let sender = match &event.from {
         Address::Senator(from) => {
+            // A name belongs to whoever writes with it first. What is refused
+            // whatever it says takes none.
+            let is_new = || !state.hub.roster_now().knows(from);
+            if by_service.is_some() && !state.hub.command_chain() && is_new() {
+                return Err(outside_policy(person));
+            }
             state.act_as(person, from).await?;
             Sender::Senator
         }
@@ -122,6 +131,85 @@ pub(in crate::engine) async fn append_inner(
             )));
         }
     };
+    let inherited = match sender {
+        Sender::Speaker => Some(inherit_uplink_source(state, event.clone()).await?),
+        Sender::Senator | Sender::Child => None,
+    };
+    // Who sends it is settled. A command that was stored before is not judged
+    // again: everything in `admit` depends on what can have changed since.
+    let recorded = inherited.as_ref().unwrap_or(&event);
+    let receipt = AppendReceipt::new(&person.0, recorded)?;
+    let command = Arc::new(receipt.clone());
+    if let Some(stored) = receipt.first(&state.hub).await? {
+        let first = boxed(|| repeat(state, person, command, stored)).await?;
+        return Ok(answered(first));
+    }
+    let fresh = Fresh {
+        event,
+        sender,
+        inherited,
+        by_service,
+        receipt,
+        #[cfg(feature = "rpc")]
+        exchange,
+        #[cfg(feature = "federation")]
+        treaty,
+    };
+    let appended = match admit(state, person, caller, fresh).await {
+        Err(refused) if command.can_be_late(&refused) => {
+            boxed(|| or_first(state, person, command, refused)).await?
+        }
+        appended => appended?,
+    };
+    Ok(answered(appended))
+}
+
+/// A command that is not stored yet, and who sends it.
+struct Fresh {
+    event: NewEvent,
+    sender: Sender,
+    /// The event as it is stored, if it takes something over from what it relays.
+    inherited: Option<NewEvent>,
+    by_service: Option<ServiceRequest>,
+    receipt: AppendReceipt,
+    #[cfg(feature = "rpc")]
+    exchange: Option<(String, serde_json::Value)>,
+    #[cfg(feature = "federation")]
+    treaty: Option<Arc<crate::federation::Permit>>,
+}
+
+/// Judge a new command and carry it out.
+async fn admit(
+    state: &Context,
+    person: &Person,
+    caller: Option<&CommitteeId>,
+    fresh: Fresh,
+) -> Result<Appended, ApiFailure> {
+    let Fresh {
+        mut event,
+        sender,
+        inherited,
+        by_service,
+        mut receipt,
+        #[cfg(feature = "rpc")]
+        exchange,
+        #[cfg(feature = "federation")]
+        treaty,
+    } = fresh;
+    let committee = event.committee.clone();
+    let service_dispatch = by_service.as_ref().and_then(|request| match request {
+        ServiceRequest::Dispatch(chair) => {
+            let permitted = state.permits_dispatch(&person.0, caller, &committee, chair);
+            permitted.then(|| (person.0.clone(), chair.clone()))
+        }
+        ServiceRequest::Other => None,
+    });
+    // The writer sees whether the command chain decides on it.
+    if by_service.is_some() && service_dispatch.is_none() && !state.hub.command_chain() {
+        return Err(outside_policy(person));
+    }
+    check_keys(&event, sender, person.machine_local()).map_err(ApiFailure::forbidden)?;
+    let how = check_in_person(state, person, &event)?;
     routing::check_children_addressed(state, &event).await?;
     // A secretary answers on its principal's behalf: `from` itself (which
     // the caller may act as), `on_behalf_of` a senator it is registered as
@@ -132,7 +220,6 @@ pub(in crate::engine) async fn append_inner(
             if state.hub.roster_now().secretaries_of(principal).contains(from)
     );
     reject_server_provenance(&event, sender == Sender::Speaker || as_secretary)?;
-    routing::reject_office_keys(&event, sender)?;
     // Only now: a sender that may name no origin learns nothing about it.
     // A committee of another Senate may have the name of one here.
     if let Some(origin) = crate::Origin::of_new(&event)
@@ -149,32 +236,23 @@ pub(in crate::engine) async fn append_inner(
         Sender::Speaker => {
             check_speaker_write(&event)?;
             check_execution_auth_grant(state, &event).await?;
-            inherit_uplink_source(state, &mut event).await?;
         }
-        Sender::Child => {
-            routing::check_child_write(&event)?;
-            reject_speaker_keys(&event)?;
-        }
-        Sender::Senator => {
-            reject_brief_top_and_agent_decisions(&roster, &event)?;
-            reject_speaker_keys(&event)?;
-        }
+        Sender::Child => routing::check_child_write(&event)?,
+        Sender::Senator => reject_agent_decisions(&roster, &event)?,
     }
     check_self_request(state, &event, &event.to).await?;
     check_memory(&roster, sender, &event)?;
     let _seats = check_duty(state, person, caller, &roster, sender, &event).await?;
-    check_batch_plan(state, &roster, sender, &event).await?;
     let action_outcome = check_action_receipt(state, sender, &event).await?;
-    check_seat_grant(state, &roster, sender, &event).await?;
     check_checkpoint(&roster, &event)?;
     check_companion(&roster, &event)?;
     check_status(state, &roster, &event).await?;
     check_proposal(state, person, &event).await?;
     state.running()?;
-    // Ordinary Speaker requests are exempt from triage. Record the actual
-    // service as the sender so all existing readers apply normal request
-    // triage. preside has checked and stamped the acting office identity.
-    let mut receipt = crate::engine::hub::AppendReceipt::new(&person.0, &event)?;
+    if let Some(inherited) = inherited {
+        event = inherited;
+    }
+    event = event.decided(how);
     #[cfg(feature = "rpc")]
     if let Some((key, value)) = exchange {
         if service_dispatch.is_none() {
@@ -188,11 +266,15 @@ pub(in crate::engine) async fn append_inner(
             receipt.treaty = treaty;
         }
     }
-    if let Some((service, chair)) = service_dispatch {
-        event.from = Address::senior(&service);
-        receipt.service_dispatch = Some((service, chair));
+    // Ordinary Speaker requests are exempt from triage. Record the actual
+    // service as the sender so all existing readers apply normal request
+    // triage. preside has checked and stamped the acting office identity.
+    if let Some(ServiceRequest::Dispatch(_)) = by_service {
+        event.from = Address::senior(&person.0);
     }
-    let appended = receipt
+    receipt.service_request = by_service.is_some();
+    receipt.service_dispatch = service_dispatch;
+    let appended = Arc::new(receipt)
         .scope(routing::append_intended(
             state, person, caller, &roster, sender, event,
         ))
@@ -208,10 +290,79 @@ pub(in crate::engine) async fn append_inner(
             tracing::warn!(committee = %appended.event.committee, %error, "action outcome not remembered yet");
         }
     }
-    Ok(AppendResponse {
+    Ok(appended)
+}
+
+/// How the host knows that `event`, if it is in the name of `person`, is their
+/// own. What the Speaker's office says they chose at its desk has to be, while
+/// the command chain is on.
+fn check_in_person(
+    state: &Context,
+    person: &Person,
+    event: &NewEvent,
+) -> Result<Option<crate::InPerson>, ApiFailure> {
+    if event.meta.contains_key(meta::DESK_PERSON) {
+        return state.decides(person);
+    }
+    let theirs = (event.from.as_senator()).is_some_and(|from| from.name() == &person.0);
+    Ok(state.in_person(person).filter(|_| theirs))
+}
+
+fn answered(appended: Appended) -> AppendResponse {
+    AppendResponse {
         event: appended.event,
         duplicate: appended.duplicate,
-    })
+    }
+}
+
+async fn repeat(
+    state: &Context,
+    person: &Person,
+    command: Arc<AppendReceipt>,
+    stored: Event,
+) -> Result<Appended, ApiFailure> {
+    let first = finish(state, person, &command, stored);
+    command.clone().scope(first).await
+}
+
+/// The answer to a `command` that was `refused`. Of two equal calls at the same
+/// time the later one can meet what the first has changed.
+async fn or_first(
+    state: &Context,
+    person: &Person,
+    command: Arc<AppendReceipt>,
+    refused: ApiFailure,
+) -> Result<Appended, ApiFailure> {
+    match command.first(&state.hub).await? {
+        Some(stored) => repeat(state, person, command, stored).await,
+        None => Err(refused),
+    }
+}
+
+/// The first receipt of `command`, which stored `stored`. What its first call
+/// did not get to is done now, for whom it was meant then.
+pub(super) async fn finish(
+    state: &Context,
+    person: &Person,
+    command: &AppendReceipt,
+    stored: Event,
+) -> Result<Appended, ApiFailure> {
+    let here = &command.committee;
+    if &stored.committee != here {
+        state
+            .check_cross_committee_privacy(here, &stored.committee)
+            .await?;
+        state.require_read_committee(person, &stored.committee)?;
+    }
+    let first = state.hub.follow_again(stored).await?;
+    if let Some(there) = joint::other_side(&first.event) {
+        state.check_cross_committee_privacy(here, &there).await?;
+        joint::finish(&state.hub, &first.event, &there).await?;
+    } else if let Some(there) = chair_discussion::other_side(&first.event) {
+        state.check_cross_committee_privacy(here, &there).await?;
+        chair_discussion::finish(&state.hub, &command.speaker, &first.event).await?;
+    }
+    Ok(first)
 }
 
 /// What a post to a conference room may not claim. A room takes posts from
@@ -234,131 +385,83 @@ pub(crate) fn check_room_post(
     event.to = post.to.clone();
     event.meta = post.meta.clone();
     let roster = state.hub.roster_now();
-    // They rest on the threads and seats of a committee. A room has none.
-    if let Some(key) = [
-        crate::api::ThreadOperation::META_KEY,
-        meta::SEAT_GRANT,
-        meta::SEAT_GRANT_REVOKE,
-        meta::BATCH_PLAN,
-        meta::BATCH_PLAN_REVOKE,
-        meta::BATCH_DISPATCH,
-        meta::BATCH_RECEIPT,
-        meta::ACTION_RECEIPT,
-    ]
-    .iter()
-    .find(|key| event.meta.contains_key(**key))
+    // They rest on the threads of a committee. A room has none.
+    if let Some(key) = [crate::api::ThreadOperation::META_KEY, meta::ACTION_RECEIPT]
+        .iter()
+        .find(|key| event.meta.contains_key(**key))
     {
         return Err(ApiFailure::forbidden(format!(
             "meta.{key} belongs on a committee, not in a conference"
         )));
     }
-    reject_service_receipts(&event)?;
-    crate::engine::rules::check_bridge_origin(&event, person.machine_local())
-        .map_err(ApiFailure::forbidden)?;
-    reject_issued_keys(&event)?;
-    service_dispatch(state, person, None, &mut event)?;
+    let permitted = match service_request(state, person, &mut event) {
+        Some(ServiceRequest::Dispatch(chair)) => {
+            state.permits_dispatch(&person.0, None, &event.committee, &chair)
+        }
+        Some(ServiceRequest::Other) => false,
+        None => true,
+    };
+    if !permitted {
+        return Err(outside_policy(person));
+    }
+    check_keys(&event, Sender::Senator, person.machine_local()).map_err(ApiFailure::forbidden)?;
     reject_server_provenance(&event, false)?;
-    routing::reject_office_keys(&event, Sender::Senator)?;
-    reject_brief_top_and_agent_decisions(&roster, &event)?;
-    reject_speaker_keys(&event)?;
+    reject_agent_decisions(&roster, &event)?;
     check_memory(&roster, Sender::Senator, &event)?;
     check_checkpoint(&roster, &event)?;
     check_companion(&roster, &event)
 }
 
-fn reject_service_receipts(event: &NewEvent) -> Result<(), ApiFailure> {
-    if [
-        "mandate_revoked",
-        "service_task",
-        "service_run",
-        "service_result",
-    ]
-    .iter()
-    .any(|key| event.meta.contains_key(*key))
-    {
-        return Err(ApiFailure::forbidden(
-            "service execution receipts are issued by the kernel",
-        ));
-    }
-    Ok(())
+fn outside_policy(person: &Person) -> ApiFailure {
+    ApiFailure::forbidden(format!(
+        "{} is a service: it may not write requests outside its Speaker policy",
+        person.0
+    ))
 }
 
-/// Keys of the server's own mailbox and governance operations, refused from
-/// everyone.
-fn reject_issued_keys(event: &NewEvent) -> Result<(), ApiFailure> {
-    if [
-        meta::DELEGATION,
-        meta::DELEGATION_PENDING,
-        meta::DELEGATION_BUDGET,
-        meta::DELEGATION_USAGE,
-        meta::DELEGATION_REVOKED,
-        meta::EXECUTION_REFUSED,
-        meta::THREAD_FORWARD,
-        meta::THREAD_ASSIGNEE,
-    ]
-    .iter()
-    .any(|key| event.meta.contains_key(*key))
-    {
-        return Err(ApiFailure::forbidden(
-            "mailbox provenance is issued by the server",
-        ));
-    }
-    if let Some(key) = crate::engine::rules::GOVERNANCE_KEYS
-        .iter()
-        .find(|key| event.meta.contains_key(**key))
-    {
-        return Err(ApiFailure::forbidden(format!(
-            "meta.{key} is written by the server's governance endpoints"
-        )));
-    }
-    Ok(())
+/// A request sent with the credentials of a service.
+enum ServiceRequest {
+    /// Direct and local, by the Speaker to this one agent. A startup policy may
+    /// allow it: the caller checks that, and the committee's writer the live
+    /// chair and participation.
+    Dispatch(crate::SenatorName),
+    /// Any other. Only the command chain decides on it.
+    Other,
 }
 
-/// Only a direct, local request addressed to a policy-pinned agent is
-/// eligible. The committee writer checks the live chair and participation.
-fn service_dispatch(
+fn service_request(
     state: &Context,
     person: &Person,
-    caller: Option<&CommitteeId>,
     event: &mut NewEvent,
-) -> Result<Option<(Name, crate::SenatorName)>, ApiFailure> {
+) -> Option<ServiceRequest> {
     if event.kind != Kind::Request {
-        return Ok(None);
+        return None;
     }
     let roster = state.hub.roster_now();
-    let Some(service) = roster
+    let service = roster
         .principal(&person.0)
-        .filter(|p| p.kind == crate::PrincipalKind::Service)
-    else {
-        return Ok(None);
-    };
-    let refused = || {
-        ApiFailure::forbidden(format!(
-            "{} is a service: it may not write requests outside its Speaker policy",
-            person.0
-        ))
-    };
-    let [Address::Senator(chair)] = event.to.as_slice() else {
-        return Err(refused());
-    };
+        .filter(|p| p.kind == crate::PrincipalKind::Service)?;
     let actor = service.path();
-    if event.from != Address::Speaker
-        || event.thread.is_some()
-        || event.on_behalf_of.is_some()
-        || event.source.is_some()
-        || event.mirror.is_some()
-        || event.refs.is_some()
-        || !event.meta.is_empty()
-        || event.body.trim().is_empty()
-        || roster.named_speaker() != Some(&actor)
-        || !state.permits_dispatch(&person.0, caller, &event.committee, chair)
-    {
-        return Err(refused());
+    let direct = event.from == Address::Speaker
+        && event.thread.is_none()
+        && event.on_behalf_of.is_none()
+        && event.source.is_none()
+        && event.mirror.is_none()
+        && event.refs.is_none()
+        && event.meta.is_empty()
+        && !event.body.trim().is_empty()
+        && roster.named_speaker() == Some(&actor);
+    let [Address::Senator(chair)] = event.to.as_slice() else {
+        return Some(ServiceRequest::Other);
+    };
+    if !direct {
+        return Some(ServiceRequest::Other);
     }
+    let chair = chair.clone();
     event
         .meta
         .insert(meta::ACTED_BY.into(), actor.to_string().into());
-    Ok(Some((person.0.clone(), chair.clone())))
+    Some(ServiceRequest::Dispatch(chair))
 }
 
 /// A v1 proposal ([`crate::ProposalPayload`], an object in
@@ -367,7 +470,8 @@ fn service_dispatch(
 /// [`MAX_PROPOSAL_BODY_BYTES`](crate::MAX_PROPOSAL_BODY_BYTES)). In a
 /// thread it revises the proposal at the thread's root: only while that is
 /// open (409 once resolved), and only by its opener, the committee's chair,
-/// or a person writing as themselves. The committee's writer checks the
+/// or a person writing as themselves; while the command chain is on also by the
+/// Speaker, who puts it to a person. The committee's writer checks the
 /// thread again as it commits.
 async fn check_proposal(
     state: &Context,
@@ -425,7 +529,11 @@ async fn check_proposal(
             .is_some_and(|p| p.kind.is_person());
     let chair = state.hub.chair(&event.committee).await?.chair;
     let as_chair = chair.is_some_and(|c| event.from.as_senator() == Some(&c));
-    if event.from != proposal.author && !as_chair && !as_person {
+    // By the command chain it is the Speaker that puts it to a person.
+    let as_speaker = state.hub.command_chain()
+        && (event.from == Address::Speaker
+            || crate::engine::authority::speaker(&roster, &event.from).is_some());
+    if event.from != proposal.author && !as_chair && !as_person && !as_speaker {
         return Err(ApiFailure::forbidden(format!(
             "proposal #{root} is revised by its opener, the chair, or a person"
         )));
@@ -477,6 +585,12 @@ async fn check_execution_auth_grant(state: &Context, event: &NewEvent) -> Result
     if &root.id != target {
         return refused("target_event_id does not name the thread's root");
     }
+    // Its text can have called the secretary.
+    if root.to.len() != 1 {
+        return refused(
+            "the forwarded request went to several, and an approval is for one: forward it again with the approval",
+        );
+    }
     if crate::access::authority::authorizes(&root) {
         return refused("the forwarded request already carries an execution authorization");
     }
@@ -485,10 +599,7 @@ async fn check_execution_auth_grant(state: &Context, event: &NewEvent) -> Result
         .thread(&event.committee, root_seq)
         .await?
         .iter()
-        .any(|e| {
-            e.meta.contains_key(meta::EXECUTION_REFUSED)
-                || (crate::ExecutionAuthPayload::grant_of(e).is_some() && event.id != e.id)
-        });
+        .any(|e| crate::access::authority::is_decision(e) && e.id != event.id);
     if other_grant {
         return refused("the forwarded request already has an execution decision");
     }
@@ -498,16 +609,19 @@ async fn check_execution_auth_grant(state: &Context, event: &NewEvent) -> Result
 /// When a presiding senator routes or forwards an incoming item, attest only
 /// the unchanged message found in the local log. HTTP callers cannot submit
 /// platform provenance themselves.
-async fn inherit_uplink_source(state: &Context, event: &mut NewEvent) -> Result<(), ApiFailure> {
+async fn inherit_uplink_source(
+    state: &Context,
+    mut event: NewEvent,
+) -> Result<NewEvent, ApiFailure> {
     if event.thread.is_some() {
-        return Ok(());
+        return Ok(event);
     }
     let routed = event
         .meta
         .get(meta::RELAYED_FROM)
         .and_then(|v| v.as_u64())
         .map(|seq| (event.committee.clone(), Seq(seq)));
-    let forwarded = crate::Origin::of_new(event)
+    let forwarded = crate::Origin::of_new(&event)
         .filter(|o| o.locator.senate() == Some(&state.hub.senate_path()))
         .and_then(|o| Some((o.locator.committee()?.clone(), o.thread)));
     if let Some((committee, seq)) = routed.or(forwarded)
@@ -527,7 +641,7 @@ async fn inherit_uplink_source(state: &Context, event: &mut NewEvent) -> Result<
         };
         event.meta.insert(meta::ORIGIN.into(), origin.value());
     }
-    Ok(())
+    Ok(event)
 }
 
 /// Who an append is written as.
@@ -552,74 +666,11 @@ pub(crate) enum Sender {
 ///
 /// The Speaker speaks for others (`on_behalf_of`): when a senator holds its
 /// seat, its writes may carry it ([`check_speaker_write`] says for whom).
-/// [`meta::PICK`] is the server's own: it is set when a message is put to
-/// the Speaker, never by a writer.
 fn reject_server_provenance(event: &NewEvent, as_speaker: bool) -> Result<(), ApiFailure> {
-    if [
-        crate::engine::hub::secretary::SUMMON,
-        crate::engine::hub::secretary::DELIVERY,
-    ]
-    .iter()
-    .any(|key| event.meta.contains_key(*key))
-    {
-        return Err(ApiFailure::forbidden(
-            "secretary summon provenance is issued by the server",
-        ));
-    }
-    if event.meta.contains_key(meta::COMMITTEE_ARCHIVE) {
-        return Err(ApiFailure::forbidden(format!(
-            "meta.{} is set by the server when the Speaker archives a committee",
-            meta::COMMITTEE_ARCHIVE
-        )));
-    }
-    if event.meta.contains_key(meta::COMMITTEE_VISIBILITY) {
-        return Err(ApiFailure::forbidden(format!(
-            "meta.{} is set by the server when committee visibility changes",
-            meta::COMMITTEE_VISIBILITY
-        )));
-    }
-    if event.meta.contains_key(meta::COMMITTEE_SEAT) {
-        return Err(ApiFailure::forbidden(format!(
-            "meta.{} is set by the server for committee seat changes",
-            meta::COMMITTEE_SEAT
-        )));
-    }
     if matches!(event.kind, Kind::Binding | Kind::Presence | Kind::Chat) {
         return Err(ApiFailure::forbidden(format!(
             "{} events are written by the server, not by senators",
             event.kind
-        )));
-    }
-    if event.meta.contains_key(meta::PICK) {
-        return Err(ApiFailure::forbidden(format!(
-            "meta.{} is set by the server when it puts a message to the Speaker",
-            meta::PICK
-        )));
-    }
-    if [meta::JOINT, meta::JOINT_RECIPIENT, meta::JOINT_AUTHORIZER]
-        .iter()
-        .any(|key| event.meta.contains_key(*key))
-    {
-        return Err(ApiFailure::forbidden(
-            "joint provenance is issued by the server",
-        ));
-    }
-    if let Some(key) = [
-        meta::SECRETARY_APPOINTMENT,
-        meta::HANDOFF,
-        meta::HANDOFF_ACCEPTED,
-    ]
-    .iter()
-    .find(|key| event.meta.contains_key(**key))
-    {
-        return Err(ApiFailure::forbidden(format!(
-            "meta.{key} is written by the server when it checks a secretary's appointment"
-        )));
-    }
-    if event.meta.contains_key(meta::CHAIR_DISCUSSION) {
-        return Err(ApiFailure::forbidden(format!(
-            "meta.{} is set by the server for cross-committee chair discussions",
-            meta::CHAIR_DISCUSSION
         )));
     }
     let claimed = [
@@ -635,22 +686,10 @@ fn reject_server_provenance(event: &NewEvent, as_speaker: bool) -> Result<(), Ap
     Ok(())
 }
 
-/// The rules about decisions and the brief. The "top three" header of the
-/// brief is the Speaker's note ([`meta::BRIEF_TOP`]); a senator carrying the
-/// key at all is refused, whatever its value, so no event in the log looks
-/// like one that a bridge wrote. And agents only *propose* decisions (a
-/// `note` with [`meta::PROPOSAL`]); a person confirms them, so a `decision`
-/// from an agent is refused while one from a person stands.
-fn reject_brief_top_and_agent_decisions(
-    roster: &Roster,
-    event: &NewEvent,
-) -> Result<(), ApiFailure> {
-    if event.meta.contains_key(meta::BRIEF_TOP) {
-        return Err(ApiFailure::forbidden(format!(
-            "meta.{} is written by the Speaker, not by senators",
-            meta::BRIEF_TOP
-        )));
-    }
+/// Agents only *propose* decisions (a `note` with [`meta::PROPOSAL`]); a person
+/// confirms them, so a `decision` from an agent is refused while one from a
+/// person stands.
+fn reject_agent_decisions(roster: &Roster, event: &NewEvent) -> Result<(), ApiFailure> {
     if event.kind == Kind::Decision && roster.is_agent_address(&event.from) {
         return Err(ApiFailure::forbidden(format!(
             "agents propose decisions (a note with meta.{} = \"{}\"); people decide",
@@ -670,22 +709,6 @@ fn reject_brief_top_and_agent_decisions(
             "{} is not a person: only a person confirms a decision",
             event.from
         )));
-    }
-    Ok(())
-}
-
-/// Triage verdicts and the output level are the Speaker's
-/// ([`crate::task`]). A bridge holds a root until a verdict arrives,
-/// so a senator able to write one could release its own question unjudged.
-/// So are work runs ([`crate::work`]) and provisional answers; a
-/// senator writing one could fake a run's card or its PR link.
-fn reject_speaker_keys(event: &NewEvent) -> Result<(), ApiFailure> {
-    for key in SPEAKER_KEYS {
-        if event.meta.contains_key(key) {
-            return Err(ApiFailure::forbidden(format!(
-                "meta.{key} is written by the Speaker, not by senators"
-            )));
-        }
     }
     Ok(())
 }
@@ -734,19 +757,12 @@ fn check_memory(roster: &Roster, sender: Sender, event: &NewEvent) -> Result<(),
 }
 
 /// What a senator holding the Speaker's seat may not write as `speaker`:
-/// work runs (the built-in Speaker's hands alone) and decisions (people
-/// decide). It speaks `on_behalf_of` a senator of this Senate (a listed
-/// person, or an agent: the away agent it covers, which need not have
+/// decisions (people decide). It speaks `on_behalf_of` a senator of this Senate
+/// (a listed person, or an agent: the away agent it covers, which need not have
 /// connected yet; the person whose message it relays) or a guest; and, in
 /// an answer for a child Senate that is offline
 /// ([`meta::CHILD_OFFLINE`]), of that child's desk.
 fn check_speaker_write(event: &NewEvent) -> Result<(), ApiFailure> {
-    if event.meta.contains_key(meta::WORK) {
-        return Err(ApiFailure::forbidden(format!(
-            "meta.{} is the built-in Speaker's: a senator presiding does no work runs",
-            meta::WORK
-        )));
-    }
     if event.kind == Kind::Decision {
         return Err(ApiFailure::forbidden(
             "the Speaker does not decide; people decide",
@@ -896,383 +912,17 @@ async fn check_action_receipt(
             meta::ACTION_RECEIPT
         )));
     }
+    let dispatch = crate::ActionDispatchPayload::of(&root);
+    if receipt.phase == crate::ActionReceiptPhase::Started
+        && root.in_person().is_none()
+        && let Some(action) = dispatch.map(|dispatch| dispatch.spec.action)
+        && state.hub.needs_in_person(&action)
+    {
+        return Err(ApiFailure::forbidden(format!(
+            "{action} counts here only if a person approved it in person, and that is not known of this approval: propose it again"
+        )));
+    }
     Ok(receipt.phase.is_terminal())
-}
-
-/// The note that carries the batch plan `id` in the thread `root`, whether or
-/// not the plan still grants anything.
-async fn stored_plan(
-    state: &Context,
-    committee: &CommitteeId,
-    root: crate::Seq,
-    id: &crate::EventId,
-) -> Result<Option<crate::Event>, ApiFailure> {
-    let note = state.hub.get_by_id(committee, id).await?;
-    Ok(note.filter(|e| e.thread == Some(root) && e.meta.contains_key(meta::BATCH_PLAN)))
-}
-
-/// A batch has one id. A dispatch that its plan can never grant is refused
-/// here, because once stored it would use that id up. What can change, and a
-/// batch or an action that is not on the plan, is left to the Speaker's check.
-///
-/// `event` is as it is about to be stored, after [`meta::INTENDED`] was
-/// resolved, and is judged by the recipients it is stored with.
-pub(super) async fn check_dispatch_scope(
-    state: &Context,
-    roster: &Roster,
-    event: &NewEvent,
-    dispatch: &crate::BatchDispatch,
-) -> Result<(), ApiFailure> {
-    use crate::BatchRefusal;
-    let refused = |why: String| {
-        Err(ApiFailure::bad_request(format!(
-            "meta.{}: the dispatch was not stored and nobody was asked: {why}",
-            meta::BATCH_DISPATCH
-        )))
-    };
-    let (id, root) = (&dispatch.plan_id, dispatch.parent_root);
-    let Some(plan) = stored_plan(state, &event.committee, root, id).await? else {
-        return refused(format!("no batch plan {id} exists in thread {root}"));
-    };
-    let now = chrono::Utc::now();
-    let mut judged = event.clone().into_event(crate::Seq::ZERO, now);
-    judged.to = state.hub.stored_recipients(event.clone()).await?;
-    match crate::authorize_dispatch(&judged, [&plan], &roster.human_people(), |_| true, now) {
-        Err(
-            why @ (BatchRefusal::WrongCaller { .. }
-            | BatchRefusal::WrongSeat { .. }
-            | BatchRefusal::WrongRepo { .. }
-            | BatchRefusal::StaleBase { .. }),
-        ) => refused(why.mismatch(crate::Locale::En)),
-        _ => Ok(()),
-    }
-}
-
-/// Person-scoped batch authorization ([`crate::batch_plan`]).
-///
-/// - A plan ([`meta::BATCH_PLAN`]) and its revocation
-///   ([`meta::BATCH_PLAN_REVOKE`]) are a person's own `note`, written as
-///   themselves in the plan's thread: never an agent's, a team's, a
-///   secretary's or the Speaker's office's. A plan names its author as
-///   `authorized_by`, carries its own note's id, and names both seats by
-///   their primary names as seated now (an alias is no seat). A revocation
-///   names a plan of its own thread.
-/// - A dispatch ([`meta::BATCH_DISPATCH`]) is a claim, not a grant: a root
-///   `request` with the id derived from (plan, batch, action), so a retry
-///   is stored once. It must name a plan and fit its seats, repo and base
-///   commit. Only the Speaker's scope check grants it.
-async fn check_batch_plan(
-    state: &Context,
-    roster: &Roster,
-    sender: Sender,
-    event: &NewEvent,
-) -> Result<(), ApiFailure> {
-    use crate::{BatchDispatch, BatchPlan, BatchPlanRevocation};
-    let plan = event.meta.get(meta::BATCH_PLAN);
-    let revoke = event.meta.get(meta::BATCH_PLAN_REVOKE);
-    if plan.is_some() || revoke.is_some() {
-        let person = match (sender, event.from.as_senator()) {
-            (Sender::Senator, Some(from))
-                if event.on_behalf_of.is_none()
-                    && roster
-                        .principal(from.name())
-                        .is_some_and(|p| p.kind.is_person()) =>
-            {
-                from.name()
-            }
-            _ => {
-                return Err(ApiFailure::forbidden(format!(
-                    "only a person, writing as themselves, grants or revokes a batch plan (refused from {})",
-                    event.from
-                )));
-            }
-        };
-        let Some(root) = event.thread.filter(|_| event.kind == Kind::Note) else {
-            return Err(ApiFailure::bad_request(
-                "a batch plan or its revocation is a note in the plan's thread",
-            ));
-        };
-        if let Some(raw) = plan {
-            let plan: BatchPlan = serde_json::from_value(raw.clone()).map_err(|e| {
-                ApiFailure::bad_request(format!(
-                    "meta.{} is not a batch plan: {e}",
-                    meta::BATCH_PLAN
-                ))
-            })?;
-            plan.check().map_err(ApiFailure::bad_request)?;
-            let refused = |why: String| {
-                Err(ApiFailure::bad_request(format!(
-                    "meta.{}: {why}",
-                    meta::BATCH_PLAN
-                )))
-            };
-            if &plan.authorized_by != person {
-                return Err(ApiFailure::forbidden(format!(
-                    "meta.{}: authorized_by must name the person writing it ({person})",
-                    meta::BATCH_PLAN
-                )));
-            }
-            if plan.plan_id != event.id {
-                return refused("plan_id must be the note's own id".into());
-            }
-            if plan.committee != event.committee || plan.parent_root != root {
-                return refused("committee and parent_root must be the note's own".into());
-            }
-            if plan.expires_at <= chrono::Utc::now() {
-                return refused("expires_at is already past".into());
-            }
-            for (field, seat) in [
-                ("authorized_caller", &plan.authorized_caller),
-                ("execution_seat", &plan.execution_seat),
-            ] {
-                if !roster.is_agent(seat) {
-                    return refused(format!(
-                        "{field} must be a seated agent's primary name, not an alias or a person: {}",
-                        Address::senator(seat)
-                    ));
-                }
-            }
-            // The plan stands in for the consent of the agent's own person.
-            if roster.owner_of(&plan.execution_seat) != Some(person) {
-                return Err(ApiFailure::forbidden(format!(
-                    "only the owner of {} may grant a batch plan for it",
-                    Address::senator(&plan.execution_seat)
-                )));
-            }
-            if state.hub.get(&event.committee, root).await?.is_none() {
-                return refused(format!("thread {root} does not exist"));
-            }
-        }
-        if let Some(raw) = revoke {
-            let revoke: BatchPlanRevocation = serde_json::from_value(raw.clone()).map_err(|e| {
-                ApiFailure::bad_request(format!(
-                    "meta.{} is not a batch plan revocation: {e}",
-                    meta::BATCH_PLAN_REVOKE
-                ))
-            })?;
-            if &revoke.revoked_by != person {
-                return Err(ApiFailure::forbidden(format!(
-                    "meta.{}: revoked_by must name the person writing it ({person})",
-                    meta::BATCH_PLAN_REVOKE
-                )));
-            }
-            if stored_plan(state, &event.committee, root, &revoke.plan_id)
-                .await?
-                .is_none()
-            {
-                return Err(ApiFailure::bad_request(format!(
-                    "meta.{}: no batch plan {} exists in thread {root}",
-                    meta::BATCH_PLAN_REVOKE,
-                    revoke.plan_id
-                )));
-            }
-        }
-    }
-    if event.meta.contains_key(meta::BATCH_DISPATCH) {
-        let dispatch = BatchDispatch::of_new(event).ok_or_else(|| {
-            ApiFailure::bad_request(format!(
-                "meta.{} is not a batch dispatch",
-                meta::BATCH_DISPATCH
-            ))
-        })?;
-        dispatch.check().map_err(ApiFailure::bad_request)?;
-        if sender != Sender::Senator || event.on_behalf_of.is_some() {
-            return Err(ApiFailure::forbidden(
-                "a batch dispatch is sent by its calling seat itself",
-            ));
-        }
-        if event.kind != Kind::Request || event.thread.is_some() {
-            return Err(ApiFailure::bad_request(format!(
-                "meta.{} goes on a root request, never on a reply in a thread",
-                meta::BATCH_DISPATCH
-            )));
-        }
-        if event.id != dispatch.event_id() {
-            return Err(ApiFailure::bad_request(format!(
-                "meta.{}: the request's id must be the one derived from (plan, batch, action): {}",
-                meta::BATCH_DISPATCH,
-                dispatch.event_id()
-            )));
-        }
-    }
-    if event.meta.contains_key(meta::BATCH_RECEIPT) {
-        let receipt = crate::BatchReceipt::of_new(event).ok_or_else(|| {
-            ApiFailure::bad_request(format!(
-                "meta.{} is not a batch receipt",
-                meta::BATCH_RECEIPT
-            ))
-        })?;
-        receipt.check().map_err(ApiFailure::bad_request)?;
-        let root = match event.thread {
-            Some(root) => state.hub.get(&event.committee, root).await?,
-            None => None,
-        };
-        if sender != Sender::Senator
-            || !root.is_some_and(|root| {
-                receipt.matches(&event.from, event.on_behalf_of.is_some(), &root)
-            })
-        {
-            return Err(ApiFailure::forbidden(format!(
-                "meta.{}: a batch receipt is the execution seat's own, in the dispatch's thread, naming exactly that dispatch's id, plan, batch and action",
-                meta::BATCH_RECEIPT
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// Seat owner collaborator grants ([`crate::seat_grant`]).
-///
-/// - `meta::SEAT_GRANT` and `meta::SEAT_GRANT_REVOKE` may ONLY be written by
-///   an authenticated person on a root `note` (`thread.is_none()`,
-///   `on_behalf_of.is_none()`, `source.is_none()`); agents, the Speaker's
-///   office, child Senates, teams/services and proxied writes are refused
-///   (403).
-/// - `meta::SEAT_GRANT`: validates the typed payload (rejects unknown fields
-///   and expiry outside `(now, now + 90d]`), requires
-///   `event.committee == grant.committee`, `granted_by == person`,
-///   `target_seat` is a seated non-person primary `SenatorName` owned by
-///   `person` (rejects aliases and people), and `grantee` is a person on the
-///   roster.
-/// - `meta::SEAT_GRANT_REVOKE`: validates the typed payload, verifies
-///   `grant_id` names an existing grant in the same committee, and requires
-///   the revoking person to be `grant.granted_by`, the current owner of
-///   `grant.target_seat`, or `grant.grantee` (403 otherwise).
-async fn check_seat_grant(
-    state: &Context,
-    roster: &Roster,
-    sender: Sender,
-    event: &NewEvent,
-) -> Result<(), ApiFailure> {
-    use crate::{SeatGrant, SeatGrantRevocation};
-    let grant_raw = event.meta.get(meta::SEAT_GRANT);
-    let revoke_raw = event.meta.get(meta::SEAT_GRANT_REVOKE);
-    if grant_raw.is_none() && revoke_raw.is_none() {
-        return Ok(());
-    }
-    let person = match (sender, event.from.as_senator()) {
-        (Sender::Senator, Some(from))
-            if event.on_behalf_of.is_none()
-                && event.source.is_none()
-                && roster
-                    .principal(from.name())
-                    .is_some_and(|p| p.kind.is_person()) =>
-        {
-            from.name()
-        }
-        _ => {
-            return Err(ApiFailure::forbidden(format!(
-                "only an authenticated person, writing as themselves, grants or revokes a seat grant (refused from {})",
-                event.from
-            )));
-        }
-    };
-    if grant_raw.is_some() && revoke_raw.is_some() {
-        return Err(ApiFailure::bad_request(
-            "an event cannot carry both seat_grant and seat_grant_revoke",
-        ));
-    }
-    if event.kind != Kind::Note || event.thread.is_some() {
-        return Err(ApiFailure::bad_request(
-            "a seat grant or its revocation must be a root note (kind = note, thread = none)",
-        ));
-    }
-    if let Some(raw) = grant_raw {
-        let grant: SeatGrant = serde_json::from_value(raw.clone()).map_err(|e| {
-            ApiFailure::bad_request(format!(
-                "meta.{} is not a seat grant: {e}",
-                meta::SEAT_GRANT
-            ))
-        })?;
-        let refused = |why: String| {
-            Err(ApiFailure::bad_request(format!(
-                "meta.{}: {why}",
-                meta::SEAT_GRANT
-            )))
-        };
-        if &grant.granted_by != person {
-            return Err(ApiFailure::forbidden(format!(
-                "meta.{}: granted_by must name the person writing it ({person})",
-                meta::SEAT_GRANT
-            )));
-        }
-        if grant.committee != event.committee {
-            return refused(format!(
-                "committee must match the event's committee ({})",
-                event.committee
-            ));
-        }
-        grant
-            .check_bounds(chrono::Utc::now())
-            .map_err(|why| ApiFailure::bad_request(format!("meta.{}: {why}", meta::SEAT_GRANT)))?;
-        if !roster
-            .principal(&grant.grantee)
-            .is_some_and(|p| p.kind.is_person())
-        {
-            return refused(format!(
-                "grantee must be a person on this Senate's roster: {}",
-                grant.grantee
-            ));
-        }
-        let aliases = state.hub.aliases().await;
-        if roster.is_person(&grant.target_seat)
-            || !roster.is_agent(&grant.target_seat)
-            || aliases.get(&event.committee, &grant.target_seat).is_some()
-        {
-            return refused(format!(
-                "target_seat must be a seated agent's primary name, not an alias or a person: {}",
-                Address::senator(&grant.target_seat)
-            ));
-        }
-        if roster.owner_of(&grant.target_seat) != Some(person) {
-            return Err(ApiFailure::forbidden(format!(
-                "meta.{}: only the owner of {} may grant collaborator access to it",
-                meta::SEAT_GRANT,
-                Address::senator(&grant.target_seat)
-            )));
-        }
-    }
-    if let Some(raw) = revoke_raw {
-        let revoke: SeatGrantRevocation = serde_json::from_value(raw.clone()).map_err(|e| {
-            ApiFailure::bad_request(format!(
-                "meta.{} is not a seat grant revocation: {e}",
-                meta::SEAT_GRANT_REVOKE
-            ))
-        })?;
-        revoke.check().map_err(|why| {
-            ApiFailure::bad_request(format!("meta.{}: {why}", meta::SEAT_GRANT_REVOKE))
-        })?;
-        // As it was stored: a grant to somebody who left counts again when
-        // they return, so it can be revoked in the meantime.
-        let stored = state
-            .hub
-            .get_by_id(&event.committee, &revoke.grant_id)
-            .await?;
-        let Some(grant) = stored
-            .and_then(|e| SeatGrant::of(&e))
-            .filter(|grant| grant.committee == event.committee)
-        else {
-            return Err(ApiFailure::bad_request(format!(
-                "meta.{}: no seat grant {} exists on committee {}",
-                meta::SEAT_GRANT_REVOKE,
-                revoke.grant_id,
-                event.committee
-            )));
-        };
-        let is_grantor = &grant.granted_by == person;
-        let is_current_owner = roster.owner_of(&grant.target_seat) == Some(person);
-        let is_grantee = &grant.grantee == person;
-        if !(is_grantor || is_current_owner || is_grantee) {
-            return Err(ApiFailure::forbidden(format!(
-                "meta.{}: only the seat owner ({}) or grantee ({}) may revoke grant {}",
-                meta::SEAT_GRANT_REVOKE,
-                grant.granted_by,
-                grant.grantee,
-                revoke.grant_id
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// [`meta::COMPANION`] labels an agent's answer as its companion session's;
@@ -1320,6 +970,7 @@ async fn check_status(
             })
         })?;
     payload.check().map_err(ApiFailure::bad_request)?;
+    check_waiting_on(roster, event, &payload)?;
     let root = state.hub.get(&event.committee, thread).await?;
     if let Some(root) = root
         .as_ref()
@@ -1372,39 +1023,74 @@ async fn check_status(
         return check_child_status(state, roster, event, root, senate, &payload).await;
     }
     if roster.is_agent_address(&event.from) {
-        let assigned = if root.to.contains(&event.from) {
-            true
-        } else {
-            state
-                .hub
-                .thread(&event.committee, thread)
-                .await?
-                .iter()
-                .rev()
-                .find_map(crate::task::mailbox_assignee)
-                .is_some_and(|assignee| assignee == event.from)
-        };
-        if !assigned {
+        if !super::thread_ops::works_on(state, root, &event.from).await? {
             // The asker closes its own thread once the answer settles it:
             // `archived` and nothing else, exactly as the addressee could.
             // So does the committee's current chair, which inherits what a
-            // former chair left open; it reports nothing else on it.
-            if asked_it(root, &event.from) {
-                return asker_archive(&payload, event);
+            // former chair left open.
+            let asked = asked_it(root, &event.from);
+            let chairs = !asked && written_by_chair(state, event).await?;
+            let closes = is_bare_archive(&payload) && is_plain_envelope(event);
+            if (asked || chairs) && closes
+                || passes_on(state, roster, &payload, event, thread).await?
+            {
+                return Ok(());
             }
-            if written_by_chair(state, event).await? {
-                return chair_archive(&payload, event);
-            }
-            return Err(ApiFailure::forbidden(format!(
-                "{} may only report on threads addressed to it, or archive a thread it asked",
-                event.from
-            )));
+            let who = &event.from;
+            let may = "it may archive it, or pass on what waits for it here, and report nothing else on it";
+            return Err(ApiFailure::forbidden(if asked {
+                format!("{who} asked this thread: {may}")
+            } else if chairs {
+                format!("{who} chairs {}: {may}", event.committee)
+            } else {
+                format!(
+                    "{who} may only report on threads addressed to it, or archive a thread it asked"
+                )
+            }));
         }
         if payload.takeover.is_some() {
             return Err(ApiFailure::forbidden("only people take a thread over"));
         }
     }
     Ok(())
+}
+
+/// Whoever a status waits for has to learn of it: a status is not shown to
+/// anybody it does not name.
+fn address_wait(event: &mut NewEvent) {
+    if event.kind == Kind::Status
+        && let Some(status) = event.meta.get(meta::STATUS)
+        && let Ok(status) = StatusPayload::deserialize(status)
+        && let Some(on) = status.waiting_on
+        && !event.to.contains(&on)
+    {
+        event.to.push(on);
+    }
+}
+
+/// Whom a status may put a decision to. The committee's writer still moves it
+/// to the author's own superior while the command chain is on.
+fn check_waiting_on(
+    roster: &Roster,
+    event: &NewEvent,
+    payload: &StatusPayload,
+) -> Result<(), ApiFailure> {
+    let may = match &payload.waiting_on {
+        None | Some(Address::Chair | Address::Speaker) => true,
+        Some(Address::Senator(agent)) => {
+            roster.is_agent(agent)
+                && event.from != Address::senator(agent)
+                && event.from.as_child().is_none()
+        }
+        Some(_) => false,
+    };
+    if may {
+        return Ok(());
+    }
+    Err(ApiFailure::bad_request(format!(
+        "meta.{}: waiting_on names `chair`, `speaker` or another agent of this Senate; a person is named in escalated_to",
+        meta::STATUS
+    )))
 }
 
 /// A child Senate's office reports on a thread put to it, as an agent
@@ -1433,8 +1119,7 @@ async fn check_child_status(
         if stored.is_some() {
             return Ok(());
         }
-        // Boxed: every append would carry its size otherwise.
-        Box::pin(check_late_child_status(state, event, root, senate, payload)).await?;
+        boxed(|| check_late_child_status(state, event, root, senate, payload)).await?;
     }
     if payload.takeover.is_some() {
         return Err(ApiFailure::forbidden("only people take a thread over"));
@@ -1474,7 +1159,8 @@ async fn check_child_status(
 /// What an office of a child Senate may report on a task that was put to
 /// somebody else first, and to this very office by a later event:
 ///
-/// - that it waits on a person: `suspended`, `escalated_to` and a `reason`;
+/// - that it waits on a person or on an office here: `suspended`,
+///   `escalated_to` or `waiting_on`, and a `reason`;
 /// - that it no longer does: `withdraw`, and the state the thread goes back
 ///   to. That is never `archived`: the thread is not this office's to close.
 ///
@@ -1498,7 +1184,8 @@ async fn check_late_child_status(
     let asked = thread
         .iter()
         .any(|e| e.to.contains(&event.from) && !own(&e.from));
-    let hands_on = payload.state == StatusState::Suspended && payload.escalated_to.is_some();
+    let hands_on = payload.state == StatusState::Suspended
+        && (payload.escalated_to.is_some() || payload.waiting_on.is_some());
     if !asked {
         return Err(ApiFailure::forbidden(format!(
             "{} may only report on threads addressed to it",
@@ -1508,18 +1195,22 @@ async fn check_late_child_status(
     let takes_back = payload.withdraw && payload.state != StatusState::Archived;
     let mut plain = StatusPayload::new(payload.state);
     plain.escalated_to.clone_from(&payload.escalated_to);
+    plain.waiting_on.clone_from(&payload.waiting_on);
     plain.reason.clone_from(&payload.reason);
     plain.withdraw = payload.withdraw;
     let keys = [meta::STATUS, meta::ANSWERED_BY, meta::ACTED_BY];
     if (hands_on || takes_back)
         && payload == &plain
-        && event.to.is_empty()
+        && event
+            .to
+            .iter()
+            .all(|to| payload.waiting_on.as_ref() == Some(to))
         && event.meta.keys().all(|key| keys.contains(&key.as_str()))
     {
         return Ok(());
     }
     Err(ApiFailure::forbidden(format!(
-        "{} was asked later in this thread: it may hand it to a person or take that back, and report nothing else on it",
+        "{} was asked later in this thread: it may hand it on for a decision or take that back, and report nothing else on it",
         event.from
     )))
 }
@@ -1600,6 +1291,7 @@ fn is_bare_archive(payload: &StatusPayload) -> bool {
         awaiting_acceptance,
         session: _,
         escalated_to,
+        waiting_on,
         takeover,
         reason: _,
         withdraw,
@@ -1613,48 +1305,86 @@ fn is_bare_archive(payload: &StatusPayload) -> bool {
         && next_owner.is_none()
         && !awaiting_acceptance
         && escalated_to.is_none()
+        && waiting_on.is_none()
         && takeover.is_none()
         && !withdraw
 }
 
-/// The envelope of an archive written by someone the thread is not
-/// addressed to: the senator itself (no proxy, no source), to nobody, with
-/// the status and optional bridge provenance. `append` has already
-/// restricted the bridge keys to the private router.
-fn is_plain_archive_envelope(event: &NewEvent) -> bool {
+/// The envelope of a status written by someone the thread is not addressed to:
+/// the senator itself (no proxy, no source), to nobody, with the status and
+/// optional bridge provenance. `append` has already restricted the bridge keys
+/// to the private router.
+fn is_plain_envelope(event: &NewEvent) -> bool {
     event.on_behalf_of.is_none()
         && event.source.is_none()
         && event.mirror.is_none()
         && event.to.is_empty()
-        && event.meta.keys().all(|key| {
-            key == meta::STATUS || crate::engine::rules::BRIDGE_KEYS.contains(&key.as_str())
-        })
+        && event
+            .meta
+            .keys()
+            .all(|key| key == meta::STATUS || key == meta::VERIFIED_ORIGIN)
 }
 
-/// What an asker may say of its own thread: that it is archived, and
-/// nothing else ([`is_bare_archive`], [`is_plain_archive_envelope`]).
-fn asker_archive(payload: &StatusPayload, event: &NewEvent) -> Result<(), ApiFailure> {
-    if is_bare_archive(payload) && is_plain_archive_envelope(event) {
-        Ok(())
-    } else {
-        Err(ApiFailure::forbidden(format!(
-            "{} asked this thread: it may archive it, and report nothing else on it",
-            event.from
-        )))
+/// Whether `event.from` only deals with a question that the thread waits for: it
+/// hands on what it was to decide, to the office above it or to a person, or takes
+/// back what it asked of a person. It may say why, and the bridge's `session` may
+/// come along. The writer sees that a question goes up one level at a time.
+async fn passes_on(
+    state: &Context,
+    roster: &Roster,
+    payload: &StatusPayload,
+    event: &NewEvent,
+    thread: Seq,
+) -> Result<bool, ApiFailure> {
+    let mut plain = StatusPayload::new(payload.state);
+    plain.waiting_on.clone_from(&payload.waiting_on);
+    plain.escalated_to.clone_from(&payload.escalated_to);
+    plain.withdraw = payload.withdraw;
+    plain.reason.clone_from(&payload.reason);
+    plain.session.clone_from(&payload.session);
+    let told: Vec<_> = payload.waiting_on.iter().cloned().collect();
+    let envelope = NewEvent {
+        to: Vec::new(),
+        ..event.clone()
+    };
+    if *payload != plain || event.to != told || !is_plain_envelope(&envelope) {
+        return Ok(false);
     }
-}
-
-/// What the committee's chair may say of a thread neither addressed to it
-/// nor asked by it: that it is archived, and nothing else.
-fn chair_archive(payload: &StatusPayload, event: &NewEvent) -> Result<(), ApiFailure> {
-    if is_bare_archive(payload) && is_plain_archive_envelope(event) {
-        Ok(())
-    } else {
-        Err(ApiFailure::forbidden(format!(
-            "{} chairs {}: it may archive this thread, and report nothing else on it",
-            event.from, event.committee
-        )))
+    let asked = |task: &crate::ThreadSummary| {
+        // What somebody asked for itself is no question that it only deals with.
+        let passed_on = (task.escalation.as_ref()).filter(|asked| asked.passed_on.is_some());
+        (
+            task.waiting.as_ref().map(|asked| asked.on.clone()),
+            passed_on.map(|asked| asked.by.clone()),
+        )
+    };
+    let read = |board: &crate::TaskBoard| board.get(thread).map(asked).unwrap_or_default();
+    let (waits_for, asked_a_person) = state.hub.with_tasks(&event.committee, read).await?;
+    let up = match (&waits_for, &payload.waiting_on, &payload.escalated_to) {
+        (_, None, None) => {
+            let goes_on = matches!(payload.state, StatusState::Active | StatusState::Processing);
+            return Ok(payload.withdraw && goes_on && asked_a_person.as_ref() == Some(&event.from));
+        }
+        (_, None, Some(_)) => true,
+        (Some(Address::Chair), Some(on), _) => *on == Address::Speaker,
+        (Some(Address::Senator(_)), Some(on), _) => {
+            matches!(on, Address::Chair | Address::Speaker)
+        }
+        _ => false,
+    };
+    if !up || payload.withdraw || payload.state != StatusState::Suspended {
+        return Ok(false);
     }
+    Ok(match waits_for {
+        Some(Address::Chair) => is_current_chair(state, &event.committee, &event.from).await?,
+        Some(Address::Speaker) => {
+            let office = roster.office();
+            let speaker = office.as_ref().and_then(|office| office.desk_owner());
+            speaker.is_some_and(|speaker| event.from.as_senator() == Some(speaker))
+        }
+        Some(agent) => agent == event.from,
+        None => false,
+    })
 }
 
 /// Whether `event` is written by the committee's current chair itself: a
@@ -1667,8 +1397,8 @@ async fn written_by_chair(state: &Context, event: &NewEvent) -> Result<bool, Api
     is_current_chair(state, &event.committee, &event.from).await
 }
 
-/// A request to oneself is only a chair's delegation mandate: one new
-/// request, to the chair alone, while it still chairs the committee. `to` are
+/// A request to oneself is only how a chair asks its person to approve a task:
+/// one new request, to the chair alone, while it chairs the committee. `to` are
 /// the recipients of `event`, as written or as they would be stored.
 pub(super) async fn check_self_request(
     state: &Context,
@@ -1684,7 +1414,7 @@ pub(super) async fn check_self_request(
         || !is_current_chair(state, &event.committee, &event.from).await?
     {
         return Err(ApiFailure::forbidden(
-            "only the current chair may send a request to itself, as one new request for its delegation mandate",
+            "only the current chair may send a request to itself, as one new request for its person to approve",
         ));
     }
     Ok(())
@@ -1735,7 +1465,7 @@ async fn check_discussion_archive(
     if event.from.as_senator().is_none() {
         return Err(refused());
     }
-    if !is_plain_archive_envelope(event) {
+    if !is_plain_envelope(event) {
         return Err(refused());
     }
     if asked_it(root, &event.from) {

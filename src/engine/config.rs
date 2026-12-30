@@ -51,10 +51,19 @@ struct FormerDelegation {
     max_children: Option<u8>,
 }
 
+/// The `[triggers]` section of versions before 0.10.
+#[derive(Clone, Default, Deserialize)]
+struct FormerTriggers {
+    #[serde(default)]
+    schedules: Vec<serde::de::IgnoredAny>,
+    #[serde(default)]
+    webhooks: Vec<serde::de::IgnoredAny>,
+}
+
 #[derive(Clone, Deserialize)]
 pub struct ServerConfig {
-    #[serde(default)]
-    pub triggers: crate::trigger::Config,
+    #[serde(default, rename = "triggers")]
+    former_triggers: FormerTriggers,
     /// This Senate's name: a slug that is not an address keyword. Absent:
     /// `senate` ([`DEFAULT_SENATE_NAME`]), so a configuration written
     /// before Senates had names still starts.
@@ -203,7 +212,7 @@ impl ServerConfig {
     /// the given roster and tokens.
     pub fn new(roster: RosterConfig, tokens: Vec<TokenConfig>) -> Self {
         Self {
-            triggers: Default::default(),
+            former_triggers: Default::default(),
             name: None,
             parent: None,
             database_url: crate::storage::MEMORY_URL.into(),
@@ -221,6 +230,20 @@ impl ServerConfig {
             tokens,
             watchdog: WatchdogConfig::default(),
         }
+    }
+
+    /// A schedule or webhook that is still configured would stop without a
+    /// word, so the server does not start with one.
+    pub(super) fn check_former_triggers(&self) -> Result<(), ConfigError> {
+        let former = &self.former_triggers;
+        if former.schedules.is_empty() && former.webhooks.is_empty() {
+            return Ok(());
+        }
+        Err(ConfigError::Invalid(
+            "this version runs no triggers.schedules and receives no triggers.webhooks: enact \
+             a standing order instead, or let the host send the message, and remove them here"
+                .into(),
+        ))
     }
 
     pub(super) fn has_former_delegation(&self) -> bool {
@@ -273,9 +296,7 @@ impl ServerConfig {
     /// Every check: the timing keys, the Senate's name, the roster's rules,
     /// and that each token names a person in the roster.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        self.triggers
-            .validate(self.locale)
-            .map_err(ConfigError::Invalid)?;
+        self.check_former_triggers()?;
         self.validate_intervals()?;
         crate::check_not_keyword(self.senate_name().as_str(), "a Senate")
             .map_err(|e| ConfigError::Invalid(e.to_string()))?;
@@ -442,6 +463,30 @@ mod tests {
 
     fn name(s: &str) -> Name {
         Name::new(s).unwrap()
+    }
+
+    /// A schedule that an older version ran must not stop without a word.
+    #[test]
+    fn a_configured_trigger_is_refused_and_an_empty_section_is_not() {
+        use serde_json::json;
+
+        let read = |triggers| -> ServerConfig {
+            let config = json!({"database_url": "memory:", "triggers": triggers});
+            serde_json::from_value(config).unwrap()
+        };
+        // Both as 0.9.2 read them.
+        let nightly = json!({"name": "nightly", "committee": "open", "cron": "0 3 * * *",
+            "timezone": "UTC", "prompt": "look", "dedupe_window_secs": 60});
+        let ci = json!({"name": "ci", "committee": "open", "template": "{{body}}",
+            "secret_env": "CI_SECRET"});
+        for triggers in [json!({"schedules": [nightly]}), json!({"webhooks": [ci]})] {
+            let config = read(triggers);
+            let refused = config.validate().unwrap_err().to_string();
+            assert!(refused.contains("standing order"), "{refused}");
+        }
+        for triggers in [json!({}), json!({"schedules": [], "webhooks": []})] {
+            read(triggers).check_former_triggers().unwrap();
+        }
     }
 
     #[test]

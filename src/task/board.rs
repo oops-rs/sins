@@ -10,6 +10,13 @@ impl TaskBoard {
         }
     }
 
+    /// For a part of a log, such as one thread: `chair` is folded from all of
+    /// it.
+    #[cfg(feature = "memory")]
+    pub(crate) fn chaired_by(self, chair: crate::ChairFold) -> Self {
+        Self { chair, ..self }
+    }
+
     /// A separate, on-demand fold for readers outside the task inbox.
     pub fn with_discussions(people: People) -> Self {
         Self {
@@ -116,6 +123,17 @@ impl TaskBoard {
             return;
         }
         self.head = event.seq;
+        // A part of a log comes with the chairs of the whole.
+        if event.seq > self.chair.head() {
+            let term = self.chair.appointment().map(|term| term.since);
+            self.chair.observe(event);
+            if let Some(agent) = self.people.as_agent(&event.from) {
+                self.chair.observe_agent(agent, event.seq);
+            }
+            if self.chair.appointment().map(|term| term.since) != term {
+                self.pass_on_offered(event);
+            }
+        }
         // Raw bot messages must never reopen a task or change who owes a
         // reply. Only an admitted Speaker question enters the task board.
         if event.is_bot_chat() {
@@ -132,6 +150,7 @@ impl TaskBoard {
             None => self.observe_root(event),
             Some(root) => {
                 let was_awaiting = self.threads.get(&root).map(|t| t.awaiting_acceptance);
+                self.settle_offered(root, event);
                 self.observe_reply(root, event);
                 self.fold_obligation(root, event, was_awaiting);
             }
@@ -140,6 +159,55 @@ impl TaskBoard {
 
     fn observe_root(&mut self, event: &Event) {
         self.fold_root(event, false);
+    }
+
+    /// The agent that was appointed chair once the event at `seq` was written.
+    fn appointed_at(&self, seq: Seq) -> Option<SenatorName> {
+        let chair = &self.chair.appointment_at(seq)?.chair;
+        (!self.people.is_person(chair)).then(|| chair.clone())
+    }
+
+    /// `event` began or ended a chair's appointment: what no chair has dealt
+    /// with is for the next one, or for nobody until there is one.
+    fn pass_on_offered(&mut self, event: &Event) {
+        if self.offered.is_empty() {
+            return;
+        }
+        let chair = self.appointed_at(event.seq);
+        let to = chair.as_ref().map(Address::senator);
+        for root in &self.offered {
+            let Some(thread) = self.threads.get_mut(root) else {
+                continue;
+            };
+            thread.agents = chair.iter().cloned().collect();
+            // Nobody owes another answer to what was answered.
+            let owes = to.as_ref().filter(|_| !thread.answered || thread.reopened);
+            if let Some(obligations) = self.obligations.get_mut(root) {
+                obligations.assign(owes, event);
+            }
+        }
+    }
+
+    /// Whether `event` leaves the request at `root` with the chair of that
+    /// moment for good: taken on, answered, closed or assigned to somebody.
+    fn settle_offered(&mut self, root: Seq, event: &Event) {
+        if !self.offered.contains(&root) {
+            return;
+        }
+        let chair = self.appointed_at(event.seq);
+        let answers = event.kind == Kind::Answer
+            && chair.is_some()
+            && event.from.as_senator() == chair.as_ref();
+        if answers
+            || event.meta.contains_key(meta::HANDOFF_ACCEPTED)
+            || mailbox_assignee(event).is_some()
+            || crate::handoff::closes(event)
+        {
+            self.offered.remove(&root);
+            if let Some(thread) = self.threads.get_mut(&root) {
+                thread.agents = chair.into_iter().collect();
+            }
+        }
     }
 
     // Only the authenticated query path calls this after verifying the
@@ -162,11 +230,19 @@ impl TaskBoard {
                     .any(|a| self.people.is_agent_address(a) || a.as_child().is_some()))
             || is_bot_call_root(event)
             || crate::work::is_work_root(event);
-        let mut agents: Vec<_> = event
-            .to
-            .iter()
-            .filter_map(|a| self.people.as_agent(a).cloned())
-            .collect();
+        // A part of a log may not tell who was appointed.
+        let offered = is_task
+            && crate::Handoff::of(event).is_some_and(|handoff| {
+                let mut terms = self.chair.appointments().iter();
+                handoff.basis == crate::HandoffBasis::Chain && terms.any(|a| a.id == handoff.term)
+            });
+        let mut agents: Vec<_> = if offered {
+            self.offered.insert(event.seq);
+            self.appointed_at(self.chair.head()).into_iter().collect()
+        } else {
+            let named = event.to.iter().filter_map(|a| self.people.as_agent(a));
+            named.cloned().collect()
+        };
         agents.shrink_to_fit();
         let threads = if is_task {
             &mut self.threads
@@ -212,8 +288,9 @@ impl TaskBoard {
                 answered_by: None,
                 reopened: false,
                 escalation: None,
+                waiting: None,
                 directed: Vec::new(),
-                desk_person: root_desk_person(event),
+                desk_person: desk_person(event),
                 execution_auth: crate::ExecutionAuthPayload::decode(&event.meta),
                 origin: crate::Origin::of(event),
                 answer_seq: None,
@@ -251,6 +328,28 @@ impl TaskBoard {
             return;
         };
         thread.updated = event.seq;
+        let enter = |thread: &mut ThreadSummary, state: StatusState| {
+            if thread.state != state {
+                thread.state = state;
+                thread.since = event.seq;
+                thread.since_ts = event.ts;
+            }
+        };
+        // What it waited for was said, so it leaves its park: the agent's turn.
+        let resume = |thread: &mut ThreadSummary| {
+            if thread.state == StatusState::Suspended
+                && thread.takeover.is_none()
+                && thread.escalation.is_none()
+                && thread.waiting.is_none()
+            {
+                enter(thread, StatusState::Processing);
+            }
+        };
+        // What was put to a person is over without a word of theirs.
+        let forget = |thread: &mut ThreadSummary, asked: &Escalation| {
+            let is_it = |d: &Directed| d.escalated && d.seq == asked.seq;
+            thread.directed.retain(|d| !is_it(d));
+        };
         if let Some(assignee) = mailbox_assignee(event) {
             thread.agents = self
                 .people
@@ -260,6 +359,15 @@ impl TaskBoard {
                 .collect();
             thread.next_owner = Some(assignee);
             thread.owner = None;
+            // It was the former agent that waited, also if a person has its question
+            // by now.
+            let asked = thread.escalation.take_if(|asked| asked.passed_on.is_some());
+            if let Some(asked) = &asked {
+                forget(thread, asked);
+            }
+            if thread.waiting.take().is_some() || asked.is_some() {
+                resume(thread);
+            }
             return;
         }
         // An already-forwarded request authorized after the fact: the
@@ -277,13 +385,6 @@ impl TaskBoard {
                 activity.other_committee = other_committee(event);
             }
         }
-        let enter = |thread: &mut ThreadSummary, state: StatusState| {
-            if thread.state != state {
-                thread.state = state;
-                thread.since = event.seq;
-                thread.since_ts = event.ts;
-            }
-        };
         if event.from == Address::Speaker
             && let Some(triage) = TriagePayload::of(event)
         {
@@ -294,8 +395,11 @@ impl TaskBoard {
         // act. A provisional answer is the Speaker's, not theirs.
         let by_person = person_of(event.uplink_chat_sender().unwrap_or(&event.from));
         let seen = seen_by_author(event);
+        // A request puts somebody to work. It is no answer for anybody else.
+        let hears = |asker: &Address| event.kind != Kind::Request || event.to.contains(asker);
         let mut acted = false;
-        //
+        // The question it deals with, if somebody put that to the person for another.
+        let mut for_another = None;
         // A `chat` is the exception for the escalation: a person's words in
         // a chat group are the Speaker's to read (a hand-off, a takeover),
         // and it writes the status that follows.
@@ -308,28 +412,54 @@ impl TaskBoard {
                 .directed
                 .retain(|d| &d.person != person || seen.is_some_and(|s| d.seq > s));
             if event.kind != Kind::Chat
-                && thread
-                    .escalation
-                    .as_ref()
-                    .is_some_and(|e| &e.to == person && seen.is_none_or(|s| s >= e.seq))
+                && thread.escalation.as_ref().is_some_and(|e| {
+                    let first = e.passed_on.as_ref().map(|first| &first.by);
+                    &e.to == person && seen.is_none_or(|s| s >= e.seq) && first.is_none_or(hears)
+                })
             {
-                thread.escalation = None;
+                for_another = thread.escalation.take().and_then(|asked| asked.passed_on);
                 acted = true;
             }
         }
+        // The same for whoever else it waits on. An office is held by whoever
+        // held it then, and the Speaker's may decide for each, but not what it
+        // asked itself.
+        let chairs = || {
+            let chair = self.chair.chair_at(event.seq);
+            chair.is_some() && chair == event.from.as_senator()
+        };
+        let decided = thread.waiting.take_if(|waiting| {
+            speaks(event, &self.people)
+                && hears(&waiting.by)
+                && seen.is_none_or(|seen| seen >= waiting.seq)
+                && (event.from == waiting.on
+                    || waiting.on == Address::Chair && chairs()
+                    || by_speaker(event)
+                        && (waiting.on == Address::Speaker || event.from != waiting.by))
+        });
+        let works = |who: &Address| who.as_senator().is_some_and(|s| thread.agents.contains(s));
+        let works_on_it = works(&event.from);
+        let in_its_name = event.on_behalf_of.as_ref().is_some_and(works);
         match event.kind {
             // A provisional answer only says where the question stands: the
             // thread stays open for the agent or a person.
             Kind::Answer if is_provisional(event) => {}
+            // It answers what the thread waited on. The thread's own answer is
+            // still to come, unless this one was given in the agent's name.
+            Kind::Answer
+                if (decided.is_some() || for_another.is_some()) && !works_on_it && !in_its_name => {
+            }
             Kind::Answer => {
                 thread.answered = true;
                 thread.answered_by = Some(event.from.clone());
                 thread.reopened = false;
                 thread.answer_seq = Some(event.seq);
                 thread.answer_line = Some(summarize_line(&event.body));
-                // An answer from the agent does not withdraw its own
-                // escalation.
-                if thread.state != StatusState::Archived && thread.escalation.is_none() {
+                // An answer from the agent does not take back what it asked.
+                if thread.state != StatusState::Archived
+                    && thread.escalation.is_none()
+                    && thread.waiting.is_none()
+                {
                     enter(thread, StatusState::Active);
                 }
             }
@@ -343,23 +473,63 @@ impl TaskBoard {
                 // above, when the person it was passed to answered there
                 // (`from: committee` is written in process only, by the
                 // uplink: no senator can append as it).
+                let own = |by: &Address| *by == event.from || event.from == Address::Committee;
+                // So does whoever asked first, before somebody put it to a person.
+                let takes_back = |e: &Escalation| {
+                    let first = e.passed_on.as_ref().is_some_and(|w| w.by == event.from);
+                    own(&e.by) || status.withdraw && first
+                };
                 let withdraws = status.withdraw
-                    && thread
-                        .escalation
-                        .as_ref()
-                        .is_some_and(|e| e.by == event.from || event.from == Address::Committee);
+                    && (thread.escalation.as_ref().is_some_and(takes_back)
+                        || thread.waiting.as_ref().is_some_and(|w| own(&w.by)));
                 // An office of a child Senate that the root does not name
                 // speaks for its own question alone: what others delivered
                 // still awaits acceptance when it takes that back.
                 let asked_later =
                     event.from.as_child().is_some() && !thread.to.contains(&event.from);
+                // Whoever hands the thread on again gives up what it asked for
+                // before, of whomever that was.
+                let hands_on = status.escalated_to.is_some() || status.waiting_on.is_some();
+                // Whoever only passes on what was put to it leaves the
+                // question its author's. A person is asked by whoever does so.
+                // Another person can be asked instead of the first.
+                let put = (thread.escalation.as_ref())
+                    .filter(|asked| own(&asked.by) || status.escalated_to.is_some())
+                    .and_then(|asked| asked.passed_on.as_deref())
+                    .filter(|first| first.by != event.from && (hands_on || withdraws));
+                let given = decided.as_ref().or(for_another.as_deref());
+                let given = given.filter(|_| hands_on && !works_on_it);
+                let passed_on = given.or(put).cloned();
+                let mut asked_again = false;
                 if archives || takes {
                     thread.escalation = None;
-                } else if withdraws && let Some(gone) = thread.escalation.take() {
-                    thread
-                        .directed
-                        .retain(|d| !(d.escalated && d.seq == gone.seq));
+                    thread.waiting = None;
+                } else {
+                    let moves = status.waiting_on.is_some();
+                    if (withdraws || moves)
+                        && let Some(asked) = thread.escalation.take_if(|e| takes_back(e))
+                    {
+                        forget(thread, &asked);
+                    }
+                    if withdraws || hands_on {
+                        thread.waiting.take_if(|w| own(&w.by));
+                    }
+                    // The person need not answer it, but somebody still does.
+                    if withdraws
+                        && thread.waiting.is_none()
+                        && let Some(asked) = &passed_on
+                    {
+                        thread.waiting = Some(Waiting {
+                            seq: event.seq,
+                            ts: event.ts,
+                            ..asked.clone()
+                        });
+                        thread.reason.clone_from(&asked.reason);
+                        asked_again = true;
+                    }
                 }
+                let reason = (status.reason.clone())
+                    .or_else(|| passed_on.as_ref().and_then(|asked| asked.reason.clone()));
                 if let Some(to) = &status.escalated_to
                     && !archives
                     && !takes
@@ -369,20 +539,33 @@ impl TaskBoard {
                         by: event.from.clone(),
                         seq: event.seq,
                         ts: event.ts,
-                        reason: status.reason.clone(),
+                        reason: reason.clone(),
+                        passed_on: passed_on.clone().map(Box::new),
                     });
                 }
-                // A progress update under an escalation keeps it: the
-                // thread stays parked on the person and the reason stays.
-                let under_escalation = thread.escalation.is_some()
-                    && !(status.escalated_to.is_some()
-                        && thread
-                            .escalation
-                            .as_ref()
-                            .is_some_and(|e| e.seq == event.seq));
-                if !under_escalation {
+                if let Some(on) = &status.waiting_on
+                    && !archives
+                    && !takes
+                {
+                    thread.waiting = Some(Waiting {
+                        on: on.clone(),
+                        by: (passed_on.as_ref()).map_or(&event.from, |w| &w.by).clone(),
+                        seq: event.seq,
+                        ts: event.ts,
+                        reason: reason.clone(),
+                    });
+                }
+                // A progress update while somebody has to decide keeps that:
+                // the thread stays parked on them and the reason stays.
+                let parked = thread
+                    .escalation
+                    .as_ref()
+                    .is_some_and(|e| e.seq != event.seq)
+                    || thread.waiting.as_ref().is_some_and(|w| w.seq != event.seq)
+                    || asked_again;
+                if !parked {
                     enter(thread, status.state);
-                    thread.reason = status.reason.clone();
+                    thread.reason.clone_from(&reason);
                 }
                 if let Some(title) = status.title {
                     thread.title = title;
@@ -407,7 +590,7 @@ impl TaskBoard {
                 } else if status.awaiting_acceptance {
                     thread.awaiting_acceptance = true;
                 } else if status.state == StatusState::Processing
-                    && !under_escalation
+                    && !parked
                     && !(withdraws && asked_later)
                 {
                     thread.awaiting_acceptance = false;
@@ -417,8 +600,11 @@ impl TaskBoard {
                 let asker_only = !thread.to.contains(&event.from)
                     && (thread.from == event.from
                         || thread.on_behalf_of.as_ref() == Some(&event.from));
+                // Nor does whoever only deals with a question in it.
+                let deals = !works_on_it && (decided.is_some() || by_speaker(event));
                 if thread.owner.is_none()
                     && !asker_only
+                    && !deals
                     && let Some(session) = status.session
                     && let Some(agent) = self.people.as_agent(&event.from)
                 {
@@ -434,13 +620,7 @@ impl TaskBoard {
                     thread.takeover = status.takeover;
                 }
                 if let Some(to) = status.escalated_to.filter(|_| !archives && !takes) {
-                    note_directed(
-                        thread,
-                        event,
-                        &to,
-                        true,
-                        status.reason.as_deref().unwrap_or(""),
-                    );
+                    note_directed(thread, event, &to, true, reason.as_deref().unwrap_or(""));
                 }
                 return;
             }
@@ -457,13 +637,8 @@ impl TaskBoard {
             }
             _ => {}
         }
-        // The person's words leave an escalation's park: the agent's turn.
-        if acted
-            && event.kind != Kind::Answer
-            && thread.state == StatusState::Suspended
-            && thread.takeover.is_none()
-        {
-            enter(thread, StatusState::Processing);
+        if decided.is_some() || acted && (event.kind != Kind::Answer || for_another.is_some()) {
+            resume(thread);
         }
         if matches!(
             event.kind,

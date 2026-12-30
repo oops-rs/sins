@@ -1,18 +1,19 @@
 //! A request put to a committee's appointed chair, who decides on it.
 //!
 //! It comes from a secretary of that committee, or from another committee that
-//! shares a secretary or a standing mandate with it. The server marks it with a
-//! [`Handoff`]. That is no authorization to execute: work starts only once the
-//! chair has accepted, while everything the request rests on still stood.
+//! shares a secretary or a standing mandate with it. While the command chain is
+//! on, it is every request that nobody above its sender gave. The server marks it
+//! with a [`Handoff`]. That is no authorization to execute: work starts only once
+//! the chair has accepted, while everything the request rests on still stood.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::Kind;
-use crate::event::{Event, NewEvent, meta};
+use crate::event::{Event, Kind, NewEvent, StatusState, meta};
 use crate::ids::{CommitteeId, EventId};
 use crate::senator::SenatorName;
+use crate::task::StatusPayload;
 
 /// `meta["handoff"]` on a request a chair may accept. Written by the server
 /// only, after the committee's writer checked it against its own log.
@@ -22,7 +23,8 @@ pub struct Handoff {
     /// Why it may be put to that chair without the Speaker's desk.
     pub basis: HandoffBasis,
     /// The appointment of the chair it was put to. No later one accepts it,
-    /// not even of the same chair.
+    /// not even of the same chair, unless it came by the [command
+    /// chain](HandoffBasis::Chain).
     pub term: EventId,
     /// Whom the sender named, when that was not the chair.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -49,6 +51,9 @@ pub enum HandoffBasis {
     /// A standing mandate ([`JointMandate`](crate::joint::JointMandate))
     /// between the two committees.
     Joint { name: CommitteeId },
+    /// The command chain. It waits for the office, not for one chair: when the
+    /// chair changes before it was accepted, the next one decides.
+    Chain,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +71,9 @@ pub struct HandoffSource {
 pub enum HandoffLapse {
     /// The chair it was put to left office, even if appointed again since.
     ChairReplaced,
+    /// Nobody is appointed chair now. The next one may accept it; until then it
+    /// is on the Speaker's desk.
+    NoChair,
     /// The secretary was removed before the chair accepted.
     SecretaryRemoved,
     /// The standing mandate was dissolved or expired before the chair accepted.
@@ -78,7 +86,8 @@ pub enum HandoffLapse {
     Private,
     /// The chair has no seat there now, or another person runs it.
     Ineligible,
-    /// Appointed authority is off in this Senate.
+    /// Appointed authority is off in this Senate, or the command chain that it
+    /// came by.
     SwitchedOff,
     /// A reason a later version gives.
     #[serde(other)]
@@ -89,16 +98,24 @@ impl std::fmt::Display for HandoffLapse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::ChairReplaced => "the chair it was put to is no longer in that office",
+            Self::NoChair => "no chair is appointed there now",
             Self::SecretaryRemoved => "the secretary it rests on no longer covers this committee",
             Self::JointEnded => "the standing mandate it rests on has ended",
             Self::Closed => "its thread is closed",
             Self::Archived => "the committee is archived",
             Self::Private => "a private committee takes no part in requests between committees",
             Self::Ineligible => "its chair cannot take it",
-            Self::SwitchedOff => "appointed authority is switched off in this Senate",
+            Self::SwitchedOff => "the authority it rests on is switched off in this Senate",
             Self::Unknown => "it has lapsed",
         })
     }
+}
+
+/// Whether `event` archives, refuses or takes over the thread it is in.
+pub(crate) fn closes(event: &Event) -> bool {
+    event.meta.contains_key(meta::EXECUTION_REFUSED)
+        || StatusPayload::of(event)
+            .is_some_and(|s| s.state == StatusState::Archived || s.takeover.is_some())
 }
 
 impl Handoff {

@@ -41,9 +41,10 @@ pub async fn resolve_proposal(
         .require_committee_access(person, &committee, caller)
         .await?;
     require_person(state, person)?;
+    let how = state.decides(person)?;
     let (resolved, enacted) = state
         .hub
-        .resolve_governance(&person.0, &committee, root, request, chrono::Utc::now())
+        .resolve_governance(&person.0, how, &committee, root, request)
         .await?;
     if enacted {
         state.hub.wake_orders();
@@ -56,6 +57,7 @@ impl From<GovernanceError> for ApiFailure {
         match error {
             GovernanceError::BadRequest(message) => Self::bad_request(message),
             GovernanceError::Forbidden(message) => Self::forbidden(message),
+            GovernanceError::NotInPerson => Self::not_in_person(),
             GovernanceError::NotFound(message) => Self::not_found(message),
             GovernanceError::Conflict(message) => Self::conflict(message),
             GovernanceError::Hub(error) => error.into(),

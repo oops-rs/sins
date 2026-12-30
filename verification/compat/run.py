@@ -106,10 +106,6 @@ def exercise(root: Path, binaries):
                 subprocess.run([prog, phase], cwd=case, check=True)
             for prog, phase in [(first, "seed"), (second, "extend"), (first, "verify")]:
                 subprocess.run([prog, phase], cwd=case, check=True)
-            for locale in ("en", "zh"):
-                triage = json.loads((case / f"seat-{locale}.json").read_bytes())
-                if ("seat_grants" in triage) != (writer not in {"published", "published-0.2.0"}):
-                    raise RuntimeError(f"unexpected triage shape from {writer}")
             print(f"PASS {writer} -> {reader} -> {writer}", flush=True)
 
             # The same verifier must fail when the retained task receipt changes.

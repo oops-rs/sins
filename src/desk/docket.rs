@@ -28,12 +28,20 @@
 //!   the child when it reconnects either way. Not an item once such a line
 //!   is in the thread, the child has replied there, or the child is back.
 //!
+//! The page also lists every task thread that waits for the office to decide
+//! something ([`DocketItem::waiting`]), until it says something there. While the
+//! command chain is on, that is also what it was asked inside a thread since then
+//! and what waits for a chair when no agent is appointed that could decide it.
+//!
 //! An item leaves the docket when the Speaker writes in its thread, relays
 //! it, or the thread is archived; and an item that came from the Senate
 //! above, when an answer from there lands under it ([`answered_above`]):
-//! the office above answered in this Senate's name while it was offline. Folding is pure ([`SpeakerDocket`]); which
+//! the office above answered in this Senate's name while it was offline. Which
 //! agents are away is the server's knowledge, added when the docket is
 //! served ([`DocketPage`]).
+//!
+//! The chair of a committee has a docket of the same kind. Both show one part of
+//! what waits on the committee ([`Pending`](crate::Pending)).
 //!
 //! [`SpeakerSeat::Senator`]: crate::SpeakerSeat::Senator
 
@@ -45,13 +53,13 @@ use serde_json::Value;
 
 use crate::address::Address;
 use crate::continuity::PresenceState;
-use crate::event::{Event, Kind, StatusState, meta};
+use crate::event::{Event, Kind, meta};
 use crate::ids::{CommitteeId, Name, Seq};
 use crate::locale::Locale;
 use crate::locator::Locator;
 use crate::roster::SpeakerSeat;
 use crate::senator::SenatorName;
-use crate::task::StatusPayload;
+use crate::task::Waiting;
 
 /// `meta["pick"]` on a message the server addressed to the Speaker because
 /// its sender wrote `senator::<owner>/*` and `owner` has several agents.
@@ -136,7 +144,8 @@ pub fn child_offline_answer(locale: Locale, child: &Name, text: &str) -> String 
 }
 
 /// The child Senate a root question is put to, when it is put to one.
-fn asked_of_child(event: &Event) -> Option<&Name> {
+#[cfg(feature = "memory")]
+pub(crate) fn asked_of_child(event: &Event) -> Option<&Name> {
     if event.thread.is_some() || event.kind != Kind::Question {
         return None;
     }
@@ -156,6 +165,12 @@ pub struct DocketItem {
     /// ([`meta::INTENDED`]), when it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intended: Option<Locator>,
+    /// What a thread waits for this office to decide
+    /// ([`ThreadSummary::waiting`](crate::ThreadSummary::waiting)) or, while the
+    /// command chain is on, to answer; `event` is then the root of that thread,
+    /// whoever it was addressed to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<Waiting>,
 }
 
 /// The facts a Speaker picks and covers by, for one agent seated here.
@@ -231,107 +246,6 @@ pub fn awaits_speaker(event: &Event) -> bool {
         && event.to.contains(&Address::Speaker)
 }
 
-/// Folds a committee's log into the items addressed to the Speaker that it
-/// has not dealt with. Like the task board, an event at or below the last
-/// one seen is ignored.
-#[derive(Debug, Clone, Default)]
-pub struct SpeakerDocket {
-    head: Seq,
-    open: BTreeMap<Seq, Event>,
-    /// Root questions put to a child Senate that nothing in their thread
-    /// settles yet, with the child. Whether the child is offline is the
-    /// server's to say when the docket is served.
-    of_children: BTreeMap<Seq, (Event, Name)>,
-    people: crate::People,
-}
-
-impl SpeakerDocket {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn with_people(people: crate::People) -> Self {
-        Self {
-            people,
-            ..Self::default()
-        }
-    }
-
-    pub fn head(&self) -> Seq {
-        self.head
-    }
-
-    pub fn observe(&mut self, event: &Event) {
-        if event.seq <= self.head {
-            return;
-        }
-        self.head = event.seq;
-        if let Some(child) = asked_of_child(event) {
-            self.of_children
-                .insert(event.seq, (event.clone(), child.clone()));
-        } else if let Some(root) = event.thread
-            && let Some((_, child)) = self.of_children.get(&root)
-        {
-            // The office said it is held or answered for the child, the
-            // child replied, or the thread is closed.
-            let settled = event.meta.contains_key(meta::CHILD_OFFLINE)
-                || matches!(&event.from, Address::Child { senate, .. } if senate == child)
-                || StatusPayload::of(event).is_some_and(|s| s.state == StatusState::Archived);
-            if settled {
-                self.of_children.remove(&root);
-            }
-        }
-        if awaits_speaker(event)
-            || (event.to.contains(&Address::Speaker) && event.is_hosted_approval(&self.people))
-        {
-            self.open.insert(event.seq, event.clone());
-            return;
-        }
-        if let Some(root) = event.thread
-            && self
-                .open
-                .get(&root)
-                .is_some_and(|item| answered_above(item, event))
-        {
-            self.open.remove(&root);
-            return;
-        }
-        close_docket_items(
-            &mut self.open,
-            event,
-            event.from == Address::Speaker,
-            &self.people,
-        );
-    }
-
-    /// The root questions put to a child Senate that nothing settles yet,
-    /// oldest first, each with the child: items while that child is
-    /// offline ([`Awaiting::ChildOffline`]).
-    pub fn of_children(&self) -> impl Iterator<Item = (&Event, &Name)> {
-        self.of_children
-            .values()
-            .map(|(event, child)| (event, child))
-    }
-
-    /// The open items, oldest first, each with why it waits.
-    pub fn items(&self) -> Vec<DocketItem> {
-        self.open
-            .values()
-            .map(|event| DocketItem {
-                awaiting: match PickPayload::of(event) {
-                    Some(pick) => Awaiting::Pick {
-                        owner: pick.owner,
-                        candidates: pick.candidates,
-                    },
-                    None => Awaiting::Addressed,
-                },
-                intended: crate::locator::intended(event),
-                event: event.clone(),
-            })
-            .collect()
-    }
-}
-
 /// Whether `reply` answers the desk item `root` from where the item came
 /// from: both were brought down from the same thread of the Senate above
 /// ([`meta::ORIGIN`]), and `reply` is an `answer`. The Speaker's office
@@ -351,36 +265,6 @@ pub fn answered_above(root: &Event, reply: &Event) -> bool {
                 && asked.locator.committee() == answered.locator.committee()
         }
         _ => false,
-    }
-}
-
-/// Both desks close a hosted approval notice on its archive. Discussing or
-/// forwarding it does not mean anyone attended to the terminal.
-pub fn close_docket_items(
-    open: &mut BTreeMap<Seq, Event>,
-    event: &Event,
-    by_desk: bool,
-    people: &crate::People,
-) {
-    if let Some(root) = event.thread
-        && StatusPayload::of(event).is_some_and(|s| s.state == StatusState::Archived)
-    {
-        open.remove(&root);
-    }
-    if by_desk {
-        let relayed = event
-            .meta
-            .get(meta::RELAYED_FROM)
-            .and_then(Value::as_u64)
-            .map(Seq);
-        for root in event.thread.into_iter().chain(relayed) {
-            if open.get(&root).is_some_and(|item| {
-                !item.is_hosted_approval(people)
-                    && !(crate::worker::is_question(item) && crate::is_provisional(event))
-            }) {
-                open.remove(&root);
-            }
-        }
     }
 }
 

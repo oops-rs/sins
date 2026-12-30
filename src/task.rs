@@ -69,6 +69,18 @@
 //! Meanwhile the agent's own progress updates still change the title, steps
 //! and links, but not the state, and do not replace the reason.
 //!
+//! # Waiting on somebody who is no person
+//!
+//! A `status` with [`StatusPayload::waiting_on`] hands a decision to the
+//! committee's chair, to the Speaker or to another agent ([`Waiting`]). It
+//! lasts by the same rules as an escalation: until that one says anything in
+//! the thread, its author withdraws it, or the thread is archived or taken
+//! over. Only a request to somebody else says nothing to whoever asked. A wait
+//! on `chair` or `speaker` belongs to the office. Whoever chairs by then ends
+//! it, and so does the Speaker's office. Its answer is one to the wait and not
+//! to the thread, which goes back to `processing`: the agent that asked goes
+//! on. A thread that is assigned to another agent waits no longer.
+//!
 //! # Triage gating
 //!
 //! A root for which [`needs_triage`] is true is not pushed to the target
@@ -96,17 +108,19 @@ pub mod work;
 mod board;
 mod commission;
 mod obligations;
+mod pending;
 mod status;
 
 pub use commission::*;
 pub use obligations::*;
+pub use pending::*;
 pub use status::*;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::address::Address;
 use crate::event::{Event, Kind, StatusState, is_provisional, meta};
@@ -149,21 +163,6 @@ pub struct TriagePayload {
     /// as the Speaker wrote it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// Exact grants matched by trusted seat triage. Legacy notes omit this
-    /// field. A present field never falls back to matching the display text.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "read_seat_grants"
-    )]
-    pub seat_grants: Option<Vec<crate::MatchedSeatGrant>>,
-}
-
-// Missing means legacy. Explicit null is malformed, not an old record.
-fn read_seat_grants<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> Result<Option<Vec<crate::MatchedSeatGrant>>, D::Error> {
-    Vec::deserialize(d).map(Some)
 }
 
 impl TriagePayload {
@@ -186,13 +185,13 @@ impl TriagePayload {
 /// belongs to no direct chair discussion, was not handed to a chair by its
 /// secretary ([`crate::Handoff`]), and carries no verdict of its own.
 ///
-/// A `request` a trigger wrote (`from` = `trigger::<name>`, see
-/// [`is_trigger_address`]) to the committee's `chair` is held too: a
-/// trigger is never a person, so its request carries no human authority and
-/// must not reach the chair as an order without a verdict. A trigger's
-/// `question` or `note` to the chair is not held, and neither is a standing
-/// order's run ([`meta::ORDER_RUN`], written only by the server): a person
-/// approved the order it runs.
+/// Versions before 0.10 ran configured triggers. A `request` that one wrote
+/// (`from` = `trigger::<name>`, see [`is_trigger_address`]) to the committee's
+/// `chair` is held too: a trigger is never a person, so its request carries no
+/// human authority and must not reach the chair as an order without a verdict.
+/// A trigger's `question` or `note` to the chair is not held, and neither is a
+/// standing order's run ([`meta::ORDER_RUN`], written only by the server): a
+/// person approved the order it runs.
 pub fn needs_triage(event: &Event, people: &People) -> bool {
     matches!(event.kind, Kind::Question | Kind::Request)
         && event.thread.is_none()
@@ -212,9 +211,9 @@ pub fn needs_triage(event: &Event, people: &People) -> bool {
         && !event.meta.contains_key(meta::TRIAGE)
 }
 
-/// The sender form a scheduled or webhook trigger writes as:
-/// `trigger::<name>`, kept as [`Address::Other`]. A trigger is never a
-/// person and never an agent.
+/// The sender of a standing order's runs, and of what the triggers of versions
+/// before 0.10 wrote: `trigger::<name>`, kept as [`Address::Other`]. It is
+/// never a person and never an agent.
 pub fn is_trigger_address(address: &Address) -> bool {
     matches!(address, Address::Other(raw) if raw.strip_prefix(TRIGGER_ADDRESS_PREFIX).is_some_and(|name| !name.is_empty()))
 }
@@ -316,6 +315,10 @@ pub struct ThreadSummary {
     /// withdrawn and the person has not acted on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escalation: Option<Escalation>,
+    /// The decision the thread waits for from somebody who is no person.
+    /// Absent from a server older than the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<Waiting>,
     /// For each person, the latest event in the thread addressed to them
     /// (their `to`) and the latest escalation to them, that they have not
     /// answered by speaking in the thread themselves.
@@ -410,6 +413,25 @@ pub struct Escalation {
     /// Why, as its author wrote it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// What `by` was asked itself, if it put that to the person. It is asked again
+    /// when it takes this back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passed_on: Option<Box<Waiting>>,
+}
+
+/// A decision that the chair, the Speaker or an agent still owes a thread. The
+/// counterpart of an [`Escalation`] to a person.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Waiting {
+    /// Whom it waits on. An office stays one: whoever holds it decides.
+    pub on: Address,
+    /// Who asked. It stays the same when the question is passed on.
+    pub by: Address,
+    /// The status that says so: the latest one, when it was passed on.
+    pub seq: Seq,
+    pub ts: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// An event in a task thread addressed to a person.
@@ -447,6 +469,9 @@ pub enum WaitsOn {
     Agents,
     /// A person: it was escalated or parked on them, or they took it over.
     Person,
+    /// The chair, the Speaker or an agent, who has something to decide first
+    /// ([`ThreadSummary::waiting`]).
+    Decision { owner: Address },
     /// Delivered and explicitly marked `awaiting_acceptance`; awaits verification or archive.
     Acceptance { owner: Address },
 }
@@ -501,6 +526,9 @@ impl ThreadSummary {
         match self.state {
             StatusState::Archived => None,
             _ if self.escalation.is_some() => Some(WaitsOn::Person),
+            _ if let Some(waiting) = &self.waiting => Some(WaitsOn::Decision {
+                owner: waiting.on.clone(),
+            }),
             StatusState::Suspended => Some(WaitsOn::Person),
             _ if self.awaiting_acceptance => Some(WaitsOn::Acceptance {
                 owner: self.acceptance_owner(),
@@ -618,7 +646,10 @@ impl ThreadSummary {
     /// Sort bucket for "My Commissions" / 「委派追踪」 given how far `person`
     /// has seen this thread.
     pub fn commission_bucket(&self, seen: Seq) -> CommissionBucket {
-        if self.state == StatusState::Suspended || self.escalation.is_some() {
+        if self.state == StatusState::Suspended
+            || self.escalation.is_some()
+            || self.waiting.is_some()
+        {
             CommissionBucket::Blocked
         } else if self.awaiting_acceptance && self.state != StatusState::Archived {
             CommissionBucket::PendingAcceptance
@@ -648,7 +679,8 @@ fn is_root_sponsored_by(
         || execution_auth.and_then(crate::access::authority::approver) == Some(person)
 }
 
-fn root_desk_person(event: &Event) -> Option<Name> {
+/// The person who chose to send `event` from the Speaker's desk.
+pub(crate) fn desk_person(event: &Event) -> Option<Name> {
     event
         .meta
         .get(meta::DESK_PERSON)
@@ -677,6 +709,11 @@ pub struct TaskBoard {
     obligations: BTreeMap<Seq, ThreadObligations>,
     /// The latest explicit seat change of each agent on the committee.
     seat_changes: BTreeMap<SenatorName, (Seq, DateTime<Utc>, crate::CommitteeSeatAction)>,
+    /// Whose word ends a wait on `chair`, and who has what is `offered`.
+    chair: crate::ChairFold,
+    /// Requests that the command chain put to the chair, until one deals with
+    /// them. Whoever is appointed has them, whom the root names or not.
+    offered: BTreeSet<Seq>,
 }
 
 /// Something an event says to a person: what `senate inbox --follow` prints and the
@@ -723,6 +760,51 @@ pub fn attention(event: &Event, person: &Name) -> Option<Attention> {
         escalated: false,
         text: event.body.clone(),
     })
+}
+
+/// Whether its author says something by `event`, so that a question put to them
+/// before is dealt with: no chat, no guess, no record of the office's, and not how
+/// far an agent is with the work.
+pub(crate) fn speaks(event: &Event, people: &People) -> bool {
+    let reports = |status: StatusPayload| {
+        status.state != StatusState::Archived
+            && status.escalated_to.is_none()
+            && status.waiting_on.is_none()
+    };
+    event.kind != Kind::Chat
+        && !(people.is_agent_address(&event.from) && StatusPayload::of(event).is_some_and(reports))
+        && !is_provisional(event)
+        && TriagePayload::of(event).is_none()
+        && !event.meta.contains_key(meta::DESK_OUTCOME)
+}
+
+/// Whether whoever asked what `event` ends has to be told by it, because the work
+/// goes on. A request names whom it puts to work, and a status that does more than
+/// report leaves nothing to go on with, or the question to somebody else.
+#[cfg(feature = "memory")]
+pub(crate) fn tells(event: &crate::NewEvent) -> bool {
+    let reports = |status: StatusPayload| {
+        status.state != StatusState::Archived
+            && status.takeover.is_none()
+            && !status.withdraw
+            && status.escalated_to.is_none()
+            && status.waiting_on.is_none()
+    };
+    match event.kind {
+        Kind::Request => false,
+        Kind::Status => {
+            !event.meta.contains_key(meta::THREAD_ASSIGNEE)
+                && StatusPayload::of_new(event).is_some_and(reports)
+        }
+        _ => true,
+    }
+}
+
+/// Whether it is the word of the Speaker's office: written as the office or, as the
+/// server noted, by its holder ([`meta::FOR_OFFICE`]).
+pub(crate) fn by_speaker(event: &Event) -> bool {
+    let noted = event.meta.get(meta::FOR_OFFICE);
+    event.from == Address::Speaker || noted.is_some_and(|office| office == "speaker")
 }
 
 /// The handle an address names, when it names a senator: compared with a

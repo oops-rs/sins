@@ -225,9 +225,11 @@ async fn nothing_changes_until_the_switch_is_on_and_the_speaker_appoints() -> Re
     let sent = s.send(request("lead", "worker")).await?;
     assert_eq!(stamp(&sent), Some(term.id.clone()));
     let permit = s.permit(sent.seq).await?.expect("may start");
-    assert_eq!((&permit.grant_id, permit.expires_at), (&term.id, None));
+    assert_eq!(permit.grant_id, term.id);
     let alice = Name::new("alice")?;
-    assert!(permit.allows(&sent, &seat("worker"), &alice, chrono::Utc::now()));
+    assert!(permit.allows(&sent, &seat("worker"), &alice));
+    assert!(!permit.allows(&sent, &seat("lead"), &alice));
+    assert!(!permit.allows(&held, &seat("worker"), &alice));
 
     // What was held before stays held.
     assert_eq!(s.permit(held.seq).await?, None);
@@ -270,7 +272,6 @@ async fn only_plain_work_for_the_same_persons_ordinary_agents_is_stamped() -> Re
     let s = Senate::ready(memory()).await?;
     let desk = SetSecretaries {
         secretaries: vec![seat("desk")],
-        execution_proxies: None,
         acted_by: None,
     };
     let desk = AddSecretaries(seat("alice"), desk);

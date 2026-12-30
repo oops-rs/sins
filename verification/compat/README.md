@@ -41,11 +41,6 @@ Pass the absolute path to the published probe as `SINS_LEGACY_HOST` to the
 [stdio test](../exchange/README.md) to exercise a legacy read and reply
 between an RPC commit and its recovery. Only use fresh temporary test directories.
 
-Each writer also emits English and Chinese seat triage payloads. Both
-readers check the verdict, rule and full legacy reason. Writers from 0.3.0 onward
-include structured matches. Readers from 0.3.0 onward verify the exact
-evidence and its absence in older records. This fixture checks decoding only.
-
 ## Standing-order runs
 
 `verification/compat/order_runs.sh <scratch directory> [<version>]` builds

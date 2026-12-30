@@ -17,13 +17,19 @@
 //!   `started` and, for `action_started_secs`, no verified `completed` or
 //!   `failed` ([`crate::action`]).
 //!
+//! While the command chain is on it also looks at what waits for the chair or the
+//! Speaker ([`offices`]).
+//!
 //! A report is one `note` from `committee` in the thread, carrying
 //! `meta["watchdog"]` ([`WatchdogPayload`]), to the chair and the person
-//! accountable. What was already reported is folded from those notes in the
-//! log ([`ThreadObligations::reported`]), never kept in memory: a restarted
-//! server reports nothing twice, and a follow-up `request`/`question` opens
-//! a new window that may be reported again. Each note's id is derived from
-//! its window too, so even a racing second writer stores it once.
+//! accountable. While the command chain is on, the committee's writer puts it
+//! to the one right above whoever did not act instead of a person who takes no
+//! part in the thread ([`chain`](super::chain)). What was already reported is
+//! folded from those notes in the log ([`ThreadObligations::reported`]), never
+//! kept in memory: a restarted server reports nothing twice, and a follow-up
+//! `request`/`question` opens a new window that may be reported again. Each
+//! note's id is derived from its window too, so even a racing second writer
+//! stores it once.
 //!
 //! The watchdog only ever writes notes. It never archives, accepts, cancels
 //! or replays anything.
@@ -44,6 +50,8 @@ use tokio::task::JoinHandle;
 
 use crate::engine::config::WatchdogConfig;
 use crate::engine::hub::ServerHub;
+
+mod offices;
 
 /// One note the watchdog wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,6 +165,7 @@ fn watched(board: &TaskBoard) -> impl Iterator<Item = (&ThreadSummary, &ThreadOb
         .threads_where(|thread| {
             !matches!(thread.state, StatusState::Archived | StatusState::Suspended)
                 && thread.escalation.is_none()
+                && thread.waiting.is_none()
                 && thread.takeover.is_none()
         })
         .into_iter()
@@ -171,16 +180,11 @@ async fn check(
     report: &mut WatchdogReport,
 ) -> Result<bool, HubError> {
     let watching = |board: &TaskBoard| watched(board).next().is_some();
-    if !hub.with_tasks(committee, watching).await? {
+    let waiting = hub.put_to_offices(committee).await?;
+    if waiting.is_empty() && !hub.with_tasks(committee, watching).await? {
         return Ok(false);
     }
-    let presence: BTreeMap<SenatorName, (PresenceState, DateTime<Utc>)> = hub
-        .presence(committee)
-        .await?
-        .agents
-        .into_iter()
-        .map(|p| (p.agent, (p.state, p.since)))
-        .collect();
+    let presence = hub.presence_map(committee).await?;
     let roster = hub.roster_now();
     let inputs = ObligationInputs {
         presence: &presence,
@@ -203,24 +207,31 @@ async fn check(
         }
         stalled
     });
+    let mut notes = Vec::new();
     for (thread, found) in stalled.await? {
-        for stall in found {
-            let appended = hub
-                .append(note(hub.locale(), committee, &thread, &stall))
-                .await?;
-            if !appended.duplicate {
-                report.emitted.push(Emitted {
-                    committee: committee.clone(),
-                    root: thread.root,
-                    seq: appended.event.seq,
-                    phase: stall.phase,
-                    recipient: stall.recipient,
-                    age_secs: stall.age_secs,
-                });
-            }
+        let found = found.iter();
+        notes.extend(found.map(|stall| note(hub.locale(), committee, &thread, stall)));
+    }
+    notes.extend(offices::due(hub, config, committee, &waiting, &presence, now).await?);
+    for note in notes {
+        let appended = hub.append(note).await?;
+        let payload = WatchdogPayload::of(&appended.event);
+        if let Some(payload) = payload.filter(|_| !appended.duplicate) {
+            report.emitted.push(Emitted {
+                committee: appended.event.committee,
+                root: payload.root,
+                seq: appended.event.seq,
+                phase: payload.phase,
+                recipient: payload.recipient,
+                age_secs: payload.age_secs,
+            });
         }
     }
     Ok(true)
+}
+
+fn elapsed(now: DateTime<Utc>, since: DateTime<Utc>) -> u64 {
+    u64::try_from((now - since).num_seconds()).unwrap_or(0)
 }
 
 /// An action dispatch whose seat reported `started` and nothing verified
@@ -268,7 +279,7 @@ fn action_stall(
     config: &WatchdogConfig,
     now: DateTime<Utc>,
 ) -> Option<Stall> {
-    let age_secs = u64::try_from((now - action.at).num_seconds()).unwrap_or(0);
+    let age_secs = elapsed(now, action.at);
     let phase = WatchdogPhase::ActionStartedSilent;
     (age_secs >= config.action_started_secs
         && !obligations.reported(phase, &action.seat, action.receipt))
@@ -323,7 +334,7 @@ fn stalls(
     if thread.awaiting_acceptance
         && let Some((seq, since)) = obligations.acceptance_since
     {
-        let age_secs = u64::try_from((inputs.now - since).num_seconds()).unwrap_or(0);
+        let age_secs = elapsed(inputs.now, since);
         let owner = thread.acceptance_owner();
         let recipient = owner.to_string();
         if age_secs >= config.stale_acceptance_secs
@@ -348,7 +359,7 @@ fn window_at(obligations: &ThreadObligations, status: &RecipientStatus) -> DateT
 }
 
 /// The note reporting `stall`: to the chair, and to the person accountable
-/// when there is one.
+/// when there is one. The command chain has the last word on that.
 fn note(l: Locale, committee: &CommitteeId, thread: &ThreadSummary, stall: &Stall) -> NewEvent {
     let payload = WatchdogPayload {
         root: thread.root,
@@ -441,8 +452,8 @@ mod tests {
     use crate::storage::{LogStore, MemoryStore};
     use crate::task::{TriagePayload, TriageVerdict};
     use crate::{
-        CommitteeSeatAction, CommitteeSeatChange, Event, Principal, RosterConfig, SeatedAgent,
-        StatusPayload, meta,
+        CommitteeSeatAction, CommitteeSeatChange, Event, Principal, PrincipalKind, RosterConfig,
+        SeatedAgent, StatusPayload, meta,
     };
 
     fn name(s: &str) -> Name {
@@ -458,10 +469,17 @@ mod tests {
     }
 
     async fn start(store: Arc<dyn LogStore>) -> Running {
-        let roster = RosterConfig {
-            speaker: None,
+        start_under(None, store).await
+    }
+
+    async fn start_under(speaker: Option<&str>, store: Arc<dyn LogStore>) -> Running {
+        start_with(roster(speaker), None, store).await
+    }
+
+    fn roster(speaker: Option<&str>) -> RosterConfig {
+        RosterConfig {
+            speaker: speaker.map(|speaker| speaker.parse().unwrap()),
             secretaries: Default::default(),
-            execution_proxies: Default::default(),
             principals: ["alice", "bob"]
                 .into_iter()
                 .map(|h| Principal::new(name(h)))
@@ -470,14 +488,19 @@ mod tests {
                 .into_iter()
                 .map(|(a, o)| SeatedAgent::new(a.parse().unwrap(), name(o)))
                 .collect(),
-        };
+        }
+    }
+
+    async fn start_with(
+        roster: RosterConfig,
+        built_in: Option<SenatorName>,
+        store: Arc<dyn LogStore>,
+    ) -> Running {
         let mut config = ServerConfig::new(roster, Vec::new());
         // Driven by hand: no background ticks.
         config.watchdog.enabled = false;
-        Server::builder(config, store)
-            .start_embedded()
-            .await
-            .unwrap()
+        let server = Server::builder(config, store).built_in_session(built_in);
+        server.start_embedded().await.unwrap()
     }
 
     async fn post(hub: &ServerHub, event: NewEvent) -> Seq {
@@ -493,7 +516,6 @@ mod tests {
 
     async fn triage(hub: &ServerHub, root: Seq) {
         let verdict = TriagePayload {
-            seat_grants: None,
             verdict: TriageVerdict::Agent,
             p_needs_human: 0.0,
             p_agent: 0.0,
@@ -737,6 +759,68 @@ mod tests {
             assert!(work.take().is_empty());
         }
         running.shutdown().await.unwrap();
+    }
+
+    /// Time alone makes stale what only an office has to do, too.
+    #[tokio::test]
+    async fn a_committee_stays_scheduled_while_something_waits_for_an_office() {
+        let running = start_under(Some("senator::claude"), Arc::new(MemoryStore::new())).await;
+        let hub = running.test_hub();
+        let watchdog = Watchdog::new(hub.clone(), WatchdogConfig::default());
+        let work = hub.watchdog_work();
+        let ask = || {
+            let ask = NewEvent::new(committee(), Kind::Question, agent("codex"), "A or B?");
+            ask.to(Address::Speaker)
+        };
+        for is_chain in [false, true] {
+            hub.set_appointed_authority(true).await.unwrap();
+            hub.set_command_chain(is_chain).await.unwrap();
+            let root = post(&hub, ask()).await;
+            let mut stays = Vec::new();
+            for answer in [None, Some(Kind::Answer)] {
+                if let Some(kind) = answer {
+                    let answer = NewEvent::new(committee(), kind, Address::Speaker, "B");
+                    post(&hub, answer.in_thread(root)).await;
+                }
+                work.mark(&committee());
+                let report = watchdog.scan_due(Utc::now()).await;
+                assert!(report.errors.is_empty(), "{report:?}");
+                stays.push(work.take().contains(&committee()));
+            }
+            assert_eq!(stays, [is_chain, false]);
+        }
+        running.shutdown().await.unwrap();
+    }
+
+    /// Nobody is told that a Speaker is away while the built-in session works the
+    /// desk, nor when no person runs the Speaker.
+    #[tokio::test]
+    async fn a_person_is_told_of_an_empty_desk_only() {
+        let speaker = Some("senator::claude");
+        let claude: SenatorName = "claude".parse().unwrap();
+        let session: SenatorName = "secretary".parse().unwrap();
+        let mut staffed = roster(speaker);
+        let desk = vec![session.clone()];
+        staffed.secretaries.insert(claude, desk);
+        let mut of_service = roster(speaker);
+        of_service.principals[0].kind = PrincipalKind::Service;
+        for (roster, built_in, tells) in [
+            (roster(speaker), None, 1),
+            (staffed, Some(session), 0),
+            (of_service, None, 0),
+        ] {
+            let store = Arc::new(MemoryStore::new());
+            let running = start_with(roster, built_in, store).await;
+            let hub = running.test_hub();
+            hub.set_appointed_authority(true).await.unwrap();
+            hub.set_command_chain(true).await.unwrap();
+            let ask = NewEvent::new(committee(), Kind::Question, agent("codex"), "A or B?");
+            post(&hub, ask.to(Address::Speaker)).await;
+            let in_a_day = Utc::now() + chrono::Duration::days(1);
+            let report = Watchdog::run_once(&hub, &WatchdogConfig::default(), in_a_day).await;
+            assert_eq!(report.unwrap().emitted.len(), tells);
+            running.shutdown().await.unwrap();
+        }
     }
 
     #[tokio::test]

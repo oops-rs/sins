@@ -181,7 +181,6 @@ async fn start(store: Arc<dyn LogStore>) -> Result<Kernel> {
         principals: vec![Principal::of_kind(ci.clone(), PrincipalKind::Service)],
         agents: vec![SeatedAgent::new("lead".parse()?, ci.clone())],
         secretaries: [("ci".parse()?, vec!["lead".parse()?])].into(),
-        ..Default::default()
     };
     let tokens = vec![TokenConfig::with_token(ci.clone(), "ci-token")];
     let policy = ServiceSpeakerPolicy::new(ci, [("ios".parse()?, "lead".parse()?)]);

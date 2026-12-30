@@ -22,7 +22,6 @@
 //!   seat or a Speaker from anywhere.
 //! - [`mention`]: the same ids as written in running text, in brackets:
 //!   `[senator::claude]`, `[speaker::claude]`, `[ledger::senator::codex]`.
-//! - [`batch_plan`]: person-scoped batch authorization and its scope check.
 //! - [`alias`]: senator aliases, each on the committee it was given in,
 //!   and how a bare or qualified alias resolves.
 //! - [`roster`]: who sits in one Senate, the rules that hold for it, who may
@@ -110,8 +109,8 @@ pub mod storage;
 pub mod task;
 
 // Preserve the original module paths for Senate and independent consumers.
-pub use access::{batch_plan, delegation, seat_grant};
-pub use api::{trigger, worker};
+pub use access::delegation;
+pub use api::worker;
 pub use committee::{
     chair, committee_seat, continuity, duty, external_bot_seat, handoff, managed, roster, secretary,
 };
@@ -123,19 +122,13 @@ pub use messaging::{chat_sim, conference, derived_ids, event, hub};
 pub use task::{lifecycle, triage, work};
 
 pub use action::{
-    ActionDispatchPayload, ActionFold, ActionReceipt, ActionSpec, MAX_ACTION_PARAMS,
+    ActionDelivery, ActionDispatchPayload, ActionFold, ActionProgress, ActionReceipt,
+    ActionReceiptPhase, ActionSpec, ActionStage, MAX_ACTION_PARAMS, ReconcileReason,
     action_progress, is_action_dispatch,
 };
 pub use address::{Address, AddressParseError, Guest, GuestError, MAX_GUEST_ID_LEN};
 pub use agenda::{AgendaFold, AgendaRecord, AgendaSpec, AgendaState, MAX_BRIEF_AGENDAS};
 pub use api::{ChildSeat, ChildSeats, ChildSenate};
-pub use batch_plan::{
-    BatchAction, BatchContext, BatchContextQuery, BatchDelivery, BatchDispatch, BatchGrant,
-    BatchPlan, BatchPlanRevocation, BatchProgress, BatchReceipt, BatchReceiptPhase, BatchRefusal,
-    BatchStage, DeliveryCheck, RULE_BATCH_PLAN, RULE_BATCH_REFUSED, ReconcileReason,
-    authorize_dispatch, batch_progress, batch_stage, delivery_check, is_agent_request_in_thread,
-    is_dispatch,
-};
 pub use brief::{Brief, BriefBuilder};
 pub use chair::{Appointment, AppointmentBasis, ChairFold, ChairPayload, ChairSource, ChairState};
 pub use committee_seat::{
@@ -159,14 +152,13 @@ pub use continuity::{
     Checkpoints, PresenceBoard, PresencePayload, PresenceState, manual_pull, presence_event,
     presence_label,
 };
-pub use delegation::{Delegation, DelegationBudget, DelegationPermit, DelegationUsage};
+pub use delegation::DelegationPermit;
 pub use derived_ids::{
     OPERATION_ID_MAX, content_operation_id, derived_event_id, operation_id,
     presence_card_operation_id, unbound_operation_id,
 };
 pub use docket::{
-    Awaiting, CheckpointFacts, DocketItem, DocketPage, PickPayload, SeatFacts, SpeakerDocket,
-    awaits_speaker,
+    Awaiting, CheckpointFacts, DocketItem, DocketPage, PickPayload, SeatFacts, awaits_speaker,
 };
 pub use duty::{
     DuplicateDutyPolicy, DutyFold, DutyPayload, DutyQualityError, DutyQualityReason,
@@ -175,8 +167,9 @@ pub use duty::{
 };
 pub use event::{
     BindingAction, BindingPayload, Carried, CarriedHow, Event, ExecutionAuthMode,
-    ExecutionAuthPayload, GroupRole, Kind, Mirror, NewEvent, PROPOSAL_DECISION, Refs, Source,
-    StatusState, is_companion, is_provisional, is_takeover, meta, thread_participants,
+    ExecutionAuthPayload, GroupRole, InPerson, Kind, Mirror, NewEvent, PROPOSAL_DECISION,
+    Redirected, Refs, Source, StatusState, is_companion, is_provisional, is_takeover, meta,
+    thread_participants,
 };
 pub use external_bot_seat::{
     DEFAULT_BOT_REPLY_TIMEOUT_SECS, ExternalBotSeat, ExternalBotSeatChange, ExternalBotSeatError,
@@ -205,16 +198,9 @@ pub use proposal::{
     ProposalRecord, ProposalState, ProposalSummary, ProposalVote,
 };
 pub use roster::{
-    Account, AgentOf, DEFAULT_SENATE_NAME, DelegationPresence, ExecutionProxyGrant, Office, People,
-    PersonNames, Principal, PrincipalKind, ResolveError, Roster, RosterConfig, RosterError,
-    SeatedAgent, SenatorKind, SpeakerName, SpeakerSeat,
-};
-pub use seat_grant::{
-    DEFAULT_GRANT_DAYS, MAX_GRANT_DAYS, MatchedSeatGrant, RULE_SEAT_GRANT, SeatGrant,
-    SeatGrantFold, SeatGrantRecord, SeatGrantRevocation, SeatGrantRevokedInfo, SeatGrantStatus,
-    SeatGrantsPage, VerifiedSeatGrantRevocation, authorize_event as authorize_seat_grant_event,
-    authorize_request as authorize_seat_grant_request, default_grant_ttl, human_request_caller,
-    max_grant_ttl, seat_grant_reason, seat_grant_triage,
+    Account, AgentOf, DEFAULT_SENATE_NAME, DelegationPresence, Office, People, PersonNames,
+    Principal, PrincipalKind, ResolveError, Roster, RosterConfig, RosterError, SeatedAgent,
+    SenatorKind, SpeakerName, SpeakerSeat,
 };
 pub use secretary::{SecretaryAction, SecretaryAppointment, SecretaryFold, SecretaryPayload};
 pub use secretary_dispatch::{SecretaryAvailability, select_away_cover_secretary};
@@ -230,15 +216,16 @@ pub use task::{
     ArtifactRef, Attention, CommissionBucket, CommissionRoot, CommissionSignal,
     CommissionSignalKind, Directed, Escalation, ForwardedRequestState, Link, LinkedTaskSummary,
     MAX_ARTIFACT_LABEL_CHARS, MAX_ARTIFACT_VALUE_CHARS, MAX_ARTIFACTS, MAX_PHASE_CHARS,
-    OutputLevel, PersonWait, StatusPayload, Step, TaskBoard, TaskOwner, ThreadSummary,
-    TriagePayload, TriageVerdict, WaitsOn, attention, commission_signal, needs_triage,
-    seen_by_author,
+    OutputLevel, Pending, PendingReason, PersonWait, StatusPayload, Step, TaskBoard, TaskOwner,
+    ThreadSummary, TriagePayload, TriageVerdict, Waiting, WaitsOn, attention, commission_signal,
+    needs_triage, seen_by_author,
 };
 pub use triage::{
     RULE_APPROVED, RULE_OWN_AGENT, RULE_REQUEST, deterministic_relay_request_triage,
-    deterministic_root_triage, is_triage_candidate, is_untriaged_speaker_request_relay,
-    own_agent_reason, park_on_owner_event, request_rule_reason, ruled_triage, triage_note_body,
-    triage_note_event, triage_reason, triage_unavailable_reason, unsure_triage,
+    deterministic_root_triage, is_agent_request_in_thread, is_triage_candidate,
+    is_untriaged_speaker_request_relay, own_agent_reason, park_on_owner_event, request_rule_reason,
+    ruled_triage, triage_note_body, triage_note_event, triage_reason, triage_unavailable_reason,
+    unsure_triage,
 };
 pub use work::{WorkRun, WorkState, is_work_root};
 

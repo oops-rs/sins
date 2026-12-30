@@ -10,6 +10,7 @@ use crate::{
 };
 
 use crate::api::{ChairInfo, Secretaries, SetChair, SetSecretaries};
+use crate::engine::authority::office_as;
 use crate::{Address, CommitteeId, DocketPage, SenatorName};
 use serde::Deserialize;
 
@@ -88,11 +89,7 @@ pub async fn put_chair(
     };
     let by = match params?.acted_by {
         Some(actor) => {
-            if !crate::engine::authority::office(&roster, &person.0, &actor)
-                || roster
-                    .office()
-                    .is_some_and(|office| office.built_in.as_ref() == Some(&actor))
-            {
+            if !office_as(&roster, &person.0, &actor) {
                 return Err(ApiFailure::forbidden(format!(
                     "{} may not set the chair as {}: only the Speaker or its secretary may act for the office",
                     person.0,
@@ -127,7 +124,6 @@ pub async fn put_secretaries(
     let senator = state.hub.primary_name_for(&senator, &person.0).await?;
     let SetSecretaries {
         mut secretaries,
-        mut execution_proxies,
         acted_by,
     } = body?;
     let roster = state.hub.roster_now();
@@ -137,10 +133,8 @@ pub async fn put_secretaries(
     let itself = senator == person.0;
     let runs_it = roster.owner_of(&senator) == Some(&person.0);
     let office = || {
-        acted_by.as_ref().is_some_and(|acted_by| {
-            state.hub.built_in() != Some(acted_by)
-                && crate::engine::authority::office(&roster, &person.0, acted_by)
-        })
+        let by = acted_by.as_ref();
+        by.is_some_and(|agent| office_as(&roster, &person.0, agent))
     };
     if !(itself || runs_it || office()) {
         return Err(ApiFailure::forbidden(format!(
@@ -148,27 +142,6 @@ pub async fn put_secretaries(
             person.0,
             Address::senator(&senator)
         )));
-    }
-    let is_human = roster
-        .principal(&person.0)
-        .is_some_and(|principal| principal.kind.is_person());
-    if let Some(ref mut grants) = execution_proxies {
-        if !(itself && acted_by.is_none() && is_human) {
-            return Err(ApiFailure::forbidden(
-                "only the human principal in person may grant or revoke execution proxy rights",
-            ));
-        }
-        for grant in grants.iter_mut() {
-            grant.secretary = state
-                .hub
-                .primary_name_for(&grant.secretary, &person.0)
-                .await?;
-            if state.hub.built_in() == Some(&grant.secretary) {
-                return Err(ApiFailure::bad_request(
-                    "the built-in session cannot hold a secretary execution proxy",
-                ));
-            }
-        }
     }
     // A secretary not seated yet (a daemon-provided one, say) is seated now,
     // run by whoever registers it, when they may act as it.
@@ -183,15 +156,9 @@ pub async fn put_secretaries(
         }
     }
     let result = if add {
-        state
-            .hub
-            .add_secretaries_with_proxies(senator, secretaries, execution_proxies)
-            .await?
+        state.hub.add_secretaries(senator, secretaries).await?
     } else {
-        state
-            .hub
-            .set_secretaries_with_proxies(senator, secretaries, execution_proxies)
-            .await?
+        state.hub.set_secretaries(senator, secretaries).await?
     };
     Ok(result)
 }
@@ -287,6 +254,11 @@ pub async fn put_child(
             "the child Senate {name} is already registered with the Speaker {}",
             Address::senator(&existing.speaker)
         )));
+    }
+    // By the command chain a person decides which machines take part. One that
+    // does already registers itself whenever it starts.
+    if state.hub.child(&name).is_none() {
+        state.decides(&person)?;
     }
     let child = ChildSenate::new(name, x.clone());
     Ok(state.hub.register_child(child).await?)

@@ -16,27 +16,6 @@ pub const MEMORY_URL: &str = "memory:";
 /// The `database_url` prefix that selects `SqliteStore`: `sqlite:<path>`.
 pub const SQLITE_PREFIX: &str = "sqlite:";
 
-/// Headers carrying provider delivery ids are outside the signed webhook body.
-/// Match the recorded id or the authenticated bytes within the replay window.
-pub(crate) struct WebhookReceipt<'a> {
-    pub delivery: &'a str,
-    pub digest: &'a str,
-    pub since: DateTime<Utc>,
-}
-impl<'a> WebhookReceipt<'a> {
-    pub fn of(event: &'a NewEvent) -> Option<Self> {
-        if !matches!(&event.from, crate::Address::Other(s) if s.starts_with("trigger::")) {
-            return None;
-        }
-        let stamp = event.meta.get("trigger")?;
-        Some(Self {
-            delivery: stamp.get("delivery_id")?.as_str()?,
-            digest: stamp.get("payload_sha256")?.as_str()?,
-            since: now() - chrono::TimeDelta::hours(24),
-        })
-    }
-}
-
 /// The latest heartbeat one agent's bridge sent for a committee. It is kept
 /// per agent ([`Heartbeat::agent`], the full path), so two agents of one
 /// person each have their own.
@@ -172,25 +151,20 @@ pub trait LogStore: Send + Sync + 'static {
     /// An event that is not [`NewEvent::is_resolved`] is [`LogError::Invalid`].
     async fn append(&self, event: NewEvent) -> Result<Appended, LogError>;
 
-    /// Atomically reserve registry bindings and append the event. With
-    /// empty bindings this has the ordinary [Self::append] semantics.
+    /// Store `event` and set the registry keys of `bindings`, as one write. The
+    /// server stores every command this way, with the receipt that a repeat is
+    /// compared with. With empty bindings this has the ordinary
+    /// [Self::append] semantics.
     /// For nonempty bindings, return None on a conflicting binding or
     /// event without changing either. An existing event is a duplicate
     /// only if its entire payload and all supplied bindings already match.
-    /// Matching reservations from an interrupted older writer may be
+    /// Matching reservations from an interrupted older writer are
     /// completed when the event is absent. Never emulate this in two writes.
     async fn append_bound(
         &self,
         event: NewEvent,
         bindings: &[(String, serde_json::Value)],
-    ) -> Result<Option<Appended>, LogError> {
-        if bindings.is_empty() {
-            return self.append(event).await.map(Some);
-        }
-        Err(LogError::Invalid(
-            "this store cannot append events and registry bindings atomically".into(),
-        ))
-    }
+    ) -> Result<Option<Appended>, LogError>;
 
     /// Events with `seq > after`, ascending, at most `limit`.
     async fn read(
@@ -477,69 +451,6 @@ mod tests {
         #[cfg(feature = "log")]
         "sqlite::memory:",
     ];
-
-    #[tokio::test]
-    async fn bound_appends_require_matching_history_and_recover_partial_reservations()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let entry = |key: &str, value: u8| (format!("bound:{key}"), serde_json::json!(value));
-        let bindings = [entry("receipt", 1), entry("slot", 1)];
-        let room: CommitteeId = "demo".parse()?;
-        let note = || {
-            NewEvent::new(
-                room.clone(),
-                crate::Kind::Note,
-                crate::Address::Committee,
-                "task",
-            )
-        };
-        for &url in TEST_STORES {
-            let store = connect(url).await?;
-            let old = note();
-            store.append(old.clone()).await?;
-            // A matching historical note cannot acquire authority retroactively.
-            assert!(store.append_bound(old.clone(), &bindings).await?.is_none());
-            assert!(store.registry("bound:").await?.is_empty());
-            assert!(
-                store
-                    .insert_registry(&bindings[0].0, bindings[0].1.clone())
-                    .await?
-            );
-            assert!(store.append_bound(old, &bindings).await?.is_none());
-            let root = note();
-            for conflict in [
-                [entry("slot", 1), entry("receipt", 2)],
-                [entry("slot", 1), entry("slot", 2)],
-            ] {
-                assert!(store.append_bound(root.clone(), &conflict).await?.is_none());
-                assert!(store.get_by_id(&room, &root.id).await?.is_none());
-                assert_eq!(store.registry("bound:").await?, vec![bindings[0].clone()]);
-            }
-            let first = store
-                .append_bound(root.clone(), &bindings)
-                .await?
-                .ok_or("missing root")?;
-            assert!(!first.duplicate);
-            assert_eq!(first.event.seq, Seq(2));
-            let retry = store
-                .append_bound(root.clone(), &bindings)
-                .await?
-                .ok_or("missing replay")?;
-            assert!(retry.duplicate);
-            assert_eq!(retry.event, first.event);
-            let mut changed = root;
-            changed.body.push('!');
-            assert!(
-                store
-                    .append_bound(changed.clone(), &bindings)
-                    .await?
-                    .is_none()
-            );
-            // Ordinary append remains id-only.
-            assert_eq!(store.append(changed).await?.event, first.event);
-            assert_eq!(store.registry("bound:").await?, bindings);
-        }
-        Ok(())
-    }
 
     #[tokio::test]
     async fn registry_prefixes_match_exactly_in_key_order() -> Result<(), LogError> {

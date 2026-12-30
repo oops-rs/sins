@@ -319,6 +319,11 @@ impl PresenceState {
     pub fn is_away(self) -> bool {
         self != Self::Online
     }
+
+    /// Not expected back by itself: its lease ended, or somebody else has its work.
+    pub(crate) fn has_left(self) -> bool {
+        matches!(self, Self::Absent | Self::TakenOver | Self::Reassigned)
+    }
 }
 
 impl fmt::Display for PresenceState {

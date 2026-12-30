@@ -113,6 +113,60 @@ async fn append_is_idempotent_on_committee_and_id(store: Arc<dyn LogStore>) {
     assert_eq!(elsewhere.event.seq, Seq(1));
 }
 
+async fn an_event_and_what_it_binds_are_one_write(store: Arc<dyn LogStore>) {
+    let f = committee("demo");
+    let entry = |key: &str, value: u8| (format!("bound:{key}"), json!(value));
+    let bindings = [entry("receipt", 1), entry("slot", 1)];
+    let bound = async || store.registry("bound:").await.unwrap();
+
+    // Nothing to bind: as an ordinary append.
+    let plain = chat(&f, "plain");
+    let first = store.append_bound(plain.clone(), &[]).await.unwrap();
+    let again = store.append_bound(plain.clone(), &[]).await.unwrap();
+    assert!(!first.unwrap().duplicate && again.unwrap().duplicate);
+
+    // What the log holds without its bindings does not get them afterwards.
+    let refused = store.append_bound(plain.clone(), &bindings).await.unwrap();
+    assert!(refused.is_none() && bound().await.is_empty());
+
+    // A stop between two writes of an older version left one key.
+    let [(key, value), _] = bindings.clone();
+    assert!(store.insert_registry(&key, value).await.unwrap());
+    let refused = store.append_bound(plain, &bindings).await.unwrap();
+    assert!(refused.is_none());
+    let task = chat(&f, "task");
+    for conflict in [
+        [entry("slot", 1), entry("receipt", 2)],
+        [entry("slot", 1), entry("slot", 2)],
+    ] {
+        let refused = store.append_bound(task.clone(), &conflict).await.unwrap();
+        assert!(refused.is_none());
+        assert!(store.get_by_id(&f, &task.id).await.unwrap().is_none());
+        assert_eq!(bound().await, [bindings[0].clone()]);
+    }
+    let first = store.append_bound(task.clone(), &bindings).await.unwrap();
+    let first = first.unwrap();
+    assert!(!first.duplicate);
+    assert_eq!(
+        (first.event.seq, bound().await),
+        (Seq(2), bindings.to_vec())
+    );
+
+    // Only the very same event is a repeat.
+    let again = store.append_bound(task.clone(), &bindings).await.unwrap();
+    let again = again.unwrap();
+    assert_eq!((again.duplicate, &again.event), (true, &first.event));
+    let mut changed = task;
+    changed.body.push('!');
+    let refused = store
+        .append_bound(changed.clone(), &bindings)
+        .await
+        .unwrap();
+    assert!(refused.is_none());
+    // An ordinary append goes by the ID alone.
+    assert_eq!(store.append(changed).await.unwrap().event, first.event);
+}
+
 async fn read_and_get_page_in_order(store: Arc<dyn LogStore>) {
     let f = committee("refund-v2");
     for n in 1..=10 {
@@ -912,57 +966,6 @@ async fn registry_reads_one_exact_key(store: Arc<dyn LogStore>) {
     );
 }
 
-/// Change one input at a time. A transport retry has a new event id,
-/// while the provider id or signed bytes still identify the same delivery.
-async fn webhook_receipts_are_atomic_and_scoped(store: Arc<dyn LogStore>) {
-    let event = |route: &str, delivery: &str, digest: &str| {
-        NewEvent::new(
-            committee("reports"),
-            Kind::Note,
-            Address::Other(format!("trigger::{route}")),
-            "report",
-        )
-        .with_meta(
-            "trigger",
-            json!({"type":"webhook","name":route,"delivery_id":delivery,"payload_sha256":digest}),
-        )
-    };
-    let (a, b) = tokio::join!(
-        store.append(event("ci", "one", "body-a")),
-        store.append(event("ci", "one", "body-a"))
-    );
-    let (a, b) = (a.unwrap(), b.unwrap());
-    assert_ne!(a.duplicate, b.duplicate);
-    assert_eq!(a.event.id, b.event.id);
-    for (route, id, digest, duplicate) in [
-        ("ci", "two", "body-a", true),
-        ("ci", "one", "body-b", true),
-        ("ci", "two", "body-b", false),
-        ("other", "one", "body-a", false),
-    ] {
-        assert_eq!(
-            store
-                .append(event(route, id, digest))
-                .await
-                .unwrap()
-                .duplicate,
-            duplicate
-        );
-    }
-    // The same text from a manual trigger has no transport receipt.
-    for _ in 0..2 {
-        let mut manual = event("ci", "manual", "body-a");
-        manual
-            .meta
-            .get_mut("trigger")
-            .unwrap()
-            .as_object_mut()
-            .unwrap()
-            .remove("payload_sha256");
-        assert!(!store.append(manual).await.unwrap().duplicate);
-    }
-}
-
 /// Start `call`, then give up on it before it has answered.
 async fn abandon<T>(call: impl Future<Output = T>) {
     let mut call = std::pin::pin!(call);
@@ -1185,7 +1188,7 @@ conformance!(
     registry_slots_match_exact_reads,
     appends_assign_gapless_seq_per_committee,
     append_is_idempotent_on_committee_and_id,
-    webhook_receipts_are_atomic_and_scoped,
+    an_event_and_what_it_binds_are_one_write,
     read_and_get_page_in_order,
     every_envelope_field_round_trips,
     committees_lists_only_committees_with_events_sorted,

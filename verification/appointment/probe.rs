@@ -6,13 +6,12 @@ use serde_json::{Value, json};
 use sins::{
     Address, CommitteeId, Event, EventId, Kind, Name, NewEvent, Principal, RosterConfig,
     SeatedAgent, SenatorName, Seq,
-    api::{Heartbeat, ThreadOperation, ThreadsPage, ThreadsQuery},
+    api::{Heartbeat, ThreadsPage, ThreadsQuery},
     engine::{
         ApiFailure, Server, ServerConfig, TokenConfig, assembly,
         host::{self, procedure::invoke},
         procedure::{
             AppendEvent, PutChair, ReadDelegation, ReadEvents, ReadThreads, SendHeartbeat,
-            TaskCommand,
         },
     },
 };
@@ -223,7 +222,7 @@ async fn main() -> Result<()> {
     out.insert("decodes view".into(), json!(view));
 
     if act == "use" {
-        // The same request again, new work of the same shape, and a child.
+        // The same request again, and new work of the same shape.
         request.id = work.id.clone();
         let again = invoke(ctx, &owner, None, AppendEvent(request.clone())).await;
         let same = |r: sins::api::AppendResponse| json!(r.duplicate && r.event == work);
@@ -238,18 +237,6 @@ async fn main() -> Result<()> {
             "new work stamped".into(),
             json!(fresh.meta.contains_key("execution_auth")),
         );
-        let child = TaskCommand {
-            id: EventId::new(),
-            committee: committee.clone(),
-            from: Address::senator(&lead),
-            root: seq,
-            operation: ThreadOperation::Delegate {
-                worker: worker.clone(),
-                body: "check".into(),
-            },
-        };
-        let child = invoke(ctx, &owner, None, child).await;
-        out.insert("child".into(), seen(child, |_| json!("ok")));
     }
     if act == "rechair" {
         for chair in [&worker, &lead] {

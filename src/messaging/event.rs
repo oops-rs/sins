@@ -19,7 +19,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use crate::address::Address;
-use crate::ids::{CommitteeId, EventId, Seq};
+use crate::ids::{CommitteeId, EventId, Name, Seq};
 use crate::locale::Locale;
 use crate::mention::Mention;
 
@@ -228,6 +228,12 @@ impl Event {
             && crate::Origin::of(self).is_some())
         .then_some(self.on_behalf_of.as_ref())
         .flatten()
+    }
+
+    /// How the host knew that the person in whose name this is decided on it
+    /// themselves ([`meta::IN_PERSON`]). `None`: a token vouched for them.
+    pub fn in_person(&self) -> Option<InPerson> {
+        InPerson::deserialize(self.meta.get(meta::IN_PERSON)?).ok()
     }
 
     /// True when `addr` is named in `to`. `committee` is a broadcast for
@@ -478,13 +484,13 @@ pub struct ExecutionAuthPayload {
 pub enum ExecutionAuthMode {
     /// Confirmed directly by the human principal via signed App / Touch ID.
     Direct,
-    /// A root request issued by the kernel under a personal appointment.
+    /// Versions before 0.6: a personal secretary's request, under its person's grant.
     PersonalSecretary {
         secretary: crate::SenatorName,
         grant_id: EventId,
         slot: u32,
     },
-    /// One approved child of an authorized Chair request in this committee.
+    /// Versions before 0.6: a request that a person's approval of its parent allowed.
     Delegated {
         parent: Seq,
         grant_id: EventId,
@@ -494,7 +500,7 @@ pub enum ExecutionAuthMode {
     },
     /// Issued by the server under an active standing mandate.
     Joint { name: CommitteeId },
-    /// Issued by a Secretary holding an active execution proxy grant from the Speaker.
+    /// Versions before 0.6: approved by a secretary as the Speaker's proxy.
     SecretaryProxy { secretary: crate::SenatorName },
     /// Work the committee's chair assigned on its own authority. Nobody
     /// approved it one by one: `authorized_by` names who appointed the chair.
@@ -504,10 +510,106 @@ pub enum ExecutionAuthMode {
         chair: crate::SenatorName,
         appointment: EventId,
     },
+    /// Work the Speaker gave to whoever is right below it while the command
+    /// chain was on: the appointed chair or, where no chair stands between
+    /// them, an agent. Nobody approved it one by one: `authorized_by` names the
+    /// Speaker. `appointment` is that of the chair, when it went to one.
+    Speaker {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        appointment: Option<EventId>,
+    },
     /// A mode this version does not know, kept as written. It authorizes
     /// nothing.
     #[serde(untagged)]
     Unknown(Value),
+}
+
+/// `meta["in_person"]`: how the host knows that the person in whose name an
+/// event is decided on it themselves, and no session of theirs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum InPerson {
+    /// It checked that they were present, for example by their fingerprint.
+    Verified,
+    /// It did not check their presence, for example because the machine's owner
+    /// turned that off. The request still came from their own app or terminal.
+    Unverified,
+}
+
+/// `meta["redirected"]` on an event that the command chain put to somebody else
+/// than its sender named, or that also goes to whoever asked what it answers: what
+/// the sender wrote. Whoever is named only here was not told. With nothing in it the
+/// sender named nobody.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Redirected {
+    /// [`Event::to`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub to: Vec<Address>,
+    /// [`StatusPayload::escalated_to`](crate::StatusPayload::escalated_to).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalated_to: Option<Name>,
+    /// [`StatusPayload::waiting_on`](crate::StatusPayload::waiting_on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_on: Option<Address>,
+    /// [`StatusPayload::next_owner`](crate::StatusPayload::next_owner).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_owner: Option<Address>,
+}
+
+impl Redirected {
+    pub const META_KEY: &'static str = meta::REDIRECTED;
+
+    pub fn of(event: &Event) -> Option<Self> {
+        serde_json::from_value(event.meta.get(Self::META_KEY)?.clone()).ok()
+    }
+
+    pub fn value(&self) -> Value {
+        serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+
+    /// Whom an event with these `to` and `status` names.
+    #[cfg(feature = "memory")]
+    pub(crate) fn named(to: &[Address], status: Option<&crate::StatusPayload>) -> Self {
+        Self {
+            to: to.to_vec(),
+            escalated_to: status.and_then(|status| status.escalated_to.clone()),
+            waiting_on: status.and_then(|status| status.waiting_on.clone()),
+            next_owner: status.and_then(|status| status.next_owner.clone()),
+        }
+    }
+
+    /// Whom `event` names now.
+    #[cfg(feature = "memory")]
+    pub(crate) fn named_by(event: &NewEvent) -> Self {
+        Self::named(&event.to, crate::StatusPayload::of_new(event).as_ref())
+    }
+
+    /// Let `event` name these instead.
+    #[cfg(feature = "memory")]
+    pub(crate) fn put_in(self, event: &mut NewEvent) {
+        event.to = self.to;
+        let status = match event.kind {
+            Kind::Status => event.meta.get_mut(meta::STATUS),
+            _ => None,
+        };
+        let Some(status) = status.and_then(Value::as_object_mut) else {
+            return;
+        };
+        // Whatever else a later version may say in it stays.
+        let named = [
+            ("escalated_to", self.escalated_to.map(|to| to.to_string())),
+            ("waiting_on", self.waiting_on.map(|on| on.to_string())),
+            ("next_owner", self.next_owner.map(|to| to.to_string())),
+        ];
+        for (field, name) in named {
+            match name {
+                Some(name) => status.insert(field.into(), name.into()),
+                None => status.remove(field),
+            };
+        }
+    }
 }
 
 impl ExecutionAuthPayload {
@@ -552,6 +654,7 @@ impl ExecutionAuthPayload {
                             | ExecutionAuthMode::PersonalSecretary { .. }
                             | ExecutionAuthMode::Delegated { .. }
                             | ExecutionAuthMode::Appointed { .. }
+                            | ExecutionAuthMode::Speaker { .. }
                             | ExecutionAuthMode::Unknown(_) => false,
                         }))
         })
@@ -575,6 +678,7 @@ impl ExecutionAuthPayload {
             ExecutionAuthMode::Joint { .. } => "joint",
             ExecutionAuthMode::SecretaryProxy { .. } => "secretary_proxy",
             ExecutionAuthMode::Appointed { .. } => "appointed",
+            ExecutionAuthMode::Speaker { .. } => "speaker",
             ExecutionAuthMode::Unknown(_) => "unknown",
         }
     }
@@ -610,6 +714,10 @@ impl ExecutionAuthPayload {
                     format!("assigned by chair {chair}, appointed by {who}"),
                 )
             }
+            ExecutionAuthMode::Speaker { .. } => locale.pick(
+                format!("议长 {who} 派工"),
+                format!("assigned by the Speaker, {who}"),
+            ),
             ExecutionAuthMode::Unknown(_) => locale.pick(
                 "授权方式未知，不予认可".to_string(),
                 "unknown kind of authorization, not accepted".to_string(),
@@ -733,6 +841,26 @@ impl NewEvent {
     pub fn with_meta(mut self, key: impl Into<String>, value: Value) -> Self {
         self.meta.insert(key.into(), value);
         self
+    }
+
+    /// Take what `stored`, of which this is a repeat, has under `keys`.
+    #[cfg(feature = "memory")]
+    pub(crate) fn keep(&mut self, stored: &Event, keys: &[&str]) {
+        for key in keys {
+            match stored.meta.get(*key) {
+                Some(value) => self.meta.insert((*key).into(), value.clone()),
+                None => self.meta.remove(*key),
+            };
+        }
+    }
+
+    /// Note how the host knows that this is the person's own decision.
+    #[cfg(feature = "memory")]
+    pub(crate) fn decided(self, how: Option<InPerson>) -> Self {
+        match how {
+            Some(how) => self.with_meta(meta::IN_PERSON, serde_json::json!(how)),
+            None => self,
+        }
     }
 
     pub fn with_binding(self, binding: &BindingPayload) -> Self {

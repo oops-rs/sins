@@ -138,7 +138,8 @@ pub(super) async fn load(
         ctx.require_committee_access(p, &r.committee, caller)
             .await?;
     }
-    let mut board = TaskBoard::new(ctx.hub.roster_now().people());
+    let chairs = ctx.hub.chairs(&r.committee).await?;
+    let mut board = TaskBoard::new(ctx.hub.roster_now().people()).chaired_by(chairs);
     if mandate.is_some() {
         board.observe_bound_root(root);
     } else {

@@ -1,11 +1,13 @@
 //! What a stored event still owes when its call did not finish.
 //!
-//! Some events are followed by more writes. A root is triaged and, if its
-//! child Senate is offline, noted as held. An unseat closes the questions to
-//! that seat and releases its aliases. The call writes these itself once the
-//! event is stored. But its caller may go away between two writes, the
-//! writer may answer too late, or a write may fail. What is left is then done
-//! as for closings (`super::closings`):
+//! Some events are followed by more writes. A root whose child Senate is
+//! offline is noted as held. An unseat closes the questions to that seat and
+//! releases its aliases. The call writes these itself once the event is
+//! stored. But its caller may go away between two writes, the writer may
+//! answer too late, or a write may fail. A root is triaged by its committee's
+//! writer in the turn that stores it, whether or not the caller is still
+//! there, so a triage is missing only when its own write failed or the server
+//! stopped. What is left is then done as for closings (`super::closings`):
 //!
 //! - **Who.** Before it asks the writer, the call takes an [`Owed`] for the
 //!   event. Dropped before [`Owed::settled`], it marks the event, and one
@@ -15,8 +17,9 @@
 //!   call left in its queue is stored or refused by then. An event that is
 //!   not there owes nothing now. Every note has an ID derived from its event, so
 //!   the call, a retry and the task may all write it. A root that somebody
-//!   dealt with is left alone, and an unseat releases aliases only while it
-//!   is the current one.
+//!   dealt with is left alone: the writer looks at the thread in the turn that
+//!   writes the triage. An unseat releases aliases only while it is the
+//!   current one.
 //! - **Restart.** Marks end with the process. The start finds roots without
 //!   triage and questions to gone seats in the logs
 //!   ([`ServerHub::catch_up_deterministic_triage`]). No log says whether an
@@ -33,8 +36,7 @@ use super::{ServerHub, log_error};
 use crate::engine::{actors::committee::CommitteeMsg, maintenance::WorkSet, registry};
 use crate::storage::LogError;
 use crate::{
-    CommitteeId, CommitteeSeatAction, CommitteeSeatChange, Event, EventId, HubError, SenatorName,
-    TriagePayload,
+    CommitteeId, CommitteeSeatAction, CommitteeSeatChange, EventId, HubError, SenatorName,
 };
 
 /// How long an event whose follow-up failed waits for its next turn.
@@ -75,38 +77,6 @@ impl ServerHub {
         }
     }
 
-    /// Triage a root just stored, then note that its child Senate is offline.
-    /// In this order: a root with that note counts as dealt with.
-    pub(super) async fn follow_root(&self, root: &Event) -> Result<(), HubError> {
-        self.triage_for_office(root).await?;
-        self.note_offline_child_hold(root).await.map(drop)
-    }
-
-    /// Triage a root that a repeated call found stored. It writes no note: the
-    /// root may have reached the child Senate long ago.
-    pub(super) async fn follow_root_again(&self, root: &Event) -> Result<(), HubError> {
-        if self.is_untouched(root).await? {
-            self.triage_for_office(root).await?;
-        }
-        Ok(())
-    }
-
-    async fn triage_for_office(&self, root: &Event) -> Result<(), HubError> {
-        if self.office().is_some() {
-            self.triage_deterministic_root(root).await?;
-        }
-        Ok(())
-    }
-
-    /// Whether the thread holds nothing but the root and its triage.
-    async fn is_untouched(&self, root: &Event) -> Result<bool, HubError> {
-        let park = crate::triage::owner_park_id(&root.committee, root.seq);
-        let thread = self.thread(&root.committee, root.seq).await?;
-        Ok(thread
-            .iter()
-            .all(|e| e.seq == root.seq || TriagePayload::of(e).is_some() || e.id == park))
-    }
-
     /// Release the aliases an unseat did not keep, then forget its record.
     pub(super) async fn release_aliases(
         &self,
@@ -133,8 +103,11 @@ impl ServerHub {
         let Some(change) = CommitteeSeatChange::of(&event)
             .filter(|change| change.action == CommitteeSeatAction::Unseat)
         else {
-            if self.is_untouched(&event).await? {
-                self.follow_root(&event).await?;
+            let thread = self.thread(committee, event.seq).await?;
+            if crate::triage::is_untouched(&event, &thread) {
+                // In this order: a root with the note counts as dealt with.
+                self.triage_root(&event, true).await?;
+                self.note_offline_child_hold(&event).await?;
             }
             return Ok(());
         };

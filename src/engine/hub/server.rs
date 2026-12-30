@@ -271,6 +271,7 @@ impl ServerBuilder {
             identity,
         } = self;
         let mut mandates = mandates?;
+        config.check_former_triggers()?;
         config.validate_intervals()?;
         // Claim the actual store (which may differ from config.database_url)
         // before any registry reads, migrations or writer recovery.
@@ -351,6 +352,8 @@ impl ServerBuilder {
         }
         let seats = Arc::new(Seats::new(roster));
         seats.set_appointed_authority(registry::appointed_authority(store.as_ref()).await?);
+        seats.set_command_chain(registry::command_chain(store.as_ref()).await?);
+        seats.set_in_person_actions(registry::in_person_actions(store.as_ref()).await?);
         let epoch = store
             .epoch()
             .await
@@ -376,6 +379,7 @@ impl ServerBuilder {
                 registry: registry.clone(),
                 leases: config.lease_timing(),
                 seats: seats.clone(),
+                locale: config.locale,
             },
         )
         .await
@@ -425,13 +429,11 @@ impl ServerBuilder {
             tasks: Mutex::default(),
             discussions: Mutex::default(),
             checkpoints: Mutex::default(),
-            dockets: Mutex::default(),
+            asks: Mutex::default(),
             chairs: Mutex::default(),
-            chair_dockets: Mutex::default(),
             duties: Mutex::default(),
-            seat_grants: Mutex::default(),
             governance: Mutex::default(),
-            governance_gate: tokio::sync::Mutex::new(()),
+            governance_gate: Default::default(),
             seat_gates: Default::default(),
             order_engine: std::sync::Mutex::new(std::sync::Weak::new()),
         });
@@ -466,24 +468,17 @@ impl ServerBuilder {
             hub.catch_up_relays().await;
             hub.resume_follow_ups().await?;
 
-            let bound = bind.await?;
-
-            let triggers = Arc::new(crate::engine::hub::triggers::Triggers::new(
-                &config.triggers,
-                hub.clone(),
-            )?);
-            Ok((bound, triggers))
+            bind.await
         }
         .await;
-        let (bound, triggers) = match ready {
-            Ok(ready) => ready,
+        let bound = match ready {
+            Ok(bound) => bound,
             Err(error) => {
                 drop(starting);
                 wait_for_supervisor(supervisor_task).await?;
                 return Err(error);
             }
         };
-        let scheduler = triggers.start().await;
         let orders = Arc::new(crate::engine::hub::orders::OrderEngine::new(hub.clone()));
         let order_scheduler = orders.start();
         #[cfg(feature = "host")]
@@ -500,7 +495,6 @@ impl ServerBuilder {
             core: Core {
                 #[cfg(feature = "log")]
                 lease,
-                scheduler,
                 order_scheduler: Some(order_scheduler),
                 closings,
                 follow_ups,
@@ -528,8 +522,6 @@ impl ServerBuilder {
             },
             #[cfg(feature = "host")]
             store,
-            #[cfg(feature = "host")]
-            triggers,
             epoch: checked_epoch,
             bound,
         })
@@ -543,8 +535,6 @@ pub(in crate::engine) struct Launched<E, T> {
     /// The store the engine lease names.
     #[cfg(feature = "host")]
     pub store: Arc<dyn LogStore>,
-    #[cfg(feature = "host")]
-    pub triggers: Arc<crate::engine::hub::triggers::Triggers>,
     /// What the epoch check returned.
     pub epoch: E,
     /// What `bind` returned.
@@ -557,7 +547,6 @@ pub(in crate::engine) struct Launched<E, T> {
 pub(in crate::engine) struct Core {
     #[cfg(feature = "log")]
     lease: Option<EngineLease>,
-    scheduler: Option<JoinHandle<()>>,
     /// The standing-order engine's scheduler ([`crate::engine::hub::orders`]).
     order_scheduler: Option<JoinHandle<()>>,
     /// The task that writes what stored ends owe
@@ -592,10 +581,9 @@ impl Core {
         self.hub.settle_closings().await;
     }
 
-    /// Stop the trigger, standing-order, closing and watchdog schedules.
+    /// Stop the standing-order, closing, follow-up and watchdog schedules.
     pub async fn stop_schedules(&mut self) {
         for task in [
-            self.scheduler.take(),
             self.order_scheduler.take(),
             self.closings.take(),
             self.follow_ups.take(),
@@ -642,7 +630,6 @@ impl Core {
 impl Drop for Core {
     fn drop(&mut self) {
         for task in [
-            self.scheduler.take(),
             self.order_scheduler.take(),
             self.closings.take(),
             self.follow_ups.take(),
@@ -695,10 +682,6 @@ async fn load_registry(
     for worker in registry::granted_workers(store).await? {
         reserve_name(roster, &worker);
     }
-    // The checked writer always records the secretary list, even for an
-    // older client omitting execution_proxies. Never apply a standalone
-    // proxy record to a configured or otherwise unrelated desk.
-    let mut grants = registry::execution_proxies(store).await?;
     for (principal, mut secretaries) in registry::secretaries(store).await? {
         reserve_name(roster, &principal);
         for secretary in &secretaries {
@@ -710,13 +693,6 @@ async fn load_registry(
             .map_err(|e| crate::storage::LogError::Invalid(e.to_string()))?;
         if let Err(e) = roster.set_secretaries(principal.clone(), secretaries) {
             tracing::warn!(%principal, "kept secretaries are not registered again: {e}");
-            continue;
-        }
-        if let Some(proxies) = grants.remove(&principal)
-            && roster.is_human_person(&principal)
-            && let Err(e) = roster.set_execution_proxies(principal.clone(), proxies)
-        {
-            tracing::warn!(%principal, "kept execution proxies are not registered again: {e}");
         }
     }
     Ok(match registry::children(store).await {

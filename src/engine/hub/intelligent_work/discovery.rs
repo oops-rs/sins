@@ -186,6 +186,7 @@ impl ServerHub {
                             && t.triage.is_none()
                             && t.takeover.is_none()
                             && t.escalation.is_none()
+                            && t.waiting.is_none()
                     })
                     .into_iter()
                     .map(|t| t.root)
@@ -197,16 +198,7 @@ impl ServerHub {
                 };
                 if !root.is_simulated()
                     && crate::is_triage_candidate(&root, &roster)
-                    && crate::deterministic_root_triage(
-                        &root,
-                        &roster,
-                        &[],
-                        &Default::default(),
-                        &[],
-                        self.locale,
-                        crate::storage::now(),
-                    )
-                    .is_none()
+                    && crate::deterministic_root_triage(&root, &roster, self.locale).is_none()
                 {
                     self.offer_question(out, &root, Task::SemanticTriage, Value::Null)
                         .await?;
@@ -227,7 +219,10 @@ impl ServerHub {
             }
             for entry in self.docket(c).await?.items {
                 let root = entry.event;
-                if only.is_some_and(|seq| seq != root.seq)
+                // What is asked inside the thread of somebody else moves nobody's root.
+                let inside = entry.waiting.is_some() && !crate::awaits_speaker(&root);
+                if inside
+                    || only.is_some_and(|seq| seq != root.seq)
                     || root.kind != Kind::Question
                     || root.thread.is_some()
                     || root.is_hosted_approval(&roster.people())
@@ -296,6 +291,7 @@ impl ServerHub {
                 || StatusPayload::of(e).is_some_and(|s| {
                     s.takeover.is_some()
                         || s.escalated_to.is_some()
+                        || s.waiting_on.is_some()
                         || matches!(s.state, StatusState::Archived | StatusState::Suspended)
                 })
         }) {

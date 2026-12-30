@@ -25,8 +25,12 @@ pub struct Gate {
     pub go_on: Notify,
     /// The next append on this committee fails and stores nothing.
     pub fail: Mutex<Option<CommitteeId>>,
+    /// It leaves its bindings, as in an earlier version, which stored them first.
+    pub leave_bound: AtomicBool,
     /// The next lookup by ID on this committee waits.
     pub hold_lookup: Mutex<Option<CommitteeId>>,
+    /// The next lookup by number on this committee waits.
+    pub hold_get: Mutex<Option<CommitteeId>>,
     /// How often the head of a log was read.
     pub heads: AtomicUsize,
     /// How often the store was asked which log it holds.
@@ -42,7 +46,9 @@ impl Gate {
             held: Notify::new(),
             go_on: Notify::new(),
             fail: Mutex::default(),
+            leave_bound: false.into(),
             hold_lookup: Mutex::default(),
+            hold_get: Mutex::default(),
             heads: 0.into(),
             epochs: 0.into(),
         })
@@ -52,20 +58,8 @@ impl Gate {
 #[async_trait]
 impl LogStore for Gate {
     async fn append(&self, event: NewEvent) -> Stored<Appended> {
-        let failed = (self.fail.lock().unwrap()).take_if(|c| *c == event.committee);
-        if failed.is_some() {
-            return Err(LogError::Task("injected".into()));
-        }
-        if self.hold.swap(false, SeqCst) {
-            self.held.notify_one();
-            self.go_on.notified().await;
-        }
-        let done = self.inner.append(event).await;
-        if self.hold_stored.swap(false, SeqCst) {
-            self.held.notify_one();
-            self.go_on.notified().await;
-        }
-        done
+        let stored = self.append_bound(event, &[]).await?;
+        Ok(stored.expect("nothing is bound"))
     }
     async fn head(&self, c: &CommitteeId) -> Stored<Seq> {
         let head = self.inner.head(c).await;
@@ -75,8 +69,28 @@ impl LogStore for Gate {
     async fn put_registry(&self, key: &str, value: Option<Value>) -> Stored<()> {
         self.inner.put_registry(key, value).await
     }
-    async fn append_bound(&self, e: NewEvent, b: &[(String, Value)]) -> Stored<Option<Appended>> {
-        self.inner.append_bound(e, b).await
+    async fn append_bound(
+        &self,
+        event: NewEvent,
+        bindings: &[(String, Value)],
+    ) -> Stored<Option<Appended>> {
+        let failed = (self.fail.lock().unwrap()).take_if(|c| *c == event.committee);
+        if failed.is_some() {
+            if self.leave_bound.load(SeqCst) {
+                self.inner.bind_registry(bindings).await?;
+            }
+            return Err(LogError::Task("injected".into()));
+        }
+        if self.hold.swap(false, SeqCst) {
+            self.held.notify_one();
+            self.go_on.notified().await;
+        }
+        let done = self.inner.append_bound(event, bindings).await;
+        if self.hold_stored.swap(false, SeqCst) {
+            self.held.notify_one();
+            self.go_on.notified().await;
+        }
+        done
     }
     async fn insert_registry(&self, key: &str, value: Value) -> Stored<bool> {
         self.inner.insert_registry(key, value).await
@@ -94,6 +108,11 @@ impl LogStore for Gate {
         self.inner.read(c, after, limit).await
     }
     async fn get(&self, c: &CommitteeId, seq: Seq) -> Stored<Option<Event>> {
+        let held = (self.hold_get.lock().unwrap()).take_if(|held| held == c);
+        if held.is_some() {
+            self.held.notify_one();
+            self.go_on.notified().await;
+        }
         self.inner.get(c, seq).await
     }
     async fn get_by_id(&self, c: &CommitteeId, id: &EventId) -> Stored<Option<Event>> {

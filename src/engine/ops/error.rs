@@ -91,6 +91,16 @@ impl ApiFailure {
         Self::new(status::FORBIDDEN, code::FORBIDDEN, message)
     }
 
+    /// Only the person decides this, in person, and nobody but the host can say
+    /// that they do.
+    pub(crate) fn not_in_person() -> Self {
+        Self::new(
+            status::FORBIDDEN,
+            code::IN_PERSON,
+            "only the person decides this, in person: a token does not show who uses it, so the host has to confirm it with them",
+        )
+    }
+
     pub fn bad_request(message: impl Into<String>) -> Self {
         Self::new(status::BAD_REQUEST, code::BAD_REQUEST, message)
     }
@@ -147,8 +157,9 @@ impl From<HubError> for ApiFailure {
             HubError::Rejected(message)
                 if message == crate::engine::auth::GRANT_LAPSED
                     || message.starts_with(crate::engine::auth::SERVICE_REFUSED)
-                    || message == crate::engine::delegation::LAPSED
-                    || message == crate::engine::authority::RETIRED =>
+                    || message == crate::engine::authority::NOT_ISSUED
+                    || message == crate::engine::authority::RETIRED
+                    || message.ends_with(crate::engine::rules::RETIRED_KEY) =>
             {
                 Self::forbidden(message)
             }

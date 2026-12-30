@@ -7,37 +7,25 @@
 //! 1. [`RULE_OWN_AGENT`]: a human person (`PrincipalKind::Person`, never a
 //!    `Team` or `Service`) addressing their own agent(s) directly (or through
 //!    a non-simulated Speaker chat relay).
-//! 2. [`crate::RULE_BATCH_PLAN`]: a root [`crate::BatchDispatch`] checked
-//!    against an active human-authored [`crate::BatchPlan`] in its parent
-//!    thread ([`crate::authorize_dispatch`]); fails closed on refusal.
-//! 3. [`crate::RULE_SEAT_GRANT`]: a root [`Kind::Request`] covered for every
-//!    recipient by `own_agent` or an active, unrevoked, unexpired human
-//!    [`crate::SeatGrant`] ([`crate::authorize_seat_grant_event`]).
-//! 4. [`RULE_REQUEST`]: any remaining root [`Kind::Request`] fails closed to
+//! 2. [`RULE_REQUEST`]: any other root [`Kind::Request`] fails closed to
 //!    [`TriageVerdict::NeedsHuman`] and is parked on the target seat's owner.
 //!
-//! Only non-`own_agent`, non-dispatch [`Kind::Question`] roots return `None`,
-//! indicating that semantic triage is optional and may be delegated to an
+//! Only non-`own_agent` [`Kind::Question`] roots return `None`, indicating
+//! that semantic triage is optional and may be delegated to an
 //! active intelligent worker if one is on duty.
 
 use std::fmt::Write as _;
 
-use chrono::{DateTime, Utc};
 use serde_json::json;
 
 use crate::address::Address;
-use crate::batch_plan::{authorize_dispatch, is_dispatch};
 use crate::derived_ids::derived_event_id;
-use crate::event::{Event, Kind, NewEvent, StatusState, meta};
-use crate::ids::{CommitteeId, Seq};
+use crate::event::{Event, Kind, NewEvent, Source, StatusState, meta};
+use crate::ids::{CommitteeId, Name, Seq};
 use crate::locale::Locale;
 use crate::locator::Origin;
 use crate::memory::one_line;
-use crate::roster::Roster;
-use crate::seat_grant::{
-    MatchedSeatGrant, SeatGrantFold, authorize_event as authorize_seat_grant_event,
-    authorize_request as authorize_seat_grant_request, human_request_caller, seat_grant_triage,
-};
+use crate::roster::{People, Roster};
 use crate::senator::SenatorName;
 use crate::task::{StatusPayload, TriagePayload, TriageVerdict, needs_triage};
 
@@ -52,7 +40,6 @@ pub const RULE_APPROVED: &str = "approved";
 /// Build a rule-decided [`TriagePayload`] with zero model probabilities.
 pub fn ruled_triage(verdict: TriageVerdict, rule: &str, reason: String) -> TriagePayload {
     TriagePayload {
-        seat_grants: None,
         verdict,
         p_needs_human: 0.0,
         p_agent: 0.0,
@@ -66,7 +53,6 @@ pub fn ruled_triage(verdict: TriageVerdict, rule: &str, reason: String) -> Triag
 /// model could judge in time.
 pub fn unsure_triage(l: Locale) -> TriagePayload {
     TriagePayload {
-        seat_grants: None,
         verdict: TriageVerdict::Unsure,
         p_needs_human: 0.0,
         p_agent: 0.0,
@@ -173,17 +159,59 @@ pub fn is_untriaged_speaker_request_relay(event: &Event, roster: &Roster) -> boo
         && Origin::of(event).is_none()
         && !crate::access::authority::authorizes(event)
         && !event.is_chair_discussion()
+        && crate::Handoff::of(event).is_none()
         && event.to.iter().any(|a| roster.is_agent_address(a))
         && !event.meta.contains_key(meta::TRIAGE)
 }
 
 /// Whether `event` is a candidate for root triage (deterministic or semantic).
 pub fn is_triage_candidate(event: &Event, roster: &Roster) -> bool {
-    needs_triage(event, &roster.people()) || is_untriaged_speaker_request_relay(event, roster)
+    // First what costs nothing: the writer asks this of every event.
+    event.thread.is_none()
+        && matches!(event.kind, Kind::Question | Kind::Request)
+        && (needs_triage(event, &roster.people())
+            || is_untriaged_speaker_request_relay(event, roster))
+}
+
+/// Whether `event` is an agent's `request` posted inside an existing
+/// thread. Thread membership is no grant: such a request carries no
+/// execution authority of its own, whatever its root was authorized for.
+pub fn is_agent_request_in_thread(event: &Event, people: &People) -> bool {
+    event.kind == Kind::Request
+        && event.thread.is_some()
+        && people.is_agent_address(&event.from)
+        && !crate::access::authority::authorizes(event)
+}
+
+/// The person who makes a request as themselves, directly or through a real
+/// chat that the Speaker relays. Everybody else speaks for somebody.
+fn human_request_caller<'a>(
+    from: &'a Address,
+    on_behalf_of: Option<&'a Address>,
+    source: Option<&Source>,
+    roster: &Roster,
+) -> Option<&'a Name> {
+    if source.is_some_and(|s| s.simulated || s.sender_is_bot) {
+        return None;
+    }
+    match on_behalf_of {
+        None => from.as_senator(),
+        Some(person) if *from == Address::Speaker && source.is_some() => person.as_senator(),
+        Some(_) => None,
+    }
+    .filter(|caller| roster.is_human_person(caller))
+    .map(SenatorName::name)
+}
+
+/// The person who wrote `event` as themselves.
+#[cfg(feature = "memory")]
+pub(crate) fn written_by_person<'a>(event: &'a Event, roster: &Roster) -> Option<&'a Name> {
+    let (behalf, source) = (event.on_behalf_of.as_ref(), event.source.as_ref());
+    human_request_caller(&event.from, behalf, source, roster)
 }
 
 fn own_agent_triage(
-    asker: Option<&crate::Name>,
+    asker: Option<&Name>,
     to: &[Address],
     roster: &Roster,
     locale: Locale,
@@ -203,46 +231,32 @@ fn own_agent_triage(
     })
 }
 
-fn request_triage(matched: Option<Vec<MatchedSeatGrant>>, locale: Locale) -> TriagePayload {
-    match matched {
-        Some(grants) => seat_grant_triage(&grants, locale),
-        None => ruled_triage(
-            TriageVerdict::NeedsHuman,
-            RULE_REQUEST,
-            request_rule_reason(locale),
-        ),
-    }
+fn request_triage(locale: Locale) -> TriagePayload {
+    ruled_triage(
+        TriageVerdict::NeedsHuman,
+        RULE_REQUEST,
+        request_rule_reason(locale),
+    )
 }
 
 /// Pure deterministic root triage.
 ///
 /// Returns `Some(TriagePayload)` whenever a hard authorization rule applies
-/// (`own_agent`, `batch_plan`, `seat_grant`, or `request`), and `None` only
-/// when `event` is not a triage candidate or is a cross-principal
-/// [`Kind::Question`] that requires optional semantic judgment.
-///
-/// `committee_agents`: neither a seat grant nor a batch plan releases a request
-/// to any other agent. For a batch dispatch the server passes the agents of the
-/// Senate that are not removed from the committee, as in
-/// [`BatchContext::agents`](crate::BatchContext), and for any other request the
-/// agents seated on it, as `Admin::committee_agents` lists them.
-/// `Admin::triage_deterministic_root` chooses between them.
+/// (`own_agent` or `request`), and `None` only when `event` is not a triage
+/// candidate or is a cross-principal [`Kind::Question`] that requires optional
+/// semantic judgment.
 pub fn deterministic_root_triage(
     event: &Event,
     roster: &Roster,
-    plan_thread: &[Event],
-    seat_grants: &SeatGrantFold,
-    committee_agents: &[SenatorName],
     locale: Locale,
-    now: DateTime<Utc>,
 ) -> Option<TriagePayload> {
     if !is_triage_candidate(event, roster) {
         return None;
     }
-    // A chair's mandate request to itself waits for its person: no
-    // own-agent rule, seat grant or Speaker judgment releases it.
+    // A chair's request to itself waits for its person: no own-agent rule or
+    // Speaker judgment releases it.
     if crate::delegation::is_self_request(&event.kind, &event.from, &event.to) {
-        return Some(request_triage(None, locale));
+        return Some(request_triage(locale));
     }
     let asker = human_request_caller(
         &event.from,
@@ -250,42 +264,8 @@ pub fn deterministic_root_triage(
         event.source.as_ref(),
         roster,
     );
-    if let Some(verdict) = own_agent_triage(asker, &event.to, roster, locale) {
-        return Some(verdict);
-    }
-    if is_dispatch(event) {
-        let human_people = roster.human_people();
-        return Some(
-            match authorize_dispatch(
-                event,
-                plan_thread,
-                &human_people,
-                |seat| roster.is_agent(seat) && committee_agents.contains(seat),
-                now,
-            ) {
-                // Earlier versions stored plans for somebody else's agent, and
-                // an agent can change hands. The request then waits for its
-                // person like one without a plan.
-                Ok(grant)
-                    if roster.owner_of(&grant.execution_seat) != Some(&grant.authorized_by) =>
-                {
-                    request_triage(None, locale)
-                }
-                Ok(grant) => grant.triage(locale),
-                Err(refusal) => refusal.triage(locale),
-            },
-        );
-    }
-    if event.kind != Kind::Request {
-        return None;
-    }
-    // Exhausted delegation must not fall back to a separate grant.
-    let matched = if event.meta.contains_key(meta::DELEGATION_PENDING) {
-        None
-    } else {
-        authorize_seat_grant_event(event, seat_grants, roster, committee_agents, now)
-    };
-    Some(request_triage(matched, locale))
+    own_agent_triage(asker, &event.to, roster, locale)
+        .or_else(|| (event.kind == Kind::Request).then(|| request_triage(locale)))
 }
 
 /// Pure deterministic inline verdict for a Speaker chat relay of
@@ -294,30 +274,11 @@ pub fn deterministic_relay_request_triage(
     chat: &Event,
     to: &[Address],
     roster: &Roster,
-    seat_grants: &SeatGrantFold,
-    committee_agents: &[SenatorName],
     locale: Locale,
-    now: DateTime<Utc>,
 ) -> TriagePayload {
     let source = chat.source.as_ref();
     let asker = human_request_caller(&Address::Speaker, Some(&chat.from), source, roster);
-    if let Some(verdict) = own_agent_triage(asker, to, roster, locale) {
-        return verdict;
-    }
-    let matched = authorize_seat_grant_request(
-        &chat.committee,
-        &Kind::Request,
-        &Address::Speaker,
-        Some(&chat.from),
-        source,
-        to,
-        None,
-        seat_grants,
-        roster,
-        committee_agents,
-        now,
-    );
-    request_triage(matched, locale)
+    own_agent_triage(asker, to, roster, locale).unwrap_or_else(|| request_triage(locale))
 }
 
 /// Construct the idempotent Speaker triage `note` for `root_seq`.
@@ -348,7 +309,7 @@ pub fn triage_note_event(
 }
 
 /// The ID of [`park_on_owner_event`]'s status for a root.
-pub(crate) fn owner_park_id(committee: &crate::CommitteeId, root: crate::Seq) -> crate::EventId {
+fn owner_park_id(committee: &crate::CommitteeId, root: crate::Seq) -> crate::EventId {
     derived_event_id(&["needs-human", committee.as_str(), &root.to_string()])
 }
 
@@ -413,13 +374,66 @@ pub fn park_on_owner_event(
     Some(event)
 }
 
+/// What a rule says of `root`, and what of that is still to be written.
+/// `thread` is what the log holds of its thread.
+#[cfg(feature = "memory")]
+pub(crate) fn rule_on_root(
+    root: &Event,
+    thread: &[Event],
+    roster: &Roster,
+    locale: Locale,
+) -> (Option<TriagePayload>, Vec<NewEvent>) {
+    let mut missing = Vec::new();
+    if !is_triage_candidate(root, roster) {
+        return (None, missing);
+    }
+    let replies = || thread.iter().filter(|e| e.thread == Some(root.seq));
+    let written = replies()
+        .filter(|e| e.from == Address::Speaker)
+        .find_map(|e| Some((e.seq, TriagePayload::of(e)?)));
+    let (verdict, may_park) = match written {
+        // The wait for the owner may be added only while the verdict is the
+        // last word. Never override later handling.
+        Some((seq, verdict)) => {
+            let last = thread.last().is_some_and(|last| last.seq == seq);
+            let settled = replies().any(|e| e.kind == Kind::Status);
+            (verdict, last && !settled)
+        }
+        None => {
+            let Some(verdict) = deterministic_root_triage(root, roster, locale) else {
+                return (None, missing);
+            };
+            let (committee, seq) = (&root.committee, root.seq);
+            missing.push(triage_note_event(committee, seq, &verdict, None, locale));
+            (verdict, true)
+        }
+    };
+    if may_park && verdict.verdict == TriageVerdict::NeedsHuman {
+        missing.extend(park_on_owner_event(root, roster, &verdict, None, locale));
+    }
+    (Some(verdict), missing)
+}
+
+/// Whether `event` is what the server wrote to triage its thread: the verdict, or
+/// the wait for an owner that follows it.
+#[cfg(feature = "memory")]
+pub(crate) fn is_triage(event: &Event) -> bool {
+    let is_park = |root| event.id == owner_park_id(&event.committee, root);
+    TriagePayload::of(event).is_some() || event.thread.is_some_and(is_park)
+}
+
+/// Whether the thread of `root` holds nothing but the root and its triage.
+#[cfg(feature = "memory")]
+pub(crate) fn is_untouched(root: &Event, thread: &[Event]) -> bool {
+    (thread.iter()).all(|event| event.seq == root.seq || is_triage(event))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::ids::Name;
     use crate::roster::{Principal, PrincipalKind, SeatedAgent};
-    use crate::seat_grant::{RULE_SEAT_GRANT, SeatGrant};
+    use chrono::Utc;
 
     fn name(s: &str) -> Name {
         Name::new(s).unwrap()
@@ -464,16 +478,8 @@ mod tests {
         .to(Address::Senator(seat("claude")))
         .into_event(Seq(1), now);
 
-        let verdict = deterministic_root_triage(
-            &req,
-            &roster,
-            &[],
-            &SeatGrantFold::default(),
-            &[seat("claude")],
-            Locale::En,
-            now,
-        )
-        .expect("deterministic verdict");
+        let verdict =
+            deterministic_root_triage(&req, &roster, Locale::En).expect("deterministic verdict");
         assert_eq!(verdict.verdict, TriageVerdict::Agent);
         assert_eq!(verdict.rule.as_deref(), Some(RULE_OWN_AGENT));
     }
@@ -492,16 +498,8 @@ mod tests {
             .to(Address::Senator(seat(bot)))
             .into_event(Seq(1), now);
 
-            let verdict = deterministic_root_triage(
-                &req,
-                &roster,
-                &[],
-                &SeatGrantFold::default(),
-                &[seat(bot)],
-                Locale::En,
-                now,
-            )
-            .expect("must fail closed to request rule");
+            let verdict = deterministic_root_triage(&req, &roster, Locale::En)
+                .expect("must fail closed to request rule");
             assert_eq!(
                 verdict.verdict,
                 TriageVerdict::NeedsHuman,
@@ -524,119 +522,116 @@ mod tests {
         .to(Address::Senator(seat("claude")))
         .into_event(Seq(1), now);
 
-        let verdict = deterministic_root_triage(
-            &q,
-            &roster,
-            &[],
-            &SeatGrantFold::default(),
-            &[seat("claude")],
-            Locale::En,
-            now,
-        );
+        let verdict = deterministic_root_triage(&q, &roster, Locale::En);
         assert_eq!(verdict, None);
     }
 
     #[test]
-    fn seat_grant_releases_authorized_request_and_fails_closed_after_expiry() {
+    fn only_an_agents_unapproved_request_in_a_thread_is_one() {
+        let people = test_roster().people();
+        let at = |kind: Kind, from: &str, thread: Option<Seq>| {
+            let mut event = NewEvent::new(committee(), kind, Address::Senator(seat(from)), "x")
+                .to(Address::Senator(seat("claude")))
+                .into_event(Seq(9), Utc::now());
+            event.thread = thread;
+            is_agent_request_in_thread(&event, &people)
+        };
+        let thread = Some(Seq(1));
+        assert!(at(Kind::Request, "codex", thread));
+        assert!(!at(Kind::Request, "codex", None));
+        assert!(!at(Kind::Question, "codex", thread));
+        assert!(!at(Kind::Request, "bob", thread));
+    }
+
+    #[test]
+    fn a_relay_counts_as_its_person_only_from_a_real_chat() {
         let roster = test_roster();
-        let now = Utc::now();
-        let mut fold = SeatGrantFold::new(roster.human_people());
-        let grant = SeatGrant {
-            committee: committee(),
-            target_seat: seat("claude"),
-            granted_by: name("alice"),
-            grantee: name("bob"),
-            include_their_agents: true,
-            expires_at: Some(now + chrono::Duration::hours(1)),
-            note: None,
+        let from = Address::Senator(seat("bob"));
+        let mut chat = NewEvent::new(committee(), Kind::Chat, from.clone(), "test")
+            .into_event(Seq(3), Utc::now());
+        // What a relay is told, and what the same request gets as a root.
+        let both = |chat: &Event, to: &str| {
+            let to = [Address::Senator(seat(to))];
+            let relayed = deterministic_relay_request_triage(chat, &to, &roster, Locale::En);
+            let mut root = chat.clone();
+            root.kind = Kind::Request;
+            root.from = Address::Speaker;
+            root.on_behalf_of = Some(chat.from.clone());
+            root.to = to.into();
+            let judged = deterministic_root_triage(&root, &roster, Locale::En).unwrap();
+            assert_eq!(judged, relayed);
+            relayed.rule.unwrap()
         };
-        let grant_ev = NewEvent::new(
-            committee(),
-            Kind::Note,
-            Address::Senator(seat("alice")),
-            "grant",
-        )
-        .with_meta(meta::SEAT_GRANT, grant.value())
-        .into_event(Seq(1), now);
-        fold.observe(&grant_ev);
-
-        let req = NewEvent::new(
-            committee(),
-            Kind::Request,
-            Address::Senator(seat("codex")),
-            "run checks",
-        )
-        .to(Address::Senator(seat("claude")))
-        .into_event(Seq(2), now + chrono::Duration::minutes(5));
-
-        let active = deterministic_root_triage(
-            &req,
-            &roster,
-            &[],
-            &fold,
-            &[seat("claude"), seat("codex")],
-            Locale::En,
-            now + chrono::Duration::minutes(5),
-        )
-        .unwrap();
-        assert_eq!(active.verdict, TriageVerdict::Agent);
-        assert_eq!(active.rule.as_deref(), Some(RULE_SEAT_GRANT));
-        assert_eq!(
-            active.seat_grants.as_ref().unwrap()[0].grant_id,
-            grant_ev.id
-        );
-
-        // An inline relay must prove the human's origin. A real chat
-        // yields the same decision as a direct request using that grant.
-        let mut chat = NewEvent::new(
-            committee(),
-            Kind::Chat,
-            Address::Senator(seat("bob")),
-            "test",
-        )
-        .into_event(Seq(3), now);
-        let relay = |chat: &Event, to: &[Address]| {
-            deterministic_relay_request_triage(
-                chat,
-                to,
-                &roster,
-                &fold,
-                &[seat("claude")],
-                Locale::En,
-                now,
-            )
-        };
-        let own = [Address::Senator(seat("codex"))];
-        assert_eq!(relay(&chat, &own).verdict, TriageVerdict::NeedsHuman);
+        assert_eq!(both(&chat, "codex"), RULE_REQUEST);
         chat.source =
             Some(serde_json::from_value(json!({"platform":"test","group_id":"test"})).unwrap());
-        assert_eq!(relay(&chat, &own).rule.as_deref(), Some(RULE_OWN_AGENT));
-        assert_eq!(relay(&chat, &req.to), active);
-        chat.source.as_mut().unwrap().sender_is_bot = true;
-        assert_eq!(relay(&chat, &req.to).verdict, TriageVerdict::NeedsHuman);
+        assert_eq!(both(&chat, "codex"), RULE_OWN_AGENT);
+        assert_eq!(both(&chat, "claude"), RULE_REQUEST);
+        chat.source.as_mut().unwrap().simulated = true;
+        assert_eq!(both(&chat, "codex"), RULE_REQUEST);
+        let source = chat.source.as_mut().unwrap();
+        (source.simulated, source.sender_is_bot) = (false, true);
+        assert_eq!(both(&chat, "codex"), RULE_REQUEST);
 
-        let expired = deterministic_root_triage(
-            &req,
-            &roster,
-            &[],
-            &fold,
-            &[seat("claude"), seat("codex")],
-            Locale::En,
-            now + chrono::Duration::hours(2),
-        )
-        .unwrap();
-        assert_eq!(expired.verdict, TriageVerdict::NeedsHuman);
-        assert_eq!(expired.rule.as_deref(), Some(RULE_REQUEST));
+        // An agent that names a person is not that person, whatever it adds.
+        for sender_is_bot in [None, Some(false), Some(true)] {
+            let mut root = NewEvent::new(
+                committee(),
+                Kind::Request,
+                Address::Senator(seat("claude")),
+                "x",
+            )
+            .to(Address::Senator(seat("codex")))
+            .into_event(Seq(4), Utc::now());
+            root.on_behalf_of = Some(from.clone());
+            root.source = sender_is_bot.map(|bot| {
+                let mut source = chat.source.clone().unwrap();
+                source.sender_is_bot = bot;
+                source
+            });
+            let judged = deterministic_root_triage(&root, &roster, Locale::En).unwrap();
+            assert_eq!(judged.verdict, TriageVerdict::NeedsHuman);
+        }
+    }
+
+    /// The verdict is stored, and the wait for the owner is not.
+    #[cfg(feature = "memory")]
+    #[test]
+    fn a_wait_is_added_only_while_the_verdict_is_the_last_word() {
+        let roster = test_roster();
+        let by = |who: &str, kind| {
+            NewEvent::new(committee(), kind, Address::Senator(seat(who)), "ship it")
+        };
+        let to = Address::Senator(seat("claude"));
+        let root = by("codex", Kind::Request)
+            .to(to)
+            .into_event(Seq(1), Utc::now());
+        let ruled = deterministic_root_triage(&root, &roster, Locale::En).unwrap();
+        let verdict = || triage_note_event(&committee(), root.seq, &ruled, None, Locale::En);
+        let word = |kind| by("claude", kind).in_thread(root.seq);
+        let missing = |replies: Vec<NewEvent>| {
+            let replies = (2..).zip(replies);
+            let replies = replies.map(|(seq, reply)| reply.into_event(Seq(seq), Utc::now()));
+            let thread: Vec<Event> = std::iter::once(root.clone()).chain(replies).collect();
+            let (_, missing) = rule_on_root(&root, &thread, &roster, Locale::En);
+            missing.into_iter().map(|e| e.kind).collect::<Vec<_>>()
+        };
+        assert_eq!(missing(vec![]), [Kind::Note, Kind::Status]);
+        assert_eq!(missing(vec![verdict()]), [Kind::Status]);
+        assert_eq!(missing(vec![verdict(), word(Kind::Note)]), []);
+        // Somebody spoke before the verdict, or had begun by then.
+        let before = |kind| missing(vec![word(kind), verdict()]);
+        assert_eq!(before(Kind::Note), [Kind::Status]);
+        assert_eq!(before(Kind::Status), []);
     }
 
     #[test]
     fn multi_recipient_request_parks_on_unapproved_foreign_owner_not_caller() {
         let roster = test_roster();
         let now = Utc::now();
-        let fold = SeatGrantFold::with_human_people(roster.people(), roster.human_people());
         // Alice owns `claude`, Bob owns `codex`. Alice requests `[claude, codex]`
-        // without a SeatGrant from Bob: `park_on_owner_event` must escalate to
-        // Bob (the unapproved seat's owner), NOT back to Alice!
+        // `park_on_owner_event` must escalate to Bob (the unapproved seat's
+        // owner), NOT back to Alice!
         let req = NewEvent::new(
             committee(),
             Kind::Request,
@@ -646,16 +641,7 @@ mod tests {
         .to(Address::Senator(seat("claude")))
         .to(Address::Senator(seat("codex")))
         .into_event(Seq(1), now);
-        let verdict = deterministic_root_triage(
-            &req,
-            &roster,
-            &[],
-            &fold,
-            &[seat("claude"), seat("codex")],
-            Locale::En,
-            now,
-        )
-        .unwrap();
+        let verdict = deterministic_root_triage(&req, &roster, Locale::En).unwrap();
         assert_eq!(verdict.verdict, TriageVerdict::NeedsHuman);
         let parked = park_on_owner_event(&req, &roster, &verdict, None, Locale::En).unwrap();
         let status: StatusPayload =

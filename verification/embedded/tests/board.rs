@@ -1,8 +1,8 @@
 //! A committee member can inspect the board without inheriting office permissions.
 use kernel_consumer::{ALICE, BOB, CI, Directory, start};
 use sins::{
-    Address, BatchContextQuery, CommitteeId, EventId, ExternalBotSeatChange, Kind, NewEvent,
-    SenatorName, api, engine::Credentials, procedure::*,
+    Address, CommitteeId, EventId, ExternalBotSeatChange, Kind, NewEvent, SenatorName, api,
+    engine::Credentials, procedure::*,
 };
 use std::sync::Arc;
 
@@ -17,34 +17,17 @@ async fn member_reads_and_office_boundaries() {
     let alice = &Credentials::bearer(ALICE);
     let room: CommitteeId = "ios".parse().unwrap();
     let agent: SenatorName = "codex".parse().unwrap();
-    let seed = c
-        .invoke(
-            bob,
-            AppendEvent(NewEvent::new(
-                room.clone(),
-                Kind::Note,
-                Address::Senator(agent.clone()),
-                "ready",
-            )),
-        )
-        .await
-        .unwrap()
-        .event;
-    let batch = c
-        .invoke(
-            bob,
-            ReadBatchContext(
-                room.clone(),
-                BatchContextQuery {
-                    plan_root: seed.seq,
-                    dispatch: seed.seq,
-                },
-            ),
-        )
-        .await
-        .unwrap();
-    assert_eq!(batch.plan_thread, batch.dispatch_thread);
-    assert_eq!(batch.plan_thread[0].id, seed.id);
+    c.invoke(
+        bob,
+        AppendEvent(NewEvent::new(
+            room.clone(),
+            Kind::Note,
+            Address::Senator(agent.clone()),
+            "ready",
+        )),
+    )
+    .await
+    .unwrap();
     assert!(
         c.invoke(bob, ListProposals(room.clone(), Default::default()))
             .await
@@ -164,7 +147,6 @@ async fn member_reads_and_office_boundaries() {
     );
     let change = || api::SetSecretaries {
         secretaries: vec![],
-        execution_proxies: None,
         acted_by: None,
     };
     denied!(bob, AddSecretaries("alice".parse().unwrap(), change()));

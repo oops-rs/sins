@@ -30,8 +30,8 @@ use sins::{
         },
         procedure::{
             AppendEvent, AssignAlias, GetCursor, ListBotSeats, ListCommitteeAliases, Procedure,
-            PutChair, PutCursor, ReadPresence, ResolveName, ResolveProposal, SendHeartbeat,
-            SetBotSeat, SetSeat, SetSeatPolicy, SetVisibility, Subscribe,
+            PutChair, PutCursor, ReadPresence, ReplaceSecretaries, ResolveName, ResolveProposal,
+            SendHeartbeat, SetBotSeat, SetSeat, SetSeatPolicy, SetVisibility, Subscribe,
         },
     },
     meta,
@@ -95,18 +95,19 @@ impl LogStore for Slow {
         self.inner.close().await
     }
     async fn append(&self, event: NewEvent) -> Stored<Appended> {
-        let hit = self.hold.lock().unwrap().take_if(|hits| hits(&event));
-        if hit.is_some() {
-            *self.written.lock().unwrap() = Some(event.clone());
-            self.wait().await;
-        }
-        self.inner.append(event).await
+        let stored = self.append_bound(event, &[]).await?;
+        Ok(stored.expect("nothing is bound"))
     }
     async fn append_bound(
         &self,
         event: NewEvent,
         bindings: &[(String, Value)],
     ) -> Stored<Option<Appended>> {
+        let hit = self.hold.lock().unwrap().take_if(|hits| hits(&event));
+        if hit.is_some() {
+            *self.written.lock().unwrap() = Some(event.clone());
+            self.wait().await;
+        }
         self.inner.append_bound(event, bindings).await
     }
     async fn read(&self, c: &CommitteeId, after: Seq, limit: usize) -> Stored<Vec<Event>> {
@@ -246,8 +247,13 @@ fn joining(agent: &str, action: CommitteeSeatAction) -> SetCommitteeSeat {
 }
 
 impl World {
-    /// `open`, `ios` and `web` exist and nobody is seated there.
     async fn new(sqlite: bool) -> Result<Self> {
+        Self::with(sqlite, None).await
+    }
+
+    /// `open`, `ios` and `web` exist and nobody is seated there. The server may run a
+    /// `built_in` session.
+    async fn with(sqlite: bool, built_in: Option<SenatorName>) -> Result<Self> {
         let dir = tempfile::tempdir()?;
         let inner = if sqlite {
             storage::connect(&format!("sqlite:{}", dir.path().join("log.db").display())).await?
@@ -278,7 +284,7 @@ impl World {
         let mut config = ServerConfig::new(roster, tokens.collect());
         config.owners = vec![name("alice")];
         let launched = assembly::launch(
-            Server::builder(config, log.clone()),
+            Server::builder(config, log.clone()).built_in_session(built_in),
             Administration::ServicesAndGovernance,
             Some(name("alice")),
             people.into(),
@@ -870,6 +876,69 @@ async fn a_mention_of_somebody_in_another_senate_is_not_of_a_local_one() {
             let addressed = Box::pin(post).await?.floor.addressed;
             assert_eq!(addressed.contains(&SCOUT.parse()?), theirs, "{body}");
         }
+        w.stop().await
+    })
+    .await;
+}
+
+/// The built-in session works at the desk of the Speaker and writes in process. Not
+/// even the person who runs it acts for the office under its name.
+#[tokio::test]
+async fn nobody_acts_as_the_built_in_session() -> Result {
+    for sqlite in [false, true] {
+        let w = World::with(sqlite, Some(seat("desk"))).await?;
+        let set = |of: &str, agent: &str, by: &str| {
+            let set = json!({"secretaries": [agent], "acted_by": by});
+            ReplaceSecretaries(seat(of), from_json(set))
+        };
+        w.call("alice", set("alice", "desk", "alice")).await?;
+        for (by, may) in [("desk", false), ("alice", true)] {
+            let word = NewEvent::new(at("ios"), Kind::Note, Address::Speaker, "hello");
+            let word = word.with_meta(meta::ACTED_BY, by.into());
+            let put = PutChair {
+                committee: at("ios"),
+                senator: seat("next"),
+                acted_by: Some(seat(by)),
+            };
+            let mut named = alias("ios", "helper");
+            named.1.acted_by = Some(seat(by));
+            let mut seated = joining("scout", CommitteeSeatAction::Join);
+            seated.acted_by = Some(seat(by));
+            // These agents are Bob's.
+            let calls = [
+                (
+                    "a message",
+                    status(w.call("alice", AppendEvent(word)).await),
+                ),
+                ("a chair", status(w.call("alice", put).await)),
+                (
+                    "a secretary",
+                    status(w.call("alice", set("ranger", "scout", by)).await),
+                ),
+                ("an alias", status(w.call("alice", named).await)),
+                (
+                    "a seat",
+                    status(w.call("alice", SetSeat(at("ios"), seated)).await),
+                ),
+            ];
+            for (what, status) in calls {
+                assert_eq!(status, (!may).then_some(403), "{what} by {by}");
+            }
+        }
+        w.stop().await?;
+    }
+    Ok(())
+}
+
+/// The first word of an agent shows its seat. No second event says that it is there.
+#[tokio::test]
+async fn an_agent_that_has_spoken_is_seated() {
+    on_both(async |w| {
+        w.say(event("ios", Kind::Note, "aide", "hello")).await?;
+        let before = w.events("ios").await?;
+        w.beat("ios", "aide", "alice").await?;
+        w.beat("ios", "next", "alice").await?;
+        assert_eq!(w.events("ios").await?, before);
         w.stop().await
     })
     .await;
@@ -1483,6 +1552,24 @@ impl World {
         let stored = self.log.registry_value("joint:apps").await?.unwrap();
         Ok(serde_json::from_value(stored["dissolved_at"].clone())?)
     }
+}
+
+/// A mandate for all members is for those who have a seat.
+#[tokio::test]
+async fn nobody_writes_under_a_mandate_from_outside() {
+    on_both(async |w| {
+        w.mandate().await?;
+        let ask = event("ios", Kind::Question, "aide", "deploy it?");
+        let ask = ask.with_meta(meta::INTENDED, "web::senator::scout".into());
+        // It is for the desk, like any other.
+        assert_eq!(w.say(ask.clone()).await?.to, [Address::Speaker]);
+        assert_eq!((w.sent().await?, w.delivered().await?.len()), (0, 0));
+        w.beat("ios", "aide", "alice").await?;
+        w.say(ask.with_id(EventId::new())).await?;
+        assert_eq!((w.sent().await?, w.delivered().await?.len()), (1, 1));
+        w.stop().await
+    })
+    .await;
 }
 
 /// The delivery is being stored when the mandate is dissolved. The end comes

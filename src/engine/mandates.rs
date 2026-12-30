@@ -2,7 +2,7 @@
 use super::{
     ConfigError, ServerError, ServiceSpeakerPolicy,
     procedure::{Mandate, outcome_id},
-    service::ServiceExecutor,
+    service::{MAX_POLICY_DAYS, ServiceExecutor},
 };
 use crate::{CommitteeId, EventId, Roster, SenatorName, storage::LogStore};
 use std::collections::{BTreeMap, BTreeSet};
@@ -246,7 +246,7 @@ fn past_deadline(entry: &ServiceExecutor) -> ConfigError {
         &format!(
             "its deadline {} has passed. Leave it out to start, or issue a new ID with a future deadline within {} days",
             entry.end(),
-            crate::MAX_GRANT_DAYS
+            MAX_POLICY_DAYS
         ),
     )
 }

@@ -2,9 +2,9 @@
 
 SINS is an embeddable coordination kernel for autonomous organizations. Give a service the Speaker role, authorize a chair to dispatch a bounded task, and follow the result through an append-only committee log. The host supplies workers and decides how to present results. No daemon, model provider or network listener is required.
 
-[API documentation](https://docs.rs/sins) · [Architecture](docs/architecture.md) · [Standalone example](https://github.com/oops-rs/sins/tree/v0.9.2/verification/standalone) · [Contributing](https://github.com/oops-rs/sins/blob/v0.9.2/CONTRIBUTING.md)
+[API documentation](https://docs.rs/sins) · [Architecture](docs/architecture.md) · [Standalone example](https://github.com/oops-rs/sins/tree/v0.10.0/verification/standalone) · [Contributing](https://github.com/oops-rs/sins/blob/v0.10.0/CONTRIBUTING.md)
 
-**Fixes in 0.9.2** · [Changes](CHANGELOG.md#092-2026-12-30)
+**New in 0.10.0** · [The command chain](docs/architecture.md#the-command-chain) · [Changes](CHANGELOG.md#0100-unreleased) · [Changed answers](CHANGELOG.md#changed-answers-since-091) · [Upgrade from 0.9](CHANGELOG.md#upgrading-to-0100)
 
 **New in 0.9.0** · [Changes](CHANGELOG.md#090-2026-12-27) · [Changed answers](CHANGELOG.md#changed-answers-since-081) · [Upgrade from 0.7](CHANGELOG.md#upgrading-to-080)
 
@@ -18,7 +18,7 @@ In a Rust 2024 application, add the library and an async runtime.
 
 ```toml
 [dependencies]
-sins = { version = "0.9", default-features = false, features = ["memory"] }
+sins = { version = "0.10", default-features = false, features = ["memory"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -47,9 +47,27 @@ The default store is private memory. No network listener, config file, workspace
 
 `join_as_chair` explicitly announces a new agent session at cursor zero and then names that agent as chair. Each operation checks authority. If naming the chair fails, the heartbeat stays in place. Naming the agent that was named last writes nothing, so a service may do it at every start. Use the lower-level presence procedure to resume an existing session with its own cursor.
 
-A chair named this way coordinates its committee. It has no authority to assign work. What it asks of other agents waits for approval like any other request, except where a [standing mandate](docs/architecture.md#standing-mandates) between two committees covers it. An agent run by a service cannot send a request that waits for approval at all. A service lets its chair hand out work with [`delegable_mandate`](#delegating-from-a-chair).
+A chair named this way coordinates its committee. It has no authority to assign work. What it asks of other agents waits for approval like any other request, except where a [standing mandate](docs/architecture.md#standing-mandates) between two committees covers it. An agent run by a service cannot send a request that waits for approval at all: nobody approves for a service. Its chair hands out work under an appointment, as below, or within a budget with [`delegable_mandate`](#delegating-from-a-chair).
 
-An [appointed chair](docs/architecture.md#appointed-chairs) may assign work without an approval for each piece. Only a trusted host can have one: `engine::assembly::launch` returns the `Admin` that switches the rule on and the identity of the person at the machine who appoints. A Senate opened with `convene()` cannot appoint a chair, and neither can a service that is Speaker.
+An [appointed chair](docs/architecture.md#appointed-chairs) may assign work without an approval for each piece. Only a trusted host can have one: `engine::assembly::launch` returns the `Admin` that switches the rule on and the identity of the person at the machine who appoints. For a service that is Speaker, the `Admin` itself appoints.
+
+### An organization without people
+
+A service can lead a Senate in which work goes down without an approval: from the Speaker to the chair, and from the chair to its agents. The host opens the charter with `convene_administered`, switches the [command chain](docs/architecture.md#the-command-chain) on and appoints the chair. This needs no more than the `memory` feature.
+
+```rust,ignore
+let (senate, admin) = Senate::charter("isentinel")
+    .service("ci", &ci)
+    .agent("lead", "ci")
+    .agent("dev", "ci")
+    .appoint_speaker("ci")
+    .convene_administered(Administration::Governance).await?;
+admin.set_appointed_authority(true).await?;
+admin.set_command_chain(true).await?;
+admin.appoint_chair(&"ios".parse()?, "lead".parse()?).await?;
+```
+
+A `request` that `ci` sends as the Speaker to `lead`, or `lead` to `dev`, then carries its authorization when it is stored, and `ReadDelegation` gives a permit for it. What `dev` asks of anybody waits for `lead` to accept it, and what `lead` asks of somebody it does not lead is on the Speaker's docket. Both agents first need a seat: they join by a heartbeat or by their first message. The switches and the appointment are stored, and repeating these calls at every start changes nothing. There is no limit on runs in this. Use a [mandate](#mandate-registry) for work that needs a budget.
 
 ### Ownership
 
@@ -95,7 +113,7 @@ Provide your own callback and retain the grant ID, deadline and terms for persis
 | `assembly` | Host plus service startup for trusted daemon components |
 | `fixture` | Administrative test controls. Keep this out of shipped binaries. |
 
-The SDK retains task execution, standing-order scheduling and subscription updates for conferences in which the authenticated agent participates. Enable `host` to serve secretary work and intelligent task discovery, receive webhooks and order intake, mutate conferences, or open a direct conference feed. The cryptographic libraries `ring` and `subtle` are dependencies of those host paths. The SDK still validates configured webhook secrets on startup. Choose features on the final consumer because Cargo unifies features. Enabling a feature grants no identity or execution rights.
+The SDK retains task execution, standing-order scheduling and subscription updates for conferences in which the authenticated agent participates. Enable `host` to serve secretary work and intelligent task discovery, receive order intake, mutate conferences, or open a direct conference feed. Of the cryptographic libraries, `host` depends on `subtle` and `federation` on `ring`. Choose features on the final consumer because Cargo unifies features. Enabling a feature grants no identity or execution rights.
 
 ### Task exchange
 
@@ -157,7 +175,7 @@ for entry in senate.mandates().iter() {
 }
 ```
 
-Each handler above accepts TaskWork. Use service_executor for fixed ServiceWork handlers. Both forms may coexist under different IDs. For a complete SQLite example see [the registry integration test](https://github.com/oops-rs/sins/blob/v0.9.2/verification/embedded/tests/mandate_registry.rs). Registering a mandate neither names the chair nor reports participation. The writer checks the live seat, issuer, route and deadline on each admission.
+Each handler above accepts TaskWork. Use service_executor for fixed ServiceWork handlers. Both forms may coexist under different IDs. For a complete SQLite example see [the registry integration test](https://github.com/oops-rs/sins/blob/v0.10.0/verification/embedded/tests/mandate_registry.rs). Registering a mandate neither names the chair nor reports participation. The writer checks the live seat, issuer, route and deadline on each admission.
 
 - The runtime owner can inspect MandateRegistry with len, is_empty, get and iter. Registration order does not affect selection. The view omits prompts and callbacks. Entries describe configured limits, not remaining credits or a live authorization decision.
 - A policy has its own zero-based slots. Slot zero of one policy is independent of slot zero of every other policy. Changing a task's policy requires a distinct submission and an intentional business decision. Never treat an untrusted report's policy ID as a trusted route.
@@ -210,7 +228,7 @@ assert_eq!(status.revoked_at, Some(seq));
 
 Only the unscoped service principal may revoke. RevokeMandate withdraws this entire delegable policy in the log, even while archived. Reopening with the same policy ID cannot restore it. Issue a fresh ID for new authority. A closed parent only stops its own family. A revocation serialized after a claim cannot undo an already admitted effect. Read history using GetTask and GetExecution. Omission of a policy on startup is a separate, reversible configuration choice.
 
-See [the autonomous callback and concurrency tests](https://github.com/oops-rs/sins/blob/v0.9.2/verification/embedded/tests/autonomous_delegation.rs) and [governance controls](https://github.com/oops-rs/sins/blob/v0.9.2/verification/embedded/tests/delegation_limits.rs).
+See [the autonomous callback and concurrency tests](https://github.com/oops-rs/sins/blob/v0.10.0/verification/embedded/tests/autonomous_delegation.rs) and [governance controls](https://github.com/oops-rs/sins/blob/v0.10.0/verification/embedded/tests/delegation_limits.rs).
 
 ## Read-only recovery
 
@@ -240,7 +258,7 @@ ResolveTask checks the epoch, uses the log's event-ID index and repeats GetTask'
 
 InspectReservation is a narrower diagnostic for a configured bound policy. It requires the matching Service Speaker, committee and slot. An incompatible or incomplete key pair returns a conflict. An orphan with two matching keys is never released automatically. Only the identical, still-authorized original submission may finish that old reservation. Keep the original input. Never mint a new task or spend a new slot merely because a receipt was lost.
 
-In the built-in stores, service control events commit together with their append receipt, optional slot binding and any window marker. SQLite uses one immediate transaction. Memory uses one lock. A custom LogStore must implement append_bound to accept these writes. The default refuses nonempty bindings. Existing unbound history cannot be retroactively claimed. Ordinary routing and unrelated multi-event workflows retain their previous boundaries. A separate host database cannot join this transaction.
+A command is stored together with its append receipt, and a service control event also with its optional slot binding and any window marker. SQLite uses one immediate transaction. Memory uses one lock. A custom LogStore does this in append_bound. Existing unbound history cannot be retroactively claimed. A workflow of several events is still several writes. A separate host database cannot join this transaction.
 
 ## Finite budget schedules
 
@@ -307,8 +325,8 @@ Import `sins::procedure` or use the prelude. For example, given a client and a c
 | Governance | `ListProposals`, `GetProposal`, `ResolveProposal`, `ListAgendas`, `PutAgenda`, `ReadDocket`, `GetChair`, `PutChair`, `ListSecretaries`, `AddSecretaries`, `ReplaceSecretaries` |
 | Identity | `Identify`, `WhoAmI`, `ReadDirectory`, `ReadFederationMemory`, `ReadPresence`, `SendHeartbeat`, `ListAliases`, `ListCommitteeAliases`, `AssignAlias`, `DeleteAlias`, `ResolveName` |
 | Memory | `ReadMemory`, `SearchEvents`, `ReadBrief`, `LatestCheckpoint`, `GetCursor`, `PutCursor` |
-| Seats | `GetSeat`, `SetSeat`, `GetSeatPolicy`, `SetSeatPolicy`, `ListBotSeats`, `SetBotSeat`, `SetArchive`, `GetVisibility`, `SetVisibility`, `ListSeatGrants` |
-| Tasks | `ReadThreads`, `ReadDelegation`, `ReadHandoff`, `ReadHandoffs`, `AcceptHandoff`, `ReadBatchContext`, `TaskCommand` |
+| Seats | `GetSeat`, `SetSeat`, `GetSeatPolicy`, `SetSeatPolicy`, `ListBotSeats`, `SetBotSeat`, `SetArchive`, `GetVisibility`, `SetVisibility` |
+| Tasks | `ReadPending`, `ReadThreads`, `ReadDelegation`, `ReadHandoff`, `ReadHandoffs`, `AcceptHandoff`, `TaskCommand` |
 
 A public committee opens on its first accepted event. Use SetVisibility for a private committee. Membership, seat ownership and live participation are separate. Establish chair and worker participation with SendHeartbeat or an agent subscription. Setting a chair or posting a note alone does not establish both participants.
 
@@ -344,11 +362,11 @@ let request = RequestTask {
 let receipt = kernel.client().invoke(&ci, request.clone()).await?;
 ```
 
-The same builder option is available on the Senate HTTP adapter. No ambient or serialized policy is read. Omit the option on restart to disable dispatch. Revoking the credential or changing the current chair also stops further dispatch. Naming the configured agent as chair again can restore eligibility. Policy is pinned to the primary name, not to a particular term of office.
+The same builder option is available on the Senate HTTP adapter. No ambient or serialized policy is read. Omit the option on restart to disable dispatch. Revoking the credential or changing the current chair also stops further dispatch. A repeat of a request that was stored before still gets its receipt, and stores nothing. Naming the configured agent as chair again can restore eligibility. Policy is pinned to the primary name, not to a particular term of office.
 
 Only a nonempty local root request with one named recipient is eligible. The engine rejects caller-supplied metadata, provenance, references, forwarding and thread context. It verifies the current office and checks the final recipient, joined seat and committee visibility at the writer. A committed request remains in the append-only log.
 
-The caller selects the office with `Address::Speaker`. The stored event records the actual Service senator in `from` and the engine-stamped name in `acted_by`. This keeps the request on the existing triage path. Receipt confirms filing only. In the absence of separate execution authority a request can remain pending human approval indefinitely, even in a service-only roster. See [the executable examples](https://github.com/oops-rs/sins/blob/v0.9.2/verification/embedded/tests/service_speaker.rs).
+The caller selects the office with `Address::Speaker`. The stored event records the actual Service senator in `from` and the engine-stamped name in `acted_by`. This keeps the request on the existing triage path. Receipt confirms filing only. In the absence of separate execution authority a request can remain pending human approval indefinitely, even in a service-only roster. See [the executable examples](https://github.com/oops-rs/sins/blob/v0.10.0/verification/embedded/tests/service_speaker.rs).
 
 ## Bounded service execution
 
@@ -400,7 +418,7 @@ A grant has a maximum lifetime of 90 days. The ID and terms bind on startup. The
 
 The callback runs inside the call. If the call is dropped while the callback runs, for example by a timeout around it or because a client disconnects, the callback stops at its next `await`. The slot stays spent and `Claimed`, and no retry runs it again. Spawn the call as its own task and put the timeout on waiting for that task.
 
-[Working consumer with SQLite, concurrency and restart tests](https://github.com/oops-rs/sins/blob/v0.9.2/verification/embedded/tests/service_execution.rs)
+[Working consumer with SQLite, concurrency and restart tests](https://github.com/oops-rs/sins/blob/v0.10.0/verification/embedded/tests/service_execution.rs)
 
 ## Maintenance
 
@@ -424,13 +442,13 @@ Each module starts in `src/<name>.rs`. Its submodules live in the matching direc
 | --- | --- |
 | [identity](src/identity.rs) | Names, addresses, aliases and cross-Senate locators |
 | [committee](src/committee.rs) | Rosters, seats, duties, chairs and continuity |
-| [access](src/access.rs) | Batch plans, grants and delegation |
+| [access](src/access.rs) | Execution authority and permits |
 | [governance](src/governance.rs) | Agendas, proposals, orders and enacted decisions |
 | [messaging](src/messaging.rs) | Events, shared metadata, conversations and delivery receipts |
 | [task](src/task.rs) | Task board, status, triage, commissions and recipient obligations |
 | [desk](src/desk.rs) | Briefs, the docket and secretary workflows |
 | [memory](src/memory.rs) | Committee memory and digests |
-| [api](src/api.rs) | Wire types, error codes, triggers and worker contracts |
+| [api](src/api.rs) | Wire types, error codes and worker contracts |
 | [engine](src/engine.rs) | Embedded client, committee writers, replay, delivery streams and background schedules |
 | [storage](src/storage.rs) | Optional log backends, SQLite operations and migrations |
 
@@ -440,7 +458,7 @@ Each module starts in `src/<name>.rs`. Its submodules live in the matching direc
 
 ```toml
 [dependencies]
-sins = { version = "0.9" }
+sins = { version = "0.10" }
 ```
 
 ```rust,ignore
@@ -451,13 +469,13 @@ let sender: SenatorName = "alice".parse()?;
 let message = NewEvent::new(committee, Kind::Chat, Address::Senator(sender), "Ready");
 ```
 
-The prelude includes the common event and address types. Import specialized capabilities explicitly, for example `sins::DelegationBudget`.
+The prelude includes the common event and address types. Import specialized capabilities explicitly, for example `sins::DelegationPermit`.
 
 ## Enable storage
 
 ```toml
 [dependencies]
-sins = { version = "0.9", features = ["log"] }
+sins = { version = "0.10", features = ["log"] }
 ```
 
 The default build excludes SQLite. The `log` feature enables the memory and bundled SQLite backends together. It also adds the `LogStore` trait to the prelude. Select the backend with `sins::storage::MemoryStore`, `sins::storage::SqliteStore` or `sins::storage::connect`. Storage is a low-level interface. The host is responsible for authorization and must coordinate writes with its event publisher.
@@ -472,7 +490,7 @@ Background order and watchdog checks use separate pending committee sets. Writer
 
 Run these checks from a checkout of the source repository.
 
-The [independent embedded consumer](https://github.com/oops-rs/sins/blob/v0.9.2/verification/embedded/tests/scenarios.rs) uses only SINS as its Senate dependency. It exercises people and service identities, permission refusals, task tracking, proposal decisions, revocation, memory and restart against a temporary SQLite log.
+The [independent embedded consumer](https://github.com/oops-rs/sins/blob/v0.10.0/verification/embedded/tests/scenarios.rs) uses only SINS as its Senate dependency. It exercises people and service identities, permission refusals, task tracking, proposal decisions, revocation, memory and restart against a temporary SQLite log.
 
 
 ```sh

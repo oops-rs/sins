@@ -1,6 +1,7 @@
 use super::seat_duty;
 use super::{ApiFailure, Context, Person, committee_id};
 use crate::api::*;
+use crate::engine::authority::office_as;
 use crate::engine::hub::{Sight, Viewer};
 use crate::{Address, Brief, CheckpointRecord, CommitteeId, SenatorName, alias::CommitteeAliases};
 
@@ -126,10 +127,8 @@ pub async fn set_alias(
     let runs_it = roster.may_act_as(&person.0, &primary);
     // Only when the person does not run it does the office's grant count.
     let office = || {
-        request.acted_by.as_ref().is_some_and(|agent| {
-            state.hub.built_in() != Some(agent)
-                && crate::engine::authority::office(&roster, &person.0, agent)
-        })
+        let by = request.acted_by.as_ref();
+        by.is_some_and(|agent| office_as(&roster, &person.0, agent))
     };
     if let Err(error) = &runs_it
         && !office()
@@ -179,40 +178,6 @@ pub async fn remove_alias(
         .await?;
     Ok(())
 }
-pub async fn batch_context(
-    state: Context,
-    person: Person,
-    caller: Option<crate::CommitteeId>,
-    path: Result<String, ApiFailure>,
-    params: Result<crate::BatchContextQuery, ApiFailure>,
-) -> Result<crate::BatchContext, ApiFailure> {
-    person.check(&state)?;
-    let committee = committee_id(&path?)?;
-    state
-        .require_committee_access(&person, &committee, caller.as_ref())
-        .await?;
-    let params = params?;
-    let plan_thread = state.hub.thread(&committee, params.plan_root).await?;
-    let dispatch_thread = state.hub.thread(&committee, params.dispatch).await?;
-    let roster = state.hub.roster().await?;
-    let mut agents = state.hub.batch_seats(&committee);
-    // The receiver knows no owners. A plan of somebody else than the owner
-    // releases nothing, so its execution seat is not one it can use.
-    let dispatch = dispatch_thread.iter().find_map(crate::BatchDispatch::of);
-    if let Some(plan) = dispatch.and_then(|dispatch| {
-        let mut plans = plan_thread.iter().filter_map(crate::BatchPlan::of);
-        plans.find(|plan| plan.plan_id == dispatch.plan_id)
-    }) && roster.owner_of(&plan.execution_seat) != Some(&plan.authorized_by)
-    {
-        agents.retain(|agent| *agent != plan.execution_seat);
-    }
-    Ok(crate::BatchContext {
-        plan_thread,
-        dispatch_thread,
-        people: roster.human_people(),
-        agents,
-    })
-}
 pub(in crate::engine) async fn read_handoff(
     state: &Context,
     person: &Person,
@@ -226,6 +191,20 @@ pub(in crate::engine) async fn read_handoff(
         .require_committee_access(person, &committee, caller)
         .await?;
     super::chair_discussion::handoff_info(&state.hub, &committee, root).await
+}
+pub(in crate::engine) async fn read_pending(
+    state: &Context,
+    person: &Person,
+    caller: Option<&crate::CommitteeId>,
+    committee: crate::CommitteeId,
+    query: crate::api::PendingQuery,
+) -> Result<crate::api::PendingPage, ApiFailure> {
+    person.check(state)?;
+    super::require_committee(&committee)?;
+    state
+        .require_committee_access(person, &committee, caller)
+        .await?;
+    Ok(state.hub.pending(&committee, &query).await?)
 }
 pub(in crate::engine) async fn read_handoffs(
     state: &Context,
@@ -277,31 +256,6 @@ pub async fn delegation(
         .hub
         .delegation(&committee, params?.seq, &person.0)
         .await?)
-}
-#[cfg(feature = "host")]
-pub async fn seat_grants(
-    state: Context,
-    person: Person,
-    caller: Option<crate::CommitteeId>,
-    path: Result<String, ApiFailure>,
-) -> Result<crate::SeatGrantsPage, ApiFailure> {
-    read_seat_grants(&state, &person, caller.as_ref(), Path::Raw(path)).await
-}
-
-pub(in crate::engine) async fn read_seat_grants(
-    state: &Context,
-    person: &Person,
-    caller: Option<&CommitteeId>,
-    path: Path,
-) -> Result<crate::SeatGrantsPage, ApiFailure> {
-    let committee = path.access(state, person, caller).await?;
-    let roster = state.hub.roster().await?;
-    let fold = state.hub.seat_grants(&committee).await?;
-    Ok(crate::SeatGrantsPage {
-        committee,
-        head: fold.head(),
-        grants: fold.records_with_roster(&roster),
-    })
 }
 pub async fn get_cursor(
     state: Context,

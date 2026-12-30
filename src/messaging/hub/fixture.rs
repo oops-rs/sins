@@ -433,23 +433,6 @@ mod backend {
             scan(self, committee, TaskBoard::new(people), TaskBoard::observe).await
         }
 
-        /// The committee's seat grants over its whole log
-        /// ([`crate::seat_grant::SeatGrantFold`]). The default scans; the server
-        /// keeps a fold per committee and folds only what is new.
-        async fn seat_grants(
-            &self,
-            committee: &CommitteeId,
-        ) -> Result<crate::seat_grant::SeatGrantFold, HubError> {
-            let people = self.roster().await?.people();
-            scan(
-                self,
-                committee,
-                crate::seat_grant::SeatGrantFold::new(people),
-                crate::seat_grant::SeatGrantFold::observe,
-            )
-            .await
-        }
-
         /// Each agent's presence on the committee. The default folds the log's
         /// `presence` events, so `lag` is as of each transition; the server
         /// answers from its live state machine, with `lag` measured now.

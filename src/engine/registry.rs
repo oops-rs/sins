@@ -7,10 +7,7 @@
 //! | `sins:organization:v1` | stable public organization ID |
 //! | `seat:<agent>` | `{"owner": "<principal>"}`: who runs the agent |
 //! | `secretaries:<senator>` | `["<secretary>", ...]`, in order |
-//! | `execution-proxies:<person>` | Grants paired with that person's registered secretaries |
 //! | `secretary-team:<person>` | `["<coding-session>", ...]`, in order |
-//! | `personal-id:<id>` | permanent reservation pointing to a secretary session |
-//! | `personal-grants:<session>` | personal grants for this session |
 //! | `secretary-scope:<secretary>` | a [`ScopeRecord`]: the latest change of the committees it covers |
 //! | `child:<name>` | a [`ChildSenate`] |
 //! | `note:<key>` | `true`: a start note already said once |
@@ -18,15 +15,20 @@
 //! | `committee-aliases` | `{"<committee>": {"<alias>": "<agent>"}}` ([`CommitteeAliases`]) |
 //! | `senator-aliases` | `{"<alias>": "<agent>"}`: the Senate-wide aliases of before, until migrated |
 //!
+//! `execution-proxies:`, `personal-id:` and `personal-grants:` hold what versions
+//! before 0.6 granted. Nothing here reads them. An older version would, so a host
+//! cannot write them, and they go when the desk or the team they rest on changes.
+//!
 //! Configuration seeds the roster; what was registered at runtime is
 //! loaded over it at start.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::alias::CommitteeAliases;
-use crate::api::{ChildSenate, ExecutionProxyGrant};
+use crate::api::ChildSenate;
 use crate::storage::{LogError, LogStore};
 use crate::{CommitteeId, EventId, Name, SenatorName};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -73,7 +75,8 @@ pub(super) async fn organization_id(
 
 pub(crate) const SEAT: &str = "seat:";
 pub(crate) const SECRETARIES: &str = "secretaries:";
-pub(crate) const EXECUTION_PROXIES: &str = "execution-proxies:";
+const EXECUTION_PROXIES: &str = "execution-proxies:";
+const PERSONAL_GRANTS: &str = "personal-grants:";
 const SECRETARY_TEAM: &str = "secretary-team:";
 pub(crate) const CHILD: &str = "child:";
 pub(crate) const NOTE: &str = "note:";
@@ -82,6 +85,10 @@ pub(crate) const HOST: &str = "host:";
 pub(crate) const APPEND_RECEIPT: &str = "append-receipt:";
 const INTELLIGENT_GRANT: &str = "intelligent-grant:";
 const APPOINTED_AUTHORITY: &str = "appointed-authority";
+/// Apart from the switch it rests on: an earlier version takes any value of
+/// that one but a boolean for damage, and knows nothing of this.
+const COMMAND_CHAIN: &str = "command-chain";
+const IN_PERSON_ACTIONS: &str = "in-person-actions";
 const SECRETARY_SCOPE: &str = "secretary-scope:";
 const ALIAS_RELEASE: &str = "alias-release:";
 
@@ -90,7 +97,12 @@ const ALIAS_RELEASE: &str = "alias-release:";
 pub(crate) fn is_privileged(key: &str) -> bool {
     matches!(
         key,
-        ORGANIZATION | COMMITTEE_ALIASES | GLOBAL_ALIASES | APPOINTED_AUTHORITY
+        ORGANIZATION
+            | COMMITTEE_ALIASES
+            | GLOBAL_ALIASES
+            | APPOINTED_AUTHORITY
+            | COMMAND_CHAIN
+            | IN_PERSON_ACTIONS
     ) || [
         SEAT,
         SECRETARIES,
@@ -104,7 +116,7 @@ pub(crate) fn is_privileged(key: &str) -> bool {
         ALIAS_RELEASE,
         "order-intake-grant:",
         "personal-id:",
-        "personal-grants:",
+        PERSONAL_GRANTS,
     ]
     .iter()
     .any(|prefix| key.starts_with(prefix))
@@ -174,16 +186,21 @@ pub(crate) async fn put_seat(
     Err(LogError::Invalid(format!("seat {agent} already reserved")))
 }
 
-/// Whether chairs may authorize work under an appointment. Off unless the host
-/// switched it on; a value that cannot be read is an error, never "on".
-pub(crate) async fn appointed_authority(store: &dyn LogStore) -> Result<bool, LogError> {
-    match store.registry_value(APPOINTED_AUTHORITY).await? {
+/// A choice of this Senate, off until it is switched on. A value that cannot be
+/// read is an error, never "on".
+async fn switch(store: &dyn LogStore, key: &str) -> Result<bool, LogError> {
+    match store.registry_value(key).await? {
         None => Ok(false),
         Some(Value::Bool(on)) => Ok(on),
-        Some(_) => Err(LogError::Corrupt(
-            "the appointed authority setting is not a boolean".into(),
-        )),
+        Some(_) => Err(LogError::Corrupt(format!(
+            "the setting {key} is not a boolean"
+        ))),
     }
+}
+
+/// Whether chairs may authorize work under an appointment.
+pub(crate) async fn appointed_authority(store: &dyn LogStore) -> Result<bool, LogError> {
+    switch(store, APPOINTED_AUTHORITY).await
 }
 
 pub(crate) async fn put_appointed_authority(
@@ -193,6 +210,41 @@ pub(crate) async fn put_appointed_authority(
     store
         .put_registry(APPOINTED_AUTHORITY, Some(Value::Bool(on)))
         .await
+}
+
+/// Since when the command chain is switched on, if it is. It counts only together
+/// with appointed authority.
+pub(crate) async fn command_chain(store: &dyn LogStore) -> Result<Option<DateTime<Utc>>, LogError> {
+    let since = store.registry_value(COMMAND_CHAIN).await?;
+    let since = since.map(serde_json::from_value).transpose();
+    since.map_err(|e| LogError::Corrupt(format!("the setting {COMMAND_CHAIN}: {e}")))
+}
+
+/// Off leaves nothing behind.
+pub(crate) async fn put_command_chain(
+    store: &dyn LogStore,
+    since: Option<DateTime<Utc>>,
+) -> Result<(), LogError> {
+    let since = since.map(|since| serde_json::json!(since));
+    store.put_registry(COMMAND_CHAIN, since).await
+}
+
+/// The actions that a person approves in person only.
+pub(crate) async fn in_person_actions(store: &dyn LogStore) -> Result<BTreeSet<Name>, LogError> {
+    let Some(listed) = store.registry_value(IN_PERSON_ACTIONS).await? else {
+        return Ok(BTreeSet::new());
+    };
+    serde_json::from_value(listed)
+        .map_err(|e| LogError::Corrupt(format!("the setting {IN_PERSON_ACTIONS}: {e}")))
+}
+
+/// An empty list leaves nothing behind.
+pub(crate) async fn put_in_person_actions(
+    store: &dyn LogStore,
+    actions: &BTreeSet<Name>,
+) -> Result<(), LogError> {
+    let listed = (!actions.is_empty()).then(|| serde_json::json!(actions));
+    store.put_registry(IN_PERSON_ACTIONS, listed).await
 }
 
 fn alias_release(committee: &CommitteeId, unseat: &EventId) -> String {
@@ -307,6 +359,9 @@ pub(crate) async fn put_secretaries(
     principal: &SenatorName,
     secretaries: &[SenatorName],
 ) -> Result<(), LogError> {
+    // An older version must not pair the new list with a proxy of the old one.
+    let proxies = format!("{EXECUTION_PROXIES}{principal}");
+    store.put_registry(&proxies, None).await?;
     // An empty list overrides a configured default on restart.
     let value = serde_json::to_value(secretaries).unwrap_or(Value::Null);
     store
@@ -314,25 +369,15 @@ pub(crate) async fn put_secretaries(
         .await
 }
 
-pub(crate) async fn execution_proxies(
+/// A session was dismissed. An older version must not find what it was granted
+/// if it is appointed again.
+#[cfg(feature = "host")]
+pub(crate) async fn drop_personal_grants(
     store: &dyn LogStore,
-) -> Result<BTreeMap<SenatorName, Vec<ExecutionProxyGrant>>, LogError> {
-    Ok(entries(store, EXECUTION_PROXIES)
-        .await?
-        .into_iter()
-        .map(|(principal, grants)| (principal, grants.unwrap_or_default()))
-        .collect())
-}
-
-pub(crate) async fn put_execution_proxies(
-    store: &dyn LogStore,
-    principal: &SenatorName,
-    grants: &[ExecutionProxyGrant],
+    session: &SenatorName,
 ) -> Result<(), LogError> {
-    let value = serde_json::to_value(grants).unwrap_or(Value::Null);
-    store
-        .put_registry(&format!("{EXECUTION_PROXIES}{principal}"), Some(value))
-        .await
+    let key = format!("{PERSONAL_GRANTS}{session}");
+    store.put_registry(&key, None).await
 }
 
 pub(crate) async fn secretary_teams(
@@ -355,6 +400,7 @@ pub(crate) async fn granted_workers(store: &dyn LogStore) -> Result<Vec<SenatorN
         .collect())
 }
 
+#[cfg(feature = "host")]
 pub(crate) async fn team_members(
     store: &dyn LogStore,
     person: &SenatorName,
@@ -479,7 +525,7 @@ mod tests {
 
     #[test]
     fn personal_grant_records_are_privileged() {
-        // Only revoking or dismissing may change a personal grant.
+        // An older version would honour one that a host wrote.
         for key in [
             "personal-id:01J0000000000000000000000",
             "personal-grants:docs",
@@ -487,5 +533,12 @@ mod tests {
             assert!(is_privileged(key), "{key}");
         }
         assert!(!is_privileged("personal-notes:docs"));
+    }
+
+    #[test]
+    fn what_only_the_host_decides_has_an_operation_of_its_own() {
+        for key in ["appointed-authority", "command-chain", "in-person-actions"] {
+            assert!(is_privileged(key), "{key}");
+        }
     }
 }

@@ -10,11 +10,11 @@ use crate::api::{
 };
 use crate::proposal::MAX_REJECTION_REASON_CHARS;
 use crate::{
-    Address, AgendaRecord, AgendaSpec, Appended, CommitteeId, GovernanceFold, HubError, Kind, Name,
-    NewEvent, OrderState, ProposalEffect, ProposalState, ProposalVote, Seq, StandingOrderRecord,
-    meta,
+    Address, AgendaRecord, AgendaSpec, Appended, CommitteeId, GovernanceFold, HubError, InPerson,
+    Kind, Name, NewEvent, OrderState, ProposalEffect, ProposalState, ProposalVote, Seq,
+    StandingOrderRecord, meta,
 };
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use serde_json::json;
 
 use super::ServerHub;
@@ -26,6 +26,8 @@ pub(in crate::engine) enum GovernanceError {
     BadRequest(String),
     /// 403: the caller may not perform this operation.
     Forbidden(String),
+    /// 403: the action needs the person's own word, which a token is not.
+    NotInPerson,
     /// 404: no such proposal.
     NotFound(String),
     /// 409: the proposal is not (or no longer) in a state to be resolved
@@ -47,6 +49,9 @@ impl From<GovernanceError> for HubError {
             GovernanceError::BadRequest(message)
             | GovernanceError::Forbidden(message)
             | GovernanceError::Conflict(message) => HubError::Rejected(message),
+            GovernanceError::NotInPerson => {
+                HubError::Rejected("this action needs the person's own word".into())
+            }
             GovernanceError::NotFound(message) => HubError::NotFound(message),
             GovernanceError::Hub(error) => error,
         }
@@ -211,8 +216,10 @@ impl ServerHub {
         request: ResolveProposalRequest,
     ) -> Result<ResolveProposalResponse, HubError> {
         self.require_person_access(actor, committee).await?;
+        // The host is all there is to go by.
+        let how = Some(InPerson::Unverified);
         let (resolved, enacted) = self
-            .resolve_governance(actor, committee, root, request, Utc::now())
+            .resolve_governance(actor, how, committee, root, request)
             .await?;
         if enacted {
             self.wake_orders();
@@ -222,7 +229,8 @@ impl ServerHub {
 
     /// The one resolve path (HTTP, CLI, apps and the Speaker's chat all
     /// come here): approve or reject one revision as `actor`, whose
-    /// personhood and access the caller checked. One event in the
+    /// personhood and access the caller checked, and `how` the host knows that
+    /// it is their own decision. One event in the
     /// proposal's thread, checked and written under the governance gate;
     /// approving an action also writes its dispatch, a root `request` to
     /// the seat with the derived id. `true` with it when a standing order
@@ -230,10 +238,10 @@ impl ServerHub {
     pub(in crate::engine) async fn resolve_governance(
         &self,
         actor: &Name,
+        how: Option<InPerson>,
         committee: &CommitteeId,
         root: Seq,
         request: ResolveProposalRequest,
-        now: DateTime<Utc>,
     ) -> Result<(ResolveProposalResponse, bool), GovernanceError> {
         if let ProposalAction::Reject {
             reason: Some(reason),
@@ -282,6 +290,12 @@ impl ServerHub {
                 "{actor} may not resolve a {} proposal on {committee}",
                 proposal.effect.kind()
             )));
+        }
+        if let ProposalEffect::Action { spec } = &proposal.effect
+            && how.is_none()
+            && self.needs_in_person(&spec.action)
+        {
+            return Err(GovernanceError::NotInPerson);
         }
         let by = Address::senior(actor);
         let revision = request.expected_revision.clone();
@@ -358,7 +372,8 @@ impl ServerHub {
                         .with_meta(meta::PROPOSAL_VOTE, vote)
                     }
                     ProposalEffect::Action { spec } => {
-                        if let Some(why) = self.action_refusal(committee, spec, now).await? {
+                        let refused = self.action_refusal(committee, spec, Utc::now());
+                        if let Some(why) = refused.await? {
                             return Err(GovernanceError::Conflict(format!(
                                 "proposal #{root} cannot be approved: {why}"
                             )));
@@ -384,22 +399,34 @@ impl ServerHub {
                 }
             }
         };
-        event = event.in_thread(root);
+        event = event.in_thread(root).decided(how);
         if matches!(proposal.author, Address::Senator(_)) && proposal.author != by {
             event = event.to(proposal.author.clone());
+        }
+        // By the command chain, whoever put it to the person has to know too.
+        if self.command_chain()
+            && let Some(asked) = self.get_by_id(committee, &proposal.revision).await?
+            && matches!(asked.from, Address::Senator(_) | Address::Speaker)
+            && asked.from != by
+            && !event.to.contains(&asked.from)
+        {
+            event = event.to(asked.from);
         }
         let appended = self.commit_server(event).await?;
         // The vote is in the log; the dispatch follows under the same
         // gate. Should it fail, the recovery sweep writes it with the same
         // derived id.
         let dispatch_seq = match dispatch {
-            Some(dispatch) => match self.commit_server(dispatch.event(committee.clone())).await {
-                Ok(appended) => Some(appended.event.seq),
-                Err(error) => {
-                    tracing::warn!(%committee, %root, %error, "action dispatch not written; the sweep retries it");
-                    None
+            Some(dispatch) => {
+                let dispatch = dispatch.event(committee.clone()).decided(how);
+                match self.commit_server(dispatch).await {
+                    Ok(appended) => Some(appended.event.seq),
+                    Err(error) => {
+                        tracing::warn!(%committee, %root, %error, "action dispatch not written; the sweep retries it");
+                        None
+                    }
                 }
-            },
+            }
             None => None,
         };
         drop(gate);
@@ -442,13 +469,19 @@ impl ServerHub {
         request: PutAgendaRequest,
     ) -> Result<AgendaRecord, HubError> {
         self.require_person_access(actor, committee).await?;
-        Ok(self.write_agenda(actor, committee, name, request).await?)
+        // The host is all there is to go by.
+        let how = Some(InPerson::Unverified);
+        Ok(self
+            .write_agenda(actor, how, committee, name, request)
+            .await?)
     }
 
-    /// Both callers check person and committee access in their own scope first.
+    /// Both callers check person and committee access in their own scope first,
+    /// and `how` the host knows that it is the person's own decision.
     pub(in crate::engine) async fn write_agenda(
         &self,
         actor: &Name,
+        how: Option<InPerson>,
         committee: &CommitteeId,
         name: &Name,
         request: PutAgendaRequest,
@@ -474,7 +507,8 @@ impl ServerHub {
             Address::senior(actor),
             format!("Agenda {name}: {}", record.title),
         )
-        .with_meta(meta::AGENDA, record.value());
+        .with_meta(meta::AGENDA, record.value())
+        .decided(how);
         let appended = self.commit_server(event).await?;
         AgendaRecord::of(&appended.event)
             .ok_or_else(|| GovernanceError::BadRequest("the agenda did not read back".into()))
@@ -525,7 +559,8 @@ impl ServerHub {
             format!("Standing order {name}: {next:?}"),
         )
         .in_thread(current.proposal)
-        .with_meta(meta::STANDING_ORDER, record.value());
+        .with_meta(meta::STANDING_ORDER, record.value())
+        .decided(Some(InPerson::Unverified));
         let appended = self.commit_server(event).await?;
         let record = StandingOrderRecord::of(&appended.event)
             .ok_or_else(|| HubError::Rejected("the order did not read back".into()))?;

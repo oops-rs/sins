@@ -19,13 +19,14 @@ pub(crate) fn accepts(auth: &ExecutionAuthPayload) -> bool {
         | ExecutionAuthMode::Delegated { .. }
         | ExecutionAuthMode::Joint { .. }
         | ExecutionAuthMode::SecretaryProxy { .. }
-        | ExecutionAuthMode::Appointed { .. } => true,
+        | ExecutionAuthMode::Appointed { .. }
+        | ExecutionAuthMode::Speaker { .. } => true,
         ExecutionAuthMode::Unknown(_) => false,
     }
 }
 
 /// The person who approved this piece of work, whose task it therefore is.
-/// Nobody approved work a chair assigned under its own appointment.
+/// Nobody approved work that a chair or the Speaker assigned.
 pub(crate) fn approver(auth: &ExecutionAuthPayload) -> Option<&Name> {
     match auth.mode {
         ExecutionAuthMode::Direct
@@ -33,7 +34,9 @@ pub(crate) fn approver(auth: &ExecutionAuthPayload) -> Option<&Name> {
         | ExecutionAuthMode::Delegated { .. }
         | ExecutionAuthMode::Joint { .. }
         | ExecutionAuthMode::SecretaryProxy { .. } => Some(&auth.authorized_by),
-        ExecutionAuthMode::Appointed { .. } | ExecutionAuthMode::Unknown(_) => None,
+        ExecutionAuthMode::Appointed { .. }
+        | ExecutionAuthMode::Speaker { .. }
+        | ExecutionAuthMode::Unknown(_) => None,
     }
 }
 
@@ -41,6 +44,14 @@ pub(crate) fn approver(auth: &ExecutionAuthPayload) -> Option<&Name> {
 /// stamp when it was written; this does not say its grant is still current.
 pub(crate) fn authorizes(event: &Event) -> bool {
     ExecutionAuthPayload::of(event).is_some()
+}
+
+/// Whether `event` decides on the request its thread is about: it authorizes or
+/// refuses it. A request has one decision, whoever made it.
+#[cfg(feature = "memory")]
+pub(crate) fn is_decision(event: &Event) -> bool {
+    ExecutionAuthPayload::grant_of(event).is_some()
+        || event.meta.contains_key(crate::meta::EXECUTION_REFUSED)
 }
 
 /// Whether `event_meta` carries a stamp, even one that cannot be decoded.

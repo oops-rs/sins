@@ -234,6 +234,12 @@ impl JointCommittee {
         self.dissolved_at.into_iter().chain(expired).min()
     }
 
+    /// Whether a member of a committee may send under the mandate, or only its chair.
+    #[cfg(feature = "memory")]
+    pub(crate) fn open_to(&self, is_chair: bool, is_member: bool) -> bool {
+        is_chair || is_member && self.mandate.participants == JointParticipants::AllMembers
+    }
+
     pub fn covers(
         &self,
         from: &CommitteeId,

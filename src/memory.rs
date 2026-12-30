@@ -289,7 +289,7 @@ impl MemoryFold {
             }
             if event
                 .meta
-                .get("brief_top_revision")
+                .get(meta::BRIEF_TOP_REVISION)
                 .and_then(Value::as_u64)
                 .is_some_and(|rev| Seq(rev) < self.last_human_edit)
             {
@@ -305,7 +305,7 @@ impl MemoryFold {
             }
             let through = event
                 .meta
-                .get("brief_top_through")
+                .get(meta::BRIEF_TOP_THROUGH)
                 .and_then(Value::as_u64)
                 .map(Seq);
             let previous = self.focus.into_iter().collect();

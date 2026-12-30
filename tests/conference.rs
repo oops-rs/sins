@@ -89,16 +89,8 @@ fn crashed() -> LogError {
 #[async_trait]
 impl LogStore for FaultStore {
     async fn append(&self, event: NewEvent) -> Stored<Appended> {
-        let ours = event.committee.as_str().starts_with("conf-")
-            || event.meta.contains_key("conference_id");
-        let (write, reply) = self.admit(ours);
-        if write {
-            let done = self.inner.append(event).await;
-            if reply {
-                return done;
-            }
-        }
-        Err(crashed())
+        let stored = self.append_bound(event, &[]).await?;
+        Ok(stored.expect("nothing is bound"))
     }
     async fn put_registry(&self, key: &str, value: Option<Value>) -> Stored<()> {
         let (write, reply) = self.admit(key.starts_with("conference:"));
@@ -112,7 +104,16 @@ impl LogStore for FaultStore {
         event: NewEvent,
         bindings: &[(String, Value)],
     ) -> Stored<Option<Appended>> {
-        self.inner.append_bound(event, bindings).await
+        let ours = event.committee.as_str().starts_with("conf-")
+            || event.meta.contains_key("conference_id");
+        let (write, reply) = self.admit(ours);
+        if write {
+            let done = self.inner.append_bound(event, bindings).await;
+            if reply {
+                return done;
+            }
+        }
+        Err(crashed())
     }
     async fn insert_registry(&self, key: &str, value: Value) -> Stored<bool> {
         self.inner.insert_registry(key, value).await
