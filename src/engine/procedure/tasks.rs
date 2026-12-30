@@ -29,18 +29,19 @@ procedure!(ReadPending => PendingPage, |input, ctx, p, caller|
 /// [`DelegationPermit::allows`].
 ///
 /// A permit is given for work that starts without a person approving that
-/// piece: under a chair's appointment, by a handoff the chair accepted, or on
-/// a delegation budget from an earlier version. Work that a person approved
-/// directly never has one. That approval is on the task
+/// piece: under a chair's appointment, by a handoff the chair accepted, or by a
+/// request of the Speaker while the command chain is on. Work that a person
+/// approved directly never has one. That approval is on the task
 /// ([`ThreadSummary::is_authorized`](crate::ThreadSummary::is_authorized)).
 ///
 /// `None` means that the work may not start on a permit now. It gives no reason
 /// and does not say whether to wait or to drop the work:
 ///
-/// - Some reasons pass: the host switched appointed authority off, the worker
-///   has not joined, the committee is archived, or the chair has not accepted
-///   the handoff yet.
-/// - Others do not: the task was closed, or the appointment behind it ended.
+/// - Some reasons pass: the host switched appointed authority or the chain off,
+///   the worker has not joined, the committee is archived, or the chair has not
+///   accepted the handoff yet.
+/// - Others do not: the task was closed, the appointment behind it ended, somebody
+///   else is the Speaker, or it was authorized in a way that 0.10 removed.
 ///
 /// [`ReadHandoff`] gives the reason for a handoff. For an assignment, compare
 /// [`GetChair`](super::GetChair) and [`ReadThreads`].
