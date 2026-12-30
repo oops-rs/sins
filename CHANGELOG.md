@@ -76,7 +76,7 @@ Whether the command chain is on or off:
 
 - A command repeated with the same ID: its first receipt, was 400, 403 or 409 if something had changed since the first call.
 - A message with a metadata key of a removed feature: 403. The thread operations `delegate` and `revoke_delegation`: 400, also when the same command is repeated.
-- A command under the ID of one that failed before it was stored: it is stored, was 409.
+- Another command under the ID of one that could not be stored: it is stored, was 409. An ID that an earlier version left taken this way stays taken.
 - `ReadDelegation` for work that an older authorization started: no permit.
 - Changing somebody's secretaries with `execution_proxies`: the field is ignored. A new or wider right answered 403.
 - A forward that authorizes execution and whose text calls `@secretary`: 400 and nothing is stored. It was stored, and answered 409.

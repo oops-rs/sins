@@ -408,7 +408,7 @@ pub(crate) struct CommitteeActor;
 /// began, and the task of a service goes by its policy.
 fn is_outside_chain(event: &NewEvent, receipt: Option<&AppendReceipt>) -> bool {
     let by_policy =
-        |r: &AppendReceipt| r.is_exact() || r.service_dispatch.is_some() && !r.service_request;
+        |r: &AppendReceipt| r.exact || r.service_dispatch.is_some() && !r.service_request;
     event.kind == Kind::Presence
         || event.meta.contains_key(crate::meta::CHAIR_DISCUSSION)
         || crate::is_conference_stream(&event.committee)
@@ -1437,7 +1437,7 @@ impl CommitteeState {
             None => store.get_by_id(&event.committee, &event.id).await?,
         };
         // The store itself compares some.
-        let Some(stored) = stored.filter(|_| receipt.is_none_or(|r| !r.is_exact())) else {
+        let Some(stored) = stored.filter(|_| receipt.is_none_or(|r| !r.exact)) else {
             return Ok(None);
         };
         if let Some(proof) = proof {

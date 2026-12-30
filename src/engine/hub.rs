@@ -2944,7 +2944,9 @@ tokio::task_local! {
 pub(crate) struct AppendReceipt {
     #[cfg(feature = "federation")]
     pub(super) treaty: Option<std::sync::Arc<crate::federation::Permit>>,
-    exact: bool,
+    /// Whether only the very same event is a repeat, with the same bindings. The
+    /// store itself compares them.
+    pub(crate) exact: bool,
     #[cfg(feature = "rpc")]
     exchange: Option<(String, serde_json::Value)>,
     pub(crate) window: Option<Arc<super::BudgetWindow>>,
@@ -3191,12 +3193,6 @@ impl AppendReceipt {
         Self::matches(event, stored)
     }
 
-    /// Whether only the very same event is a repeat, with the same bindings. The
-    /// store itself compares them.
-    pub(crate) fn is_exact(&self) -> bool {
-        self.exact || self.slot_key.is_some()
-    }
-
     /// Answer a repeat of `event` from what the log holds under its ID.
     pub(crate) async fn answer(
         &self,
@@ -3269,7 +3265,7 @@ impl AppendReceipt {
         }
         // Service roots, worker slots, claims, outcomes and revocations
         // have a single, unmodified destination.
-        if self.is_exact() && !self.matches_event(&event) {
+        if self.exact && !self.matches_event(&event) {
             return Err(Self::conflict());
         }
         // Other derived deliveries are checked against their own stored
