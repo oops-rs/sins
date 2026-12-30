@@ -25,6 +25,8 @@ pub struct Gate {
     pub go_on: Notify,
     /// The next append on this committee fails and stores nothing.
     pub fail: Mutex<Option<CommitteeId>>,
+    /// It leaves its bindings, as in an earlier version, which stored them first.
+    pub leave_bound: AtomicBool,
     /// The next lookup by ID on this committee waits.
     pub hold_lookup: Mutex<Option<CommitteeId>>,
     /// The next lookup by number on this committee waits.
@@ -44,6 +46,7 @@ impl Gate {
             held: Notify::new(),
             go_on: Notify::new(),
             fail: Mutex::default(),
+            leave_bound: false.into(),
             hold_lookup: Mutex::default(),
             hold_get: Mutex::default(),
             heads: 0.into(),
@@ -73,6 +76,9 @@ impl LogStore for Gate {
     ) -> Stored<Option<Appended>> {
         let failed = (self.fail.lock().unwrap()).take_if(|c| *c == event.committee);
         if failed.is_some() {
+            if self.leave_bound.load(SeqCst) {
+                self.inner.bind_registry(bindings).await?;
+            }
             return Err(LogError::Task("injected".into()));
         }
         if self.hold.swap(false, SeqCst) {

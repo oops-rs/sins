@@ -31,8 +31,10 @@ impl World {
         Ok(notes)
     }
 
-    /// `agent` stops for now, wherever it has a seat.
+    /// `agent` stops for now, wherever it has a seat. The ID of a note has the
+    /// millisecond of what it tells: here a day passes in less than one.
     async fn leaves(&self, agent: &str) -> Result {
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         let (_, person, committees) = AGENTS.iter().find(|(a, ..)| *a == agent).unwrap();
         for committee in *committees {
             let beat = json!({"agent": agent, "sessions": 0, "cursor": 0, "left": true,

@@ -884,6 +884,14 @@ async fn no_other_command_gets_an_id_that_is_taken() {
         let made = w.first(first).await?;
         assert_eq!(w.send(again.clone()).await?, (made, true));
         refused(next(&again.id), "a second approval").await?;
+
+        // One that an earlier version could not store.
+        let cut_off = note("ios", "aide", "cut off");
+        w.log.leave_bound.store(true, SeqCst);
+        *w.log.fail.lock().unwrap() = Some(at("ios"));
+        assert!(w.send(cut_off.clone()).await.is_err());
+        refused(next(&cut_off.id), "an older receipt without an event").await?;
+        w.first(cut_off).await?;
         Ok(())
     })
     .await;
@@ -894,7 +902,8 @@ async fn no_other_command_gets_an_id_that_is_taken() {
 #[tokio::test]
 async fn the_decision_of_another_person_is_no_receipt() {
     on_both(async |w: World| {
-        for refuse in [false, true] {
+        for (refuse, older) in [(false, false), (true, false), (false, true), (true, true)] {
+            w.log.leave_bound.store(older, SeqCst);
             let ask = event("ios", Kind::Request, "aide", "do it").to(senator("codex-worker"));
             let root = w.first(ask).await?;
             let decide = |who: &str| on_thread(ThreadOperation::Authorize { refuse }, who, &root);
@@ -909,7 +918,11 @@ async fn the_decision_of_another_person_is_no_receipt() {
             );
             let before = w.all().await;
             let again = w.send(cut_off).await;
-            assert_eq!(again.unwrap_err().status(), 409, "refuse={refuse}");
+            assert_eq!(
+                again.unwrap_err().status(),
+                409,
+                "refuse={refuse} older={older}"
+            );
 
             // Her own decision is hers, whichever of her calls made it.
             let ask = event("ios", Kind::Request, "aide", "and this").to(senator("codex-worker"));
@@ -920,7 +933,11 @@ async fn the_decision_of_another_person_is_no_receipt() {
             *w.log.fail.lock().unwrap() = Some(at("ios"));
             assert!(w.send(cut_off.clone()).await.is_err());
             let own = w.first(decide()).await?;
-            assert_eq!(w.send(cut_off).await?, (own, true), "refuse={refuse}");
+            assert_eq!(
+                w.send(cut_off).await?,
+                (own, true),
+                "refuse={refuse} older={older}"
+            );
 
             // Unless she decided otherwise by that one.
             let ask = event("ios", Kind::Request, "aide", "or this").to(senator("codex-worker"));
@@ -931,7 +948,11 @@ async fn the_decision_of_another_person_is_no_receipt() {
             assert!(w.send(cut_off.clone()).await.is_err());
             w.first(decide(!refuse)).await?;
             let again = w.send(cut_off).await;
-            assert_eq!(again.unwrap_err().status(), 409, "refuse={refuse}");
+            assert_eq!(
+                again.unwrap_err().status(),
+                409,
+                "refuse={refuse} older={older}"
+            );
         }
         Ok(())
     })
