@@ -5,10 +5,13 @@
 
 use crate::{
     Address, Appended, CommitteeId, Event, EventId, ExecutionAuthMode, ExecutionAuthPayload, Kind,
-    Locator, NewEvent, Origin, joint::JointParticipants, meta,
+    Locator, NewEvent, Origin, SenatorName,
+    joint::{JointCommittee, JointParticipants},
+    meta,
 };
 use chrono::Utc;
-use serde_json::json;
+use serde::Deserialize as _;
+use serde_json::{Value, json};
 
 use super::ApiFailure;
 use crate::engine::hub::ServerHub;
@@ -27,20 +30,6 @@ fn conflict(hub: &ServerHub) -> ApiFailure {
     ))
 }
 
-/// Whether `root` was sent under a mandate and has not arrived. The mandate
-/// decides again on what is left of such a delivery.
-pub(crate) async fn is_pending(hub: &ServerHub, root: &Event) -> Result<bool, ApiFailure> {
-    if !root.meta.contains_key(meta::JOINT_RECIPIENT) {
-        return Ok(false);
-    }
-    let intended = crate::locator::intended(root);
-    let Some(target) = intended.as_ref().and_then(Locator::committee) else {
-        return Ok(false);
-    };
-    let copy = hub.joint_event(target, &copy_id(root)).await?;
-    Ok(!copy.is_some_and(|copy| delivers(&copy, root)))
-}
-
 /// Whether `copy` is what the server delivered of `root`.
 fn delivers(copy: &Event, root: &Event) -> bool {
     copy.from == Address::Speaker
@@ -54,13 +43,64 @@ fn delivers(copy: &Event, root: &Event) -> bool {
         })
 }
 
-/// Look up a previous receipt before selecting a mandate. A retry cannot
-/// acquire a new mandate, change the recipient, or deliver a revoked request.
-async fn existing_receipt(
+/// The committee that `root` was sent to under a mandate.
+pub(crate) fn other_side(root: &Event) -> Option<CommitteeId> {
+    if !root.meta.contains_key(meta::JOINT_RECIPIENT) {
+        return None;
+    }
+    crate::locator::intended(root)?.committee().cloned()
+}
+
+/// Deliver `root` to `target`, unless it has arrived: to whom it was meant for when
+/// it was sent, and only if its mandate allows that still.
+pub(crate) async fn finish(
     hub: &ServerHub,
-    event: &NewEvent,
+    root: &Event,
     target: &CommitteeId,
-) -> Result<Option<(Event, bool)>, ApiFailure> {
+) -> Result<(), ApiFailure> {
+    let _guard = hub.joint_gate.lock().await;
+    finish_in_turn(hub, root, target).await
+}
+
+/// The caller holds the gate.
+async fn finish_in_turn(
+    hub: &ServerHub,
+    root: &Event,
+    target: &CommitteeId,
+) -> Result<(), ApiFailure> {
+    let conflict = || conflict(hub);
+    if let Some(copy) = hub.joint_event(target, &copy_id(root)).await? {
+        return delivers(&copy, root).then_some(()).ok_or_else(conflict);
+    }
+    // While appointed authority is on, the receiving chair decides on a request.
+    // A mandate no longer authorizes the rest of an interrupted delivery.
+    if root.kind == Kind::Request && hub.appointed_authority() {
+        return Err(conflict());
+    }
+    let agent = root.from.as_senator().ok_or_else(conflict)?;
+    let way = Way {
+        from: &root.committee,
+        agent,
+        to: target,
+        kind: &root.kind,
+    };
+    let joint = mandate_for(hub, way, root.meta.get(meta::JOINT)).await?;
+    let joint = joint.ok_or_else(conflict)?;
+    let recipient = pinned(root).ok_or_else(conflict)?;
+    if seat_on(hub, target, &recipient).await? != Some(recipient) {
+        return Err(conflict());
+    }
+    deliver(hub, root, target, &joint).await
+}
+
+/// Whom `root` was meant for when it was sent.
+fn pinned(root: &Event) -> Option<Address> {
+    Address::deserialize(root.meta.get(meta::JOINT_RECIPIENT)?).ok()
+}
+
+/// The stored root of a command from before each had a receipt. It cannot get
+/// another mandate or go to somebody else.
+async fn existing_root(hub: &ServerHub, event: &NewEvent) -> Result<Option<Event>, ApiFailure> {
     let Some(root) = hub.joint_event(&event.committee, &event.id).await? else {
         return Ok(None);
     };
@@ -77,11 +117,68 @@ async fn existing_receipt(
     {
         return Err(conflict(hub));
     }
-    let copy = hub.joint_event(target, &copy_id(&root)).await?;
-    if copy.as_ref().is_some_and(|copy| !delivers(copy, &root)) {
-        return Err(conflict(hub));
+    Ok(Some(root))
+}
+
+/// Who writes what from one committee to another.
+#[derive(Clone, Copy)]
+struct Way<'a> {
+    from: &'a CommitteeId,
+    agent: &'a SenatorName,
+    to: &'a CommitteeId,
+    kind: &'a Kind,
+}
+
+/// The mandate that allows this now: the first one, or only the one `named`.
+async fn mandate_for(
+    hub: &ServerHub,
+    way: Way<'_>,
+    named: Option<&Value>,
+) -> Result<Option<JointCommittee>, ApiFailure> {
+    let Way {
+        from,
+        agent,
+        to,
+        kind,
+    } = way;
+    let mandates = hub.open_joints().await?;
+    let now = Utc::now();
+    let is_named = |j: &JointCommittee| named.is_none_or(|name| name == j.mandate.name.as_str());
+    let relevant = |j: &&JointCommittee| j.covers(from, to, kind, now) && is_named(j);
+    let relevant: Vec<_> = mandates.open.iter().filter(relevant).collect();
+    if relevant.is_empty() {
+        return Ok(None);
     }
-    Ok(Some((root, copy.is_some())))
+    let is_chair = hub.chair(from).await?.chair.as_ref() == Some(agent);
+    let is_member = is_chair || hub.committee_agents(from).await?.contains(agent);
+    let open_to_sender = relevant
+        .into_iter()
+        .filter(|j| {
+            is_chair || (is_member && j.mandate.participants == JointParticipants::AllMembers)
+        })
+        .collect();
+    Ok(hub.first_covering(open_to_sender, from, to, kind).await?)
+}
+
+/// The seat on `target` that `address` stands for, if there is one.
+async fn seat_on(
+    hub: &ServerHub,
+    target: &CommitteeId,
+    address: &Address,
+) -> Result<Option<Address>, ApiFailure> {
+    let chair = match hub.is_chaired_from_above(target).await? {
+        true => None,
+        false => hub.chair(target).await?.chair,
+    };
+    Ok(match address {
+        Address::Chair => chair.map(Address::Senator),
+        Address::Senator(s)
+            if chair.as_ref() == Some(s) || hub.committee_agents(target).await?.contains(s) =>
+        {
+            Some(address.clone())
+        }
+        _ => None,
+    })
 }
 
 /// Serialize eligibility and both appends with mandate changes. Only message content
@@ -109,127 +206,82 @@ pub(crate) async fn route(
         return Ok(None);
     }
     let _guard = hub.joint_gate.lock().await;
-    let mandates = hub.open_joints().await?;
-    if !mandates.any {
+    if !hub.open_joints().await?.any {
         return Ok(None);
     }
-    let previous = match existing_receipt(hub, event, target).await? {
-        Some((root, true)) => {
-            return Ok(Some(Appended {
-                event: root,
-                duplicate: true,
-            }));
-        }
-        // While appointed authority is on, the receiving chair decides on a
-        // request ([`super::chair_discussion::request`]). A mandate no longer
-        // authorizes one, nor the rest of an interrupted delivery.
-        previous if event.kind == Kind::Request && hub.appointed_authority() => {
-            return previous.map_or(Ok(None), |_| Err(conflict(hub)));
-        }
-        Some((root, false)) => Some(root),
-        None => None,
-    };
-    let fallback = || {
-        if previous.is_some() {
-            Err(conflict(hub))
-        } else {
-            Ok(None)
-        }
-    };
-    let now = Utc::now();
-    let relevant: Vec<_> = mandates
-        .open
-        .iter()
-        .filter(|j| {
-            j.covers(&event.committee, target, &event.kind, now)
-                && previous
-                    .as_ref()
-                    .is_none_or(|root| root.meta[meta::JOINT] == j.mandate.name.as_str())
-        })
-        .collect();
-    if relevant.is_empty() {
-        return fallback();
+    if let Some(root) = existing_root(hub, event).await? {
+        finish_in_turn(hub, &root, target).await?;
+        return Ok(Some(Appended {
+            event: root,
+            duplicate: true,
+        }));
     }
-    let is_chair = hub.chair(&event.committee).await?.chair.as_ref() == Some(agent);
-    let is_member = is_chair
-        || hub
-            .committee_agents(&event.committee)
-            .await?
-            .contains(agent);
-    let open_to_sender = relevant
-        .into_iter()
-        .filter(|j| {
-            is_chair || (is_member && j.mandate.participants == JointParticipants::AllMembers)
-        })
-        .collect();
-    let Some(joint) = hub
-        .first_covering(open_to_sender, &event.committee, target, &event.kind)
-        .await?
-    else {
-        return fallback();
+    // While appointed authority is on, the receiving chair decides on a
+    // request ([`super::chair_discussion::request`]).
+    if event.kind == Kind::Request && hub.appointed_authority() {
+        return Ok(None);
+    }
+    let way = Way {
+        from: &event.committee,
+        agent,
+        to: target,
+        kind: &event.kind,
     };
-    let chair = match hub.is_chaired_from_above(target).await? {
-        true => None,
-        false => hub.chair(target).await?.chair,
+    let Some(joint) = mandate_for(hub, way, None).await? else {
+        return Ok(None);
     };
-    let recipient = match address {
-        Address::Chair => chair.map(Address::Senator),
-        Address::Senator(s)
-            if chair.as_ref() == Some(s) || hub.committee_agents(target).await?.contains(s) =>
-        {
-            Some(address.clone())
-        }
-        _ => None,
-    };
-    let Some(recipient) = recipient else {
-        return fallback();
+    let Some(recipient) = seat_on(hub, target, address).await? else {
+        return Ok(None);
     };
     if !joint.covers(&event.committee, target, &event.kind, Utc::now()) {
-        return fallback();
+        return Ok(None);
     }
-    if previous
-        .as_ref()
-        .is_some_and(|root| root.meta[meta::JOINT_RECIPIENT] != json!(recipient))
-    {
-        return Err(conflict(hub));
-    }
-    let stamp = |e: NewEvent| {
-        e.with_meta(meta::JOINT, json!(joint.mandate.name))
-            .with_meta(meta::JOINT_AUTHORIZER, json!(joint.authorized_by))
-    };
-    let mut source = stamp(event.clone()).with_meta(meta::JOINT_RECIPIENT, json!(recipient));
+    let mut source =
+        stamped(event.clone(), &joint).with_meta(meta::JOINT_RECIPIENT, json!(recipient));
     source.to.clear();
     let receipt = hub.append(source).await?;
     let root = &receipt.event;
-    let conflict = || conflict(hub);
     if root.from != event.from
         || root.kind != event.kind
         || root.body != event.body
         || root.meta.get(meta::INTENDED) != event.meta.get(meta::INTENDED)
         || root.meta.get(meta::JOINT) != Some(&json!(joint.mandate.name))
     {
-        return Err(conflict());
+        return Err(conflict(hub));
     }
-    let pinned: Address = serde_json::from_value(
-        root.meta
-            .get(meta::JOINT_RECIPIENT)
-            .cloned()
-            .ok_or_else(conflict)?,
-    )
-    .map_err(|_| conflict())?;
+    deliver(hub, root, target, &joint).await?;
+    Ok(Some(receipt))
+}
+
+fn stamped(event: NewEvent, joint: &JointCommittee) -> NewEvent {
+    event
+        .with_meta(meta::JOINT, json!(joint.mandate.name))
+        .with_meta(meta::JOINT_AUTHORIZER, json!(joint.authorized_by))
+}
+
+/// Write the copy of `root` for the one it is meant for.
+async fn deliver(
+    hub: &ServerHub,
+    root: &Event,
+    target: &CommitteeId,
+    joint: &JointCommittee,
+) -> Result<(), ApiFailure> {
+    let conflict = || conflict(hub);
+    let recipient = pinned(root).ok_or_else(conflict)?;
     let origin = Origin {
         locator: Locator::at(hub.senate_path(), root.committee.clone(), root.from.clone()),
         thread: root.seq,
     };
-    let mut copy = stamp(NewEvent::new(
+    let copy = NewEvent::new(
         target.clone(),
         root.kind.clone(),
         Address::Speaker,
         &root.body,
-    ))
-    .with_id(copy_id(root))
-    .to(pinned.clone())
-    .with_meta(meta::ORIGIN, origin.value());
+    );
+    let mut copy = stamped(copy, joint)
+        .with_id(copy_id(root))
+        .to(recipient)
+        .with_meta(meta::ORIGIN, origin.value());
     copy.refs.clone_from(&root.refs);
     if root.kind == Kind::Request {
         let person = joint
@@ -252,13 +304,8 @@ pub(crate) async fn route(
         );
     }
     let delivery = hub.append(copy).await?;
-    if delivery.duplicate
-        && (delivery.event.from != Address::Speaker
-            || delivery.event.to != [pinned]
-            || Origin::of(&delivery.event) != Some(origin)
-            || delivery.event.meta.get(meta::JOINT) != root.meta.get(meta::JOINT))
-    {
+    if delivery.duplicate && !delivers(&delivery.event, root) {
         return Err(conflict());
     }
-    Ok(Some(receipt))
+    Ok(())
 }

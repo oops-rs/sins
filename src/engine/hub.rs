@@ -2940,6 +2940,7 @@ tokio::task_local! {
     static APPEND_RECEIPT: Arc<AppendReceipt>;
 }
 
+#[derive(Clone)]
 pub(crate) struct AppendReceipt {
     #[cfg(feature = "federation")]
     pub(super) treaty: Option<std::sync::Arc<crate::federation::Permit>>,
@@ -2956,10 +2957,15 @@ pub(crate) struct AppendReceipt {
     pub(crate) service_dispatch: Option<(Name, crate::SenatorName)>,
     /// A request that a service sends itself or as an agent it runs.
     pub(crate) service_request: bool,
-    committee: CommitteeId,
+    pub(crate) committee: CommitteeId,
     id: EventId,
     digest: String,
     command: bool,
+    /// Whom it speaks for. The append takes `on_behalf_of` only from a registered
+    /// secretary.
+    pub(crate) speaker: Address,
+    /// Whether this call of it has stored anything. Its clones share this.
+    stored: Arc<AtomicBool>,
 }
 
 impl AppendReceipt {
@@ -3004,11 +3010,24 @@ impl AppendReceipt {
             command: request
                 .meta
                 .contains_key(crate::api::ThreadOperation::META_KEY),
+            speaker: request
+                .on_behalf_of
+                .as_ref()
+                .unwrap_or(&request.from)
+                .clone(),
+            stored: Arc::default(),
         })
     }
 
-    pub(crate) async fn scope<F: Future>(self, future: F) -> F::Output {
-        APPEND_RECEIPT.scope(Arc::new(self), future).await
+    /// Whether this call can have been `refused` because another call of the same
+    /// command came first. After a failure nobody knows what is stored, and what
+    /// this call has stored is no receipt from another.
+    pub(crate) fn can_be_late(&self, refused: &super::ApiFailure) -> bool {
+        refused.status() < 500 && !self.stored.load(Ordering::Relaxed)
+    }
+
+    pub(crate) async fn scope<F: Future>(self: Arc<Self>, future: F) -> F::Output {
+        APPEND_RECEIPT.scope(self, future).await
     }
 
     fn conflict() -> LogError {
@@ -3282,10 +3301,9 @@ impl AppendReceipt {
             if self.treaty.as_ref().is_some_and(|t| !t.live()) {
                 return Err(LogError::Invalid(crate::engine::auth::GRANT_LAPSED.into()));
             }
-            return store
-                .append_bound(event, &bindings)
-                .await?
-                .ok_or_else(Self::conflict);
+            let result = store.append_bound(event, &bindings).await?;
+            self.stored.store(true, Ordering::Relaxed);
+            return result.ok_or_else(Self::conflict);
         }
         // Other derived deliveries are checked against their own stored
         // event, never bound as new inputs.
@@ -3298,6 +3316,7 @@ impl AppendReceipt {
             self.reserve(store, &event.committee).await?;
         }
         let result = store.append(event.clone()).await?;
+        self.stored.store(true, Ordering::Relaxed);
         if result.duplicate && !self.repeats(event, &result.event) {
             return Err(Self::conflict());
         }

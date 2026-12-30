@@ -29,7 +29,7 @@ use sins::{
         },
         procedure::{
             AppendEvent, AssignAlias, DeleteAlias, Procedure, ReplaceSecretaries, ResolveProposal,
-            SendHeartbeat, SetArchive, SetSeat,
+            SendHeartbeat, SetArchive, SetSeat, SetVisibility,
         },
     },
     meta,
@@ -164,7 +164,11 @@ impl World {
     }
 
     async fn call<P: Procedure>(&self, what: P) -> Reply<P::Output> {
-        let who = &self.host.managed[&name("alice")];
+        self.call_as("alice", what).await
+    }
+
+    async fn call_as<P: Procedure>(&self, who: &str, what: P) -> Reply<P::Output> {
+        let who = &self.host.managed[&name(who)];
         let who = who.identify(&self.host.requests).unwrap();
         Box::pin(invoke(&self.host.requests, &who, None, what)).await
     }
@@ -696,6 +700,203 @@ async fn a_repeat_that_overtakes_the_first_call_is_the_same_command() {
         let stored = stored?;
         assert_eq!(stored.to, [senator("codex-worker")]);
         assert_eq!(late?, (stored, true));
+        Ok(())
+    })
+    .await;
+}
+
+/// A request has one decision, and it is the receipt of whoever made it. Somebody
+/// whose own call was cut off learns that the request was decided by another person.
+#[tokio::test]
+async fn the_decision_of_another_person_is_no_receipt() {
+    on_both(async |w: World| {
+        for refuse in [false, true] {
+            let ask = event("ios", Kind::Request, "aide", "do it").to(senator("codex-worker"));
+            let root = w.first(ask).await?;
+            let decide = |who: &str| on_thread(ThreadOperation::Authorize { refuse }, who, &root);
+            let cut_off = decide("alice");
+            *w.log.fail.lock().unwrap() = Some(at("ios"));
+            assert!(w.send(cut_off.clone()).await.is_err());
+            assert_eq!(*w.log.fail.lock().unwrap(), None);
+            let theirs = w.call_as("bob", AppendEvent(decide("bob"))).await?;
+            assert_eq!(
+                (&theirs.event.from, theirs.duplicate),
+                (&senator("bob"), false)
+            );
+            let before = w.all().await;
+            let again = w.send(cut_off).await;
+            assert_eq!(again.unwrap_err().status(), 409, "refuse={refuse}");
+
+            // Her own decision is hers, whichever of her calls made it.
+            let ask = event("ios", Kind::Request, "aide", "and this").to(senator("codex-worker"));
+            let root = w.first(ask).await?;
+            assert_eq!(w.all().await.concat().len(), before.concat().len() + 3);
+            let decide = || on_thread(ThreadOperation::Authorize { refuse }, "alice", &root);
+            let cut_off = decide();
+            *w.log.fail.lock().unwrap() = Some(at("ios"));
+            assert!(w.send(cut_off.clone()).await.is_err());
+            let own = w.first(decide()).await?;
+            assert_eq!(w.send(cut_off).await?, (own, true), "refuse={refuse}");
+        }
+        Ok(())
+    })
+    .await;
+}
+
+/// The first call stored a message under a mandate, and the other committee's log
+/// failed. What is left goes to whom it was meant for, while the mandate holds and
+/// they are there.
+#[tokio::test]
+async fn a_mandate_delivers_the_rest_to_whom_it_was_meant_for() {
+    let kept = [
+        ("the chair changed", "web-lead"),
+        ("the alias moved", "codex-web"),
+    ];
+    let kept = kept
+        .into_iter()
+        .chain([("the alias was removed", "codex-web")]);
+    let kept = kept.map(|(change, to)| (change, Some(to)));
+    let ended = ["it lost its seat", "the mandate ended", "it is private"];
+    let ended = ended.map(|change| (change, None));
+    for (change, arrives) in kept.chain(ended) {
+        on_both(async |w: World| {
+            w.mandate().await?;
+            let ask = event("ios", Kind::Question, "aide", "how?");
+            let there = match change {
+                "the chair changed" => "web::chair",
+                _ => "web::senator::pal",
+            };
+            let ask = meant_for(ask, there);
+            *w.log.fail.lock().unwrap() = Some(at("web"));
+            assert!(w.send(ask.clone()).await.is_err(), "{change}");
+            let mut stored = w.log.read(&at("ios"), Seq::ZERO, 900).await?.into_iter();
+            let stored = stored.find(|e| e.id == ask.id).expect("its own copy");
+            assert_eq!(w.copy(&stored).await, None, "{change}");
+            match change {
+                "the chair changed" => w.appoint("web", "codex-pal").await?,
+                "the alias moved" => {
+                    w.drop_alias("web", "pal", "codex-web").await?;
+                    w.alias("web", "pal", "codex-pal").await?;
+                }
+                "the alias was removed" => w.drop_alias("web", "pal", "codex-web").await?,
+                "it lost its seat" => w.unseat("web", "codex-web").await?,
+                "the mandate ended" => {
+                    let ctx = w.host.requests.clone();
+                    Box::pin(mandates::dissolve(ctx, w.local(), at("apps"), None)).await?;
+                }
+                _ => {
+                    let hide = json!({"private": true, "id": EventId::new()});
+                    let hide = SetVisibility(at("web"), serde_json::from_value(hide)?);
+                    Box::pin(invoke(&w.host.requests, &w.local(), None, hide)).await?;
+                }
+            }
+            let before = w.all().await.concat().len();
+            let Some(to) = arrives else {
+                for _ in 0..2 {
+                    let refused = w.send(ask.clone()).await.expect_err(change);
+                    let status = if change == "it is private" { 404 } else { 409 };
+                    assert_eq!(refused.status(), status, "{change}: {refused}");
+                }
+                assert_eq!(w.all().await.concat().len(), before, "{change}");
+                return Ok(());
+            };
+            for _ in 0..2 {
+                assert_eq!(
+                    w.send(ask.clone()).await?,
+                    (stored.clone(), true),
+                    "{change}"
+                );
+                let copy = w.copy(&stored).await.expect("delivered");
+                assert_eq!((copy.from, copy.to), (Address::Speaker, vec![senator(to)]));
+                assert_eq!(w.all().await.concat().len(), before + 1, "{change}");
+            }
+            Ok(())
+        })
+        .await;
+    }
+}
+
+/// A mandate authorizes a request only while appointed authority is off, also the
+/// rest of one that was cut off.
+#[tokio::test]
+async fn a_mandate_authorizes_no_rest_of_a_request_that_a_chair_decides_on() {
+    on_both(async |w: World| {
+        w.admin.set_appointed_authority(false).await?;
+        w.mandate().await?;
+        let cut_off = async |body: &str| -> Result<(NewEvent, Event)> {
+            let ask = event("ios", Kind::Request, "aide", body);
+            let ask = meant_for(ask, "web::senator::codex-web");
+            *w.log.fail.lock().unwrap() = Some(at("web"));
+            assert!(w.send(ask.clone()).await.is_err());
+            let mut stored = w.log.read(&at("ios"), Seq::ZERO, 900).await?.into_iter();
+            let stored = stored.find(|e| e.id == ask.id).expect("its own copy");
+            Ok((ask, stored))
+        };
+        let (ask, stored) = cut_off("one").await?;
+        assert_eq!(w.send(ask).await?, (stored.clone(), true));
+        let copy = w.copy(&stored).await.expect("delivered");
+        assert!(copy.meta.contains_key(meta::EXECUTION_AUTH), "{copy:?}");
+        let (ask, stored) = cut_off("two").await?;
+        w.admin.set_appointed_authority(true).await?;
+        assert_eq!(w.send(ask).await.unwrap_err().status(), 409);
+        assert_eq!(w.copy(&stored).await, None);
+        Ok(())
+    })
+    .await;
+}
+
+/// The same command twice at once: the first call changes what lets the second one in.
+#[tokio::test]
+async fn a_call_that_is_too_late_for_itself_is_a_repeat() {
+    on_both(async |w: World| {
+        let twice = async |command: NewEvent, what: &str| -> Result {
+            *w.log.hold_get.lock().unwrap() = Some(at("ios"));
+            let meanwhile = async {
+                w.log.held.notified().await;
+                let stored = w.first(command.clone()).await;
+                w.log.go_on.notify_one();
+                stored
+            };
+            let both = async { tokio::join!(w.send(command.clone()), meanwhile) };
+            let limit = std::time::Duration::from_secs(30);
+            let (late, stored) = tokio::time::timeout(limit, both).await?;
+            assert_eq!(
+                late.map_err(|e| format!("{what}: {e}"))?,
+                (stored?, true),
+                "{what}"
+            );
+            Ok(())
+        };
+        let ask = |to: &str| event("ios", Kind::Question, "codex-spare", "well?").to(senator(to));
+        let root = w.first(ask("aide")).await?;
+        let gives_away = ThreadOperation::Assign {
+            to: "senator::codex-worker".parse()?,
+        };
+        w.first(on_thread(
+            ThreadOperation::Assign {
+                to: "senator::next".parse()?,
+            },
+            "alice",
+            &root,
+        ))
+        .await?;
+        twice(on_thread(gives_away, "next", &root), "an assignment").await?;
+
+        let request = event("ios", Kind::Request, "aide", "do it").to(senator("codex-worker"));
+        let root = w.first(request).await?;
+        let allows = ThreadOperation::Authorize { refuse: false };
+        twice(on_thread(allows, "alice", &root), "an approval").await?;
+
+        let says = |who: &str, on: Address, root: &Event| {
+            let mut asks = StatusPayload::new(StatusState::Suspended);
+            asks.waiting_on = Some(on);
+            let asks = event("ios", Kind::Status, who, "").with_meta(meta::STATUS, asks.value());
+            asks.in_thread(root.seq)
+        };
+        let root = w.first(ask("aide")).await?;
+        w.first(says("aide", Address::Chair, &root)).await?;
+        let passes_on = says("lead", Address::Speaker, &root);
+        twice(passes_on, "a question that was passed on").await?;
         Ok(())
     })
     .await;

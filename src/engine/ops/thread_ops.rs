@@ -1,5 +1,7 @@
 //! Server-authored links, receipts and execution decisions for mailbox threads.
 
+use std::sync::Arc;
+
 use crate::api::{AppendResponse, Resolved, ThreadOperation};
 use crate::{
     Address, Appended, CommitteeId, Event, EventId, ExecutionAuthMode, ExecutionAuthPayload,
@@ -55,26 +57,20 @@ pub(crate) async fn execute(
         .require_committee_access(person, &command.committee, caller)
         .await?;
     state.act_as(person, actor).await?;
-    let receipt = AppendReceipt::new(&person.0, &command)?;
-    let mut first = receipt.first(&state.hub).await?;
-    if let ThreadOperation::Authorize { refuse } = operation
-        && first.is_none()
-        && receipt.was_judged(&state.hub).await?
-    {
-        // A request has one decision, which has an ID of its own.
-        let root = thread_root(state, &command.committee, seq).await?;
-        let history = state.hub.thread(&root.committee, root.seq).await?;
-        let made = decision(&history).filter(|made| matches_decision(made, &root, refuse));
-        first = made.cloned();
-    }
-    let done = if let Some(stored) = first {
-        let again = boxed(|| repeat(state, person, &command, &operation, seq, stored));
-        receipt.scope(again).await?
+    let receipt = Arc::new(AppendReceipt::new(&person.0, &command)?);
+    let again = || boxed(|| repeat(state, person, &receipt, &command, &operation, seq));
+    let done = if let Some(first) = again().await? {
+        first
     } else {
         check_keys(&command, Sender::Senator, person.machine_local())
             .map_err(ApiFailure::forbidden)?;
-        let first = apply(state, person, caller, command, operation, seq);
-        receipt.scope(first).await?
+        let applied = apply(state, person, caller, &command, operation.clone(), seq);
+        match receipt.clone().scope(applied).await {
+            // Of two equal calls at the same time the later one can meet what the
+            // first has changed.
+            Err(refused) if receipt.can_be_late(&refused) => again().await?.ok_or(refused)?,
+            done => done?,
+        }
     };
     Ok(AppendResponse {
         event: done.event,
@@ -82,21 +78,41 @@ pub(crate) async fn execute(
     })
 }
 
-/// The first receipt of `command`, which stored `stored`.
+/// The first receipt of `command`, if it was carried out before. What is left of it
+/// is done now.
 async fn repeat(
     state: &Context,
     person: &Person,
+    receipt: &Arc<AppendReceipt>,
     command: &NewEvent,
     operation: &ThreadOperation,
     seq: Seq,
-    stored: Event,
-) -> Result<Appended, ApiFailure> {
-    let first = super::append::finish(state, person, command, stored).await?;
-    if matches!(operation, ThreadOperation::Forward { .. }) {
+) -> Result<Option<Appended>, ApiFailure> {
+    let mut first = receipt.first(&state.hub).await?;
+    if let ThreadOperation::Authorize { refuse } = *operation
+        && first.is_none()
+        && receipt.was_judged(&state.hub).await?
+    {
+        // A request has one decision, which has an ID of its own. Somebody else can
+        // have made it meanwhile.
         let root = thread_root(state, &command.committee, seq).await?;
-        record_forward(state, &root, &command.id, &command.from, &first.event).await?;
+        let history = state.hub.thread(&root.committee, root.seq).await?;
+        let made = decision(&history)
+            .filter(|made| matches_decision(made, &root, refuse) && wrote(&command.from, made));
+        first = made.cloned();
     }
-    Ok(first)
+    let Some(stored) = first else {
+        return Ok(None);
+    };
+    let finish = async {
+        let first = super::append::finish(state, person, receipt, stored).await?;
+        if matches!(operation, ThreadOperation::Forward { .. }) {
+            let root = thread_root(state, &command.committee, seq).await?;
+            record_forward(state, &root, &command.id, &command.from, &first.event).await?;
+        }
+        Ok(Some(first))
+    };
+    receipt.clone().scope(finish).await
 }
 
 /// The root of the thread that the event at `seq` is in.
@@ -125,7 +141,7 @@ async fn apply(
     state: &Context,
     person: &Person,
     caller: Option<&CommitteeId>,
-    command: NewEvent,
+    command: &NewEvent,
     operation: ThreadOperation,
     seq: Seq,
 ) -> Result<Appended, ApiFailure> {
@@ -153,7 +169,7 @@ async fn apply(
     }
     let auth = auth?;
     check_self_request_decision(state, &roster, person, caller, &root, &operation, human).await?;
-    let from = command.from;
+    let (id, from) = (command.id.clone(), command.from.clone());
     Ok(match operation {
         ThreadOperation::Forward { to, note, .. } => {
             // The answer on a committee outside their scope names nobody
@@ -168,7 +184,7 @@ async fn apply(
             state
                 .check_cross_committee_privacy(&root.committee, &there)
                 .await?;
-            forward(state, &root, command.id, from, (there, to), auth, note).await?
+            forward(state, &root, id, from, (there, to), auth, note).await?
         }
         ThreadOperation::Authorize { refuse } => {
             let auth = auth.ok_or_else(|| ApiFailure::forbidden("execution authority required"))?;
@@ -185,7 +201,7 @@ async fn apply(
             let kind = if human { Kind::Note } else { Kind::Answer };
             let event = NewEvent::new(root.committee.clone(), kind, from, body)
                 .in_thread(root.seq)
-                .with_id(command.id)
+                .with_id(id)
                 .to(to);
             super::routing::append_routed(state, &roster, super::Sender::Senator, event).await?
         }
@@ -202,7 +218,7 @@ async fn apply(
             state
                 .hub
                 .append(
-                    status_event(&root, from, command.id, &status)
+                    status_event(&root, from, id, &status)
                         .with_meta(meta::THREAD_ASSIGNEE, serde_json::json!(to))
                         .to(to),
                 )
@@ -232,8 +248,8 @@ async fn apply(
                 StatusState::Archived
             });
             status.reason = reason;
-            let decision_id = derived_id(&root, "thread-close-decision", &command.id);
-            let status = status_event(&root, from.clone(), command.id, &status);
+            let decision_id = derived_id(&root, "thread-close-decision", &id);
+            let status = status_event(&root, from.clone(), id, &status);
             // A legacy close has no separate command fingerprint. Check
             // both parts before allowing a retry to record a new decision.
             let prior = state.hub.get_by_id(&root.committee, &status.id).await?;

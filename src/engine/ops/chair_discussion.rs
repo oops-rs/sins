@@ -357,12 +357,6 @@ async fn peer(
     Ok(Some(peer))
 }
 
-/// Whom `event` speaks for. The append took `on_behalf_of` only from a
-/// registered secretary.
-fn speaker(event: &NewEvent) -> &Address {
-    event.on_behalf_of.as_ref().unwrap_or(&event.from)
-}
-
 /// Where a copy of `event` goes. `None` leaves it on its own committee: a
 /// numbered thread can be read and written by others, but only the two
 /// participants talk to the other committee. Of theirs, one with a key of
@@ -385,7 +379,9 @@ pub(crate) async fn reply_peer(
     {
         return Ok(None);
     }
-    let Some(peer) = peer(hub, &event.committee, thread, speaker(event)).await? else {
+    // The append took `on_behalf_of` only from a registered secretary.
+    let speaker = event.on_behalf_of.as_ref().unwrap_or(&event.from);
+    let Some(peer) = peer(hub, &event.committee, thread, speaker).await? else {
         return Ok(None);
     };
     let refusal = refusal(hub, event, thread).await?;
@@ -479,12 +475,11 @@ pub(crate) fn other_side(stored: &Event) -> Option<CommitteeId> {
         .flatten()
 }
 
-/// Deliver what `command` stored as `stored`, if it has not arrived: to the
-/// seat it was put to then. The caller has checked that the two committees may
-/// talk.
+/// Deliver what `speaker` sent and `stored` is, if it has not arrived: to the seat
+/// it was put to then. The caller has checked that the two committees may talk.
 pub(crate) async fn finish(
     hub: &ServerHub,
-    command: &NewEvent,
+    speaker: &Address,
     stored: &Event,
 ) -> Result<(), ApiFailure> {
     let Some(thread) = stored.thread else {
@@ -494,7 +489,7 @@ pub(crate) async fn finish(
         return Ok(());
     };
     // The office may have signed what is stored: ask who sent it.
-    if let Some(peer) = peer(hub, &stored.committee, thread, speaker(command)).await? {
+    if let Some(peer) = peer(hub, &stored.committee, thread, speaker).await? {
         let thread = Some(peer.thread(hub).await?);
         append_copy(hub, stored, &peer.committee, &peer.recipient, thread).await?;
     }

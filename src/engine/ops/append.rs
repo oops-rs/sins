@@ -5,15 +5,19 @@
 //! written as ([`Sender`]), the server-issued keys nobody else may write,
 //! and each payload's own rules, before it is routed and written.
 
+use std::sync::Arc;
+
 use serde::Deserialize as _;
 
 use crate::api::AppendResponse;
 use crate::{
-    Address, Appended, CheckpointPayload, CommitteeId, DutyPayload, Kind, MemoryPayload, Name,
-    NewEvent, Roster, Seq, StatusPayload, StatusState, meta,
+    Address, Appended, CheckpointPayload, CommitteeId, DutyPayload, Event, Kind, MemoryPayload,
+    Name, NewEvent, Roster, Seq, StatusPayload, StatusState, meta,
 };
 
-use super::{ApiFailure, Context, Person, boxed, chair_discussion, routing, seat_duty, thread_ops};
+use super::{
+    ApiFailure, Context, Person, boxed, chair_discussion, joint, routing, seat_duty, thread_ops,
+};
 use crate::engine::{hub::AppendReceipt, rules::check_keys};
 
 /// `POST .../events`: `person` appends `event` to `committee`, from the
@@ -47,7 +51,7 @@ pub(in crate::engine) async fn append_inner(
     committee: CommitteeId,
     event: NewEvent,
     #[cfg(feature = "rpc")] exchange: Option<(String, serde_json::Value)>,
-    #[cfg(feature = "federation")] treaty: Option<std::sync::Arc<crate::federation::Permit>>,
+    #[cfg(feature = "federation")] treaty: Option<Arc<crate::federation::Permit>>,
 ) -> Result<AppendResponse, ApiFailure> {
     person.check(state)?;
     super::require_committee(&committee)?;
@@ -126,15 +130,67 @@ pub(in crate::engine) async fn append_inner(
         Sender::Senator | Sender::Child => None,
     };
     // Who sends it is settled. A command that was stored before is not judged
-    // again: everything below depends on what can have changed since.
+    // again: everything in `admit` depends on what can have changed since.
     let recorded = inherited.as_ref().unwrap_or(&event);
-    let mut receipt = AppendReceipt::new(&person.0, recorded)?;
-    if let Some(stored) = receipt.first(&state.hub).await?
-        && !super::joint::is_pending(&state.hub, &stored).await?
-    {
-        let again = boxed(|| finish(state, person, &event, stored));
-        return Ok(answered(receipt.scope(again).await?));
+    let receipt = AppendReceipt::new(&person.0, recorded)?;
+    let command = Arc::new(receipt.clone());
+    if let Some(stored) = receipt.first(&state.hub).await? {
+        let first = boxed(|| repeat(state, person, command, stored)).await?;
+        return Ok(answered(first));
     }
+    let fresh = Fresh {
+        event,
+        sender,
+        inherited,
+        by_service,
+        receipt,
+        #[cfg(feature = "rpc")]
+        exchange,
+        #[cfg(feature = "federation")]
+        treaty,
+    };
+    let appended = match admit(state, person, caller, fresh).await {
+        Err(refused) if command.can_be_late(&refused) => {
+            boxed(|| or_first(state, person, command, refused)).await?
+        }
+        appended => appended?,
+    };
+    Ok(answered(appended))
+}
+
+/// A command that is not stored yet, and who sends it.
+struct Fresh {
+    event: NewEvent,
+    sender: Sender,
+    /// The event as it is stored, if it takes something over from what it relays.
+    inherited: Option<NewEvent>,
+    by_service: Option<ServiceRequest>,
+    receipt: AppendReceipt,
+    #[cfg(feature = "rpc")]
+    exchange: Option<(String, serde_json::Value)>,
+    #[cfg(feature = "federation")]
+    treaty: Option<Arc<crate::federation::Permit>>,
+}
+
+/// Judge a new command and carry it out.
+async fn admit(
+    state: &Context,
+    person: &Person,
+    caller: Option<&CommitteeId>,
+    fresh: Fresh,
+) -> Result<Appended, ApiFailure> {
+    let Fresh {
+        mut event,
+        sender,
+        inherited,
+        by_service,
+        mut receipt,
+        #[cfg(feature = "rpc")]
+        exchange,
+        #[cfg(feature = "federation")]
+        treaty,
+    } = fresh;
+    let committee = event.committee.clone();
     let service_dispatch = by_service.as_ref().and_then(|request| match request {
         ServiceRequest::Dispatch(chair) => {
             let permitted = state.permits_dispatch(&person.0, caller, &committee, chair);
@@ -212,7 +268,7 @@ pub(in crate::engine) async fn append_inner(
     }
     receipt.service_request = by_service.is_some();
     receipt.service_dispatch = service_dispatch;
-    let appended = receipt
+    let appended = Arc::new(receipt)
         .scope(routing::append_intended(
             state, person, caller, &roster, sender, event,
         ))
@@ -228,7 +284,7 @@ pub(in crate::engine) async fn append_inner(
             tracing::warn!(committee = %appended.event.committee, %error, "action outcome not remembered yet");
         }
     }
-    Ok(answered(appended))
+    Ok(appended)
 }
 
 /// How the host knows that `event`, if it is in the name of `person`, is their
@@ -253,13 +309,37 @@ fn answered(appended: Appended) -> AppendResponse {
     }
 }
 
+async fn repeat(
+    state: &Context,
+    person: &Person,
+    command: Arc<AppendReceipt>,
+    stored: Event,
+) -> Result<Appended, ApiFailure> {
+    let first = finish(state, person, &command, stored);
+    command.clone().scope(first).await
+}
+
+/// The answer to a `command` that was `refused`. Of two equal calls at the same
+/// time the later one can meet what the first has changed.
+async fn or_first(
+    state: &Context,
+    person: &Person,
+    command: Arc<AppendReceipt>,
+    refused: ApiFailure,
+) -> Result<Appended, ApiFailure> {
+    match command.first(&state.hub).await? {
+        Some(stored) => repeat(state, person, command, stored).await,
+        None => Err(refused),
+    }
+}
+
 /// The first receipt of `command`, which stored `stored`. What its first call
 /// did not get to is done now, for whom it was meant then.
 pub(super) async fn finish(
     state: &Context,
     person: &Person,
-    command: &NewEvent,
-    stored: crate::Event,
+    command: &AppendReceipt,
+    stored: Event,
 ) -> Result<Appended, ApiFailure> {
     let here = &command.committee;
     if &stored.committee != here {
@@ -269,9 +349,12 @@ pub(super) async fn finish(
         state.require_read_committee(person, &stored.committee)?;
     }
     let first = state.hub.follow_again(stored).await?;
-    if let Some(there) = chair_discussion::other_side(&first.event) {
+    if let Some(there) = joint::other_side(&first.event) {
         state.check_cross_committee_privacy(here, &there).await?;
-        chair_discussion::finish(&state.hub, command, &first.event).await?;
+        joint::finish(&state.hub, &first.event, &there).await?;
+    } else if let Some(there) = chair_discussion::other_side(&first.event) {
+        state.check_cross_committee_privacy(here, &there).await?;
+        chair_discussion::finish(&state.hub, &command.speaker, &first.event).await?;
     }
     Ok(first)
 }
