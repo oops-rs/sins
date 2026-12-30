@@ -8,8 +8,8 @@ use crate::{
     Roster, SenatePath, meta,
 };
 
-use super::{ApiFailure, Context, Person, Sender, chair_discussion};
-use crate::engine::hub::{Sight, Viewer};
+use super::{ApiFailure, Context, Person, Sender, boxed, chair_discussion, joint};
+use crate::engine::hub::{ServerHub, Sight, Viewer};
 
 /// `from: <child>::<committee>::speaker` is written only by the child's
 /// registered Speaker.
@@ -224,26 +224,10 @@ pub(crate) async fn append_intended(
                     Ok(event)
                 } else {
                     set_intended(&mut event, &locator);
-                    if event.kind == Kind::Request
-                        && let Some(receipt) =
-                            // Boxed: every append would carry its size otherwise.
-                            Box::pin(chair_discussion::request(
-                                &state.hub, roster, &event, &committee, &address,
-                            ))
-                            .await?
-                    {
+                    let hub = &state.hub;
+                    let goes = boxed(|| to_committee(hub, roster, &event, &committee, &address));
+                    if let Some(receipt) = goes.await? {
                         return Ok(receipt);
-                    }
-                    if let Some(receipt) =
-                        super::joint::route(&state.hub, &event, &committee, &address).await?
-                    {
-                        return Ok(receipt);
-                    }
-                    if address == Address::Chair
-                        && chair_discussion::can_start(roster, &event)
-                        && !state.hub.is_chaired_from_above(&committee).await?
-                    {
-                        return chair_discussion::start(&state.hub, event, committee).await;
                     }
                     to_desk(event, &locator)
                 }
@@ -270,6 +254,35 @@ pub(crate) async fn append_intended(
     append_local(state, roster, event).await
 }
 
+/// Take an agent's message to another committee of this Senate itself: a request
+/// to its chair, what a mandate covers, or what opens a discussion with its chair.
+/// Anything else is for the desk.
+async fn to_committee(
+    hub: &ServerHub,
+    roster: &Roster,
+    event: &NewEvent,
+    committee: &CommitteeId,
+    address: &Address,
+) -> Result<Option<Appended>, ApiFailure> {
+    if event.kind == Kind::Request
+        && let Some(receipt) =
+            chair_discussion::request(hub, roster, event, committee, address).await?
+    {
+        return Ok(Some(receipt));
+    }
+    if let Some(receipt) = joint::route(hub, event, committee, address).await? {
+        return Ok(Some(receipt));
+    }
+    if *address == Address::Chair
+        && chair_discussion::can_start(roster, event)
+        && !hub.is_chaired_from_above(committee).await?
+    {
+        let opened = chair_discussion::start(hub, event.clone(), committee.clone());
+        return Ok(Some(opened.await?));
+    }
+    Ok(None)
+}
+
 /// Append a message that is meant for no seat elsewhere: to its own
 /// committee, and for a participant's reply in a discussion between two chairs
 /// also to the other one's. Such a reply is refused if it cannot go there
@@ -286,7 +299,7 @@ pub(crate) async fn append_routed(
         state
             .check_cross_committee_privacy(&event.committee, &peer.committee)
             .await?;
-        return chair_discussion::reply(&state.hub, event, peer).await;
+        return boxed(|| chair_discussion::reply(&state.hub, event, peer)).await;
     }
     append_local(state, roster, event).await
 }
@@ -297,8 +310,7 @@ async fn append_local(
     event: NewEvent,
 ) -> Result<Appended, ApiFailure> {
     if event.from.as_child().is_some() {
-        // Boxed: every append would carry its size otherwise.
-        Box::pin(super::append::check_child_thread(state, &event)).await?;
+        boxed(|| super::append::check_child_thread(state, &event)).await?;
     }
     let event = put_to_pick(state, roster, event).await?;
     if event.kind == Kind::Request {
@@ -309,8 +321,7 @@ async fn append_local(
         if !named.to.is_empty() {
             named.body.clear();
         }
-        // Boxed: every append would carry its size otherwise.
-        let to = Box::pin(state.hub.stored_recipients(named)).await?;
+        let to = boxed(|| state.hub.stored_recipients(named)).await?;
         super::append::check_self_request(state, &event, &to).await?;
     }
     let appended = state.hub.resolve_and_append(event).await?;

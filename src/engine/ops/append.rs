@@ -13,7 +13,7 @@ use crate::{
     NewEvent, Roster, Seq, StatusPayload, StatusState, meta,
 };
 
-use super::{ApiFailure, Context, Person, chair_discussion, routing, seat_duty, thread_ops};
+use super::{ApiFailure, Context, Person, boxed, chair_discussion, routing, seat_duty, thread_ops};
 use crate::engine::{hub::AppendReceipt, rules::check_keys};
 
 /// `POST .../events`: `person` appends `event` to `committee`, from the
@@ -75,7 +75,7 @@ pub(in crate::engine) async fn append_inner(
         .meta
         .contains_key(crate::api::ThreadOperation::META_KEY)
     {
-        return thread_ops::execute(state, person, caller, event).await;
+        return boxed(|| thread_ops::execute(state, person, caller, event)).await;
     }
     // Decoding keeps unknown address forms (`Address::Other`) so stored
     // events always read back; as input they are invalid.
@@ -132,8 +132,7 @@ pub(in crate::engine) async fn append_inner(
     if let Some(stored) = receipt.first(&state.hub).await?
         && !super::joint::is_pending(&state.hub, &stored).await?
     {
-        // Boxed: every append would carry its size otherwise.
-        let again = Box::pin(finish(state, person, &event, stored));
+        let again = boxed(|| finish(state, person, &event, stored));
         return Ok(answered(receipt.scope(again).await?));
     }
     let service_dispatch = by_service.as_ref().and_then(|request| match request {
@@ -1028,8 +1027,7 @@ async fn check_child_status(
         if stored.is_some() {
             return Ok(());
         }
-        // Boxed: every append would carry its size otherwise.
-        Box::pin(check_late_child_status(state, event, root, senate, payload)).await?;
+        boxed(|| check_late_child_status(state, event, root, senate, payload)).await?;
     }
     if payload.takeover.is_some() {
         return Err(ApiFailure::forbidden("only people take a thread over"));

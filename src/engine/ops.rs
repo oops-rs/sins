@@ -66,6 +66,13 @@ pub struct Context {
     pub(crate) stopped: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
+/// What `make` returns, on the heap: for what a call seldom does. Every call would
+/// carry the size of it otherwise, and without optimization so would its stack.
+#[inline(never)]
+fn boxed<F: Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make())
+}
+
 /// The authenticated person. A token never names an agent; what the person
 /// does as an agent names it in the request.
 pub struct Person(

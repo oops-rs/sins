@@ -7,7 +7,7 @@ use crate::{
 };
 
 use super::append::{asked_it, is_current_chair};
-use super::{ApiFailure, Context, Person, Sender};
+use super::{ApiFailure, Context, Person, Sender, boxed};
 use crate::engine::{
     hub::{AppendReceipt, Sight, secretary::wrote},
     rules::check_keys,
@@ -68,8 +68,7 @@ pub(crate) async fn execute(
         first = made.cloned();
     }
     let done = if let Some(stored) = first {
-        // Boxed: every operation would carry its size otherwise.
-        let again = Box::pin(repeat(state, person, &command, &operation, seq, stored));
+        let again = boxed(|| repeat(state, person, &command, &operation, seq, stored));
         receipt.scope(again).await?
     } else {
         check_keys(&command, Sender::Senator, person.machine_local())
