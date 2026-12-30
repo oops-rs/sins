@@ -7,10 +7,7 @@ use futures::{Stream, StreamExt};
 use host::ops::{committee_seat, common, orders, roles, secretary_work};
 use sins::{
     api::{ProposalAction, ResolveProposalRequest},
-    engine::{
-        host::ops::Frame,
-        procedure::{Subscribe, WhoAmI},
-    },
+    engine::{host::ops::Frame, procedure::Subscribe},
     procedure::ResolveProposal,
     secretary_work::{SecretaryWorkOp, SecretaryWorkRequest, SetSecretarySession},
 };
@@ -321,8 +318,11 @@ async fn a_switch_given_up_midway_does_not_undo_a_later_one() -> Result {
     Ok(())
 }
 
+/// Not in the releases that `verification/compat/order_runs.sh` builds this with.
+#[cfg(feature = "fixture")]
 #[tokio::test]
 async fn a_command_chain_given_up_midway_does_not_undo_a_later_choice() -> Result {
+    use sins::engine::procedure::WhoAmI;
     let dir = tempfile::tempdir()?;
     for inner in stores(&dir).await? {
         let store = Faulty::over(inner.clone());

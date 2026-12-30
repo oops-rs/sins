@@ -850,8 +850,9 @@ async fn a_chair_starts_on_a_secretarys_request_only_once_it_accepts() -> Result
         "twice is once"
     );
     let permit = s.permit(&root).await?.expect("may start");
-    let alice = Name::new("alice")?;
-    assert!(permit.allows(&root, &seat("ios-lead"), &alice));
+    let may_start = (permit.event_id, permit.seat, permit.owner);
+    let expected = (root.id.clone(), seat("ios-lead"), Name::new("alice")?);
+    assert_eq!(may_start, expected);
 
     // A secretary works through the chair, and never past another person.
     let direct = s.send(request("ios", "clerk", "worker")).await?;
