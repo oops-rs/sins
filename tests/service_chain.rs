@@ -310,6 +310,15 @@ async fn a_refused_request_of_a_service_takes_no_name() -> Result {
         "{refused}"
     );
     w.call("ada", AppendEvent(as_newbot(Kind::Note))).await?;
+
+    // With the chain on somebody decides on it, and the agent is the service's.
+    let w = World::open(Keys::new()?, |charter| charter).await?;
+    w.admin.set_appointed_authority(true).await?;
+    w.admin.set_command_chain(true).await?;
+    let asked = w.call("ci", AppendEvent(as_newbot(Kind::Request))).await?;
+    assert_eq!(asked.event.to, [Address::Speaker]);
+    let taken = w.call("ada", AppendEvent(as_newbot(Kind::Note))).await;
+    assert_eq!(taken.expect_err("the name of another").status(), 403);
     Ok(())
 }
 

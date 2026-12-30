@@ -234,7 +234,11 @@ impl World {
 
     /// A standing mandate that covers ios and web.
     async fn mandate(&self) -> Result {
-        let mandate = json!({"name": "apps", "committees": ["ios", "web"], "participants": "all"});
+        self.mandate_named("apps").await
+    }
+
+    async fn mandate_named(&self, name: &str) -> Result {
+        let mandate = json!({"name": name, "committees": ["ios", "web"], "participants": "all"});
         let mandate = serde_json::from_value(mandate)?;
         mandates::open(self.host.requests.clone(), self.local(), mandate).await?;
         Ok(())
@@ -737,6 +741,17 @@ async fn the_decision_of_another_person_is_no_receipt() {
             assert!(w.send(cut_off.clone()).await.is_err());
             let own = w.first(decide()).await?;
             assert_eq!(w.send(cut_off).await?, (own, true), "refuse={refuse}");
+
+            // Unless she decided otherwise by that one.
+            let ask = event("ios", Kind::Request, "aide", "or this").to(senator("codex-worker"));
+            let root = w.first(ask).await?;
+            let decide = |refuse| on_thread(ThreadOperation::Authorize { refuse }, "alice", &root);
+            let cut_off = decide(refuse);
+            *w.log.fail.lock().unwrap() = Some(at("ios"));
+            assert!(w.send(cut_off.clone()).await.is_err());
+            w.first(decide(!refuse)).await?;
+            let again = w.send(cut_off).await;
+            assert_eq!(again.unwrap_err().status(), 409, "refuse={refuse}");
         }
         Ok(())
     })
@@ -748,22 +763,24 @@ async fn the_decision_of_another_person_is_no_receipt() {
 /// they are there.
 #[tokio::test]
 async fn a_mandate_delivers_the_rest_to_whom_it_was_meant_for() {
-    let kept = [
-        ("the chair changed", "web-lead"),
-        ("the alias moved", "codex-web"),
+    let changes = [
+        ("the chair changed", Some("web-lead")),
+        ("the alias moved", Some("codex-web")),
+        ("the alias was removed", Some("codex-web")),
+        // Older versions kept no receipt.
+        ("the chair changed in an older log", Some("web-lead")),
+        ("another message has the ID", None),
+        ("it lost its seat", None),
+        ("the mandate ended", None),
+        ("another mandate took its place", None),
+        ("it is private", None),
     ];
-    let kept = kept
-        .into_iter()
-        .chain([("the alias was removed", "codex-web")]);
-    let kept = kept.map(|(change, to)| (change, Some(to)));
-    let ended = ["it lost its seat", "the mandate ended", "it is private"];
-    let ended = ended.map(|change| (change, None));
-    for (change, arrives) in kept.chain(ended) {
+    for (change, arrives) in changes {
         on_both(async |w: World| {
             w.mandate().await?;
             let ask = event("ios", Kind::Question, "aide", "how?");
             let there = match change {
-                "the chair changed" => "web::chair",
+                "the chair changed" | "the chair changed in an older log" => "web::chair",
                 _ => "web::senator::pal",
             };
             let ask = meant_for(ask, there);
@@ -779,8 +796,23 @@ async fn a_mandate_delivers_the_rest_to_whom_it_was_meant_for() {
                     w.alias("web", "pal", "codex-pal").await?;
                 }
                 "the alias was removed" => w.drop_alias("web", "pal", "codex-web").await?,
+                "the chair changed in an older log" => {
+                    let key = format!("append-receipt:ios:{}", ask.id);
+                    assert!(w.log.registry_value(&key).await?.is_some());
+                    w.log.put_registry(&key, None).await?;
+                    w.appoint("web", "codex-pal").await?;
+                }
+                "another message has the ID" => {
+                    let at_ms = stored.ts.timestamp_millis().cast_unsigned();
+                    let id = EventId::derived(at_ms, &format!("joint:ios:{}", stored.id));
+                    w.first(event("web", Kind::Note, "codex-web", "mine").with_id(id))
+                        .await?;
+                }
                 "it lost its seat" => w.unseat("web", "codex-web").await?,
-                "the mandate ended" => {
+                "the mandate ended" | "another mandate took its place" => {
+                    if change != "the mandate ended" {
+                        w.mandate_named("tools").await?;
+                    }
                     let ctx = w.host.requests.clone();
                     Box::pin(mandates::dissolve(ctx, w.local(), at("apps"), None)).await?;
                 }
