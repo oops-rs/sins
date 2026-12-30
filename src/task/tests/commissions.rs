@@ -136,6 +136,14 @@ fn sponsored_rules_signals_and_buckets_follow_w2_spec() {
     assert_eq!(sig_block.kind, CommissionSignalKind::Blocked);
     assert_eq!(sig_block.origin_committee.as_str(), "office");
     assert_eq!(sig_block.origin_root, Seq(194));
+    // The chair decides, not the person who gave the task.
+    sp.waiting_on = Some(Address::Chair);
+    let asks_chair = NewEvent::new(c(), Kind::Status, addr("senator::claude"), "")
+        .in_thread(Seq(3))
+        .with_meta(meta::STATUS, sp.value())
+        .into_event(Seq(11), Utc::now());
+    let signal = commission_signal(&asks_chair, &croot, &wendell, false);
+    assert_eq!(signal, None);
 
     let ans = NewEvent::new(c(), Kind::Answer, addr("senator::claude"), "Done!")
         .in_thread(Seq(3))
