@@ -10,6 +10,7 @@ use crate::{
 
 use super::append::{asked_it, is_current_chair};
 use super::{ApiFailure, Context, Person, Sender, boxed};
+use crate::access::authority::is_decision;
 use crate::engine::{
     hub::{AppendReceipt, Sight, secretary::wrote},
     rules::check_keys,
@@ -693,10 +694,7 @@ async fn decide_execution(
 
 /// The one decision on a request, whoever made it.
 fn decision(history: &[Event]) -> Option<&Event> {
-    history.iter().find(|event| {
-        ExecutionAuthPayload::grant_of(event).is_some()
-            || event.meta.contains_key(meta::EXECUTION_REFUSED)
-    })
+    history.iter().find(|event| is_decision(event))
 }
 
 fn matches_decision(event: &Event, root: &Event, refuse: bool) -> bool {

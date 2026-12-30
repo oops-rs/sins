@@ -345,9 +345,7 @@ impl Context {
                 }
             }
         };
-        if office.built_in.as_ref() == Some(&acted_by)
-            || !crate::engine::authority::office(&roster, &person.0, &acted_by)
-        {
+        if !crate::engine::authority::office_as(&roster, &person.0, &acted_by) {
             return Err(ApiFailure::forbidden(format!(
                 "{} may not act for the office of the Speaker {speaker} as {}: only the Speaker, or a secretary of the Speaker that {} runs",
                 person.0,

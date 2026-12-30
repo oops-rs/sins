@@ -986,9 +986,8 @@ impl CommitteeState {
                 .mandate(name, &self.args.committee, target, &Kind::Request)
                 .await?
                 .is_some_and(|joint| {
-                    view.chair().is_some_and(|(chair, _)| chair == from)
-                        || joint.mandate.participants == crate::joint::JointParticipants::AllMembers
-                            && self.accepts_work(from)
+                    let is_chair = view.chair().is_some_and(|(chair, _)| chair == from);
+                    joint.open_to(is_chair, self.accepts_work(from))
                 }),
             crate::HandoffBasis::Secretary { sending: None, .. } | crate::HandoffBasis::Chain => {
                 false
@@ -1459,20 +1458,16 @@ impl CommitteeState {
     /// random IDs. Retries adopt the stored ID and immutable stamp only
     /// after matching the full effect, including the issuer.
     async fn recorded_decision(&self, event: &mut NewEvent) -> Result<Option<Event>, LogError> {
-        use crate::{ExecutionAuthPayload, meta};
+        use crate::{access::authority, meta};
         let Some(parent) = event.thread else {
             return Ok(None);
         };
-        if !event.meta.contains_key(meta::EXECUTION_REFUSED)
-            && !crate::access::authority::is_stamped(&event.meta)
+        if !event.meta.contains_key(meta::EXECUTION_REFUSED) && !authority::is_stamped(&event.meta)
         {
             return Ok(None);
         }
         let history = self.args.store.thread(&event.committee, parent).await?;
-        let prior = history.into_iter().find(|e| {
-            e.meta.contains_key(meta::EXECUTION_REFUSED)
-                || ExecutionAuthPayload::grant_of(e).is_some()
-        });
+        let prior = history.into_iter().find(authority::is_decision);
         if let Some(stored) = &prior {
             event.id = stored.id.clone();
             // Versions before 0.6 added this to a person's approval.
@@ -1699,8 +1694,8 @@ impl CommitteeState {
         }
         // An event written as an agent is its seat too: the first one needs no
         // `presence` beside it.
-        let people = self.args.seats.snapshot().people();
-        let by_agent = !self.seat_logged && people.as_agent(&event.from).is_some();
+        let roster = self.args.seats.snapshot();
+        let by_agent = !self.seat_logged && roster.people().as_agent(&event.from).is_some();
         let appended = self.commit_scoped(event, receipt).await?;
         self.seat_logged |= by_agent;
         let untriaged = self.triage_new(&appended).await.is_err();
@@ -2011,11 +2006,8 @@ impl CommitteeState {
             return Ok(());
         }
         let thread = store.thread(committee, root).await?;
-        let people = self.args.seats.snapshot().people();
-        let mut board = crate::TaskBoard::new(people).chaired_by(self.views.chair.fold().clone());
-        for e in &thread {
-            board.observe(e);
-        }
+        let roster = self.args.seats.snapshot();
+        let board = chain::board_of(&self.views.chair, &roster, &thread);
         let refused = |why: String| {
             let why = format!("{ESCALATION_CONFLICT}thread #{root} {why}");
             Err(LogError::Invalid(why))

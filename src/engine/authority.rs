@@ -148,10 +148,16 @@ pub(crate) fn refuses_stamp(event: &NewEvent) -> Option<&'static str> {
 
 /// Whether `person` may act for the Speaker's office as `acted_by`. When it may,
 /// the current request rests on that from now on.
-pub(crate) fn office(roster: &crate::Roster, person: &Name, acted_by: &crate::SenatorName) -> bool {
+pub(crate) fn office(roster: &Roster, person: &Name, acted_by: &SenatorName) -> bool {
     let may = roster.may_act_for_office(person, acted_by);
     if may {
         crate::engine::auth::rely(acted_by);
     }
     may
+}
+
+/// [`office`] for a name that the caller gave: never the built-in session. That one
+/// writes in process, and nobody else acts as it.
+pub(crate) fn office_as(roster: &Roster, person: &Name, acted_by: &SenatorName) -> bool {
+    roster.built_in() != Some(acted_by) && office(roster, person, acted_by)
 }

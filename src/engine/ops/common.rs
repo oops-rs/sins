@@ -1,6 +1,7 @@
 use super::seat_duty;
 use super::{ApiFailure, Context, Person, committee_id};
 use crate::api::*;
+use crate::engine::authority::office_as;
 use crate::engine::hub::{Sight, Viewer};
 use crate::{Address, Brief, CheckpointRecord, CommitteeId, SenatorName, alias::CommitteeAliases};
 
@@ -126,10 +127,8 @@ pub async fn set_alias(
     let runs_it = roster.may_act_as(&person.0, &primary);
     // Only when the person does not run it does the office's grant count.
     let office = || {
-        request.acted_by.as_ref().is_some_and(|agent| {
-            state.hub.built_in() != Some(agent)
-                && crate::engine::authority::office(&roster, &person.0, agent)
-        })
+        let by = request.acted_by.as_ref();
+        by.is_some_and(|agent| office_as(&roster, &person.0, agent))
     };
     if let Err(error) = &runs_it
         && !office()

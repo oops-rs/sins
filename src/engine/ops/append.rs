@@ -599,10 +599,7 @@ async fn check_execution_auth_grant(state: &Context, event: &NewEvent) -> Result
         .thread(&event.committee, root_seq)
         .await?
         .iter()
-        .any(|e| {
-            e.meta.contains_key(meta::EXECUTION_REFUSED)
-                || (crate::ExecutionAuthPayload::grant_of(e).is_some() && event.id != e.id)
-        });
+        .any(|e| crate::access::authority::is_decision(e) && e.id != event.id);
     if other_grant {
         return refused("the forwarded request already has an execution decision");
     }

@@ -10,6 +10,7 @@ use crate::{
 };
 
 use crate::api::{ChairInfo, Secretaries, SetChair, SetSecretaries};
+use crate::engine::authority::office_as;
 use crate::{Address, CommitteeId, DocketPage, SenatorName};
 use serde::Deserialize;
 
@@ -88,11 +89,7 @@ pub async fn put_chair(
     };
     let by = match params?.acted_by {
         Some(actor) => {
-            if !crate::engine::authority::office(&roster, &person.0, &actor)
-                || roster
-                    .office()
-                    .is_some_and(|office| office.built_in.as_ref() == Some(&actor))
-            {
+            if !office_as(&roster, &person.0, &actor) {
                 return Err(ApiFailure::forbidden(format!(
                     "{} may not set the chair as {}: only the Speaker or its secretary may act for the office",
                     person.0,
@@ -136,10 +133,8 @@ pub async fn put_secretaries(
     let itself = senator == person.0;
     let runs_it = roster.owner_of(&senator) == Some(&person.0);
     let office = || {
-        acted_by.as_ref().is_some_and(|acted_by| {
-            state.hub.built_in() != Some(acted_by)
-                && crate::engine::authority::office(&roster, &person.0, acted_by)
-        })
+        let by = acted_by.as_ref();
+        by.is_some_and(|agent| office_as(&roster, &person.0, agent))
     };
     if !(itself || runs_it || office()) {
         return Err(ApiFailure::forbidden(format!(

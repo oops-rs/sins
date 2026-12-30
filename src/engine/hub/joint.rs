@@ -33,14 +33,6 @@ pub(super) fn is_joint(key: &str) -> bool {
 }
 
 impl ServerHub {
-    pub(crate) async fn joint_event(
-        &self,
-        committee: &crate::CommitteeId,
-        id: &crate::EventId,
-    ) -> Result<Option<crate::Event>, HubError> {
-        self.store.get_by_id(committee, id).await.map_err(log_error)
-    }
-
     /// Every mandate stored, ended ones included.
     pub(crate) async fn joints(&self) -> Result<Vec<JointCommittee>, HubError> {
         self.store

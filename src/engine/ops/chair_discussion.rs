@@ -7,11 +7,14 @@
 
 use crate::{
     Address, Appended, CommitteeId, Event, EventId, Handoff, HandoffBasis, Kind, Locator, NewEvent,
-    Origin, Roster, SenatorName, Seq, api::HandoffInfo, joint::JointParticipants, meta,
+    Origin, Roster, SenatorName, Seq, api::HandoffInfo, meta,
 };
 use serde_json::Value;
 
-use super::ApiFailure;
+use super::{
+    ApiFailure,
+    joint::{Way, mandate_for},
+};
 use crate::engine::hub::{ServerHub, secretary::wrote};
 
 pub(crate) fn can_start(roster: &Roster, event: &NewEvent) -> bool {
@@ -64,7 +67,7 @@ pub(crate) async fn request(
         return Ok(None);
     }
     // A retry finishes what the first attempt recorded, and nothing else.
-    let (handoff, pinned) = match hub.joint_event(&event.committee, &event.id).await? {
+    let (handoff, pinned) = match hub.get_by_id(&event.committee, &event.id).await? {
         Some(root) => {
             let Some(handoff) = Handoff::of(&root) else {
                 return Ok(None);
@@ -137,22 +140,13 @@ async fn handoff(
             sending: Some(ours.id.clone()),
         }
     } else {
-        let now = chrono::Utc::now();
-        let leads = here.chair.as_ref() == Some(from);
-        let member = leads || hub.committee_agents(&event.committee).await?.contains(from);
-        let mandates = hub.open_joints().await?;
-        let open_to_sender = mandates
-            .open
-            .iter()
-            .filter(|j| {
-                j.covers(&event.committee, target, &Kind::Request, now)
-                    && (leads || member && j.mandate.participants == JointParticipants::AllMembers)
-            })
-            .collect();
-        let Some(joint) = hub
-            .first_covering(open_to_sender, &event.committee, target, &Kind::Request)
-            .await?
-        else {
+        let way = Way {
+            from: &event.committee,
+            agent: from,
+            to: target,
+            kind: &Kind::Request,
+        };
+        let Some(joint) = mandate_for(hub, way, None).await? else {
             return Ok(None);
         };
         HandoffBasis::Joint {
@@ -180,7 +174,7 @@ pub(crate) async fn handoff_info(
     let pinned = pinned_chair(&event);
     let (named, received) = if let Some(pinned) = &pinned {
         let target = pinned.committee().ok_or_else(id_conflict)?;
-        let copy = hub.joint_event(target, &copy_id(&event)).await?;
+        let copy = hub.get_by_id(target, &copy_id(&event)).await?;
         (pinned.address(), copy.map(|copy| (target, copy.seq)))
     } else {
         let [chair] = event.to.as_slice() else {
@@ -559,7 +553,7 @@ async fn append_copy(
             sending: Some(sending),
             ..
         } = &sent.basis
-            && hub.joint_event(committee, &copy.id).await?.is_none()
+            && hub.get_by_id(committee, &copy.id).await?.is_none()
             && hub
                 .chair(&source.committee)
                 .await?

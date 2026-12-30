@@ -6,6 +6,7 @@ use crate::api::{
     SetCommitteeSeat, SetCommitteeSeatPolicy, SetCommitteeVisibility, SetExternalBotSeat,
 };
 use crate::engine::actors::committee::VisibilitySeen;
+use crate::engine::authority::office_as;
 use crate::{
     Address, CommitteeArchive, CommitteeSeatChange, CommitteeSeatPolicyChange, CommitteeVisibility,
     ExternalBotSeatChange, Name, SenatorKind, SenatorName,
@@ -122,11 +123,8 @@ pub(in crate::engine) async fn change_seat(
     let owns = roster.owner_of(&senator) == Some(&person.0);
     // The office's grant counts, and is rechecked at the writer, only when
     // the person does not own the agent.
-    let office = !owns
-        && request.acted_by.as_ref().is_some_and(|agent| {
-            state.hub.built_in() != Some(agent)
-                && crate::engine::authority::office(&roster, &person.0, agent)
-        });
+    let by = request.acted_by.as_ref();
+    let office = !owns && by.is_some_and(|agent| office_as(&roster, &person.0, agent));
     let may_unseat_as_admin = action == crate::CommitteeSeatAction::Unseat
         && caller.is_none()
         && state

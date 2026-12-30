@@ -46,6 +46,14 @@ pub(crate) fn authorizes(event: &Event) -> bool {
     ExecutionAuthPayload::of(event).is_some()
 }
 
+/// Whether `event` decides on the request its thread is about: it authorizes or
+/// refuses it. A request has one decision, whoever made it.
+#[cfg(feature = "memory")]
+pub(crate) fn is_decision(event: &Event) -> bool {
+    ExecutionAuthPayload::grant_of(event).is_some()
+        || event.meta.contains_key(crate::meta::EXECUTION_REFUSED)
+}
+
 /// Whether `event_meta` carries a stamp, even one that cannot be decoded.
 #[cfg(feature = "memory")]
 pub(crate) fn is_stamped(event_meta: &serde_json::Map<String, serde_json::Value>) -> bool {

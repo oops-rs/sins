@@ -5,9 +5,7 @@
 
 use crate::{
     Address, Appended, CommitteeId, Event, EventId, ExecutionAuthMode, ExecutionAuthPayload, Kind,
-    Locator, NewEvent, Origin, SenatorName,
-    joint::{JointCommittee, JointParticipants},
-    meta,
+    Locator, NewEvent, Origin, SenatorName, joint::JointCommittee, meta,
 };
 use chrono::Utc;
 use serde::Deserialize as _;
@@ -69,7 +67,7 @@ async fn finish_in_turn(
     target: &CommitteeId,
 ) -> Result<(), ApiFailure> {
     let conflict = || conflict(hub);
-    if let Some(copy) = hub.joint_event(target, &copy_id(root)).await? {
+    if let Some(copy) = hub.get_by_id(target, &copy_id(root)).await? {
         return delivers(&copy, root).then_some(()).ok_or_else(conflict);
     }
     // While appointed authority is on, the receiving chair decides on a request.
@@ -101,7 +99,7 @@ fn pinned(root: &Event) -> Option<Address> {
 /// The stored root of a command from before each had a receipt. It cannot get
 /// another mandate or go to somebody else.
 async fn existing_root(hub: &ServerHub, event: &NewEvent) -> Result<Option<Event>, ApiFailure> {
-    let Some(root) = hub.joint_event(&event.committee, &event.id).await? else {
+    let Some(root) = hub.get_by_id(&event.committee, &event.id).await? else {
         return Ok(None);
     };
     if !root.meta.contains_key(meta::JOINT) {
@@ -122,15 +120,15 @@ async fn existing_root(hub: &ServerHub, event: &NewEvent) -> Result<Option<Event
 
 /// Who writes what from one committee to another.
 #[derive(Clone, Copy)]
-struct Way<'a> {
-    from: &'a CommitteeId,
-    agent: &'a SenatorName,
-    to: &'a CommitteeId,
-    kind: &'a Kind,
+pub(super) struct Way<'a> {
+    pub from: &'a CommitteeId,
+    pub agent: &'a SenatorName,
+    pub to: &'a CommitteeId,
+    pub kind: &'a Kind,
 }
 
 /// The mandate that allows this now: the first one, or only the one `named`.
-async fn mandate_for(
+pub(super) async fn mandate_for(
     hub: &ServerHub,
     way: Way<'_>,
     named: Option<&Value>,
@@ -153,9 +151,7 @@ async fn mandate_for(
     let is_member = is_chair || hub.committee_agents(from).await?.contains(agent);
     let open_to_sender = relevant
         .into_iter()
-        .filter(|j| {
-            is_chair || (is_member && j.mandate.participants == JointParticipants::AllMembers)
-        })
+        .filter(|j| j.open_to(is_chair, is_member))
         .collect();
     Ok(hub.first_covering(open_to_sender, from, to, kind).await?)
 }
